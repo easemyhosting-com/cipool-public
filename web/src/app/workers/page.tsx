@@ -1,0 +1,304 @@
+"use client";
+import { Plus, RefreshCw } from "lucide-react";
+import { useCallback, useState } from "react";
+import { WorkerSetup } from "@/components/WorkerSetup";
+import { Button } from "@/components/Button";
+import { Fact, FeedbackLine, INPUT, isValidNumber, ModeNote, NumberField, PAGE, useAction } from "@/components/Operations";
+import { Banner, PageHeader } from "@/components/PageHeader";
+import { StatusPill } from "@/components/StatusPill";
+import { api, type MachineChanges } from "@/lib/api";
+import { allowList, dockerModeLabel, healthNotes, machineState, platformLabel, workerBackend } from "@/lib/operations";
+import { age, headroom } from "@/lib/overview";
+import { plural, workerConnection } from "@/lib/status";
+import type { FleetState, Machine } from "@/lib/types";
+import { usePoll } from "@/lib/usePoll";
+
+type Action = ReturnType<typeof useAction>;
+
+const CLASS_LABEL = { always_on: "Always on", opportunistic: "Opportunistic · used last" } as const;
+
+function Settings({ m, action }: { m: Machine; action: Action }) {
+  const [slots, setSlots] = useState(String(m.slots));
+  const [cls, setCls] = useState(m.class);
+  const [allowed, setAllowed] = useState(m.allowed);
+  const [login, setLogin] = useState(m.ssh_user);
+  const changes: MachineChanges = {};
+  if (slots !== String(m.slots)) changes.slots = Number(slots);
+  if (cls !== m.class) changes.class = cls;
+  if (allowed.trim() !== m.allowed) changes.allowed = allowed.trim();
+  if (m.kind !== "local" && login.trim() !== m.ssh_user) changes.ssh_user = login.trim();
+  const valid = isValidNumber(slots, 0, 32);
+  const dirty = Object.keys(changes).length > 0;
+
+  return (
+    <form className="grid gap-3 border-t border-line pt-3 sm:grid-cols-[7rem_12rem_1fr]"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (valid && dirty) void action.run(`settings:${m.name}`, `Saved settings for ${m.name}.`, () => api.setMachine(m.name, changes));
+      }}>
+      <NumberField label="Total slots" value={slots} min={0} max={32} onChange={setSlots}
+        hint={m.runners.length ? `At least ${m.runners.length} (active runners)` : "Shared by every account"} />
+      <label className="flex flex-col gap-1">
+        <span className="text-xs font-medium">Class</span>
+        <select value={cls} onChange={(e) => setCls(e.target.value as Machine["class"])} className={INPUT}>
+          {(["always_on", "opportunistic"] as const).map((v) => <option key={v} value={v}>{CLASS_LABEL[v]}</option>)}
+        </select>
+      </label>
+      <label className="flex min-w-0 flex-col gap-1">
+        <span className="text-xs font-medium">Only run</span>
+        <input value={allowed} onChange={(e) => setAllowed(e.target.value)} placeholder="all accounts and repositories"
+          maxLength={4000} spellCheck={false} autoComplete="off" className={INPUT} />
+        <span className="text-[11px] text-slate">Accounts or owner/repo, comma separated. Empty runs all.</span>
+      </label>
+      {m.kind !== "local" ? (
+        <label className="flex flex-col gap-1 sm:col-span-2">
+          <span className="text-xs font-medium">Worker login</span>
+          <input value={login} onChange={(e) => setLogin(e.target.value)} maxLength={64} spellCheck={false} autoComplete="off" className={INPUT} />
+        </label>
+      ) : null}
+      <div className="flex items-end gap-2 sm:col-span-3">
+        <Button type="submit" variant="primary" size="sm" disabled={!valid || !dirty || action.pending !== null}>
+          {action.pending === `settings:${m.name}` ? "Saving…" : "Save settings"}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action: Action }) {
+  const id = `worker-${m.name}`;
+  const focusLinkedWorker = useCallback((row: HTMLLIElement | null) => {
+    // A worker loaded by the inventory poll can appear after fragment navigation.
+    if (row && window.location.hash === `#${encodeURIComponent(id)}`) {
+      row.scrollIntoView({ block: "start" });
+      row.focus({ preventScroll: true });
+    }
+  }, [id]);
+  const status = machineState(m, state, state.placement_enabled);
+  const notes = healthNotes(m, state.now);
+  const allowedTo = allowList(m.allowed);
+  const busy = action.pending !== null;
+  const check = m.connection ? workerConnection(m.connection, m.kind, m.container_runtime) : null;
+
+  const admission = m.enabled
+    ? { label: "Drain", text: `Draining ${m.name}: new runner launches paused. Running jobs finish.` }
+    : m.slots > 0 && m.in_inventory
+      ? m.ever_enabled
+        ? { label: "Resume", text: `${m.name} resumed.` }
+        : check?.ok ? { label: "Enable worker", text: `${m.name} enabled.` } : null
+      : null;
+
+  return (
+    <li id={id} ref={focusLinkedWorker} tabIndex={-1} className="flex scroll-mt-5 flex-col gap-3 border-t border-line py-4">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <h2 className="text-[15px] font-semibold">{m.name}</h2>
+        <StatusPill tone={status.tone}>{status.label}</StatusPill>
+        <span className="text-xs text-slate">{workerBackend(m)}</span>
+        <span className="tabular ml-auto font-mono text-[13px]" aria-label={`${m.busy} busy, ${m.waiting} starting, ${m.slots} slots`}>
+          {m.busy} busy{m.waiting ? ` · ${m.waiting} starting` : ""} / {plural(m.slots, "slot")}
+        </span>
+      </div>
+
+      <dl className="grid grid-cols-2 gap-x-6 gap-y-2.5 sm:grid-cols-4">
+        <Fact term="Class">{CLASS_LABEL[m.class]}</Fact>
+        <Fact term="Platform">{m.kind === "kubernetes" ? platformLabel({ os: "linux", arch: m.arch }) : platformLabel(m)}</Fact>
+        {m.kind === "kubernetes" ? (
+          <Fact term="Runs as">One pod per job</Fact>
+        ) : (
+          <Fact term="Runtime">{dockerModeLabel(m.docker_mode, m.container_runtime)}</Fact>
+        )}
+        <Fact term="Headroom">{headroom(m, state.now, state.freshness_s)}</Fact>
+        <Fact term="Runs">{allowedTo.length ? `Only ${allowedTo.join(", ")}` : "All accounts and repositories"}</Fact>
+        <Fact term="Heartbeat">
+          {m.heartbeat ? `${m.heartbeat.ok ? "OK" : "Failed"} · ${age(state.now - m.heartbeat.ts)} ago` : "None recorded"}
+        </Fact>
+        <Fact term="Connection">
+          {check ? <span className={check.ok ? "text-ok" : "text-warn"}>{check.ok ? "Passed. " : "Failed. "}{check.message}</span> : "Not checked since the controller started"}
+        </Fact>
+        {m.ssh_user ? <Fact term="Login"><span className="font-mono">{m.ssh_user}</span></Fact> : null}
+      </dl>
+
+      {notes.length ? (
+        <ul className="flex flex-col gap-1 text-[13px] text-warn">
+          {notes.map((n) => <li key={n}><span className="font-semibold">Attention:</span> {n}</li>)}
+        </ul>
+      ) : null}
+      {m.runners.length ? (
+        <ul aria-label={`Runners on ${m.name}`} className="flex flex-col gap-1 text-[13px]">
+          {m.runners.map((r) => <li key={r.name} className="font-mono text-xs">{r.name} · {r.repo || "untracked"} · {r.state}</li>)}
+        </ul>
+      ) : null}
+      {m.stuck_runners.map((r) => (
+        <p key={r.name} className="rounded-lg bg-warn-wash px-3 py-2 text-[13px] text-warn">
+          <span className="font-semibold">Stuck runner {r.name}:</span> {r.reason}. Unblock it from the controller with{" "}
+          <code className="font-mono">cipool unblock {r.name}</code>.
+        </p>
+      ))}
+      {!m.in_inventory ? (
+        <p className="text-[13px] text-slate">Saved from an earlier deployment. Restore its private inventory entry to reconnect it.</p>
+      ) : null}
+      {!m.enabled && m.runners.length ? (
+        <p className="text-[13px] text-slate">New runner launches are paused. Wait for the listed runners to exit before shutting down.</p>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-2">
+        {admission ? (
+          <Button size="sm" disabled={busy}
+            onClick={() => void action.run(`admit:${m.name}`, admission.text, () => api.setMachine(m.name, { enabled: !m.enabled }))}>
+            {admission.label}
+          </Button>
+        ) : m.connection === "ready" ? (
+          <Button size="sm" variant="primary" disabled={busy}
+            onClick={() => void action.run(`admit:${m.name}`, `${m.name} enabled with 1 slot.`, () => api.setMachine(m.name, { enabled: true, slots: 1 }))}>
+            Enable with 1 slot
+          </Button>
+        ) : null}
+        {m.in_inventory ? (
+          <Button size="sm" disabled={busy} aria-label={`Check connection to ${m.name}`}
+            onClick={() => void action.run(`check:${m.name}`, (r) => `${m.name}: ${workerConnection(r.connection, m.kind, r.container_runtime || m.container_runtime).message}`,
+              () => api.checkMachine(m.name), false)}>
+            {action.pending === `check:${m.name}` ? "Checking…" : "Check connection"}
+          </Button>
+        ) : null}
+        {!m.enabled && !admission && m.connection !== "ready" && m.in_inventory ? (
+          <span className="text-xs text-slate">Check the connection, then enable it.</span>
+        ) : null}
+      </div>
+
+      {m.kind === "kubernetes" ? (
+        <p className="text-[13px] text-slate">
+          Slots, class and architecture come from <code className="font-mono text-xs">[kubernetes_workers.{m.name}]</code> in
+          config.toml. Headroom is not measured: the cluster places each pod within the requests and limits set there.
+        </p>
+      ) : m.in_inventory ? (
+        <details className="group">
+          <summary className="w-fit cursor-pointer rounded-md text-[13px] font-medium">Edit slots, class and allow-list</summary>
+          <Settings key={`${m.slots}|${m.class}|${m.allowed}|${m.ssh_user}`} m={m} action={action} />
+        </details>
+      ) : null}
+    </li>
+  );
+}
+
+export default function WorkersPage() {
+  const { data, error, loading, refresh } = usePoll(api.state);
+  const action = useAction(data?.live ?? false, refresh);
+  const [adding, setAdding] = useState(false);
+  const [connectingTailscale, setConnectingTailscale] = useState(false);
+  const [tailscaleResult, setTailscaleResult] = useState<Awaited<ReturnType<typeof api.connectTailscale>> | null>(null);
+  const [tailscaleError, setTailscaleError] = useState<string | null>(null);
+  const tailnetPeers = data?.machines.filter((m) => m.node_id !== "") ?? [];
+  const onlineTailnetPeers = tailnetPeers.filter((m) => m.online).length;
+
+  async function connectTailscale() {
+    setConnectingTailscale(true);
+    setTailscaleResult(null);
+    setTailscaleError(null);
+    try {
+      const result = await api.connectTailscale();
+      setTailscaleResult(result);
+      await refresh();
+    } catch (e) {
+      setTailscaleError(e instanceof Error ? e.message : "Could not start Tailscale login.");
+    } finally {
+      setConnectingTailscale(false);
+    }
+  }
+
+  return (
+    <div className={PAGE}>
+      <PageHeader
+        title="Workers"
+        description="Machines and clusters in the pool: how each runs jobs, its slots and health. Slots are shared by every account and repository."
+        actions={
+          <>
+            <Button disabled={action.pending !== null}
+              onClick={() => void action.run("discover", "Inventory refresh started. New peers appear shortly.", api.discover)}>
+              <RefreshCw className="size-[15px]" aria-hidden="true" /> Refresh inventory
+            </Button>
+            <Button variant="primary" aria-expanded={adding} aria-controls="add-worker" onClick={() => setAdding((v) => !v)}>
+              <Plus className="size-[15px]" aria-hidden="true" /> {adding ? "Close" : "Add worker"}
+            </Button>
+          </>
+        }
+      />
+      {data ? <ModeNote live={data.live} blocker={data.live_blocker} /> : null}
+      {data ? (
+        <section aria-labelledby="tailscale-title" className="flex flex-col gap-2.5 rounded-[10px] bg-fog px-4 py-3.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 id="tailscale-title" className="text-sm font-semibold">Tailscale</h2>
+            <StatusPill tone={data.tailscale.state === "connected" ? "ok" : data.tailscale.state === "logged_out" ? "warn" : "neutral"}>
+              {data.tailscale.state === "connected" ? "Connected" : data.tailscale.state === "logged_out" ? "Sign-in needed" : "Not connected"}
+            </StatusPill>
+            {data.tailscale.state === "connected" ? (
+              <span className="text-[13px] text-slate">{onlineTailnetPeers} of {tailnetPeers.length} worker peers online</span>
+            ) : null}
+          </div>
+          {data.tailscale.state === "connected" ? (
+            <p className="text-[13px] leading-5 text-slate">
+              Tailnet peers appear below. Newly discovered peers stay disabled until you check the connection and assign slots.
+            </p>
+          ) : (
+            <p className="text-[13px] leading-5 text-slate">
+              {data.tailscale.state === "logged_out"
+                ? "The controller can see Tailscale but is not signed in. Connect it to discover worker peers."
+                : "Connect the controller host to Tailscale, or configure a Tailscale sidecar for Docker Compose or Kubernetes."}
+            </p>
+          )}
+          {data.tailscale.state !== "connected" ? (
+            <div className="flex flex-wrap items-center gap-3">
+              <Button variant="primary" size="sm" disabled={connectingTailscale} onClick={() => void connectTailscale()}>
+                {connectingTailscale ? "Starting…" : "Connect Tailscale"}
+              </Button>
+              <span className="text-[13px] text-slate">CLI: <code className="font-mono">cipool tailscale connect</code></span>
+            </div>
+          ) : null}
+          {tailscaleError ? <p role="alert" className="text-[13px] text-warn">{tailscaleError}</p> : null}
+          {tailscaleResult && data.tailscale.state !== "connected" ? (
+            <div role="status" className="flex flex-col gap-1 text-[13px]">
+              <p>{tailscaleResult.detail}</p>
+              {tailscaleResult.login_url ? (
+                <a className="w-fit font-medium text-green underline underline-offset-2" href={tailscaleResult.login_url} target="_blank" rel="noreferrer">
+                  Continue Tailscale sign-in
+                </a>
+              ) : null}
+              {tailscaleResult.state === "sidecar" ? (
+                <p className="text-slate">
+                  Create a pre-approved, one-time auth key in Tailscale, add it to the deployment&apos;s private secret, then restart the sidecar.{" "}
+                  <a className="font-medium text-green underline underline-offset-2" href="https://tailscale.com/kb/1085/auth-keys/" target="_blank" rel="noreferrer">
+                    Auth key guide
+                  </a>
+                </p>
+              ) : null}
+              {tailscaleResult.state === "not_installed" ? (
+                <a className="w-fit font-medium text-green underline underline-offset-2" href="https://tailscale.com/download" target="_blank" rel="noreferrer">
+                  Install Tailscale
+                </a>
+              ) : null}
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+      {error ? <Banner tone="error">Could not load workers: {error}</Banner> : null}
+      {loading && !data ? <p className="text-sm text-slate">Loading workers…</p> : null}
+      <FeedbackLine feedback={action.feedback} />
+      {adding ? (
+        <section id="add-worker" aria-label="New worker" className="max-w-[720px] rounded-xl border border-line p-4">
+          <WorkerSetup onDone={() => { setAdding(false); void refresh(); }} />
+        </section>
+      ) : null}
+      {data ? (
+        data.machines.length ? (
+          <ul aria-label="Workers">
+            {data.machines.map((m) => <WorkerRow key={m.name} m={m} state={data} action={action} />)}
+          </ul>
+        ) : (
+          <p className="border-t border-line py-4 text-[13px] text-slate">
+            No workers yet. Add one over SSH, or connect the controller to Tailscale and refresh the inventory.
+          </p>
+        )
+      ) : null}
+      <p className="text-xs text-slate">Kubernetes workers here are CIPool&apos;s pod backend. Manage Kubernetes ARC runner capacity in its own deployment.</p>
+    </div>
+  );
+}

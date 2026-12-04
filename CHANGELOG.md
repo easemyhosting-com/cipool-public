@@ -1,0 +1,87 @@
+# Changelog
+
+All notable changes to CIPool are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and CIPool uses [Semantic Versioning](https://semver.org/) once it reaches 1.0. Before 1.0, minor releases may include breaking changes.
+
+## [Unreleased]
+
+## [0.0.1] - unreleased candidate
+
+### Added
+
+- Worker runtime detection for Docker Engine, Docker-backed Colima, Docker Desktop and Podman. The worker keeps its selected engine for runner operations and maintenance.
+
+- Graceful stop: on SIGTERM the controller starts no new cycle, `CI_RUNNER` write, runner launch, reap or dashboard change, and waits up to `stop_grace_s` (default 20 s) for running cycles. The shipped Compose, systemd and Kubernetes files allow 30 s before SIGKILL.
+- Live signal for the slow-scan limitation: a `ledger-sync-slow` alert per account whose ledger sync outlasts the router's write window, and label-free Prometheus metrics for sync time, slow syncs, the write window and deferred writes.
+- Shared controller with one priority queue across connected accounts, repositories and workers, with billing-aware routing between hosted GitHub Actions and the pool.
+- Usage ledger that estimates hosted minutes from visible workflow jobs, calibrates against exact billing readings, and reports pool savings.
+- Dispatcher that provisions just-in-time, ephemeral, non-root runner containers on registered workers, with a hosted fallback and drain behavior.
+- Worker onboarding over SSH with a dedicated login from a bootstrap script, plus discovery of peers on a connected Tailscale controller.
+- Opt-in rootless Docker mode for Linux workers, and a per-worker report of Docker mode.
+- Worker heartbeats, stuck-runner classification and a manual unblock command, with configurable automatic handling in dry run first.
+- Recommendations that suggest which jobs suit the pool, based on job history. Advice only; CIPool does not edit workflows.
+- Rebuilt dashboard (Next.js) at the root path.
+- Workers, Queue and Repositories screens in the rebuilt dashboard: worker state, Docker mode, health and stuck runners, drain and resume, connection checks and settings; queued and running jobs with prioritize; repositories by account with enable and priority and cap editing. Writes state when they only record a decision in dry run. The dashboard also fits phone width.
+- The state snapshot reports each repository's expected job minutes and concurrent jobs.
+- Accounts, Activity and Settings screens in the rebuilt dashboard: per-account usage, allowance, reserve and hysteresis editing and the usage sign-in (organizations are told they never sign in); alerts with resolve, routing decisions, router preview, worker health, finished jobs and timings; dry run and live switching with confirmation and the runner-config guard, plus health settings and their sources.
+- GitHub App creation from Get started and Integrations. GitHub's callback returns to Get started.
+- Recommendations screen in the dashboard: per account, the jobs to move to the pool, keep hosted, already pooled or with too few runs, with minutes and cost and what to change in the workflow. Read-only advice.
+- Workers show their backend: Docker on the controller host, Docker over SSH, or Kubernetes with its namespace (headroom not measured). The snapshot carries a `backend` summary per worker.
+- Playwright end-to-end tests (`cd web && npm run test:e2e`) and a CI job that drive every dashboard screen and action through the real controller handler against the simulated preview controller.
+
+- Docker Compose deployment with an optional Tailscale sidecar, a container health check, and a Kubernetes base plus an opt-in Tailscale sidecar component.
+- Default runner image built from the repository, with a stdin-based just-in-time entrypoint.
+- Explicit worker backend interface, and an opt-in Kubernetes pod backend (`[kubernetes_workers]`, one pod per job, JIT config over stdin) with a namespace-scoped RBAC example. Tested on a throwaway local cluster with a stand-in runner image; not yet run with a real job.
+- Opt-in runner hardening, off by default. `[runner] read_only_root` gives a read-only root filesystem with
+  size-capped tmpfs mounts (`tmpfs_size`) on Docker, and `readOnlyRootFilesystem` with size-limited `emptyDir`
+  volumes (`scratch_medium` memory or disk) on Kubernetes. `[runner] network` attaches Docker runners to an
+  operator-created network. Also an opt-in egress NetworkPolicy component for runner pods, and firewall examples in
+  the Docker docs. The runner image now links its JIT config files into a mountable state directory.
+  `[runner]` now rejects unknown keys.
+- Command-line interface for status, queue, machines, repositories, decisions, statistics, health and recommendations.
+- Optional FleetHub reporting of host memory observations, independent of routing mode.
+- Architecture, onboarding, user-journey and GitHub App setup documentation, and a threat model.
+- Task guides under `docs/guides/`: controller on Docker Compose and on Kubernetes or K3s, Tailscale setup, GitHub App and billing, Linux, macOS and Kubernetes namespace workers, going live, and rollback and drain. Each states how far that path has been verified.
+- `docs/REFERENCE.md`: commands, configuration, files, behavior details and known limitations, moved from the README.
+- Organization accounts: an App installation on an organization is discovered as an organization, its usage is read with the installation token (new App permission: Organization Administration, read only), and nobody signs in. Its starting allowance comes from `organization_allowance_minutes`. Existing installations must accept the new permission. Simulated tests only; not yet run against a real organization.
+
+### Changed
+
+- The worker `backend` field in the state snapshot is now a summary (type, namespace, whether headroom is measured) instead of the stored Kubernetes worker config, which named the kubeconfig path.
+- Overview fits phone width: its account, worker and queue rows wrap instead of scrolling sideways.
+- The README is rewritten around a five-minute dry run: what CIPool does, who it is for, its current limits, then copy-paste steps on the published image, features, how it works and a docs index. Reference material moved to `docs/REFERENCE.md`.
+- The `docker run` quick start mounts a volume for the controller's SSH key and `known_hosts`, and a tmpfs for SSH connection sockets, so the published image can prepare and reach workers. Before, it had no SSH key and could not prepare a worker.
+
+### Removed
+
+- The classic single-file dashboard (`cipool/ui.html`) and its `/classic` route. Without a dashboard build, `/` now answers 503 with how to build it, instead of redirecting to `/classic`.
+- The rebuilt dashboard reads the connection check result as the controller sends it. Before, "Register and check" showed an unreadable-response error against a real controller.
+
+- The controller restarts when a service loop hangs.
+- Connections handling covers Tailscale state, worker lingering for the worker login, and pruning of stale discovered nodes.
+
+### Fixed
+
+- Dispatch rechecks repository and worker admission before requesting a JIT runner and before starting it. If admission changes, dispatch reports the job as waiting and retries on a later cycle.
+- The controller image's installed CIPool package includes the Apache-2.0 license file.
+
+- Kubernetes runner cleanup waits up to 60 seconds for a pod to be deleted and confirms deletion with an unfiltered lookup. A finished pod whose delete failed was reported as removed and leaked, and a forced cleanup could free the slot while the pod was still terminating. A pod that is still there keeps its runner `stopping` and cleanup retries.
+- A Kubernetes worker's kubeconfig, `in_cluster`, context and namespace can no longer change while it has runners that are not gone. Cleanup would have looked for their pods on the new target.
+- Runner pods get `[runner]` `memory` and `cpus` (or the placement budget) as container limits, and as requests, when the worker sets no `limits`, like Docker runners do. Worker-level requests and limits still win.
+- Runner pods under `read_only_root` set `fsGroup` to the runner group, so the scratch volumes' ownership is explicit.
+
+### Security
+
+- Credential files that other users can read are refused, and a refused credential does not fall back to another source.
+- Workers can be limited to chosen accounts or repositories, and extra runner labels cannot claim hosted or controller labels.
+- Dashboard writes check the request origin and header, and the dashboard stays bound to loopback.
+- Container runners run non-root with `no-new-privileges`, without host mounts or privileged mode.
+- The Docker egress firewall examples now also drop input from the runner bridge. Traffic to the worker's own addresses arrives on `INPUT`, so the earlier examples left services on the worker reachable from jobs.
+- The Kubernetes docs and threat model state that the egress NetworkPolicy may not block traffic to the pod's own node, and that every Secret and ServiceAccount in the runner namespace is inside the launcher credential's trust boundary, so the namespace must hold no Secrets and no ServiceAccounts beyond `default` (no RBAC) and the launcher's own `cipool-pod-launcher`. The architecture diagram shows the optional egress controls.
+
+### Known limitations
+
+- Live mode is not yet verified on a real worker. Dry run is the tested path.
+- Organization accounts have not been run against a real organization. CIPool cannot read an organization's plan, so its allowance is set by hand.
+- The dashboard has no built-in login and binds to loopback. Remote access goes through the Docker Compose `remote` profile (Tailscale Serve plus a Google sign-in proxy) or an SSH tunnel.

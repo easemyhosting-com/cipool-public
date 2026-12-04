@@ -1,0 +1,656 @@
+"""Machine connectors: Tailscale discovery + executors that start/stop runner containers.
+
+Executors never put secrets on a command line: the JIT config goes in through stdin
+to the runner entrypoint, so it never shows up in `ps` locally or remotely.
+"""
+import json, os, re, shlex, shutil, socket, subprocess, threading, time
+
+from .capacity import PROBE, parse_sample
+
+SSH_USER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
+SSH_HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
+IMAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9./:_-]*@sha256:[a-f0-9]{64}")
+
+
+def valid_ssh_user(value):
+    return not value or SSH_USER_RE.fullmatch(value) is not None
+
+
+RUNNER_KEYS = ("image", "entrypoint", "uid", "gid", "memory", "cpus", "pids_limit", "read_only_root", "tmpfs_size",
+               "network", "max_job_seconds")
+# A Docker network name the operator created on every Docker worker. No ':' (refuses container:<id>).
+NETWORK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
+TMPFS_SIZE_RE = re.compile(r"([1-9][0-9]{0,5})([kmg])")
+TMPFS_UNITS = {"k": 2**10, "m": 2**20, "g": 2**30}
+DEFAULT_TMPFS_SIZE = "1g"
+# GitHub Actions allows a self-hosted job to run for at most five days.
+MAX_JOB_SECONDS = 5 * 24 * 60 * 60
+# Writable paths under read_only_root, all from runner/Dockerfile: the workspace (with _temp, _actions and the _tool
+# cache), the listener's logs, HOME, and the directory the decoded JIT config is written to through symlinks.
+RUNNER_SCRATCH = ("/home/runner/_work", "/home/runner/_diag", "/home/runner/_home", "/home/runner/.cipool")
+RUNNER_HOME_DIR = "/home/runner/_home"
+
+
+def tmpfs_size(cfg):
+    """The size cap for each writable mount under read_only_root, as Docker and the kernel write it ('1g')."""
+    return cfg.get("tmpfs_size") or DEFAULT_TMPFS_SIZE
+
+
+def validate_hardening(cfg):
+    """Check the hardening keys of [runner]."""
+    unknown = set(cfg) - set(RUNNER_KEYS)
+    if unknown:
+        raise ValueError(f"[runner] may set only: {', '.join(RUNNER_KEYS)}")
+    read_only = cfg.get("read_only_root", False)
+    if type(read_only) is not bool:
+        raise ValueError("[runner] read_only_root must be true or false")
+    size = cfg.get("tmpfs_size")
+    if size is not None:
+        match = TMPFS_SIZE_RE.fullmatch(size) if isinstance(size, str) else None
+        if not match or not 2**20 <= int(match[1]) * TMPFS_UNITS[match[2]] <= 64 * 2**30:
+            raise ValueError("[runner] tmpfs_size must be a size from 1m to 64g, such as '512m' or '2g'")
+        if not read_only:
+            raise ValueError("[runner] tmpfs_size needs read_only_root = true")
+    network = cfg.get("network", "")
+    if not isinstance(network, str) or (network and not NETWORK_RE.fullmatch(network)):
+        raise ValueError("[runner] network must be a Docker network name: letters, digits, '.', '_' or '-'")
+    if network.casefold() == "host":
+        raise ValueError("[runner] network must not be host: jobs would share the worker's network stack")
+    deadline = cfg.get("max_job_seconds", MAX_JOB_SECONDS)
+    if type(deadline) is not int or not 1 <= deadline <= MAX_JOB_SECONDS:
+        raise ValueError(f"[runner] max_job_seconds must be a whole number from 1 to {MAX_JOB_SECONDS}")
+
+
+def validate_runner_config(cfg):
+    validate_hardening(cfg)
+    if not IMAGE_RE.fullmatch(cfg.get("image") or ""):
+        raise ValueError("live dispatch requires a runner image pinned by SHA-256 digest")
+    uid, gid = cfg.get("uid"), cfg.get("gid")
+    if type(uid) is not int or type(gid) is not int or not (0 < uid < 2**31 and 0 < gid < 2**31):
+        raise ValueError("live dispatch requires a non-root runner UID and GID")
+    if cfg.get("entrypoint") != "/usr/local/bin/cipool-runner":
+        raise ValueError("live dispatch requires a verified stdin-capable cipool runner image")
+
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
+
+
+def _run(cmd, input=None, timeout=60):
+    try:
+        return subprocess.run(cmd, input=input, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        error = TimeoutError("machine command timed out")
+        if cmd[-1:] == ["up"]:
+            error.tailscale_login_url = _tailscale_login_url(exc.stdout, exc.stderr)
+        raise error from None
+
+
+# --- Tailscale ---------------------------------------------------------------
+MACOS_TAILSCALE = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+TAILSCALE_CLIS = ("/usr/bin/tailscale", "/usr/local/bin/tailscale", "/opt/homebrew/bin/tailscale", MACOS_TAILSCALE)
+TAILSCALED_SOCKETS = ("/var/run/tailscale/tailscaled.sock", "/run/tailscale/tailscaled.sock",
+                     "/opt/homebrew/var/run/tailscale/tailscaled.sock", "/usr/local/var/run/tailscale/tailscaled.sock")
+
+
+def _windows_tailscale_paths(env):
+    return tuple(os.path.join(env[key], "Tailscale", "tailscale.exe")
+                 for key in ("ProgramFiles", "ProgramFiles(x86)") if env.get(key))
+
+
+def _tailscale_cli(env, which, exists):
+    return (env.get("CIPOOL_TAILSCALE") or which("tailscale")
+            or next((path for path in (*TAILSCALE_CLIS, *_windows_tailscale_paths(env)) if exists(path)), None))
+
+
+def _tailscale_socket(env, exists):
+    return (env.get("CIPOOL_TAILSCALE_SOCKET") or env.get("TS_SOCKET")
+            or next((path for path in TAILSCALED_SOCKETS if exists(path)), None))
+
+
+def tailscale_cmd(*args, env=os.environ, which=shutil.which, isfile=os.path.isfile, exists=os.path.exists):
+    """Use the same executable and socket selection as the setup status probe."""
+    cli = _tailscale_cli(env, which, isfile)
+    sock = _tailscale_socket(env, exists)
+    return [cli or "tailscale", *(["--socket", sock] if sock else []), *args]
+
+
+def tailscale_configured(env=os.environ, exists=os.path.exists):
+    """True when this controller is set up to use Tailscale, whether or not it answers right now.
+
+    Only an explicit setup counts: the sidecar's socket or CLI setting, a local tailscaled socket, or the macOS
+    app. A CLI on PATH alone does not, because the controller image ships one even where no tailnet exists."""
+    return bool(_tailscale_socket(env, exists) or env.get("CIPOOL_TAILSCALE") or exists(MACOS_TAILSCALE)
+                or any(exists(path) for path in _windows_tailscale_paths(env)))
+
+
+TAILSCALE_STATES = ("not_installed", "logged_out", "connected")
+
+
+def tailscale_state(run=_run, env=os.environ, which=shutil.which, exists=os.path.exists):
+    """Report 'not_installed', 'logged_out' or 'connected' for setup. One local `tailscale status --json`; no network.
+
+    A CLI on PATH alone, with no daemon answering, counts as not installed (the controller image ships the CLI)."""
+    sock = _tailscale_socket(env, exists)
+    cli = _tailscale_cli(env, which, exists)
+    explicit = bool(sock or env.get("CIPOOL_TAILSCALE") or cli == MACOS_TAILSCALE
+                    or (cli and cli.lower().endswith(".exe")))
+    if not cli:
+        return {"state": "not_installed", "detail": "No Tailscale CLI found"}
+    argv = [cli, *(["--socket", sock] if sock else []), "status", "--json"]
+    try:
+        r = run(argv, timeout=5)
+        d = json.loads(r.stdout or "") if r.returncode == 0 or (r.stdout or "").lstrip().startswith("{") else None
+    except Exception:
+        d = None
+    backend = d.get("BackendState") if isinstance(d, dict) else None
+    if backend == "Running" and d.get("Self"):
+        return {"state": "connected", "detail": "Connected to the tailnet"}
+    if backend:
+        return {"state": "logged_out", "detail": f"Installed, not connected ({backend})"}
+    if explicit:
+        return {"state": "logged_out", "detail": "Installed, daemon not answering"}
+    return {"state": "not_installed", "detail": "Tailscale CLI present, no daemon running"}
+
+
+def _tailscale_login_url(*outputs):
+    for output in outputs:
+        if isinstance(output, bytes):
+            output = output.decode(errors="replace")
+        match = re.search(r"https://login\.tailscale\.com/a/[A-Za-z0-9_-]+(?=\s|$)", output or "")
+        if match:
+            return match.group()
+    return None
+
+
+def tailscale_connect(run=_run, env=os.environ):
+    """Start host login with the local daemon. Sidecars use deployment credentials."""
+    result = {"login_url": None}
+    if env.get("CIPOOL_TAILSCALE_SIDECAR") == "1":
+        return {**result, "state": "sidecar", "detail": "Configure the sidecar's one-time auth key in the deployment."}
+    state = tailscale_state(run, env=env)
+    if state["state"] != "logged_out":
+        return {**result, **state}
+    try:
+        command = run(tailscale_cmd("up", env=env), timeout=15)
+        login_url = _tailscale_login_url(command.stdout, command.stderr)
+    except TimeoutError as exc:
+        login_url = getattr(exc, "tailscale_login_url", None)
+    except OSError:
+        login_url = None
+    state = tailscale_state(run, env=env)
+    if state["state"] == "connected":
+        return {**result, **state}
+    if "NeedsMachineAuth" in state.get("detail", ""):
+        return {**result, "state": "logged_out", "detail": "Approve this device in the Tailscale admin console, then refresh inventory."}
+    if login_url:
+        return {"state": "logged_out", "detail": "Complete sign-in, then refresh inventory.", "login_url": login_url}
+    return {**result, "state": "logged_out", "detail": "Could not start sign-in. Run tailscale up on the controller host with an authorized user."}
+
+
+def tailscale_self_worker(env=os.environ):
+    """A containerized controller is a tailnet node without Docker, so it sets this to 0."""
+    return env.get("CIPOOL_TAILSCALE_SELF_WORKER", "1") != "0"
+
+
+def tailscale_status(run=_run, env=os.environ):
+    """Return (self_dict, [peer_dict]) or (None, []) if tailscale is unavailable."""
+    try:
+        r = run(tailscale_cmd("status", "--json", env=env), timeout=15)
+        if r.returncode != 0:
+            return None, []
+        d = json.loads(r.stdout)
+    except Exception:
+        return None, []
+
+    def norm(n, is_self=False):
+        dns = (n.get("DNSName") or "").rstrip(".")
+        host = n.get("HostName") or dns.split(".")[0]
+        address = dns or host
+        if env.get("CIPOOL_TAILSCALE_PREFER_IP") == "1":
+            for candidate in n.get("TailscaleIPs") or ():
+                try:
+                    socket.inet_pton(socket.AF_INET, candidate)
+                except (OSError, TypeError):
+                    continue
+                address = candidate
+                break
+        return {"name": re.sub(r"[^A-Za-z0-9_.-]", "-", host), "host": address,
+                "node_id": n.get("ID") or dns or host, "os": n.get("OS", ""),
+                "online": True if is_self else bool(n.get("Online")), "self": is_self}
+    if not isinstance(d, dict) or not d.get("Self"):
+        return None, []
+    me = norm(d["Self"], True)
+    peers = [norm(p) for p in (d.get("Peer") or {}).values()]
+    return me, peers
+
+
+def tailscale_ip(run=_run):
+    try:
+        r = run(tailscale_cmd("ip", "-4"), timeout=10)
+        ip = (r.stdout or "").strip().splitlines()
+        return ip[0] if r.returncode == 0 and ip else None
+    except Exception:
+        return None
+
+
+def validate_ssh_hosts(hosts):
+    if not isinstance(hosts, dict) or any(
+        not isinstance(name, str) or not NAME_RE.fullmatch(name) or not isinstance(host, str) or not SSH_HOST_RE.fullmatch(host)
+        for name, host in hosts.items()
+    ):
+        raise ValueError("ssh_hosts must map machine names to DNS names or IPv4 addresses")
+    if len({host.casefold() for host in hosts.values()}) != len(hosts):
+        raise ValueError("ssh_hosts must contain distinct destinations")
+
+
+def sync_ssh_hosts(db, hosts):
+    """Register configured SSH hosts. Probe results determine availability."""
+    stored = {row["name"]: row for row in db.q("SELECT name,kind,host FROM machines")}
+    for name, host in hosts.items():
+        old = stored.get(name)
+        if old and (old["kind"] != "static-ssh" or old["host"] != host):
+            raise ValueError("SSH inventory conflicts with a stored machine. Use a new machine name.")
+        if any(row["host"] and row["host"].casefold() == host.casefold() and other != name
+               for other, row in stored.items()):
+            raise ValueError("SSH destination already exists under another machine name.")
+    for name, host in hosts.items():
+        db.x("INSERT OR IGNORE INTO machines(name,kind,host) VALUES(?,'static-ssh',?)", (name, host))
+    for name, row in stored.items():
+        if row["kind"] == "static-ssh" and name not in hosts:
+            db.x("UPDATE machines SET online=0,enabled=0 WHERE name=?", (name,))
+
+
+def worker_os(os_name):
+    """Tailnet OSes that can host the Docker executor. Empty means Tailscale did not report one."""
+    return (os_name or "").casefold() in ("linux", "macos", "")
+
+
+def sync_machines(db, run=_run, self_worker=None, stale_after_s=0):
+    """Upsert tailnet nodes. New nodes arrive disabled with 0 slots: you opt them in."""
+    me, peers = tailscale_status(run)
+    if self_worker is None:
+        self_worker = tailscale_self_worker()
+    nodes = [n for n in ([me] if me and self_worker else []) + peers if worker_os(n["os"])]
+    now = time.time()
+    db.x("UPDATE machines SET ever_enabled=1 WHERE enabled=1 AND ever_enabled=0")
+    # Phones, tablets and Windows nodes cannot run the Docker executor; drop ones nobody opted in.
+    # Rows that still have runners stay until reap has cleaned them up.
+    for row in db.q("""SELECT name, os FROM machines m WHERE kind IN ('ssh','local') AND enabled=0
+                       AND NOT EXISTS (SELECT 1 FROM runners r WHERE r.machine=m.name AND r.state!='gone')"""):
+        if not worker_os(row["os"]):
+            db.x("DELETE FROM machines WHERE name=? AND enabled=0", (row["name"],))
+    static_hosts = {row["host"].casefold() for row in db.q("SELECT host FROM machines WHERE kind IN ('static-ssh','manual')")}
+    seen = set()
+    for n in nodes:
+        if not n["name"] or n["name"] in seen or n["host"].casefold() in static_hosts:
+            continue
+        old = db.one("SELECT node_id,host,kind FROM machines WHERE name=?", (n["name"],))
+        if old and (old["kind"] in ("static-ssh", "manual", "kubernetes") or (old["node_id"] or old["host"]) not in (n["node_id"], n["host"])):
+            continue
+        seen.add(n["name"])
+        kind = "local" if n["self"] else "ssh"
+        db.x("""INSERT INTO machines(name,kind,host,os,online,last_seen,node_id) VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(name) DO UPDATE SET
+                  host=CASE WHEN machines.kind='manual' THEN machines.host ELSE excluded.host END,
+                  os=excluded.os, node_id=excluded.node_id,
+                  kind=CASE WHEN machines.kind='manual' THEN 'manual' ELSE excluded.kind END,
+                  online=excluded.online, last_seen=CASE WHEN excluded.online=1 THEN excluded.last_seen ELSE machines.last_seen END""",
+             (n["name"], kind, n["host"], n["os"], 1 if n["online"] else 0, now, n["node_id"]))
+    for m in db.q("SELECT name FROM machines WHERE kind NOT IN ('manual','static-ssh','kubernetes') AND online=1"):
+        if m["name"] not in seen:
+            db.x("UPDATE machines SET online=0 WHERE name=? AND (last_seen IS NULL OR last_seen<=?)", (m["name"], now))
+    if me is not None:  # Never prune when Tailscale could not be read: an outage is not a removal.
+        prune_stale_nodes(db, {n["name"] for n in [me] + peers}, now, stale_after_s)
+    return len(seen)
+
+
+def prune_stale_nodes(db, listed, now, stale_after_s):
+    """Drop discovered nodes Tailscale no longer lists and that were last seen before the grace period.
+
+    Kept: any node that was ever enabled, has settings (login, slots, allow-list) or has runners. 0 disables pruning."""
+    if not stale_after_s:
+        return 0
+    pruned = 0
+    for row in db.q("""SELECT name FROM machines m WHERE kind IN ('ssh','local') AND enabled=0 AND ever_enabled=0
+                       AND COALESCE(slots,0)=0 AND COALESCE(ssh_user,'')='' AND COALESCE(allowed,'')=''
+                       AND COALESCE(last_seen,0) < ?
+                       AND NOT EXISTS (SELECT 1 FROM runners r WHERE r.machine=m.name AND r.state!='gone')""",
+                    (now - stale_after_s,)):
+        if row["name"] not in listed:
+            pruned += 1 if db.x("DELETE FROM machines WHERE name=? AND enabled=0 AND ever_enabled=0", (row["name"],)) else 0
+    return pruned
+
+
+def attached_launch(run, args, input):
+    """Run a launch command with `input` on its stdin and leave it attached while the runner works."""
+    if run is not _run:
+        result = run(args, input=input, timeout=30)
+        if result.returncode != 0:
+            raise RuntimeError("runner launch failed")
+        return
+
+    # Keep the attached client (docker, kubectl, and any SSH connection) alive
+    # while the job runs. Never capture the runner's output or place its input in argv.
+    process = subprocess.Popen(args, stdin=subprocess.PIPE,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        with process.stdin:
+            process.stdin.write(input.encode())
+        try:
+            code = process.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            threading.Thread(target=process.wait, daemon=True).start()
+            return
+    except BaseException:
+        process.terminate()
+        threading.Thread(target=process.wait, daemon=True).start()
+        raise
+    if code:
+        raise RuntimeError("runner launch failed")
+
+
+# --- Worker backends -----------------------------------------------------------
+CONNECTION_STATUSES = ("ready", "unreachable", "timed_out", "worker_access", "docker_access")
+
+
+class WorkerBackend:
+    """What the engine needs from a worker, whatever runs the one-job runners on it.
+
+    Every method talks to the worker through `run` (argv, input=, timeout=), so tests swap in a fake.
+    A backend never puts the JIT config in argv, a manifest, the environment or a log: `start` hands
+    it to the runner on stdin.
+    """
+    kind = ""
+    measures_headroom = True  # False: capacity() returns None and placement trusts slots alone
+
+    def __init__(self, machine, runner_cfg, run=_run):
+        self.m = machine
+        self.cfg = runner_cfg
+        self.run = run
+
+    def check_connection(self):
+        """One of CONNECTION_STATUSES, for the dashboard's connection check."""
+        raise NotImplementedError
+
+    def ping(self):
+        """(ok, detail). detail is short text such as 'version|arch|mode'; the engine sanitises it."""
+        raise NotImplementedError
+
+    def capacity(self):
+        """A capacity.parse_sample tuple, or None when the backend cannot measure headroom."""
+        raise NotImplementedError
+
+    def list(self):
+        """Names of the CIPool runners present on the worker. Raises RuntimeError if it cannot tell."""
+        raise NotImplementedError
+
+    def start(self, name, repo, jit):
+        """Start one ephemeral runner called `name` for `repo`, passing `jit` over stdin only."""
+        raise NotImplementedError
+
+    def stop(self, name):
+        """Remove runner `name`. Raises RuntimeError if it is still present afterwards."""
+        raise NotImplementedError
+
+
+def _ssh_failure_detail(stderr):
+    """Return a fixed diagnosis without exposing SSH command output."""
+    stderr = (stderr or "").lower()
+    if "tailnet policy does not permit" in stderr:
+        return "Tailscale SSH policy denied access (check tailnet ACL and tags)"
+    if "host key verification failed" in stderr or "remote host identification has changed" in stderr:
+        return "SSH host key is missing or changed (check known_hosts)"
+    if "permission denied" in stderr:
+        return "SSH authentication failed (check worker login and key)"
+    if any(message in stderr for message in ("could not resolve hostname", "timed out", "connection refused")):
+        return "SSH connection to worker failed"
+    return ""
+
+
+class Executor(WorkerBackend):
+    """Docker-compatible workers reached locally or over SSH."""
+
+    def __init__(self, machine, runner_cfg, run=_run):
+        super().__init__(machine, runner_cfg, run)
+        self.runtime = machine.get("container_runtime") or ""
+
+    @property
+    def engine(self):
+        return "podman" if self.runtime == "podman" else "docker"
+
+    def container_command(self, command, input=None, timeout=60):
+        return self._wrap(f"{self.engine} {command}", input=input, timeout=timeout)
+
+    def _probe(self, timeout):
+        docker_info = ("info --format '{{.ServerVersion}}|{{.Architecture}}|"
+                       "{{range .SecurityOptions}}{{if eq . \"name=rootless\"}}rootless{{end}}{{end}}|"
+                       "{{.Name}}|{{.OperatingSystem}}'")
+        podman_info = ("info --format '{{.Version.Version}}|{{.Host.Arch}}|"
+                       "{{if .Host.Security.Rootless}}rootless{{end}}'")
+        result = self.container_command(podman_info if self.engine == "podman" else docker_info, timeout=timeout)
+        # An absent Docker client can identify a new Podman worker. A failed daemon, an SSH failure,
+        # or an existing Docker worker must never cause reconciliation against a different container store.
+        if result.returncode == 127 and not self.runtime and not (self.m.get("ever_enabled") or self.m.get("probe_checked_at")):
+            result = self._wrap(f"podman {podman_info}", timeout=timeout)
+            if result.returncode == 0:
+                self.runtime = "podman"
+        if result.returncode != 0:
+            detail = _ssh_failure_detail(result.stderr) if result.returncode == 255 and self.m["kind"] != "local" else ""
+            return result.returncode, detail
+        fields = result.stdout.strip().split("|", 4)
+        if self.engine == "docker" and len(fields) == 5:
+            daemon_name, daemon_os = fields[3:]
+            if daemon_os == "Docker Desktop":
+                self.runtime = "docker_desktop"
+            elif daemon_name == "colima" or daemon_name.startswith("colima-"):
+                self.runtime = "colima"
+            else:
+                self.runtime = "docker"
+        self.runtime = self.runtime or self.engine
+        return 0, "|".join(fields[:3])
+
+    def _command(self, remote_cmd):
+        raise NotImplementedError
+
+    def _wrap(self, remote_cmd, input=None, timeout=60):
+        return self.run(self._command(remote_cmd), input=input, timeout=timeout)
+
+    def check_connection(self):
+        if self.m["kind"] != "local":
+            host = self.m["host"]
+            if not isinstance(host, str) or not SSH_HOST_RE.fullmatch(host):
+                return "unreachable"
+            try:
+                with socket.create_connection((host, 22), timeout=2):
+                    pass
+            except OSError:
+                return "unreachable"
+        try:
+            code, _ = self._probe(timeout=5)
+        except TimeoutError:
+            return "timed_out"
+        except (OSError, ValueError):
+            return "worker_access" if self.m["kind"] != "local" else "docker_access"
+        if code == 255 and self.m["kind"] != "local":
+            return "worker_access"
+        return "ready" if code == 0 else "docker_access"
+
+    def ping(self):
+        code, detail = self._probe(timeout=25)
+        return (True, detail) if code == 0 else (False, detail or "Container engine unavailable")
+
+    def capacity(self):
+        response = self._wrap(PROBE, timeout=15)
+        return parse_sample(response.stdout) if response.returncode == 0 else None
+
+    def list(self):
+        r = self.container_command("ps -a --filter label=cipool=1 --format '{{.Names}}'")
+        if r.returncode != 0:
+            raise RuntimeError("Container list failed")
+        return {x for x in r.stdout.split() if x}
+
+    def start(self, name, repo, jit):
+        if not NAME_RE.match(name):
+            raise ValueError("bad runner name")
+        c = self.cfg
+        validate_runner_config(c)
+        if not isinstance(jit, str) or not jit or any(ch.isspace() for ch in jit):
+            raise ValueError("invalid runner bootstrap response")
+        parts = [self.engine, "run", "-i", "--rm", "--name", name,
+                 "--label", "cipool=1", "--label", f"cipool.repo={repo}",
+                 "--user", f"{c['uid']}:{c['gid']}", "--pids-limit", str(c.get("pids_limit", 1024)),
+                 "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--log-driver", "none"]
+        if c.get("memory"):
+            parts += ["--memory", str(c["memory"])]
+        if c.get("cpus"):
+            parts += ["--cpus", str(c["cpus"])]
+        if c.get("read_only_root"):
+            # Executable, like the paths they replace: jobs run tools from _work/_tool and /tmp.
+            scratch = f"rw,exec,nosuid,nodev,size={tmpfs_size(c)}"
+            parts += ["--read-only", "--env", f"HOME={RUNNER_HOME_DIR}", "--tmpfs", f"/tmp:{scratch},mode=1777"]
+            ownership = f"uid={c['uid']},gid={c['gid']}"
+            if self.engine == "podman":
+                # Podman sets tmpfs ownership to the container's --user with U.
+                parts += ["--read-only-tmpfs=false"]
+                ownership = "U"
+            for path in RUNNER_SCRATCH:
+                parts += ["--tmpfs", f"{path}:{scratch},{ownership},mode=0700"]
+        if c.get("network"):
+            # Docker workers only. "none" is accepted but leaves the runner unable to reach GitHub (docs/DOCKER.md).
+            parts += ["--network", c["network"]]
+        parts += ["--entrypoint", c["entrypoint"], c["image"]]
+        cmd = " ".join(shlex.quote(p) for p in parts)
+        self._launch(cmd, input=jit + "\n")
+
+    def _launch(self, cmd, input):
+        attached_launch(self.run, self._command(cmd), input)
+
+    def stop(self, name):
+        if NAME_RE.match(name):
+            r = self.container_command(f"rm -f {shlex.quote(name)}", timeout=30)
+            if r.returncode != 0 and name in self.list():
+                raise RuntimeError(f"{self.engine} could not remove runner container")
+
+
+class LocalExecutor(Executor):
+    def _command(self, remote_cmd):
+        return ["sh", "-c", remote_cmd]
+
+
+class SSHExecutor(Executor):
+    def _command(self, remote_cmd):
+        user = self.m.get("ssh_user") or ""
+        host = self.m["host"]
+        if not valid_ssh_user(user) or not isinstance(host, str) or not SSH_HOST_RE.fullmatch(host):
+            raise ValueError("invalid SSH destination")
+        target = f"{user}@{host}" if user else host
+        cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+               "-o", "StrictHostKeyChecking=yes",
+               "-o", "ControlMaster=auto", "-o", "ControlPersist=60",
+               "-o", "ControlPath=~/.ssh/cipool-%C"]
+        key = os.environ.get("CIPOOL_SSH_IDENTITY")
+        if key:
+            cmd += ["-o", "IdentitiesOnly=yes", "-i", key]
+        cmd += ["--", target, remote_cmd]
+        return cmd
+
+
+# Machine kind -> backend. 'ssh' nodes come from Tailscale, 'static-ssh' from [ssh_hosts], 'manual' from the dashboard.
+BACKENDS = {"local": LocalExecutor, "ssh": SSHExecutor, "static-ssh": SSHExecutor, "manual": SSHExecutor}
+
+
+def executor_for(machine, runner_cfg, run=_run):
+    """The backend for this machine's kind. An unknown kind is refused rather than guessed at."""
+    cls = BACKENDS.get(machine.get("kind"))
+    if cls is None:
+        raise ValueError("unknown worker kind")
+    return cls(machine, runner_cfg, run)
+
+
+def measures_headroom(machine):
+    cls = BACKENDS.get(machine.get("kind"))
+    return cls is None or cls.measures_headroom
+
+
+ALLOW_ENTRY = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,38})(?:/[a-z0-9._-]{1,100})?")
+MAX_ALLOW_ENTRIES = 64
+
+
+def parse_allow_list(text):
+    """Normalize a worker allow-list: comma-separated accounts (`owner`) or repositories (`owner/repo`).
+
+    Returns a sorted tuple of lower-case entries, or raises ValueError. An empty list allows every
+    enabled repository, which is the default for a new worker.
+    """
+    if not isinstance(text, str) or len(text) > 4000:
+        raise ValueError("allow-list is too long")
+    entries = sorted({item.strip().lower() for item in text.split(",") if item.strip()})
+    if len(entries) > MAX_ALLOW_ENTRIES:
+        raise ValueError(f"allow-list has more than {MAX_ALLOW_ENTRIES} entries")
+    for entry in entries:
+        if not ALLOW_ENTRY.fullmatch(entry) or entry.split("/")[-1] in (".", ".."):
+            raise ValueError("allow-list entries must be OWNER or OWNER/REPO")
+    return tuple(entries)
+
+
+def machine_allows(m, repo):
+    """Whether worker `m` may run jobs for `repo` (OWNER/REPO). A stored list that no longer parses allows nothing."""
+    try:
+        entries = parse_allow_list(m.get("allowed") or "")
+    except ValueError:
+        return False
+    if not entries:
+        return True
+    repo = repo.lower()
+    return repo in entries or repo.split("/", 1)[0] in entries
+
+
+LABEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,49}")
+MAX_EXTRA_LABELS = 10
+RESERVED_LABEL = re.compile(r"self-hosted|fleet|linux|windows|macos|x64|arm64|arm|m-.*|"
+                            r"(ubuntu|windows|macos|xcode)-.*")
+
+
+def parse_extra_labels(text):
+    """Normalize a worker's extra runner labels, or raise ValueError.
+
+    They become GitHub runner labels, so they are limited to a safe character set and length, and may
+    not claim labels cipool sets itself (`self-hosted`, the pool label, architecture, `m-<worker>`)
+    or GitHub-hosted runner names, which could draw hosted-targeted jobs onto the pool.
+    """
+    if not isinstance(text, str) or len(text) > 600:
+        raise ValueError("labels are too long")
+    labels = []
+    for item in text.split(","):
+        label = item.strip().lower()
+        if not label or label in labels:
+            continue
+        if not LABEL.fullmatch(label):
+            raise ValueError("labels may use a-z, 0-9, '.', '_' and '-', up to 50 characters")
+        if RESERVED_LABEL.fullmatch(label):
+            raise ValueError(f"'{label}' is reserved")
+        labels.append(label)
+    if len(labels) > MAX_EXTRA_LABELS:
+        raise ValueError(f"at most {MAX_EXTRA_LABELS} labels")
+    return tuple(labels)
+
+
+def machine_labels(m):
+    arch = (m.get("arch") or "").lower()
+    labels = ["self-hosted", "fleet"]
+    if arch:
+        labels.append(arch)
+    labels.append("linux")  # every runner is a Linux container, on Linux and macOS workers alike
+    labels.append("m-" + m["name"].lower())
+    for item in (m.get("extra_labels") or "").split(","):
+        try:
+            label = parse_extra_labels(item)
+        except ValueError:
+            continue  # an entry stored before validation existed is dropped; jobs that need it wait
+        if label and label[0] not in labels:
+            labels.append(label[0])
+    return labels
+
+
+# Imported last: the Kubernetes backend builds on the definitions above and adds itself to BACKENDS.
+from . import kubernetes  # noqa: E402,F401

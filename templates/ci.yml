@@ -1,0 +1,22 @@
+# Example workflow using the cipool routing contract.
+# CI_RUNNER is a repository variable written by cipool. If it is unset (or cipool is removed),
+# the job runs on GitHub-hosted ubuntu-latest, so this file is safe to merge before cipool is live.
+name: ci
+on:
+  push:
+  pull_request:
+
+# Keep your existing required check names and concurrency groups. Only the runs-on line changes.
+jobs:
+  test:
+    runs-on: ${{ fromJSON((contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '"ubuntu-latest"') }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "replace with your build and test steps"
+
+  # Jobs that need macOS, Windows, arm64 or Docker-in-Docker keep their own runs-on and are NOT routed.
+  # package-mac:
+  #   runs-on: macos-latest
+
+  # Deploy/publish jobs: keep them idempotent or gated (environment approval), because a stranded job
+  # re-run after the router flips CI_RUNNER must not repeat external side effects.

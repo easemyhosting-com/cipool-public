@@ -1,0 +1,262 @@
+"""SQLite store. One short-lived connection per call keeps threads safe (WAL mode)."""
+import fcntl, os, sqlite3, time, threading
+from contextlib import contextmanager
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS owners(
+  login TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, allowance_minutes INTEGER DEFAULT 2000,
+  reserve_minutes INTEGER DEFAULT 200, hysteresis_minutes INTEGER DEFAULT 100,
+  token_ok INTEGER DEFAULT 0, token_note TEXT DEFAULT '', last_target TEXT DEFAULT '',
+  fail_count INTEGER DEFAULT 0, used REAL, remaining REAL, reserve REAL, checked_at REAL,
+  usage_mode TEXT DEFAULT 'auto', usage_source TEXT DEFAULT '', estimate_used REAL, coverage REAL,
+  hosted_usd REAL, pool_minutes REAL, pool_saved_usd REAL, ledger_synced_at REAL,
+  token_kind TEXT DEFAULT '', account_type TEXT NOT NULL DEFAULT 'user', billing_note TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS repos(
+  full_name TEXT PRIMARY KEY, owner TEXT, name TEXT, private INTEGER, archived INTEGER DEFAULT 0,
+  enabled INTEGER DEFAULT 0, priority INTEGER DEFAULT 5, max_slots INTEGER DEFAULT 0,
+  expected_job_minutes INTEGER DEFAULT 6, concurrent_jobs INTEGER DEFAULT 1,
+  workflow_verified INTEGER NOT NULL DEFAULT 0,
+  jobs_checked_at REAL, jobs_poll_started_at REAL,
+  ci_runner TEXT DEFAULT '', last_seen REAL, accessible INTEGER NOT NULL DEFAULT 1, github_id INTEGER);
+CREATE TABLE IF NOT EXISTS machines(
+  name TEXT PRIMARY KEY, kind TEXT DEFAULT 'ssh', host TEXT, ssh_user TEXT DEFAULT '', node_id TEXT,
+  os TEXT DEFAULT '', arch TEXT DEFAULT '', enabled INTEGER DEFAULT 0, slots INTEGER DEFAULT 0,
+  class TEXT DEFAULT 'always_on', extra_labels TEXT DEFAULT '', online INTEGER DEFAULT 0,
+  detail TEXT DEFAULT '', last_seen REAL, fail_count INTEGER DEFAULT 0, backoff_until REAL DEFAULT 0,
+  probe_checked_at REAL, capacity_checked_at REAL, cpu_cores INTEGER, cpu_load REAL,
+  ram_total_mib INTEGER, ram_available_mib INTEGER, allowed TEXT NOT NULL DEFAULT '',
+  health_override TEXT NOT NULL DEFAULT '', ever_enabled INTEGER NOT NULL DEFAULT 0,
+  docker_mode TEXT NOT NULL DEFAULT '', container_runtime TEXT NOT NULL DEFAULT '', backend TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS machine_heartbeats(
+  machine TEXT, ts REAL, ok INTEGER, load1 REAL, ram_available_mib INTEGER, detail TEXT);
+CREATE INDEX IF NOT EXISTS machine_heartbeats_machine ON machine_heartbeats(machine, ts);
+CREATE TABLE IF NOT EXISTS jobs(
+  id INTEGER PRIMARY KEY, run_id INTEGER, repo TEXT, workflow TEXT, job_name TEXT, labels TEXT,
+  status TEXT, conclusion TEXT, runner_name TEXT, is_fork INTEGER DEFAULT 0,
+  created_at REAL, started_at REAL, completed_at REAL, html_url TEXT, seen_at REAL, priority_until REAL);
+CREATE TABLE IF NOT EXISTS runners(
+  name TEXT PRIMARY KEY, machine TEXT, repo TEXT, runner_id INTEGER, state TEXT,
+  spawned_at REAL, seen_at REAL, ended_at REAL, labels TEXT);
+CREATE TABLE IF NOT EXISTS decisions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, owner TEXT, repo TEXT, target TEXT, reason TEXT,
+  allowance REAL, used REAL, reserve REAL, remaining REAL, applied INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS alerts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT, key TEXT, detail TEXT, resolved_at REAL);
+CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
+CREATE TABLE IF NOT EXISTS usage_jobs(
+  job_id INTEGER PRIMARY KEY, run_id INTEGER, run_attempt INTEGER, owner TEXT, repo TEXT,
+  kind TEXT, minutes INTEGER, completed_at REAL, workflow TEXT, job_name TEXT, labels TEXT,
+  timing_runner TEXT, run_seconds REAL, queue_seconds REAL);
+CREATE INDEX IF NOT EXISTS usage_jobs_owner ON usage_jobs(owner, completed_at);
+CREATE TABLE IF NOT EXISTS usage_runs(
+  run_id INTEGER, run_attempt INTEGER, repo TEXT, PRIMARY KEY(run_id, run_attempt));
+CREATE TABLE IF NOT EXISTS usage_frozen_history(
+  owner TEXT PRIMARY KEY, month INTEGER NOT NULL, version TEXT NOT NULL DEFAULT (hex(randomblob(16))),
+  scan_cutoff INTEGER NOT NULL DEFAULT 0, windows TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS usage_calibration(
+  owner TEXT, month TEXT, exact REAL, estimate REAL, checked_at REAL, repositories TEXT,
+  count_self_hosted INTEGER, billing_preweighted INTEGER, PRIMARY KEY(owner, month));
+"""
+
+
+def default_home():
+    return os.environ.get("CIPOOL_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share", "cipool")
+
+
+class DB:
+    def __init__(self, path=None):
+        self.path = path or os.path.join(default_home(), "cipool.db")
+        self._lock = threading.RLock()
+        self._operations = {name: threading.Lock() for name in ("dispatch", "router", "discovery")}
+        self._mem = None
+        if self.path == ":memory:":
+            self._mem = sqlite3.connect(":memory:", check_same_thread=False)
+            self._mem.row_factory = sqlite3.Row
+        else:
+            self.path = os.path.realpath(self.path)
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.script(SCHEMA)
+        self._migrate()
+
+    def _migrate(self):
+        with self._lock:
+            c = self._conn()
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                additions = {
+                    "repos": {"workflow_verified": "INTEGER NOT NULL DEFAULT 0", "jobs_checked_at": "REAL",
+                              "jobs_poll_started_at": "REAL", "accessible": "INTEGER NOT NULL DEFAULT 1",
+                              "github_id": "INTEGER"},
+                    "runners": {"labels": "TEXT"},
+                    # NULL marks a job recorded before these were collected; a later scan fills them in.
+                    "usage_jobs": {"workflow": "TEXT", "job_name": "TEXT", "labels": "TEXT",
+                                   "timing_runner": "TEXT", "run_seconds": "REAL", "queue_seconds": "REAL"},
+                    "machines": {"node_id": "TEXT", "probe_checked_at": "REAL", "capacity_checked_at": "REAL",
+                                 "cpu_cores": "INTEGER", "cpu_load": "REAL",
+                                 "ram_total_mib": "INTEGER", "ram_available_mib": "INTEGER",
+                                 "allowed": "TEXT NOT NULL DEFAULT ''",
+                                 "health_override": "TEXT NOT NULL DEFAULT ''",
+                                 "ever_enabled": "INTEGER NOT NULL DEFAULT 0",
+                                 "docker_mode": "TEXT NOT NULL DEFAULT ''",
+                                 "container_runtime": "TEXT NOT NULL DEFAULT ''",
+                                 "backend": "TEXT NOT NULL DEFAULT ''"},
+                    "jobs": {"priority_until": "REAL"},
+                    "usage_calibration": {"repositories": "TEXT", "count_self_hosted": "INTEGER",
+                                          "billing_preweighted": "INTEGER"},
+                    "owners": {"usage_mode": "TEXT DEFAULT 'auto'", "usage_source": "TEXT DEFAULT ''",
+                               "estimate_used": "REAL", "coverage": "REAL", "hosted_usd": "REAL",
+                               "pool_minutes": "REAL", "pool_saved_usd": "REAL", "ledger_synced_at": "REAL",
+                               "token_kind": "TEXT DEFAULT ''",
+                               # 'user' or 'organization'; rows stored before organizations were supported are
+                               # users until discovery reads the App installation's account type.
+                               "account_type": "TEXT NOT NULL DEFAULT 'user'",
+                               "billing_note": "TEXT NOT NULL DEFAULT ''"},
+                }
+                for table, columns in additions.items():
+                    fields = {row["name"] for row in c.execute(f"PRAGMA table_info({table})")}
+                    for name, definition in columns.items():
+                        if name not in fields:
+                            c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+                            if (table, name) == ("usage_jobs", "timing_runner"):
+                                # Revisit closed windows once for this month's timing backfill.
+                                c.execute("DELETE FROM usage_frozen_history")
+                            if (table, name) == ("repos", "accessible"):
+                                # Older versions kept repositories that left the account's visible set. Treat
+                                # every stored row as unconfirmed until discovery lists it again, so neither the
+                                # ledger nor routing reads a repository that no longer exists.
+                                c.execute("UPDATE repos SET accessible=0")
+                            if (table, name) == ("machines", "ever_enabled"):
+                                # History is unknown for older rows: keep anything that looks configured.
+                                present = {row["name"] for row in c.execute("PRAGMA table_info(machines)")}
+                                configured = [f"COALESCE({col},{empty})<>{empty}" for col, empty in
+                                              (("enabled", "0"), ("slots", "0"), ("ssh_user", "''"), ("allowed", "''"))
+                                              if col in present]
+                                if configured:
+                                    c.execute(f"UPDATE machines SET ever_enabled=1 WHERE {' OR '.join(configured)}")
+                self._install_ledger_scope_triggers(c)
+                c.commit()
+            except BaseException:
+                c.rollback()
+                raise
+            finally:
+                if self._mem is None:
+                    c.close()
+
+    @staticmethod
+    def _install_ledger_scope_triggers(c):
+        """Drop frozen windows when the owner's accessible private repository scope changes."""
+        columns = {row["name"] for row in c.execute("PRAGMA table_info(repos)")}
+        if not {"owner", "full_name", "private", "accessible", "github_id"} <= columns:
+            return
+        c.execute("""CREATE TRIGGER IF NOT EXISTS usage_scope_insert AFTER INSERT ON repos
+                     WHEN NEW.private=1 AND NEW.accessible=1
+                     BEGIN DELETE FROM usage_frozen_history WHERE owner=NEW.owner; END""")
+        c.execute("""CREATE TRIGGER IF NOT EXISTS usage_scope_delete AFTER DELETE ON repos
+                     WHEN OLD.private=1 AND OLD.accessible=1
+                     BEGIN DELETE FROM usage_frozen_history WHERE owner=OLD.owner; END""")
+        c.execute("""CREATE TRIGGER IF NOT EXISTS usage_scope_update
+                     AFTER UPDATE OF private, accessible, github_id, owner, full_name ON repos
+                     WHEN (OLD.private=1 AND OLD.accessible=1 OR NEW.private=1 AND NEW.accessible=1)
+                       AND (OLD.private IS NOT NEW.private OR OLD.accessible IS NOT NEW.accessible
+                            OR OLD.github_id IS NOT NEW.github_id OR OLD.owner IS NOT NEW.owner
+                            OR OLD.full_name IS NOT NEW.full_name)
+                     BEGIN DELETE FROM usage_frozen_history WHERE owner IN (OLD.owner, NEW.owner); END""")
+
+    @contextmanager
+    def operation(self, name, blocking=True):
+        """Serialize work that spans SQL calls and external operations."""
+        if self._mem is not None:
+            lock = self._operations[name]
+            acquired = lock.acquire(blocking)
+            try:
+                yield acquired
+            finally:
+                if acquired:
+                    lock.release()
+            return
+        with open(f"{self.path}.{name}.lock", "a", encoding="utf-8") as handle:
+            flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+            try:
+                fcntl.flock(handle, flags)
+            except BlockingIOError:
+                yield False
+            else:
+                yield True
+
+    def _conn(self):
+        if self._mem is not None:
+            return self._mem
+        c = sqlite3.connect(self.path, timeout=15)
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA journal_mode=WAL")
+        return c
+
+    def script(self, sql):
+        with self._lock:
+            c = self._conn()
+            try:
+                c.executescript(sql)
+                c.commit()
+            finally:
+                if self._mem is None:
+                    c.close()
+
+    def x(self, sql, args=()):
+        with self._lock:
+            c = self._conn()
+            try:
+                cur = c.execute(sql, args)
+                c.commit()
+                return (cur.lastrowid or cur.rowcount) if cur.rowcount else 0
+            except BaseException:
+                c.rollback()
+                raise
+            finally:
+                if self._mem is None:
+                    c.close()
+
+    def q(self, sql, args=()):
+        with self._lock:
+            c = self._conn()
+            try:
+                return [dict(r) for r in c.execute(sql, args).fetchall()]
+            finally:
+                if self._mem is None:
+                    c.close()
+
+    def one(self, sql, args=()):
+        r = self.q(sql, args)
+        return r[0] if r else None
+
+    # settings -------------------------------------------------------------
+    def get(self, key, default=None):
+        r = self.one("SELECT value FROM settings WHERE key=?", (key,))
+        return r["value"] if r else default
+
+    def put(self, key, value):
+        self.x("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+               (key, str(value)))
+
+    def is_live(self):
+        return self.get("apply", "0") == "1"
+
+    # alerts ---------------------------------------------------------------
+    def raise_alert(self, kind, key, detail, notifier=None):
+        """Open an alert once per (kind, key). Returns True if newly raised."""
+        inserted = self.x("""INSERT INTO alerts(ts,kind,key,detail)
+            SELECT ?,?,?,? WHERE NOT EXISTS (
+                SELECT 1 FROM alerts WHERE kind=? AND key=? AND resolved_at IS NULL)""",
+                          (time.time(), kind, key, detail, kind, key))
+        if not inserted:
+            return False
+        if notifier:
+            try:
+                notifier(kind, key, detail)
+            except Exception:
+                pass
+        return True
+
+    def resolve_alert(self, kind, key):
+        self.x("UPDATE alerts SET resolved_at=? WHERE kind=? AND key=? AND resolved_at IS NULL",
+               (time.time(), kind, key))

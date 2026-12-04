@@ -1,0 +1,1218 @@
+"""Engine: discovery, collection, the shared-pool priority dispatcher, and the service loops.
+
+Model (differs from spec F7 on purpose, per owner request): machines form ONE shared pool.
+Each machine has N slots. When a private repo has a queued job that asks for the fleet
+labels, the dispatcher mints a just-in-time (JIT) ephemeral runner for THAT repo and starts
+it as a container on a machine with a free slot. Priority decides whose job gets the next
+free slot. Runners connect outbound to GitHub; there is no webhook and no public endpoint.
+"""
+import json, os, re, secrets, sys, threading, time, traceback, urllib.request
+
+from .github import GH, GHError, RateLimited, WriteRefused, ts
+from .appauth import make_tokens
+from .machines import (Executor, NAME_RE, executor_for, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
+                       tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run)
+from .router import Router
+from .preview import RoutingPreview
+from .usage import settings as usage_settings, validate_settings as validate_usage_settings
+from . import bootstrap, capacity, health, kubernetes, recommend, usage
+
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    tomllib = None
+
+DEFAULTS = {
+    "fleet_labels": ["self-hosted", "fleet"],
+    "router_interval_s": 600, "loop_interval_s": 15, "discovery_interval_s": 300,
+    "stuck_minutes": 15, "idle_timeout_s": 300, "spawn_grace_s": 120,
+    "alert_after_failures": 3, "main_account": "", "self_hosted_counts_against_quota": False,
+    "apply_sku_multipliers": True, "ntfy_url": "", "auto_enable_private": False,
+    # Hosted minutes a newly found organization starts with. Included minutes depend on the org's plan, which
+    # CIPool cannot read reliably, so this is the smallest plan's figure; set the real one per owner.
+    "organization_allowance_minutes": 2000,
+    "placement": capacity.DEFAULTS,
+    "health": {},
+    "ssh_hosts": {},
+    "kubernetes_workers": {},
+    "stale_node_days": 7,
+    # Seconds a stopping controller waits for running cycles; keep the supervisor's stop timeout above it.
+    "stop_grace_s": 20,
+    "runner": {"image": "", "entrypoint": "", "uid": 1000, "gid": 1000, "memory": "", "cpus": ""},
+}
+ACTIVE = ("starting", "idle", "busy", "stopping", "orphan")
+
+
+def load_config(path=None):
+    cfg = json.loads(json.dumps(DEFAULTS))
+    path = path or os.environ.get("CIPOOL_CONFIG") or os.path.join(os.path.expanduser("~"), ".config", "cipool", "config.toml")
+    if tomllib and os.path.isfile(path):
+        with open(path, "rb") as f:
+            user = tomllib.load(f)
+        for k, v in user.items():
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
+    return cfg
+
+
+def validate_stale_node_days(value):
+    """Days before a never-enabled node Tailscale no longer lists is dropped. 0 keeps them forever."""
+    if type(value) is not int or not 0 <= value <= 365:
+        raise ValueError("stale_node_days must be a whole number from 0 to 365")
+
+
+def validate_allowance(value):
+    if type(value) is not int or not 0 <= value <= 1_000_000:
+        raise ValueError("organization_allowance_minutes must be a whole number from 0 to 1000000")
+
+
+def validate_stop_grace(value):
+    """Docker Compose, systemd and Kubernetes each send SIGKILL after their own stop timeout; see DOCKER.md."""
+    if type(value) is not int or not 0 <= value <= 600:
+        raise ValueError("stop_grace_s must be a whole number from 0 to 600")
+
+
+def validate_router_interval(value):
+    """Writes stop at half the interval. Below 400 s that window can be shorter than one billing read plus one write."""
+    if type(value) is not int or not 400 <= value <= 86_400:
+        raise ValueError("router_interval_s must be a whole number from 400 to 86400")
+
+
+def backend_summary(machine):
+    """How a worker runs jobs, for the dashboard: type, Kubernetes namespace, and whether headroom is measured."""
+    kind = machine.get("kind")
+    namespace = None
+    if kind == kubernetes.KIND:
+        try:
+            namespace = json.loads(machine.get("backend") or "{}").get("namespace")
+        except (ValueError, AttributeError):
+            namespace = None
+        kind_type = "kubernetes"
+    elif kind == "local":
+        kind_type = "docker_local"
+    elif kind in ("ssh", "static-ssh", "manual"):
+        kind_type = "docker_ssh"
+    else:
+        kind_type = "unknown"
+    return {"type": kind_type, "namespace": namespace if isinstance(namespace, str) else None,
+            "measures_headroom": kind_type != "unknown" and measures_headroom(machine)}
+
+
+class Engine:
+    def __init__(self, db, gh=None, cfg=None, run=_run, now=None):
+        self.db = db
+        self.cfg = cfg or load_config()
+        self.gh = gh or GH(make_tokens())
+        self.ssh_hosts = self.cfg.get("ssh_hosts", {})
+        validate_ssh_hosts(self.ssh_hosts)
+        self.kubernetes_workers = kubernetes.validate_workers(self.cfg.get("kubernetes_workers", {}))
+        if self.kubernetes_workers:
+            kubernetes.runner_limits(self.cfg["runner"])  # pods turn [runner] memory and cpus into limits
+        validate_usage_settings(self.cfg)
+        recommend.settings(self.cfg)
+        health.validate_config(self.cfg)
+        validate_stale_node_days(self.cfg.get("stale_node_days", DEFAULTS["stale_node_days"]))
+        validate_allowance(self.cfg.get("organization_allowance_minutes", DEFAULTS["organization_allowance_minutes"]))
+        validate_router_interval(self.cfg.get("router_interval_s", DEFAULTS["router_interval_s"]))
+        validate_stop_grace(self.cfg.get("stop_grace_s", DEFAULTS["stop_grace_s"]))
+        self.run = run
+        self.now = now or time.time
+        self.router = Router(db, self.gh, self.cfg, self.notify, self.now)
+        self.last_plan = []
+        self.plan_checked_at = None
+        self.placement_budget = capacity.limits(self.cfg.get("placement", {}))
+        self.live_blocker = None
+        try:
+            validate_runner_config(self.cfg["runner"])
+        except ValueError as error:
+            self.live_blocker = str(error)
+        self.connection_checks = {}
+        self.errors = {}
+        self.loop_health = {}
+        # Set when the service starts stopping: no new GitHub, container or dashboard change starts after it.
+        self.draining = threading.Event()
+        self.routing_preview = RoutingPreview(self)
+
+    # --- notifications ------------------------------------------------------
+    def notify(self, kind, key, detail):
+        url = self.cfg.get("ntfy_url")
+        if not url:
+            return
+        req = urllib.request.Request(url, data=f"{kind}: {detail}".encode(), method="POST",
+                                     headers={"Title": "cipool", "Priority": "high"})
+        urllib.request.urlopen(req, timeout=10).read()
+
+    # --- discovery ----------------------------------------------------------
+    def discover(self):
+        """Pull accounts from gh/token dir, repos from GitHub, machines from Tailscale."""
+        with self.db.operation("discovery", blocking=False) as acquired:
+            if acquired:
+                try:
+                    self._discover()
+                finally:
+                    self._tailscale = None
+
+    def _token_kind(self, login):
+        try:
+            return self.gh.tokens.kind(login, "repo") or ""
+        except Exception:  # the token source is informational; never fail discovery over it
+            return ""
+
+    def _account_type(self, login):
+        """'organization' or 'user' from the App installation list, or None when the App does not list it."""
+        app = getattr(self.gh.tokens, "app", None)
+        try:
+            kind = app.account_type(login) if app is not None and hasattr(app, "account_type") else None
+        except Exception:  # informational, like the token kind
+            return None
+        return kind if kind in ("user", "organization") else None
+
+    def _sync_inventory(self):
+        sync_ssh_hosts(self.db, self.ssh_hosts)
+        kubernetes.sync_workers(self.db, self.kubernetes_workers)
+        sync_machines(self.db, self.run,
+                      stale_after_s=self.cfg.get("stale_node_days", DEFAULTS["stale_node_days"]) * 86400)
+
+    def _discover(self):
+        self._sync_inventory()
+        for m in self.db.q("SELECT name, kind FROM machines WHERE kind='local' AND arch=''"):
+            r = self.run(["uname", "-m"])
+            arch = {"x86_64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get((r.stdout or "").strip(), "")
+            self.db.x("UPDATE machines SET arch=? WHERE name=?", (arch, m["name"]))
+        # Preserve stored settings and repo associations when GitHub sources disagree on casing.
+        stored_logins = {row["login"].casefold(): row["login"] for row in self.db.q(
+            "SELECT login FROM owners ORDER BY token_ok, login")}
+        for account in self.gh.tokens.accounts():
+            login = stored_logins.get(account.casefold(), account)
+            inserted = self.db.x("INSERT OR IGNORE INTO owners(login) VALUES(?)", (login,))
+            account_type = self._account_type(login)
+            if inserted and account_type == "organization":
+                # A new organization starts from the configured allowance; an existing row keeps the owner's value.
+                self.db.x("UPDATE owners SET allowance_minutes=? WHERE login=?",
+                          (self.cfg.get("organization_allowance_minutes", DEFAULTS["organization_allowance_minutes"]),
+                           login))
+            if account_type:
+                self.db.x("UPDATE owners SET account_type=? WHERE login=?", (account_type, login))
+            organization = self.db.one("SELECT account_type FROM owners WHERE login=?",
+                                       (login,))["account_type"] == "organization"
+            status, _ = self.gh.check_token(login)
+            refused = getattr(self.gh.tokens, "refused", {}).get(login)
+            note = "" if status == 200 else (f"token file refused: {refused}" if refused
+                                             else f"token check HTTP {status}")
+            self.db.x("UPDATE owners SET token_ok=?, token_note=?, token_kind=? WHERE login=?",
+                      (1 if status == 200 else 0, note, self._token_kind(login) if status == 200 else "", login))
+            if status != 200:
+                continue
+            try:
+                repos = self.gh.list_repos(login)
+            except GHError as e:
+                self.db.x("UPDATE owners SET token_note=? WHERE login=?", (f"repo list failed: {e}", login))
+                continue
+            visible = set()
+            for r in repos:
+                if r["owner"]["login"].lower() != login.lower():
+                    continue
+                visible.add(r["full_name"])
+                # Organization repositories are never enabled automatically: other members write their workflows.
+                auto = 1 if (self.cfg.get("auto_enable_private") and not organization
+                             and r["private"] and not r.get("archived")) else 0
+                github_id = r.get("id") if type(r.get("id")) is int else None
+                try:
+                    created = ts(r.get("created_at"))
+                except (AttributeError, TypeError, ValueError):
+                    created = None
+                # A different repository under a reused name loses admission until it is reviewed again. A row
+                # stored before IDs were recorded keeps it only if GitHub created the repository before cipool
+                # last saw that name.
+                replaced = """(repos.github_id<>excluded.github_id OR (repos.github_id IS NULL
+                               AND excluded.github_id IS NOT NULL
+                               AND NOT (:created IS NOT NULL AND repos.last_seen IS NOT NULL
+                                        AND :created<=repos.last_seen)))"""
+                self.db.x(f"""INSERT INTO repos(full_name,owner,name,private,archived,enabled,last_seen,github_id)
+                              VALUES(:full_name,:owner,:name,:private,:archived,:enabled,:now,:github_id)
+                              ON CONFLICT(full_name) DO UPDATE SET private=excluded.private,
+                                archived=excluded.archived, last_seen=excluded.last_seen, accessible=1,
+                                enabled=CASE WHEN {replaced} THEN 0 ELSE repos.enabled END,
+                                workflow_verified=CASE WHEN {replaced} THEN 0 ELSE repos.workflow_verified END,
+                                ci_runner=CASE WHEN {replaced} THEN '' ELSE repos.ci_runner END,
+                                github_id=COALESCE(excluded.github_id, repos.github_id)""",
+                          {"full_name": r["full_name"], "owner": login, "name": r["name"],
+                           "private": 1 if r["private"] else 0, "archived": 1 if r.get("archived") else 0,
+                           "enabled": auto, "now": self.now(), "github_id": github_id, "created": created})
+            for stored in self.db.q("SELECT full_name FROM repos WHERE owner=?", (login,)):
+                if stored["full_name"] not in visible:
+                    self.db.x("UPDATE repos SET enabled=0,workflow_verified=0,accessible=0 WHERE full_name=?",
+                              (stored["full_name"],))
+        self.db.x("UPDATE repos SET enabled=0,workflow_verified=0 WHERE private=0 OR archived=1")
+
+    # --- collection ---------------------------------------------------------
+    def _repos(self):
+        return self.db.q("""SELECT r.* FROM repos r JOIN owners o ON o.login=r.owner
+                            WHERE r.enabled=1 AND r.private=1 AND r.archived=0 AND r.accessible=1
+                              AND o.enabled=1 AND o.token_ok=1""")
+
+    def _upsert_job(self, repo, run, j):
+        head = (run.get("head_repository") or {}).get("full_name")
+        trusted = run.get("event") in ("push", "workflow_dispatch") and isinstance(head, str) and head.lower() == repo.lower()
+        fork = int(not trusted)
+        self.db.x("""INSERT INTO jobs(id,run_id,repo,workflow,job_name,labels,status,conclusion,runner_name,is_fork,
+                       created_at,started_at,completed_at,html_url,seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     ON CONFLICT(id) DO UPDATE SET status=excluded.status, conclusion=excluded.conclusion,
+                       labels=excluded.labels,
+                       priority_until=CASE WHEN excluded.status='queued' THEN jobs.priority_until ELSE NULL END,
+                       is_fork=CASE WHEN ? THEN excluded.is_fork ELSE jobs.is_fork END,
+                       runner_name=excluded.runner_name, started_at=excluded.started_at,
+                       completed_at=excluded.completed_at, seen_at=excluded.seen_at""",
+                 (j["id"], run["id"], repo, run.get("name", ""), j.get("name", ""),
+                  json.dumps([x.lower() for x in j.get("labels", [])]), j.get("status"), j.get("conclusion"),
+                  j.get("runner_name"), fork, ts(j.get("created_at")), ts(j.get("started_at")),
+                  ts(j.get("completed_at")), j.get("html_url"), self.now(), "event" in run))
+
+    def collect(self):
+        for r in self._repos():
+            repo, owner = r["full_name"], r["owner"]
+            poll_started = self.now()
+            self.db.x("UPDATE repos SET jobs_checked_at=NULL WHERE full_name=?", (repo,))
+            try:
+                runs = []
+                for st in ("queued", "in_progress"):
+                    runs += self.gh.runs(owner, repo, st)
+                live_ids = set()
+                for run in runs:
+                    live_ids.add(run["id"])
+                    for j in self.gh.run_jobs(owner, repo, run["id"]):
+                        self._upsert_job(repo, run, j)
+                # runs that finished since last poll: refetch once to record final state
+                stale = self.db.q("SELECT DISTINCT run_id FROM jobs WHERE repo=? AND status!='completed'", (repo,))
+                for s in stale:
+                    if s["run_id"] not in live_ids:
+                        try:
+                            jobs = self.gh.run_jobs(owner, repo, s["run_id"])
+                        except GHError as e:
+                            if e.status not in (404, 410):
+                                raise
+                            # The run was deleted, or belonged to a repository since replaced under this name.
+                            # Its jobs can never finish here, so stop asking instead of failing every poll.
+                            self.db.x("DELETE FROM jobs WHERE repo=? AND run_id=? AND status!='completed'",
+                                      (repo, s["run_id"]))
+                            continue
+                        for j in jobs:
+                            if j.get("status") == "completed":
+                                self._upsert_job(repo, {"id": s["run_id"]}, j)
+                self._sync_runners(r)
+                self.db.x("UPDATE repos SET jobs_checked_at=?, jobs_poll_started_at=? WHERE full_name=?",
+                          (self.now(), poll_started, repo))
+                self.db.resolve_alert("poll-failed", repo)
+            except (GHError, KeyError, TypeError, ValueError) as e:
+                status = e.status if isinstance(e, GHError) else 0
+                self.errors[repo] = status
+                if status != 429:
+                    self.db.raise_alert("poll-failed", repo, f"{repo}: collection failed (status {status})",
+                                        self.notify if self.db.is_live() else None)
+
+    def _sync_runners(self, r):
+        mine = self.db.q("SELECT * FROM runners WHERE repo=? AND state IN ('starting','idle','busy')", (r["full_name"],))
+        if not mine:
+            return
+        listed = {x["name"]: x for x in self.gh.runners(r["owner"], r["full_name"])}
+        for m in mine:
+            g = listed.get(m["name"])
+            if g:
+                if g.get("status") == "online":
+                    st = "busy" if g.get("busy") else "idle"
+                    self.db.x("UPDATE runners SET state=?, runner_id=?, seen_at=? WHERE name=?",
+                              (st, g["id"], self.now(), m["name"]))
+                else:
+                    state = "busy" if g.get("busy") else "starting" if m["state"] == "starting" else "stopping"
+                    self.db.x("UPDATE runners SET state=?, runner_id=?, seen_at=NULL WHERE name=?",
+                              (state, g["id"], m["name"]))
+
+    # --- machines -----------------------------------------------------------
+    def reconcile_machines(self):
+        # Health settings are read once per pass, so a change applies on the next pass without a restart.
+        table = health.stored(self.db)
+        for m in self.db.q("""SELECT * FROM machines m WHERE enabled=1 OR EXISTS (
+                SELECT 1 FROM runners r WHERE r.machine=m.name AND r.state!='gone')"""):
+            settings = health.values(self.cfg, table, health.parse_override(m["health_override"]))
+            static = m["kind"] in ("static-ssh", "manual", kubernetes.KIND)
+            reachable = self._machine_in_inventory(m) if static else m["online"]
+            if not reachable or m["backoff_until"] > self.now():
+                self._heartbeat(m["name"], settings, False, "offline" if not reachable else "backoff")
+                continue
+            previous_runtime = m["container_runtime"]
+            if m["kind"] != kubernetes.KIND and not previous_runtime and self.db.one(
+                "SELECT 1 FROM runners WHERE machine=? AND state!='gone'", (m["name"],)
+            ):
+                m["container_runtime"] = "docker"
+            ex = executor_for(m, self.cfg["runner"], self.run)
+            failure = "Worker runtime or SSH probe failed"
+            try:
+                ok, detail = ex.ping()
+                if not ok:
+                    if isinstance(ex, Executor) and detail != "Container engine unavailable":
+                        failure = detail
+                    raise RuntimeError(failure)
+                present = ex.list()
+            except (RuntimeError, ValueError, TimeoutError, OSError):
+                n = m["fail_count"] + 1
+                self.db.x("UPDATE machines SET fail_count=?, detail=?, backoff_until=? WHERE name=?",
+                          (n, failure, self.now() + min(300, 15 * 2 ** min(n, 5)), m["name"]))
+                if static:
+                    self.db.x("UPDATE machines SET online=0 WHERE name=?", (m["name"],))
+                if n >= int(self.cfg["alert_after_failures"]):
+                    self.db.raise_alert("machine-down", m["name"], f"{m['name']}: {failure}", self.notify)
+                self._heartbeat(m["name"], settings, False, health.PROBE_FAILED)
+                continue
+            if isinstance(ex, Executor):
+                # Explicit engine changes take the same dispatch lock as reconciliation.
+                updated = self.db.x("UPDATE machines SET container_runtime=? WHERE name=? AND container_runtime=?",
+                                    (ex.runtime, m["name"], previous_runtime))
+                if not updated:
+                    continue
+            clean_detail = detail if re.fullmatch(r"[A-Za-z0-9_.+|-]{1,100}", detail) else "Docker ready"
+            self.db.x("""UPDATE machines SET fail_count=0,backoff_until=0,detail=?,probe_checked_at=?
+                         WHERE name=?""", (clean_detail, self.now(), m["name"]))
+            if static:
+                self.db.x("UPDATE machines SET online=1,last_seen=? WHERE name=?", (self.now(), m["name"]))
+            self.db.resolve_alert("machine-down", m["name"])
+            sample = self._sample_capacity(ex, m["name"])
+            self._heartbeat(m["name"], settings, True, clean_detail, sample)
+            fields = clean_detail.split("|")
+            if len(fields) >= 3:  # Older probes report two fields; leave the mode unknown for them.
+                mode = "rootless" if fields[2] == "rootless" else "rootful"
+                self.db.x("UPDATE machines SET docker_mode=? WHERE name=?", (mode, m["name"]))
+            if len(fields) >= 2:
+                arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(fields[1])
+                if arch and arch != m["arch"]:
+                    self.db.x("UPDATE machines SET arch=? WHERE name=?", (arch, m["name"]))
+            known = {r["name"]: r for r in self.db.q("SELECT * FROM runners WHERE machine=?", (m["name"],))}
+            if isinstance(ex, Executor):
+                present = self._audit_container_names(m["name"], present, known)
+            for name in present:
+                if name not in known:
+                    self.db.x("""INSERT OR IGNORE INTO runners(name,machine,state,spawned_at)
+                                 VALUES(?,?,'orphan',?)""", (name, m["name"], self.now()))
+                elif known[name]["state"] == "gone":
+                    self.db.x("UPDATE runners SET state='orphan' WHERE name=?", (name,))
+            for name, r in known.items():
+                grace = self.cfg["spawn_grace_s"] * 2 if r["state"] == "starting" else 20
+                if name in present or r["state"] == "gone" or self.now() - r["spawned_at"] <= grace:
+                    continue
+                next_state = "gone" if r["state"] == "orphan" else "stopping"
+                self.db.x("UPDATE runners SET state=? WHERE name=?", (next_state, name))
+            if m["kind"] == kubernetes.KIND:
+                self._audit_pod_identity(m, ex)
+
+    def _audit_container_names(self, worker, present, known):
+        """Report unexpected cipool-labelled names without adopting them into the runner table."""
+        unexpected = {name for name in present - known.keys()
+                      if not (name.startswith("cipool-") and NAME_RE.fullmatch(name))}
+        if unexpected:
+            self.db.raise_alert("unidentified-containers", worker,
+                                f"{len(unexpected)} labelled containers have unexpected runner names",
+                                self.notify if self.db.is_live() else None)
+        else:
+            self.db.resolve_alert("unidentified-containers", worker)
+        return present - unexpected
+
+    def _audit_pod_identity(self, machine, ex):
+        """Alert on pods in a Kubernetes worker's namespace that lack CIPool identity. Reports only; never deletes.
+
+        A failed list leaves any open alert as it is: an API error is not evidence that the pods went away.
+        """
+        name = machine["name"]
+        try:
+            found = ex.unidentified_pods(kubernetes.peer_labels(self.kubernetes_workers, name))
+        except (RuntimeError, ValueError, TimeoutError, OSError):
+            return
+        if found:
+            self.db.raise_alert("unidentified-pods", name, f"{name}: {kubernetes.identity_alert(found)}",
+                                self.notify)
+        else:
+            self.db.resolve_alert("unidentified-pods", name)
+
+    def _sample_capacity(self, executor, machine):
+        try:
+            sample = executor.capacity()
+        except (RuntimeError, ValueError, TimeoutError, OSError):
+            sample = None
+        if sample:
+            self.db.x("""UPDATE machines SET cpu_cores=?,cpu_load=?,ram_total_mib=?,ram_available_mib=?,
+                         capacity_checked_at=? WHERE name=?""", (*sample, self.now(), machine))
+        return sample
+
+    def _heartbeat(self, machine, settings, ok, detail, sample=None):
+        """Append this pass's probe result for one machine and drop rows past its retention."""
+        load, ram = (sample[1], sample[3]) if sample else (None, None)
+        self.db.x("""INSERT INTO machine_heartbeats(machine,ts,ok,load1,ram_available_mib,detail)
+                     VALUES(?,?,?,?,?,?)""", (machine, self.now(), int(ok), load, ram, detail))
+        self.db.x("DELETE FROM machine_heartbeats WHERE machine=? AND ts<?",
+                  (machine, self.now() - settings["heartbeat_retention_h"] * 3600))
+
+    # --- dispatcher ---------------------------------------------------------
+    def _free_machines(self):
+        out = []
+        for m in self.db.q("""SELECT * FROM machines WHERE enabled=1 AND slots>0 AND online=1
+                      AND backoff_until<=? AND probe_checked_at>=?""",
+                      (self.now(), self.now() - max(30, self.cfg["loop_interval_s"] * 3))):
+            counts = self.db.one("""SELECT COUNT(*) active,
+                        SUM(CASE WHEN state IN ('starting','idle') THEN 1 ELSE 0 END) pending
+                        FROM runners WHERE machine=? AND state!='gone'""", (m["name"],))
+            m["active"] = counts["active"]
+            m["pending"] = counts["pending"] or 0
+            m["free"] = m["slots"] - m["active"]
+            m["labels"] = set(machine_labels(m))
+            out.append(m)
+        return out
+
+    def demand(self):
+        need = set(x.lower() for x in self.cfg["fleet_labels"])
+        rows = self.db.q("""SELECT j.*, r.priority, r.owner, r.max_slots, r.github_id,
+                            COALESCE(j.priority_until>?,0) AS prioritized FROM jobs j JOIN repos r ON r.full_name=j.repo
+                            JOIN owners o ON o.login=r.owner
+                            WHERE j.status='queued' AND j.is_fork=0 AND r.enabled=1 AND r.private=1
+                              AND r.archived=0 AND r.accessible=1 AND r.workflow_verified=1 AND o.enabled=1 AND o.token_ok=1
+                              AND r.jobs_checked_at>=? AND j.seen_at>=r.jobs_poll_started_at
+                            ORDER BY prioritized DESC, r.priority DESC, j.created_at ASC, j.id ASC""",
+                         (self.now(), self.now() - max(30, self.cfg["loop_interval_s"] * 3)))
+        out = []
+        for j in rows:
+            labels = set(json.loads(j["labels"] or "[]"))
+            if need <= labels:
+                j["label_set"] = labels
+                out.append(j)
+        return out
+
+    def prioritize(self, job_id, enabled):
+        if not any(job["id"] == job_id for job in self.demand()):
+            return "Only fresh, eligible pool requests can be prioritized"
+        changed = self.db.x("""UPDATE jobs SET priority_until=? WHERE id=? AND status='queued'""",
+                            (self.now() + 3600 if enabled else None, job_id))
+        return None if changed else "The job is no longer queued"
+
+    def _choose_machine(self, machines, labels, repo):
+        compatible = [m for m in machines if labels <= m["labels"]]
+        if not compatible:
+            return None, "No compatible machine is ready"
+        compatible = [m for m in compatible if machine_allows(m, repo)]
+        if not compatible:
+            return None, "No compatible machine allows this repository"
+        available = [m for m in compatible if m["free"] > 0]
+        if not available:
+            return None, "No free slot on a compatible machine"
+        budget = self.placement_budget
+        if budget is None:
+            return min(available, key=lambda m: (m["class"] != "always_on", -m["free"], m["name"])), ""
+
+        # Backends that cannot measure headroom (Kubernetes: the cluster scheduler places the pod) rely on slots.
+        eligible = [(m["class"] != "always_on", -1.0, m["name"], m) for m in available if not measures_headroom(m)]
+        current = [m for m in available if measures_headroom(m) and m["capacity_checked_at"] is not None
+                   and self.now() - m["capacity_checked_at"] <= max(30, self.cfg["loop_interval_s"] * 3)]
+        if not current and not eligible:
+            return None, "Waiting for fresh CPU and memory readings"
+        for m in current:
+            cpu_free, memory_free = capacity.headroom(m, budget)
+            cpu, memory = budget[:2]
+            if cpu_free >= cpu and memory_free >= memory:
+                fit = min(cpu_free / cpu, memory_free / memory)
+                eligible.append((m["class"] != "always_on", -fit, m["name"], m))
+        if not eligible:
+            return None, "No compatible machine has enough CPU and memory"
+        return min(eligible, key=lambda item: item[:3])[3], ""
+
+    def dispatch(self, apply=False, can_apply=None):
+        machines = self._free_machines()
+        covered = {}
+        for r in self.db.q("""SELECT r.*, m.allowed FROM runners r JOIN machines m ON m.name=r.machine
+                WHERE (r.state='starting' OR (r.state='idle' AND r.seen_at IS NOT NULL))
+                  AND m.enabled=1 AND m.online=1 AND m.backoff_until<=?""", (self.now(),)):
+            if machine_allows(r, r["repo"]):
+                covered.setdefault(r["repo"], []).append(r)
+        active_by_repo = {r["repo"]: r["c"] for r in self.db.q(
+            "SELECT repo, COUNT(*) c FROM runners WHERE state!='gone' GROUP BY repo")}
+        plan = []
+        for j in self.demand():
+            repo = j["repo"]
+            item = {"job_id": j["id"], "repo": repo, "job": j["job_name"], "priority": j["priority"], "action": "", "machine": "", "reason": ""}
+            matches = covered.get(repo, [])
+            match = next((runner for runner in matches
+                          if j["label_set"] <= set(json.loads(runner["labels"] or "[]"))), None)
+            if match:
+                matches.remove(match)
+                item.update(action="covered", reason="a runner for this repo is already starting or idle")
+            elif j["max_slots"] and active_by_repo.get(repo, 0) >= j["max_slots"]:
+                item.update(action="wait", reason=f"repo cap of {j['max_slots']} slots reached")
+            else:
+                m, reason = self._choose_machine(machines, j["label_set"], repo)
+                if m is None:
+                    item.update(action="wait", reason=reason)
+                else:
+                    item.update(action="spawn", machine=m["name"], reason="compatible capacity")
+                    m["free"] -= 1
+                    m["active"] += 1
+                    m["pending"] += 1
+                    active_by_repo[repo] = active_by_repo.get(repo, 0) + 1
+                    if apply and (can_apply is None or can_apply()):
+                        try:
+                            if self._spawn(m, j["owner"], repo, can_apply, j["github_id"]):
+                                self.db.resolve_alert("spawn-failed", m["name"])
+                            else:
+                                item.update(action="wait", reason="admission changed before runner launch")
+                        except RateLimited:
+                            item.update(action="wait", reason="waiting for the GitHub rate limit to allow it")
+                        except GHError as e:
+                            item.update(action="failed", reason=f"repo or registration check failed (HTTP {e.status})")
+                            self.db.raise_alert("spawn-failed", repo, item["reason"], self.notify)
+                        except (RuntimeError, ValueError, TimeoutError, OSError) as e:
+                            item.update(action="failed", reason="runner launch failed")
+                            m["free"] = 0
+                            n = m["fail_count"] + 1
+                            self.db.x("UPDATE machines SET fail_count=?, detail=?, backoff_until=? WHERE name=?",
+                                      (n, "runner launch failed", self.now() + min(300, 15 * 2 ** min(n, 5)), m["name"]))
+                            self.db.raise_alert("spawn-failed", m["name"], f"{m['name']}: runner launch failed", self.notify)
+            plan.append(item)
+        self.last_plan = plan
+        self.plan_checked_at = self.now()
+        return plan
+
+    def _spawn(self, m, owner, repo, can_apply=None, github_id=None):
+        validate_runner_config(self.cfg["runner"])
+        self.gh.require_private_repo(owner, repo, github_id)
+
+        def repo_admitted():
+            return ((can_apply is None or can_apply())
+                    and self.db.one("""SELECT 1 FROM repos r JOIN owners o ON o.login=r.owner
+                        WHERE r.full_name=? AND r.owner=? AND r.github_id IS ? AND r.enabled=1
+                          AND r.private=1 AND r.archived=0 AND r.accessible=1 AND r.workflow_verified=1
+                          AND o.enabled=1 AND o.token_ok=1""", (repo, owner, github_id)) is not None)
+
+        def can_start_reserved_runner():
+            worker = self.db.one("""SELECT allowed FROM machines m WHERE name=? AND enabled=1 AND slots>=(
+                SELECT COUNT(*) FROM runners WHERE machine=m.name AND state!='gone'
+            )""", (m["name"],))
+            return bool(worker and machine_allows(worker, repo) and repo_admitted())
+
+        if not repo_admitted():
+            return False
+        current = self.db.one("SELECT allowed FROM machines WHERE name=?", (m["name"],))
+        if not current or not machine_allows(current, repo):
+            return False
+        name = re.sub(r"[^a-z0-9-]", "", f"cipool-{m['name'].lower()}")[:40] + "-" + secrets.token_hex(8)
+        labels = machine_labels(m)
+        reserved = self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels)
+            SELECT ?,name,?,'starting',?,? FROM machines
+            WHERE name=? AND enabled=1 AND slots>(
+                SELECT COUNT(*) FROM runners WHERE machine=machines.name AND state!='gone'
+            )""",
+                             (name, repo, self.now(), json.dumps(labels), m["name"]))
+        if not reserved:
+            return False
+        try:
+            jit, rid = self.gh.jit_config(owner, repo, name, labels, allow=can_start_reserved_runner)
+            self.db.x("UPDATE runners SET runner_id=? WHERE name=?", (rid, name))
+            runner_cfg = self.cfg["runner"].copy()
+            if self.placement_budget is not None:
+                cpu, memory = self.placement_budget[:2]
+                runner_cfg.update(cpus=cpu, memory=f"{memory}m")
+            if not can_start_reserved_runner():
+                self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (name,))
+                return False
+            executor_for(m, runner_cfg, self.run).start(name, repo, jit)
+            return True
+        except WriteRefused:
+            # GitHub did not receive the registration request. Release the unused slot.
+            self.db.x("DELETE FROM runners WHERE name=?", (name,))
+            return False
+        except (GHError, RuntimeError, ValueError, TimeoutError, OSError):
+            self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (name,))
+            raise
+
+    def reap(self, apply=False, can_apply=None):
+        """Retry cleanup while keeping the slot reserved until both sides are confirmed."""
+        if not apply:
+            return
+        queued_repos = {j["repo"] for j in self.demand()}
+        rows = self.db.q("""SELECT r.*, m.allowed FROM runners r LEFT JOIN machines m ON m.name=r.machine
+                            WHERE r.state IN ('starting','idle','stopping')""")
+        for r in rows:
+            if can_apply is not None and not can_apply():
+                return
+            age = self.now() - r["spawned_at"]
+            never_seen = not r["seen_at"] and age > self.cfg["spawn_grace_s"] * 2
+            idle_out = r["state"] == "idle" and age > self.cfg["idle_timeout_s"] and r["repo"] not in queued_repos
+            # A worker's allow-list changed after this runner was placed: stop it before it takes a job.
+            # A runner GitHub reports busy is kept below and finishes its job.
+            revoked = (r["state"] in ("starting", "idle") and r["allowed"] is not None
+                       and not machine_allows(r, r["repo"]))
+            if r["state"] != "stopping" and not (never_seen or idle_out or revoked):
+                continue
+            m = self.db.one("SELECT * FROM machines WHERE name=?", (r["machine"],))
+            if not m or not m["online"]:
+                continue
+            try:
+                self._cleanup_runner(r, m, can_apply=can_apply)
+            except (GHError, RuntimeError, ValueError, TimeoutError, OSError):
+                self.db.raise_alert("cleanup-failed", r["name"], "runner cleanup needs retry", self.notify)
+
+    def _cleanup_runner(self, r, m, force=False, can_apply=None):
+        """Deregister a runner and remove its container. Returns False when busy or cleanup is blocked.
+
+        force (stuck runners): remove the container first, so the job on it ends before deregistration. If
+        deregistration then fails, the row stays 'stopping' and a later pass retries.
+        """
+        repo = r["repo"]
+        owner = repo.split("/")[0] if repo else None
+        registered = None
+        if owner:
+            registered = next((item for item in self.gh.runners(owner, repo) if item["name"] == r["name"]), None)
+            if registered and registered.get("busy") and not force:
+                self.db.x("UPDATE runners SET state='busy', seen_at=? WHERE name=?", (self.now(), r["name"]))
+                return False
+        self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (r["name"],))
+        def allowed():
+            return not self.draining.is_set() and (can_apply is None or can_apply())
+
+        executor = executor_for(m, self.cfg["runner"], self.run)
+        if force:
+            if not allowed():
+                return False
+            executor.stop(r["name"])
+        if owner and (registered or r["runner_id"]):
+            if not allowed():
+                return False
+            self.gh.delete_runner(owner, repo, registered["id"] if registered else r["runner_id"])
+            # Once GitHub has deregistered it, a retry must not send the same ID again (it would 404 forever).
+            self.db.x("UPDATE runners SET runner_id=NULL WHERE name=?", (r["name"],))
+        if not force:
+            if not allowed():
+                return False
+            executor.stop(r["name"])
+        self.db.x("UPDATE runners SET state='gone', ended_at=? WHERE name=?", (self.now(), r["name"]))
+        self.db.resolve_alert("cleanup-failed", r["name"])
+        return True
+
+    # --- worker health ---------------------------------------------------------
+    def health_report(self):
+        """Latest heartbeat, failed probes in the last hour, and stuck runners with reasons, per machine."""
+        now = self.now()
+        table = health.stored(self.db)
+        latest = {row["machine"]: row for row in self.db.q("""
+            SELECT h.machine, h.ts, h.ok, h.load1, h.ram_available_mib, h.detail FROM machine_heartbeats h
+            JOIN (SELECT machine, MAX(ts) ts FROM machine_heartbeats GROUP BY machine) last
+              ON last.machine=h.machine AND last.ts=h.ts""")}
+        last_ok = {row["machine"]: row["ts"] for row in self.db.q(
+            "SELECT machine, MAX(ts) ts FROM machine_heartbeats WHERE ok=1 GROUP BY machine")}
+        failed = {row["machine"]: row["n"] for row in self.db.q(
+            "SELECT machine, COUNT(*) n FROM machine_heartbeats WHERE ok=0 AND detail=? AND ts>=? GROUP BY machine",
+            (health.PROBE_FAILED, now - 3600))}
+        completed = {row["runner_name"] for row in self.db.q(
+            "SELECT DISTINCT runner_name FROM jobs WHERE status='completed' AND runner_name IS NOT NULL")}
+        machines, stuck = {}, []
+        for m in self.db.q("SELECT * FROM machines ORDER BY name"):
+            settings = health.values(self.cfg, table, health.parse_override(m["health_override"]))
+            ok_at = last_ok.get(m["name"])
+            if ok_at is None:
+                ok_at = m["probe_checked_at"]
+            beat = latest.get(m["name"])
+            machines[m["name"]] = {
+                "heartbeat": {k: beat[k] for k in ("ts", "ok", "load1", "ram_available_mib", "detail")} if beat else None,
+                "last_ok_at": ok_at, "failed_probes_1h": failed.get(m["name"], 0),
+                "silent": ok_at is None or now - ok_at > settings["stale_heartbeat_s"],
+                "settings": settings, "enabled": m["enabled"]}
+            for r in self.db.q("SELECT * FROM runners WHERE machine=? AND state!='gone' ORDER BY name", (m["name"],)):
+                reasons = health.classify(r, now, ok_at, settings["stuck_runner_s"], settings["stale_heartbeat_s"],
+                                          r["name"] in completed)
+                if reasons:
+                    stuck.append({"name": r["name"], "machine": m["name"], "repo": r["repo"], "state": r["state"],
+                                  "spawned_at": r["spawned_at"], "reasons": reasons, "reason": "; ".join(reasons),
+                                  "auto_unblock": settings["auto_unblock"]})
+        return {"machines": machines, "stuck_runners": stuck}
+
+    def health_pass(self):
+        """Act on stuck runners according to each worker's auto_unblock. Draining a silent worker is a local
+        admission change and runs in dry run too. Reaping a runner removes its container and deregisters it on
+        GitHub, which dry run does not do: in dry run it only records the first sighting as a decision row."""
+        report = self.health_report()
+        open_keys = set()
+        for item in report["stuck_runners"]:
+            mode = item["auto_unblock"]
+            if mode == "off":
+                continue
+            open_keys.add(item["name"])
+            is_new = self.db.raise_alert("stuck-runner", item["name"],
+                                         f"{item['name']} on {item['machine']} is stuck: {item['reason']}",
+                                         self.notify if self.db.is_live() else None)
+            if mode != "reap" or self.draining.is_set():
+                continue
+            if health.WORKER_SILENT in item["reasons"]:
+                self._drain_silent(item["machine"], item["name"])
+            elif not self.db.is_live():
+                if is_new:
+                    self._decision(item["repo"], "reap",
+                                   f"would reap {item['name']} on {item['machine']} in dry run: {item['reason']}", False)
+            else:
+                self._unblock(item, auto=True)
+        for alert in self.db.q("SELECT key FROM alerts WHERE kind='stuck-runner' AND resolved_at IS NULL"):
+            if alert["key"] not in open_keys:
+                self.db.resolve_alert("stuck-runner", alert["key"])
+        return report
+
+    def _decision(self, repo, target, reason, applied):
+        self.db.x("INSERT INTO decisions(ts,owner,repo,target,reason,applied) VALUES(?,?,?,?,?,?)",
+                  (self.now(), repo.split("/")[0] if repo else "", repo or "", target, reason, int(applied)))
+
+    def _drain_silent(self, machine, runner):
+        """Stop new placements on a silent worker (the dashboard's Drain) and alert. Never touches the host."""
+        drained = self.db.x("UPDATE machines SET enabled=0 WHERE name=? AND enabled=1", (machine,))
+        self.db.raise_alert("worker-silent", machine, f"{machine}: no successful heartbeat; drained by auto_unblock",
+                            self.notify if self.db.is_live() else None)
+        if drained:
+            self._decision("", "drain", f"auto_unblock drained {machine}: worker silent with runner {runner}", True)
+
+    def _unblock(self, item, auto=False):
+        """Remove a stuck runner's container and deregister it. Returns None on success, or an error message."""
+        r = self.db.one("SELECT * FROM runners WHERE name=? AND state!='gone'", (item["name"],))
+        m = self.db.one("SELECT * FROM machines WHERE name=?", (item["machine"],))
+        if not r or not m:
+            return "runner is no longer tracked"
+        who = "auto_unblock" if auto else "operator"
+        try:
+            if not self._cleanup_runner(r, m, force=True, can_apply=self.db.is_live if auto else None):
+                return "Cleanup paused and will be retried"
+        except (GHError, RuntimeError, ValueError, TimeoutError, OSError) as error:
+            detail = f"HTTP {error.status}" if isinstance(error, GHError) else "container removal failed"
+            # One row per failure episode, not one per pass while the retry keeps failing.
+            if self.db.raise_alert("cleanup-failed", r["name"], "runner cleanup needs retry", self.notify) or not auto:
+                self._decision(r["repo"], "reap", f"{who} could not reap {r['name']} on {m['name']} ({detail})", False)
+            return f"cleanup failed ({detail}); it will be retried"
+        self._decision(r["repo"], "reap", f"{who} reaped {r['name']} on {m['name']}: {item['reason']}", True)
+        self.db.resolve_alert("stuck-runner", r["name"])
+        return None
+
+    def unblock(self, name, force=False):
+        """Operator unblock of one runner. Refuses a runner that is not classified stuck unless forced, and refuses
+        in dry run: removing a container and deregistering a runner are writes that dry run does not make."""
+        with self.db.operation("dispatch"):
+            item = next((x for x in self.health_report()["stuck_runners"] if x["name"] == name), None)
+            if item is None:
+                r = self.db.one("SELECT * FROM runners WHERE name=? AND state!='gone'", (name,))
+                if not r:
+                    return f"unknown runner {name}"
+                if not force:
+                    return f"{name} is not classified stuck; use --force to reap it anyway"
+                item = {"name": name, "machine": r["machine"], "reason": "forced by operator"}
+            if not self.db.is_live():
+                return "dry run: unblock removes a container and deregisters a runner; switch to live mode first"
+            return self._unblock(item)
+
+    # --- stuck detection & alerts --------------------------------------------
+    def check_stuck(self):
+        limit = self.cfg["stuck_minutes"] * 60
+        open_ids = set()
+        for j in self.demand():
+            if self.now() - (j["created_at"] or self.now()) > limit:
+                open_ids.add(str(j["id"]))
+                self.db.raise_alert("stuck-job", str(j["id"]),
+                                    f"{j['repo']} / {j['job_name']} queued {int((self.now()-j['created_at'])/60)} min", self.notify if self.db.is_live() else None)
+        for a in self.db.q("SELECT key FROM alerts WHERE kind='stuck-job' AND resolved_at IS NULL"):
+            if a["key"] not in open_ids:
+                self.db.resolve_alert("stuck-job", a["key"])
+        enabled = self.db.q("SELECT * FROM machines WHERE enabled=1 AND slots>0")
+        up = [m for m in enabled if m["online"] and m["backoff_until"] < self.now()]
+        if not up and self.demand():
+            self.db.raise_alert("all-machines-down", "pool", "Jobs are queued but no pool machine is online",
+                                self.notify if self.db.is_live() else None)
+        else:
+            self.db.resolve_alert("all-machines-down", "pool")
+
+    # --- one cycle & loops ----------------------------------------------------
+    def tick(self):
+        with self.db.operation("dispatch", blocking=False) as acquired:
+            if not acquired:
+                return
+            apply = self.db.is_live()
+
+            def may_write():
+                return self.db.is_live() and not self.draining.is_set()
+            # Inventory writes share the discovery lock with worker registration, so a tick cannot overwrite
+            # a worker the dashboard is registering. If discovery is busy, the next tick catches up.
+            with self.db.operation("discovery", blocking=False) as inventory:
+                if inventory:
+                    self._sync_inventory()
+            self.collect()
+            self.reconcile_machines()
+            self.health_pass()
+            if apply:
+                self.reap(apply, may_write)
+            self.dispatch(apply, may_write)
+            self.check_stuck()
+
+    def stats(self, days=7):
+        """Queue and run time per repo and runner type (hosted vs pool) over the last `days`."""
+        since = self.now() - days * 86400
+        rows = self.db.q("""SELECT repo, job_name, labels, conclusion, created_at, started_at, completed_at FROM jobs
+                            WHERE status='completed' AND started_at IS NOT NULL AND completed_at>=?""", (since,))
+        groups = {}
+        for r in rows:
+            if r["created_at"] is None:
+                continue
+            fleet = set(self.cfg["fleet_labels"])
+            kind = "pool" if fleet <= set(json.loads(r["labels"] or "[]")) else "hosted"
+            g = groups.setdefault((r["repo"], kind), {"q": [], "r": [], "fail": 0})
+            g["q"].append(max(0, r["started_at"] - r["created_at"]))
+            g["r"].append(max(0, r["completed_at"] - r["started_at"]))
+            g["fail"] += 1 if r["conclusion"] in ("failure", "timed_out") else 0
+        out = []
+        for (repo, kind), g in sorted(groups.items()):
+            out.append({"repo": repo, "runner": kind, "jobs": len(g["q"]),
+                        "queue_p50": percentile(g["q"], 50), "queue_p90": percentile(g["q"], 90),
+                        "run_p50": percentile(g["r"], 50), "run_p90": percentile(g["r"], 90), "failed": g["fail"]})
+        return out
+
+    def recommendations(self, owner=None, days=None):
+        """Read-only advice on which jobs suit the pool (see cipool.recommend). Changes nothing."""
+        opts = recommend.settings(self.cfg)
+        if days is not None:
+            if type(days) is not int or not 0 <= days <= 365:
+                raise ValueError("days must be a whole number from 0 to 365")
+            opts["lookback_days"] = days
+        now = self.now()
+        start = recommend.window_start(now, opts["lookback_days"], usage.month_start)
+        args = (start, now)
+        where = ""
+        if owner is not None:
+            where, args = " AND u.owner=?", args + (owner,)
+        # Only private repositories the controller tracks; the ledger never stores public ones, but check again.
+        rows = self.db.q(f"""SELECT u.owner, u.repo, u.workflow, u.job_name, u.kind, u.minutes,
+                                    u.timing_runner, u.run_seconds, u.queue_seconds FROM usage_jobs u
+                             JOIN repos r ON r.full_name=u.repo AND r.owner=u.owner AND r.private=1
+                             WHERE u.completed_at>=? AND u.completed_at<=?{where}""", args)
+        owners = self.db.q("SELECT login, allowance_minutes, remaining FROM owners"
+                           + (" WHERE login=?" if owner is not None else "") + " ORDER BY login",
+                           (owner,) if owner is not None else ())
+        rates_usd = usage.rates(usage_settings(self.cfg))
+        return recommend.recommend(rows, opts, rates_usd, owners=owners, window={
+            "start": start, "end": now, "days": opts["lookback_days"],
+            "label": "month to date" if not opts["lookback_days"] else f"last {opts['lookback_days']} days"})
+
+    def set_container_engine(self, name, engine):
+        if engine not in ("docker", "podman"):
+            raise ValueError("Choose Docker or Podman.")
+        with self.db.operation("dispatch"):
+            updated = self.db.x("""UPDATE machines SET container_runtime=?, docker_mode='', detail='',
+                        probe_checked_at=NULL, capacity_checked_at=NULL, fail_count=0, backoff_until=0
+                    WHERE name=? AND enabled=0 AND kind IN ('local','ssh','static-ssh','manual')
+                      AND NOT EXISTS (SELECT 1 FROM runners WHERE machine=? AND state!='gone')""",
+                    (engine, name, name))
+        if not updated:
+            raise ValueError("Choose a disabled container worker with no active runners.")
+        self.connection_checks.pop(name, None)
+
+    def check_machine(self, name):
+        machine = self.db.one("SELECT * FROM machines WHERE name=?", (name,))
+        if not machine or not self._machine_in_inventory(machine):
+            return None
+        runtime = machine["container_runtime"]
+        try:
+            probe_machine = machine
+            if not runtime and self.db.one("SELECT 1 FROM runners WHERE machine=? AND state!='gone'", (name,)):
+                probe_machine = machine | {"container_runtime": "docker"}
+            executor = executor_for(probe_machine, self.cfg["runner"], self.run)
+            status = executor.check_connection()
+            if status == "ready" and isinstance(executor, Executor):
+                updated = self.db.x("""UPDATE machines SET container_runtime=?
+                    WHERE name=? AND container_runtime=? AND host IS ? AND ssh_user IS ?""",
+                    (executor.runtime, name, runtime, machine["host"], machine["ssh_user"]))
+                if not updated:
+                    return None
+                runtime = executor.runtime
+        except ValueError:  # a stored kind this version has no backend for
+            status = "unreachable"
+        result = {"status": status, "checked_at": self.now(), "container_runtime": runtime}
+        self.connection_checks[name] = (machine["host"], machine["ssh_user"], result)
+        return result
+
+    def machine_connection(self, machine):
+        stored = self.connection_checks.get(machine["name"])
+        if stored and stored[:2] == (machine["host"], machine["ssh_user"]) and self._machine_in_inventory(machine):
+            result = stored[2]
+            if result.get("container_runtime", "") == machine.get("container_runtime", ""):
+                return result
+        return None
+
+    def _machine_in_inventory(self, machine):
+        if machine["kind"] == kubernetes.KIND:
+            return machine["name"] in self.kubernetes_workers
+        return machine["kind"] != "static-ssh" or machine["name"] in self.ssh_hosts
+
+    def worker_bootstrap(self, system, source=None):
+        """The script that prepares a worker's dedicated login. source=None picks the default key restriction."""
+        if system not in bootstrap.SYSTEMS:
+            raise ValueError("Choose linux or macos.")
+        public_key = bootstrap.controller_public_key()
+        if source is None:
+            # Fail closed: a configured Tailscale that doesn't answer right now (sidecar restarting) still means
+            # workers are reached over the tailnet, so keep the key tailnet-only. Only a controller with no
+            # Tailscale at all defaults to no restriction; the operator can override either way with from=.
+            source = bootstrap.default_source(tailscale_ip(self.run) or tailscale_configured())
+        source = bootstrap.allow_from(source)
+        return {"system": system, "login": "cipool", "allow_from": source, "has_key": public_key is not None,
+                "script": bootstrap.render(system, public_key, source) if public_key else None}
+
+    def add_ssh_worker(self, name, host, user, slots, worker_class):
+        if not isinstance(name, str) or not isinstance(user, str) or not user or not valid_ssh_user(user):
+            raise ValueError("Enter a worker name and SSH login.")
+        validate_ssh_hosts({name: host})
+        if type(slots) is not int or not 1 <= slots <= 32:
+            raise ValueError("Total slots must be 1–32.")
+        if any(name.casefold() == label.casefold() for label in self.kubernetes_workers):
+            raise ValueError("This worker is managed by the deployment inventory.")
+        if worker_class not in ("always_on", "opportunistic"):
+            raise ValueError("Choose a worker class.")
+        with self.db.operation("discovery"):
+            if any(name.casefold() == label.casefold() or host.casefold() == address.casefold()
+                   for label, address in self.ssh_hosts.items()):
+                raise ValueError("This worker is managed by the deployment inventory.")
+            created = self.db.x("""INSERT INTO machines(name,kind,host,ssh_user,slots,class)
+                SELECT ?, 'manual', ?, ?, ?, ? WHERE NOT EXISTS (
+                    SELECT 1 FROM machines WHERE lower(name)=lower(?) OR lower(host)=lower(?))""",
+                (name, host, user, slots, worker_class, name, host))
+        if not created:
+            raise ValueError("A worker with this name or address already exists.")
+
+    def snapshot(self):
+        now = self.now()
+        machines = self.db.q("SELECT * FROM machines ORDER BY enabled DESC, name")
+        report = self.health_report()
+        for m in machines:
+            m["in_inventory"] = self._machine_in_inventory(m)
+            m["backend"] = backend_summary(m)  # replaces the stored config, which names kubeconfig paths
+            m["connection"] = self.machine_connection(m)
+            m["busy"] = self.db.one("SELECT COUNT(*) c FROM runners WHERE machine=? AND state='busy'", (m["name"],))["c"]
+            m["waiting"] = self.db.one("SELECT COUNT(*) c FROM runners WHERE machine=? AND state IN ('starting','idle')", (m["name"],))["c"]
+            m["runners"] = self.db.q("SELECT name, repo, state FROM runners WHERE machine=? AND state!='gone'", (m["name"],))
+            status = report["machines"].get(m["name"], {})
+            m["heartbeat"] = status.get("heartbeat")
+            m["failed_probes_1h"] = status.get("failed_probes_1h", 0)
+            m["silent"] = status.get("silent", False)
+            m["stuck_runners"] = [x for x in report["stuck_runners"] if x["machine"] == m["name"]]
+        jobs = self.db.q("""SELECT j.id, j.repo, j.job_name, j.workflow, j.status, j.labels, j.created_at, j.started_at, j.html_url,
+                                   j.runner_name, j.is_fork, r.priority, j.priority_until,
+                                   COALESCE(j.priority_until>?,0) AS prioritized
+                            FROM jobs j LEFT JOIN repos r ON r.full_name=j.repo
+                            WHERE j.status IN ('queued','in_progress')
+                            ORDER BY prioritized DESC,r.priority DESC,j.created_at,j.id""", (now,))
+        demand = {job["id"] for job in self.demand()}
+        fleet = set(self.cfg["fleet_labels"])
+        for job in jobs:
+            job["pool"] = fleet <= set(json.loads(job["labels"] or "[]"))
+            job["can_prioritize"] = job["id"] in demand
+        done = self.db.q("""SELECT repo, job_name, conclusion, created_at, started_at, completed_at, runner_name, html_url
+                            FROM jobs WHERE status='completed' ORDER BY completed_at DESC LIMIT 15""")
+        owners = self.db.q("""SELECT login,enabled,allowance_minutes,reserve_minutes,hysteresis_minutes,token_ok,token_note,
+                              last_target,used,remaining,reserve,checked_at,fail_count,usage_mode,usage_source,
+                              estimate_used,coverage,ledger_synced_at,token_kind,account_type,billing_note
+                         FROM owners ORDER BY login""")
+        for owner in owners:
+            try:
+                summary = self.router.ledger.summary(owner["login"])
+            except ValueError:
+                summary = {}  # Invalid configured rates: show the totals as unavailable, keep the dashboard up.
+            for field in ("hosted_usd", "pool_minutes", "pool_saved_usd"):
+                owner[field] = summary.get(field)
+        return {
+            "now": now, "live": self.db.is_live(), "version": "0.0.1", "health": self.health(),
+            "live_blocker": self.live_blocker,
+            "owners": owners,
+            "repos": self.db.q("""SELECT full_name,owner,private,archived,enabled,priority,max_slots,expected_job_minutes,concurrent_jobs,
+                               ci_runner,workflow_verified,accessible FROM repos ORDER BY enabled DESC, priority DESC, full_name"""),
+            "machines": machines, "queue": jobs, "recent": done, "plan": self.last_plan,
+            "plan_checked_at": self.plan_checked_at,
+            "freshness_s": max(30, self.cfg["loop_interval_s"] * 3),
+            "placement_enabled": self.placement_budget is not None, "fleet_labels": list(fleet),
+            "usage_ledger_enabled": bool(usage_settings(self.cfg)["enabled"]),
+            "decisions": self.db.q("SELECT * FROM decisions ORDER BY id DESC LIMIT 30"),
+            "alerts": self.db.q("SELECT * FROM alerts ORDER BY resolved_at IS NOT NULL, id DESC LIMIT 30"),
+            "rate": self.gh.rate, "stats": self.stats(),
+            "main_account": self.cfg.get("main_account", ""),
+            "auth": self.auth_status(),
+            "stuck_runners": report["stuck_runners"],
+            "health_settings": self.health_settings(),
+            "tailscale": self.tailscale(),
+        }
+
+
+    def health_settings(self, machine=None):
+        """{key: {"value", "source"}} for the global settings, or for one worker including its override."""
+        override = {}
+        if machine is not None:
+            row = self.db.one("SELECT health_override FROM machines WHERE name=?", (machine,))
+            if not row:
+                raise ValueError(f"unknown worker {machine}")
+            override = health.parse_override(row["health_override"])
+        return {key: {"value": value, "source": source}
+                for key, (value, source) in health.effective(self.cfg, health.stored(self.db), override).items()}
+
+    def set_health_setting(self, key, value, machine=None):
+        """Validate and store one setting globally, or as a worker override. value=None removes it."""
+        if key not in health.DEFAULTS:
+            health.validate(key, value)  # raises the unknown-key error
+        stored = None if value is None else health.validate(key, value)
+        if machine is None:
+            if stored is None:
+                self.db.x("DELETE FROM settings WHERE key=?", (key,))
+            else:
+                self.db.put(key, stored)
+            return
+        row = self.db.one("SELECT health_override FROM machines WHERE name=?", (machine,))
+        if not row:
+            raise ValueError(f"unknown worker {machine}")
+        override = health.parse_override(row["health_override"])
+        if stored is None:
+            override.pop(key, None)
+        else:
+            override[key] = stored
+        self.db.x("UPDATE machines SET health_override=? WHERE name=?",
+                  (json.dumps(override, sort_keys=True) if override else "", machine))
+
+    def tailscale(self):
+        """Tailscale state for setup (not_installed, logged_out, connected), refreshed once per discovery interval."""
+        cached = getattr(self, "_tailscale", None)
+        if cached is None or self.now() - cached[0] > self.cfg["discovery_interval_s"]:
+            self._tailscale = cached = (self.now(), tailscale_state(self.run))
+        return cached[1]
+
+    def connect_tailscale(self):
+        """Keep simultaneous dashboard sign-in requests from starting separate CLI processes."""
+        with self.db.operation("tailscale-login", blocking=False) as acquired:
+            if not acquired:
+                return {"state": "logged_out", "detail": "Tailscale sign-in is already starting.", "login_url": None}
+            result = tailscale_connect(self.run)
+            self._tailscale = None
+            return result
+
+    def health(self):
+        intervals = {"discover": "discovery_interval_s", "tick": "loop_interval_s", "router": "router_interval_s"}
+        statuses = {name: {**self.loop_health.get(name, {}), "stale": True} for name in intervals}
+        for name, status in statuses.items():
+            checked = status.get("checked_at")
+            if checked is not None:
+                status["stale"] = self.now() - checked > self.cfg[intervals[name]] * 3
+        return {"ok": all(s.get("ok") and not s["stale"] for s in statuses.values()), "loops": statuses}
+
+    def auth_status(self):
+        app = getattr(self.gh.tokens, "app", None)
+        owners = [o["login"] for o in self.db.q("SELECT login FROM owners")]
+        if app is None:
+            return {"configured": False, "slug": "", "owners": {}}
+        return app.status(owners)
+
+
+def percentile(vals, p):
+    if not vals:
+        return None
+    v = sorted(vals)
+    k = (len(v) - 1) * p / 100
+    lo, hi = int(k), min(int(k) + 1, len(v) - 1)
+    return round(v[lo] + (v[hi] - v[lo]) * (k - lo), 1)
+
+
+def _log_failure(message):
+    """Write a loop failure and its traceback to stderr; the only record when the alert write also fails."""
+    try:
+        print(message, traceback.format_exc().rstrip(), sep="\n", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+class Service:
+    """Runs the engine loops in background threads until stop() is called.
+
+    A watchdog thread exits the process when a cycle runs longer than hang_limit_s, so the restart policy
+    (Compose restart: unless-stopped, systemd Restart=always) replaces a controller whose loop hung.
+    Cycles that raise are not hangs: they raise an alert and the loop carries on.
+
+    stop() drains: no new cycle starts, running cycles start no new GitHub write, runner launch or reap, and
+    stop() waits up to stop_grace_s for those cycles to finish before the process exits.
+    """
+
+    def __init__(self, engine, hang_limit_s=900, watch_every_s=30, exit=os._exit, stop_grace_s=None):
+        self.e, self.stop_ev, self.threads = engine, threading.Event(), []
+        self.hang_limit_s, self.watch_every_s, self.exit = hang_limit_s, watch_every_s, exit
+        self.stop_grace_s = (engine.cfg.get("stop_grace_s", DEFAULTS["stop_grace_s"])
+                             if stop_grace_s is None else stop_grace_s)
+        self.cycle_started = {}  # loop name -> start time of the cycle in progress
+
+    def _loop(self, name, fn, every):
+        while not self.stop_ev.is_set():
+            self.cycle_started[name] = self.e.now()
+            try:
+                fn()
+                self.e.db.resolve_alert("service-error", name)
+                self.e.loop_health[name] = {"ok": True, "checked_at": self.e.now()}
+            except Exception:
+                self.e.loop_health[name] = {"ok": False, "checked_at": self.e.now()}
+                _log_failure(f"cipool: {name} cycle failed")
+                try:
+                    self.e.db.raise_alert("service-error", name, f"{name} cycle failed",
+                                          self.e.notify if self.e.db.is_live() else None)
+                except Exception:
+                    # A failed alert write must not kill the loop that reports the service health.
+                    _log_failure(f"cipool: could not record the {name} cycle failure")
+            finally:
+                self.cycle_started.pop(name, None)
+            self.stop_ev.wait(every)
+
+    def hung_loops(self, now):
+        """Names and running times of cycles that have run longer than hang_limit_s."""
+        snapshot = dict(self.cycle_started)  # loop threads add and remove entries while this runs
+        return [(name, now - started) for name, started in sorted(snapshot.items())
+                if now - started > self.hang_limit_s]
+
+    def _may_write(self):
+        """Once stop() is called, no CI_RUNNER write that has not been sent yet is sent."""
+        return not self.stop_ev.is_set() and self.e.db.is_live()
+
+    def _route(self):
+        self.e.router.run(apply=self.e.db.is_live(), can_apply=self._may_write)
+
+    def _watch(self):
+        while not self.stop_ev.wait(self.watch_every_s):
+            hung = self.hung_loops(self.e.now())
+            if hung:
+                detail = ", ".join(f"{name} cycle running {int(age)}s" for name, age in hung)
+                print(f"cipool watchdog: {detail} (limit {self.hang_limit_s}s); exiting so the service restarts",
+                      file=sys.stderr, flush=True)
+                self.exit(3)
+                return
+
+    def start(self):
+        sync_ssh_hosts(self.e.db, self.e.ssh_hosts)
+        kubernetes.sync_workers(self.e.db, self.e.kubernetes_workers)
+        c = self.e.cfg
+        for name, fn, every in (("discover", self.e.discover, c["discovery_interval_s"]),
+                                ("tick", self.e.tick, c["loop_interval_s"]),
+                                ("router", self._route, c["router_interval_s"])):
+            t = threading.Thread(target=self._loop, args=(name, fn, every), daemon=True, name=name)
+            t.start(); self.threads.append(t)
+        t = threading.Thread(target=self._watch, daemon=True, name="watchdog")
+        t.start(); self.threads.append(t)
+
+    def stop(self):
+        """Drain, then return the names of loops whose cycle was still running when the grace period ended.
+
+        A request already sent to GitHub or Docker when stop() is called can still complete. A cycle still running
+        after stop_grace_s is cut off when the process exits; an unfinished launch can leave a reservation in 'starting'. On restart,
+        reconciliation and reap can wait for the normal spawn grace before retrying cleanup.
+        """
+        self.e.draining.set()
+        self.stop_ev.set()
+        deadline = time.monotonic() + max(0, self.stop_grace_s)
+        preview = self.e.routing_preview.worker()
+        threads = [*self.threads, preview] if preview and preview.ident is not None else self.threads
+        for t in threads:
+            if t is not threading.current_thread():
+                t.join(max(0.0, deadline - time.monotonic()))
+        return [t.name for t in threads if t.is_alive() and t.name != "watchdog"]

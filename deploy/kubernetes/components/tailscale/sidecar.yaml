@@ -1,0 +1,137 @@
+# Strategic merge patch: adds the tailscale sidecar to the cipool Deployment and points the controller at
+# its socket. The controller container keeps every setting from ../../workload.yaml.
+#
+# Native sidecar: an init container with restartPolicy: Always starts before the controller, keeps running
+# beside it and is restarted on its own. Needs Kubernetes 1.29 or later (K3s v1.29+), where the
+# SidecarContainers feature is on by default. The startup probe holds the controller back until tailscaled's
+# socket exists, not until the node is logged in, so the controller still starts when the tailnet is down.
+#
+# Kernel mode (TS_USERSPACE=false), as in Compose: tailscaled creates tailscale0 and its routes in the pod's
+# network namespace, so the controller's plain `ssh` reaches tailnet workers with no proxy settings. That
+# needs NET_ADMIN and NET_RAW and /dev/net/tun in this container only. Userspace mode would need no
+# capabilities, but tailnet traffic would then only go through tailscaled's SOCKS5/HTTP proxy or
+# `tailscale nc`, so every controller SSH command would need a ProxyCommand. See docs/KUBERNETES.md.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cipool
+spec:
+  template:
+    spec:
+      serviceAccountName: cipool-tailscale
+      # Still false for the pod: only the sidecar mounts an API token, through the projected volume below.
+      automountServiceAccountToken: false
+      initContainers:
+        - name: tailscale
+          image: tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          env:
+            - name: TS_HOSTNAME
+              value: cipool
+            - name: TS_KUBE_SECRET
+              value: cipool-tailscale-state
+            - name: TS_AUTHKEY
+              value: file:/run/cipool/tailscale/ts_authkey
+            - name: TS_AUTH_ONCE
+              value: "true"
+            # Scratch files only (certificates, logs); the node's state lives in TS_KUBE_SECRET.
+            - name: TS_STATE_DIR
+              value: /var/lib/tailscale
+            - name: TS_SOCKET
+              value: /var/run/tailscale/tailscaled.sock
+            - name: TS_USERSPACE
+              value: "false"
+            # Keep the cluster resolver for the state Secret and cluster services.
+            - name: TS_ACCEPT_DNS
+              value: "false"
+            # Tailscale Serve (tailnet-only HTTPS). off.json serves nothing. dashboard.json sends
+            # https://<node>.<tailnet>.ts.net (for example cipool.example.ts.net) to a sign-in proxy on
+            # 127.0.0.1:4180, which this component does not add yet. Never point Serve at the dashboard.
+            - name: TS_SERVE_CONFIG
+              value: /etc/cipool-serve/off.json
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            runAsNonRoot: false
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+              add: [NET_ADMIN, NET_RAW]
+          startupProbe:
+            exec:
+              command: [test, -S, /var/run/tailscale/tailscaled.sock]
+            periodSeconds: 2
+            failureThreshold: 30
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: tailscale-socket
+              mountPath: /var/run/tailscale
+            - name: tailscale-scratch
+              mountPath: /var/lib/tailscale
+            - name: tailscale-auth
+              mountPath: /run/cipool/tailscale
+              readOnly: true
+            - name: tailscale-serve
+              mountPath: /etc/cipool-serve
+              readOnly: true
+            - name: tun
+              mountPath: /dev/net/tun
+            - name: tailscale-api
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+      containers:
+        - name: cipool
+          env:
+            - name: CIPOOL_TAILSCALE_SOCKET
+              value: /var/run/tailscale/tailscaled.sock
+            - name: CIPOOL_TAILSCALE_SIDECAR
+              value: "1"
+            - name: CIPOOL_TAILSCALE_PREFER_IP
+              value: "1"
+          volumeMounts:
+            - name: tailscale-socket
+              mountPath: /var/run/tailscale
+              readOnly: true
+      volumes:
+        - name: tailscale-socket
+          emptyDir: {}
+        - name: tailscale-scratch
+          emptyDir: {}
+        # A tagged, pre-approved, single-use auth key, used only for the first login (TS_AUTH_ONCE). Optional,
+        # so the Secret can be deleted once the node has logged in.
+        - name: tailscale-auth
+          secret:
+            secretName: cipool-tailscale-auth
+            optional: true
+            defaultMode: 0400
+        - name: tailscale-serve
+          configMap:
+            name: cipool-tailscale-serve
+        # The one host device kernel mode needs. type CharDevice refuses anything else at that path.
+        - name: tun
+          hostPath:
+            path: /dev/net/tun
+            type: CharDevice
+        # The same files automountServiceAccountToken would add, mounted into the sidecar alone.
+        - name: tailscale-api
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3607
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace

@@ -1,0 +1,124 @@
+{
+    "window": {
+        "start": 1796083200.0,
+        "end": 1796119346.8118122,
+        "days": 0,
+        "label": "month to date"
+    },
+    "settings": {
+        "max_pool_minutes": 15,
+        "min_runs": 3,
+        "lookback_days": 0
+    },
+    "recommendations": [
+        {
+            "owner": "alice",
+            "repo": "alice/api",
+            "workflow": "CI",
+            "job": "Unit tests",
+            "runs": 5,
+            "minutes": 27,
+            "median_minutes": 5.0,
+            "p90_minutes": 6.6,
+            "kinds": [
+                "linux"
+            ],
+            "recommendation": "pool",
+            "reason": "standard Linux, p90 6.6 min",
+            "saved_minutes": 27,
+            "saved_usd": 0.16
+        },
+        {
+            "owner": "alice",
+            "repo": "alice/web",
+            "workflow": "CI",
+            "job": "Browser suite",
+            "runs": 4,
+            "minutes": 171,
+            "median_minutes": 41.0,
+            "p90_minutes": 48.3,
+            "kinds": [
+                "linux"
+            ],
+            "recommendation": "keep_hosted",
+            "reason": "heavy: p90 48.3 min is over 15 min",
+            "saved_minutes": 0,
+            "saved_usd": 0.0
+        },
+        {
+            "owner": "bob",
+            "repo": "bob/worker",
+            "workflow": "Release",
+            "job": "Build macOS",
+            "runs": 3,
+            "minutes": 39,
+            "median_minutes": 13.0,
+            "p90_minutes": 13.8,
+            "kinds": [
+                "macos"
+            ],
+            "recommendation": "keep_hosted",
+            "reason": "runs on macOS",
+            "saved_minutes": 0,
+            "saved_usd": 0.0
+        },
+        {
+            "owner": "alice",
+            "repo": "alice/api",
+            "workflow": "CI",
+            "job": "Integration tests",
+            "runs": 3,
+            "minutes": 30,
+            "median_minutes": 10.0,
+            "p90_minutes": 10.8,
+            "kinds": [
+                "pool"
+            ],
+            "recommendation": "already_pool",
+            "reason": "every run used the pool",
+            "saved_minutes": 0,
+            "saved_usd": 0.0
+        },
+        {
+            "owner": "bob",
+            "repo": "bob/worker",
+            "workflow": "CI",
+            "job": "Lint",
+            "runs": 1,
+            "minutes": 2,
+            "median_minutes": 2.0,
+            "p90_minutes": 2.0,
+            "kinds": [
+                "linux"
+            ],
+            "recommendation": "insufficient_data",
+            "reason": "1 of 3 runs needed",
+            "saved_minutes": 0,
+            "saved_usd": 0.0
+        }
+    ],
+    "totals": {
+        "saved_minutes": 27,
+        "saved_usd": 0.16,
+        "candidates": 1,
+        "unattributed_jobs": 2,
+        "unattributed_minutes": 408
+    },
+    "owners": [
+        {
+            "owner": "alice",
+            "allowance_minutes": 2000,
+            "remaining_minutes": 180
+        },
+        {
+            "owner": "bob",
+            "allowance_minutes": 2000,
+            "remaining_minutes": 1590
+        },
+        {
+            "owner": "carol",
+            "allowance_minutes": 2000,
+            "remaining_minutes": null
+        }
+    ]
+}

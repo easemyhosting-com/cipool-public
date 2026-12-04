@@ -1,0 +1,40 @@
+"use client";
+import { useCallback, useEffect, useRef, useState } from "react";
+
+export interface Poll<T> {
+  data: T | null;
+  error: string | null;
+  loading: boolean;
+  refresh: () => Promise<void>;
+}
+
+/** Poll a loader every `intervalMs` while the tab is visible. Keeps the last good data on errors. */
+export function usePoll<T>(load: () => Promise<T>, intervalMs = 4000): Poll<T> {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const loader = useRef(load);
+  loader.current = load;
+
+  const refresh = useCallback(async () => {
+    try {
+      const next = await loader.current();
+      setData(next);
+      setError(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not reach the controller.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refresh();
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") void refresh();
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }, [refresh, intervalMs]);
+
+  return { data, error, loading, refresh };
+}

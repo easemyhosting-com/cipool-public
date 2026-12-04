@@ -1,0 +1,275 @@
+# Onboarding: from nothing to a verified dry run
+
+This is the first-time setup path, in order. It was run end to end on real accounts and machines on 2026-12-01.
+The detailed reference for each part is linked from its step. Each part also has a task
+[guide](guides/index.md) with its own verification note. Everything below stays in **dry run**: cipool reads
+from GitHub and checks workers, but it starts no runners and writes no variables until you choose live mode.
+
+You need:
+- A Docker host for the controller (Linux, or a Mac with colima or Docker Desktop for testing).
+- A Tailscale tailnet, if your workers are only reachable over it.
+- The GitHub accounts whose private repositories will share the pool.
+- At least one Linux worker with Docker.
+
+## 1. Deploy the controller
+
+Follow [Docker Compose deployment](DOCKER.md), or the [Compose guide](guides/controller-docker-compose.md)
+([Kubernetes guide](guides/controller-kubernetes.md) for a cluster):
+
+1. Create the private directory outside the repository, owner-only (run `umask 077` first):
+   `config/config.toml`, `ssh/id_ed25519` (the controller's
+   key, from `ssh-keygen -t ed25519 -N '' -C cipool-controller`), an empty `ssh/known_hosts`, `tokens/` and
+   `tailscale/`.
+2. Write the env file with `CIPOOL_PRIVATE_DIR`, a node name in `CIPOOL_TS_HOSTNAME`, and a free
+   `CIPOOL_DASHBOARD_PORT`.
+3. Build the image on the host itself when its CPU architecture differs from your workstation.
+
+To run without containers, install the package and use `deploy/cipool.service`. The host's own Tailscale is then
+used.
+
+**Run every `cipool` command inside the controller container.** The controller's database and App credentials
+live in its volumes, so a `cipool` installed on the host would read and change a different, empty state. From
+`deploy/docker`, define a helper once per shell and use it for every command below:
+
+```sh
+E=~/.config/cipool/docker.env
+cip() { docker compose --env-file "$E" exec -T cipool cipool "$@"; }
+```
+
+On a host install without containers, use `cipool` directly instead of `cip`.
+
+**On Kubernetes,** items 1-3 above do not apply. Follow the [Kubernetes guide](guides/controller-kubernetes.md)
+instead: the SSH key and `known_hosts` go in the `cipool-ssh` Secret, token files in `cipool-tokens`, and the
+Tailscale key in `cipool-tailscale-auth`. Define the helper against the pod:
+
+```sh
+cip() { kubectl -n cipool exec deployment/cipool -c cipool -- cipool "$@"; }
+```
+
+Where a later section says to seed the private volume or runs `docker compose`, use the Kubernetes step it links to:
+[Tailscale sidecar](guides/tailscale.md#kubernetes-sidecar) for section 2, `kubectl port-forward` for section 3, and an
+updated `cipool-ssh` Secret plus a pod restart to pin host keys in section 8
+([Linux worker](guides/linux-worker.md), step 3).
+
+## 2. Join the tailnet
+
+Guide: [Tailscale setup](guides/tailscale.md).
+
+1. In the Tailscale admin console, create an auth key: **one-time, not ephemeral, pre-approved, short expiry**.
+   - **Untagged:** the controller joins as one of your devices. No policy change is needed beyond step 5.
+   - **Tagged `tag:cipool`:** add the tag to `tagOwners` first. Rules can then match the controller node alone.
+     Existing machines keep their names and tags.
+2. Save the key as `tailscale/ts_authkey` in the private directory. Seed the volume and start the stack. The key
+   is used once; the node identity is kept in the `ts-state` volume.
+3. Check from inside the controller:
+   `docker compose --env-file "$E" exec -T cipool sh -c 'tailscale --socket "$CIPOOL_TAILSCALE_SOCKET" status'`.
+4. Discovery lists tailnet peers as candidate workers. It skips the controller's own node, and anything that
+   isn't Linux or macOS. It reads the local daemon's peer list (`tailscale status`), so the auth key needs no
+   Tailscale admin or API permission. `cip status` reports Tailscale as **not installed**, **logged out** or
+   **connected**; anything but connected means discovery lists no peers, and you register workers by SSH address.
+   For a nonstandard daemon socket, use `TS_SOCKET` or the higher-priority `CIPOOL_TAILSCALE_SOCKET`.
+   A peer that was never enabled and that Tailscale no longer lists is removed after `stale_node_days` (default 7).
+5. **Workers that run Tailscale SSH** (`tailscale up --ssh`) ignore `authorized_keys` and check the tailnet policy.
+   Add an SSH rule with `accept`, not `check`, which would need a browser:
+   `{"action": "accept", "src": ["group:cipool-operators"], "dst": ["autogroup:self"], "users": ["cipool"]}`,
+   where `group:cipool-operators` lists only the users who run the controller. Do not use `autogroup:member`,
+   which lets every tailnet member log in as `cipool`.
+   A tagged controller cannot use `autogroup:self`, which only covers user-owned devices. Tag the workers too
+   (for example `tag:cipool-worker`, added to `tagOwners`) and add
+   `{"action": "accept", "src": ["tag:cipool"], "dst": ["tag:cipool-worker"], "users": ["cipool"]}`.
+   Each SSH rule also needs a grant to TCP port 22, and tagged workers with an untagged controller need a rule of
+   their own ([details](guides/tailscale.md#workers-that-run-tailscale-ssh)).
+
+## 3. Open the dashboard
+
+The dashboard has no login of its own and listens only on loopback.
+- From a workstation, tunnel to the host:
+  `ssh -N -L 127.0.0.1:PORT:127.0.0.1:PORT HOST`.
+- Open `http://localhost:PORT/`. The local and remote port must be the same number, because the dashboard checks
+  the `Host` header.
+- If the page shows something else, another process already holds that port. Pick a different
+  `CIPOOL_DASHBOARD_PORT`.
+
+To open it from any device on your tailnet without a tunnel, turn on
+[remote access](DOCKER.md#remote-access): Tailscale Serve plus Google sign-in limited to the addresses you list.
+It needs a Google OAuth client and HTTPS certificates enabled for the tailnet.
+
+## 4. Create the GitHub App
+
+Reference: [GitHub App setup](GITHUB_APP.md). Guide: [GitHub App and billing](guides/github-app-and-billing.md).
+
+1. In the dashboard, open **Get started**. Step 1, Connect GitHub, holds the App form. The GitHub App panel on
+   **Integrations** has the same form.
+2. Enter the owner account and a globally unique App name (tick **An organization owns the App** for an
+   organization). Before continuing, open **View App permissions** to review the exact GitHub permissions,
+   levels, purpose, and which person approves each step. Then select **Create on GitHub**.
+   You do not need an organization account: the App can belong to a personal account. For a project identity that
+   belongs to the team over time, use an organization you control as the App owner. The dashboard shows the recorded
+   owner and links to the App's installation page so each account owner can choose repositories.
+3. GitHub asks the owner to sign in, including two-factor authentication, and shows the prefilled manifest.
+   Confirm **Create GitHub App for OWNER**. GitHub returns to Get started on the same dashboard origin, and the
+   controller stores the App's key with owner-only permissions. The step then shows the install link. When the
+   dashboard is behind an HTTPS proxy, configure `CIPOOL_DASHBOARD_URL` to the public origin on the controller;
+   the Kubernetes and Compose guides show where to set it. If GitHub returns to `localhost`, fix that setting before
+   retrying. Keep the callback query out of proxy access logs.
+4. In the App's settings on GitHub, tick **Enable Device Flow** and save. The manifest can't set this.
+
+## 5. Install the App on each account
+
+1. For each account, open `https://github.com/apps/APP-NAME/installations/new` **in a browser signed in as that
+   account**. GitHub has no API or `gh` command for creating an installation. Use GitHub's account switcher or
+   separate browser profiles.
+2. Choose **Only select repositories** and pick the private repositories to share.
+   - GitHub shows the installation permissions requested. The dashboard's **View App permissions** disclosure
+     lists Metadata read, Actions read, Actions variables read/write, repository Administration read/write, and
+     organization Administration read. Repository permissions apply only to repositories selected by this account
+     owner. Personal billing's `Plan: read` is a separate user authorization, shown at the billing step below.
+   - Repository Administration read and write is required. GitHub only lets an App create a repository's
+     just-in-time runners with it, and the collaborator-access feature uses it to invite your main account.
+     Without it, runner creation fails, jobs stay on GitHub-hosted runners, and nothing is pooled. Repository
+     access and billing reads still work. `cip app install` prints the same explanation.
+3. `cip app status` lists one installation per account with `repository_selection: selected`, and its type.
+4. Return to CIPool and select **Refresh inventory** on **Integrations**, or run `cip discover`. Confirm the
+   selected private repositories appear in **Repositories**. By default (`auto_enable_private = false`), they stay
+   disabled until you review their workflows and explicitly admit them to the pool. Personal repositories can be
+   auto-enabled when that option is set; organization repositories are never auto-enabled.
+
+### Installing on an organization
+
+An organization needs no member sign-in. An organization owner opens the same installation link, picks the
+organization, chooses **Only select repositories**, and approves the permissions, including Organization
+Administration (read). CIPool reads the organization's billing usage with that installation. See the
+[scope review](GITHUB_APP.md#organization-administration-read-scope-review).
+
+- If the App was created before that permission existed, add it in the App settings first; the organization owner
+  then accepts the change on the installation ([details](GITHUB_APP.md#existing-installations-must-accept-the-new-permission)).
+- Discovery records the account as an organization. Its repositories are never enabled automatically, even with
+  `auto_enable_private = true`, because other members write their workflows.
+- It starts with `organization_allowance_minutes` (2000 by default). Included minutes depend on the organization's
+  plan, which CIPool cannot read reliably, so set the real figure: `cip owner ORG --allowance N`.
+- Organization repositories still need the organization's Actions policy to allow repository-level self-hosted runners.
+
+## 6. Authorize billing reads per personal account
+
+Skip this step for organizations: they are covered once the installation has the permission.
+
+1. In **Get started**, the completed **Connect GitHub** step means the App is installed; it does not grant personal
+   billing access. Open **GitHub App and billing setup**. In the Integrations GitHub App panel, find the account still
+   needing usage access and open **View billing permission** beside it. The disclosure explains that this separate
+   GitHub user authorization requests `Plan: read` for monthly Actions usage and cannot change a plan or billing
+   settings.
+2. Select **Allow usage read** for that account. The account owner opens `https://github.com/login/device` while signed
+   in as **that** account, enters the displayed code, and approves the request on GitHub.
+3. Wait for "Billing authorized", then start the next account. One sign-in runs at a time.
+
+A `gh` CLI token can't replace this step: the billing endpoint needs the `user` scope, which `gh` doesn't request.
+
+## 7. Verify GitHub access
+
+```sh
+cip discover           # refreshes accounts and the App's selected repositories
+cip auth check         # 200 for repo_access and billing on every account
+cip repos              # lists selected private repositories; a fresh default setup leaves them disabled
+```
+
+## 8. Add workers
+
+Guides: [Linux worker](guides/linux-worker.md), [macOS worker](guides/macos-worker.md). For a manually prepared Podman login, see [worker runtime setup](DOCKER.md#choose-a-worker-runtime). For the Docker bootstrap:
+
+1. In **Add a worker → Prepare the worker**, choose Linux or macOS and copy the script.
+   - The script holds the controller's public key, restricted by default to tailnet addresses when the
+     controller uses Tailscale.
+   - Edit **Key usable from** if the controller reaches the worker another way.
+2. Run it on the worker with `sudo sh`. It creates the `cipool` login with Docker access, installs the key, and
+   prints the host key fingerprints.
+   - On Linux it also runs `loginctl enable-linger cipool`, which needs root (the script already requires it), so
+     the worker's user manager is not started and stopped on every controller login. Hosts without `loginctl`
+     skip this step and say so.
+   - On Linux, the `docker` group is root-equivalent. That is acceptable on a host dedicated to CI. On a host that
+     runs other services, run the script as `sudo CIPOOL_ROOTLESS=1 sh cipool-worker.sh` instead: `cipool` gets
+     its own rootless Docker daemon and no `docker` group. It needs the `uidmap` and `docker-ce-rootless-extras`
+     packages, cgroup v2, systemd, and a 65536-ID range for `cipool` in `/etc/subuid` and `/etc/subgid`; the
+     script checks all of these first and changes nothing if one is missing. See
+     [rootless Docker workers](DOCKER.md#rootless-docker-workers). The `docker` column in `cip machines` reads `unknown` until the worker is enabled and probed; after the
+     first probe, check that it reads `rootless`. Rootless mode has not been tried on a real host
+     yet.
+   - On macOS, the script creates a separate colima VM for the `cipool` user. Prefer Linux workers.
+3. Pin the host key. Save the scan from inside the controller and print its fingerprint:
+
+   ```sh
+   worker_scan=$(mktemp)
+   # Host install: run ssh-keyscan -t ed25519 WORKER > "$worker_scan" on the controller host.
+   # Compose install:
+   docker compose --env-file "$E" exec -T cipool ssh-keyscan -t ed25519 WORKER > "$worker_scan" &&
+     ssh-keygen -lf "$worker_scan"
+   ```
+
+   Compare the saved fingerprint with the one printed on the worker. Only if it matches, append that same
+   file to `ssh/known_hosts` in the private directory from step 1. For the default Compose setup, use
+   `cat "$worker_scan" >> ~/.config/cipool/docker/ssh/known_hosts` and seed again. Remove the temporary file with `rm "$worker_scan"`.
+4. Register the worker with login `cipool`, a class and a slot limit, then **Register and check**.
+   - Enable it when port 22, the SSH login and container runtime access all pass.
+   - For a discovered peer, open **Choose a Tailscale peer** in Get started or **Workers → Add worker**.
+     Use **Refresh inventory** if needed. The list updates after the controller reports its inventory.
+     Choose a peer and select **Configure** to open its Workers row. Under **Edit slots, class and allow-list**,
+     set the login and slots, then run **Check connection**. Enable the worker separately after every check passes.
+     In the CLI, use `cip machine NAME --ssh-user cipool --slots 1` before the connection check.
+5. Optionally limit the worker to some accounts or repositories: **Machine settings → Only run**, or
+   `cip machine NAME --allow OWNER,OWNER/REPO`. Empty runs every enabled repository. Jobs from other
+   repositories wait for another worker.
+
+To use a Kubernetes namespace as a worker instead (one pod per job; tested on a throwaway local cluster, never
+with a real job), follow the [Kubernetes namespace guide](guides/kubernetes-namespace-worker.md).
+
+## 9. Review in dry run
+
+1. Review every workflow in a repository that asks for the pool labels. In **Repositories**, choose **Enable**
+   and **Verify workflow**, or run `cip repo OWNER/REPO --enable --verify-workflow`.
+2. Preview routing with `cip router`. It's dry run, so nothing is written.
+3. Review the queue preview when a trusted, opted-in workflow requests pool labels. Compare each proposed
+   placement with the worker's slot limit. Drain the test worker, check that the next preview proposes no
+   placements there, then resume it. An empty queue cannot verify placement. Record that check as pending
+   if there are no eligible queued jobs.
+
+For a hosted billing and ledger check, keep the test repository disabled. The ledger includes accessible private
+repositories while they are disabled. After a hosted job completes and the ledger refreshes, compare the recorded
+usage with a fresh GitHub billing read for that repository and UTC month. GitHub billing can lag job completion.
+Open **Recommendations** after both runner types have completed the same workflow job. Compare the measured
+sample counts and the median and p90 execution times. Queue time comes from the job's own creation timestamp.
+Jobs rejected before runner assignment do not count as timing samples.
+The router can display an exact billing balance as soon as an enabled account has an enabled, accessible private
+repository. Workflow verification is required before routing or dispatch can use that repository.
+
+Dry run starts no runners. Check running-job completion during drain in the owner-approved live canary.
+Confirm slot sharing across accounts and repositories before expanding to multi-account live operation.
+
+Live mode has its own gates: a verified runner image, rootless workers on shared hosts, a canary repository and
+a rollback drill. See [Going live](guides/going-live.md), [rollback and drain](guides/rollback-and-drain.md) and
+the [roadmap](ROADMAP.md). On a shared host, confirm the container runtime operates in rootless mode.
+See [worker runtime setup](DOCKER.md#choose-a-worker-runtime) for Podman and Docker context selection.
+The rootless runtime check in Get started is advisory.
+The runner image is cipool's own, published by the runner-image
+workflow: pin its digest under `[runner]` with `uid = 1001` and `gid = 1001`, and give each worker's `cipool` login a
+GHCR pull login unless the package is public ([Runner image](DOCKER.md#runner-image)). Workflows that rely on tools
+preinstalled on `ubuntu-latest` need setup steps first. Going live still needs the owner's approval.
+Recommended before the canary, on hosts that run other services: turn on `read_only_root` under `[runner]`. Then
+create a dedicated Docker network on every worker, with firewall rules that let runners reach only DNS and HTTPS
+on public addresses, and set `network` to its name. CIPool does not create either for you. Run the canary with
+both on, because some jobs break under a read-only root ([Runner hardening](DOCKER.md#runner-hardening)).
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| Worker check says the SSH login failed, and the worker runs Tailscale SSH | The tailnet policy has no `ssh` rule for the `cipool` login. Add the rule from step 2. |
+| Compose network fails to start with "Pool overlaps" | The default bridge range is taken. Set `CIPOOL_BRIDGE_SUBNET` to a free range. |
+| Container files from your home folder appear empty on a Mac | colima and Docker Desktop VMs only see some host paths. Seed the private volume instead of bind-mounting (the guide's default). |
+| Billing endpoint returns 404 with a `gh` token | That token lacks the `user` scope. Use the App's billing sign-in (step 6). |
+| "Finish the current GitHub sign-in before starting another" | Billing sign-ins run one at a time. Complete or let the current code expire first. |
+| Image build fails with `apt-get` exit 100 | The Debian mirror timed out. Retry the build. |
+| `cip auth status` says "token file refused" | Other users can read the file in `tokens/`. Make it owner-only (`chmod 600`) and seed again. The account has no credential until then. |
+| A queued job says "No compatible worker allows this repository" | Every worker with free slots has an allow-list that excludes the repository. Add it under **Only run** or clear the list. |
+
+### Resuming a billing sign-in
+
+If you navigate away while billing approval is pending, reopen Accounts or the GitHub integration panel. The active display code returns from the controller while it is valid. Finish the existing GitHub approval before starting another. The code disappears after completion, failure or expiry. This recovery covers browser navigation and reload while the same controller process is running; it does not persist a pending Device Flow across controller restarts.

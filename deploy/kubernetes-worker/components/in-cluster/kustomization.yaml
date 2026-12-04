@@ -1,0 +1,23 @@
+# Opt-in for a controller that runs in the same cluster (in_cluster = true): binds the launcher Role to the
+# controller's own ServiceAccount, cipool-controller in the cipool namespace, instead of cipool-pod-launcher.
+# That ServiceAccount is not created here; it belongs with the controller's overlay. Not included by
+# deploy/kubernetes-worker; add
+#   components:
+#     - components/in-cluster
+# to your overlay. Do not use it with the Tailscale component on the controller; see
+# docs/KUBERNETES.md#kubernetes-namespace-as-a-worker.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      group: rbac.authorization.k8s.io
+      version: v1
+      kind: RoleBinding
+      name: cipool-pod-launcher
+    patch: |-
+      - op: replace
+        path: /subjects/0
+        value:
+          kind: ServiceAccount
+          name: cipool-controller
+          namespace: cipool

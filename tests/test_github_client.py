@@ -1,0 +1,674 @@
+"""GitHub REST client and token provider. SIMULATED: fake transport, fake shell runner, patched clock."""
+import io, json, os, sys, tempfile, unittest, urllib.error
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from cipool import github as gh_mod
+from cipool.github import GH, GHError, RateLimited, TokenProvider, _env_key, _urllib_transport, token_dir, ts
+
+
+class Transport:
+    """Records each request and replays queued (status, headers, body) responses."""
+
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.calls = []
+
+    def push(self, status, body=None, headers=None, raw=None):
+        payload = raw if raw is not None else (b"" if body is None else json.dumps(body).encode())
+        self.responses.append((status, headers or {}, payload))
+        return self
+
+    def __call__(self, method, url, headers, body):
+        self.calls.append(SimpleNamespace(method=method, url=url, headers=headers,
+                                          body=json.loads(body) if body else None))
+        return self.responses.pop(0)
+
+
+class PurposeTokens:
+    """A distinct token per purpose, as with an App installation token and a user sign-in."""
+    def __init__(self):
+        self.app = None
+
+    def token(self, owner, purpose="repo"):
+        return f"tok-{purpose}"
+
+
+class StaticTokens:
+    def __init__(self, token="tok-synthetic", kind="pat", app=None):
+        self._token, self._kind, self.app = token, kind, app
+        self.asked = []
+
+    def token(self, owner, purpose="repo"):
+        self.asked.append((owner, purpose))
+        return self._token
+
+    def kind(self, owner, purpose="repo"):
+        return self._kind
+
+
+class FakeApp:
+    def __init__(self, configured=True, user="app-user-tok", inst="app-inst-tok", owners=()):
+        self._configured, self._user, self._inst, self._owners = configured, user, inst, list(owners)
+        self.invalidated = []
+
+    def configured(self): return self._configured
+    def user_token(self, owner): return self._user
+    def installation_token(self, owner): return self._inst
+    def known_owners(self): return list(self._owners)
+    def invalidate_installation(self, owner): self.invalidated.append(owner)
+
+
+def proc(returncode=0, stdout="", stderr=""):
+    return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+class EnvCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("CIPOOL_TOKEN_")}
+        clean["CIPOOL_TOKEN_DIR"] = self.tmp.name
+        p = patch.dict(os.environ, clean, clear=True)
+        p.start(); self.addCleanup(p.stop)
+
+
+class TokenDirAndKeys(unittest.TestCase):
+    def test_env_key_normalises_owner(self):
+        self.assertEqual(_env_key("demo-owner.x"), "CIPOOL_TOKEN_DEMO_OWNER_X")
+
+    def test_token_dir_default_and_override(self):
+        with patch.dict(os.environ, {}, clear=True), patch("os.path.expanduser", return_value="/srv/fakehome"):
+            self.assertEqual(token_dir(), "/srv/fakehome/.config/cipool/tokens")
+        with patch.dict(os.environ, {"CIPOOL_TOKEN_DIR": "/tmp/x"}):
+            self.assertEqual(token_dir(), "/tmp/x")
+
+    def test_ts(self):
+        self.assertIsNone(ts(None)); self.assertIsNone(ts(""))
+        self.assertEqual(ts("1970-01-01T00:01:40Z"), 100.0)
+
+
+class Provider(EnvCase):
+    def token_file(self, name, text):
+        path = Path(self.tmp.name, name)
+        path.write_text(text)
+        path.chmod(0o600)
+
+    def test_default_runner_invokes_subprocess_with_timeout(self):
+        with patch("subprocess.run", return_value=proc()) as run:
+            TokenProvider()._run(["gh", "x"])
+        run.assert_called_once_with(["gh", "x"], capture_output=True, text=True, timeout=20)
+
+    def test_accounts_merges_sources_dedupes_case_insensitively(self):
+        Path(self.tmp.name, "file-owner").write_text("t")
+        Path(self.tmp.name, ".hidden").write_text("t")
+        os.environ["CIPOOL_TOKEN_ENV-OWNER"] = "t"
+        runner = lambda cmd: proc(stdout="Logged in to github.com account gh-owner (keyring)\n",
+                                  stderr="  account GH-OWNER (dup)\n")
+        tp = TokenProvider(runner=runner, app=FakeApp(owners=["app-owner", "File-Owner"]))
+        self.assertEqual(tp.accounts(), ["gh-owner", "file-owner", "env-owner", "app-owner"])
+
+    def test_accounts_survives_gh_failure_and_missing_dir(self):
+        os.environ["CIPOOL_TOKEN_DIR"] = os.path.join(self.tmp.name, "absent")
+        def boom(cmd): raise FileNotFoundError("gh")
+        self.assertEqual(TokenProvider(runner=boom).accounts(), [])
+
+    def test_pat_rejects_invalid_login_without_reading_files(self):
+        tp = TokenProvider(runner=lambda c: proc(1))
+        self.assertIsNone(tp._pat("../etc"))
+        self.assertIsNone(tp._pat("-bad"))
+
+    def test_pat_prefers_env_then_file(self):
+        self.token_file("demo-owner", "  file-tok\n")
+        tp = TokenProvider(runner=lambda c: proc(1))
+        self.assertEqual(tp._pat("demo-owner"), "file-tok")
+        os.environ["CIPOOL_TOKEN_DEMO_OWNER"] = "env-tok"
+        self.assertEqual(tp._pat("demo-owner"), "env-tok")
+
+    def test_pat_empty_file_is_no_token(self):
+        self.token_file("demo-owner", "\n")
+        self.assertIsNone(TokenProvider(runner=lambda c: proc(1))._pat("demo-owner"))
+
+    def _case_sensitive(self):
+        # Emulate a case-sensitive filesystem so the casefold fallback runs on macOS too.
+        real = Path.is_file
+        return patch.object(Path, "is_file", lambda self: real(self) and self.name in os.listdir(self.parent))
+
+    def test_pat_finds_single_case_variant(self):
+        self.token_file("Demo-Owner", "cased-tok")
+        with self._case_sensitive():
+            self.assertEqual(TokenProvider(runner=lambda c: proc(1))._pat("demo-owner"), "cased-tok")
+
+    def test_pat_ignores_ambiguous_case_variants(self):
+        names = [SimpleNamespace(name="Demo-Owner", is_file=lambda: True),
+                 SimpleNamespace(name="DEMO-OWNER", is_file=lambda: True)]
+        with self._case_sensitive(), patch.object(Path, "iterdir", lambda self: iter(names)):
+            self.assertIsNone(TokenProvider(runner=lambda c: proc(1))._pat("demo-owner"))
+
+    def test_gh_uses_per_user_token_command(self):
+        cmds = []
+        tp = TokenProvider(runner=lambda c: cmds.append(c) or proc(0, " gh-tok \n"))
+        self.assertEqual(tp._gh("demo-owner"), "gh-tok")
+        self.assertEqual(cmds, [["gh", "auth", "token", "--user", "demo-owner"]])
+        self.assertIsNone(TokenProvider(runner=lambda c: proc(1, "x"))._gh("demo-owner"))
+        self.assertIsNone(TokenProvider(runner=lambda c: proc(0, "  "))._gh("demo-owner"))
+        def boom(c): raise OSError
+        self.assertIsNone(TokenProvider(runner=boom)._gh("demo-owner"))
+
+    def test_resolve_order(self):
+        gh_ok = lambda c: proc(0, "gh-tok")
+        gh_no = lambda c: proc(1)
+        os.environ["CIPOOL_TOKEN_PAT_OWNER"] = "pat-tok"
+        self.assertEqual(TokenProvider(gh_ok, FakeApp()).resolve("pat-owner", "user"), ("pat", "pat-tok"))
+        # user purpose prefers the gh CLI token over the App user token
+        self.assertEqual(TokenProvider(gh_ok, FakeApp()).resolve("demo-owner", "user"), ("gh", "gh-tok"))
+        self.assertEqual(TokenProvider(gh_no, FakeApp()).resolve("demo-owner", "user"), ("app", "app-user-tok"))
+        self.assertEqual(TokenProvider(gh_ok, FakeApp()).resolve("demo-owner", "plan"), ("app", "app-user-tok"))
+        self.assertEqual(TokenProvider(gh_ok, FakeApp()).resolve("demo-owner", "repo"), ("app", "app-inst-tok"))
+        # App present but returns nothing, or not configured: fall back to gh, then none
+        self.assertEqual(TokenProvider(gh_ok, FakeApp(inst=None)).resolve("demo-owner"), ("gh", "gh-tok"))
+        self.assertEqual(TokenProvider(gh_ok, FakeApp(configured=False)).resolve("demo-owner"), ("gh", "gh-tok"))
+        self.assertEqual(TokenProvider(gh_no).resolve("demo-owner"), ("none", None))
+        tp = TokenProvider(gh_ok)
+        self.assertEqual((tp.token("demo-owner"), tp.kind("demo-owner")), ("gh-tok", "gh"))
+
+
+class UrllibTransport(unittest.TestCase):
+    def test_success_returns_status_headers_body_and_builds_request(self):
+        class Resp:
+            status, headers = 200, {"ETag": "e1"}
+            def read(self): return b'{"ok":1}'
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        with patch("cipool.github._api_opener.open", return_value=Resp()) as op:
+            out = _urllib_transport("POST", "https://api.example.invalid/x", {"A": "b"}, b"{}")
+        self.assertEqual(out, (200, {"ETag": "e1"}, b'{"ok":1}'))
+        req = op.call_args.args[0]
+        self.assertEqual((req.get_method(), req.full_url, req.data, req.get_header("A")),
+                         ("POST", "https://api.example.invalid/x", b"{}", "b"))
+        self.assertEqual(op.call_args.kwargs["timeout"], 30)
+
+    def test_http_error_is_returned_not_raised(self):
+        err = urllib.error.HTTPError("u", 404, "nf", {"X-Y": "z"}, io.BytesIO(b"nope"))
+        with patch("cipool.github._api_opener.open", side_effect=err):
+            self.assertEqual(_urllib_transport("GET", "https://api.example.invalid/u", {}, None), (404, {"X-Y": "z"}, b"nope"))
+
+    def test_http_error_without_headers(self):
+        err = urllib.error.HTTPError("u", 500, "x", None, io.BytesIO(b""))
+        with patch("cipool.github._api_opener.open", side_effect=err):
+            self.assertEqual(_urllib_transport("GET", "https://api.example.invalid/u", {}, None), (500, {}, b""))
+
+    def test_connection_errors_become_ghError_zero(self):
+        for exc in (urllib.error.URLError("dns"), TimeoutError(), OSError("reset")):
+            with patch("cipool.github._api_opener.open", side_effect=exc):
+                with self.assertRaises(GHError) as c:
+                    _urllib_transport("GET", "https://api.example.invalid/u", {}, None)
+                self.assertEqual((c.exception.status, str(c.exception)), (0, "HTTP 0 GitHub connection failed"))
+                self.assertIsNone(c.exception.__cause__)
+
+
+class Request(unittest.TestCase):
+    def setUp(self):
+        p = patch.object(gh_mod.time, "time", return_value=1000.0)
+        self.clock = p.start(); self.addCleanup(p.stop)
+
+    def test_headers_url_and_body(self):
+        t = Transport().push(201, {"id": 7})
+        tokens = StaticTokens()
+        gh = GH(tokens, t)
+        self.assertEqual(gh.request("demo-owner", "POST", "/repos/a/b", {"k": "v"}, purpose="plan"), (201, {"id": 7}))
+        c = t.calls[0]
+        self.assertEqual((c.method, c.url, c.body), ("POST", "https://api.github.com/repos/a/b", {"k": "v"}))
+        self.assertEqual(c.headers, {"Authorization": "Bearer tok-synthetic", "Accept": "application/vnd.github+json",
+                                     "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "cipool",
+                                     "Content-Type": "application/json"})
+        self.assertEqual(tokens.asked, [("demo-owner", "plan")])
+
+    def test_absolute_url_kept_and_empty_body_is_none(self):
+        t = Transport().push(204)
+        self.assertEqual(GH(StaticTokens(), t).request("o", "DELETE", "https://api.github.com/abs"), (204, None))
+        self.assertEqual(t.calls[0].url, "https://api.github.com/abs")
+        self.assertNotIn("Content-Type", t.calls[0].headers)
+
+    def test_api_origin_checked_before_credential_lookup(self):
+        tokens = StaticTokens()
+        transport = Transport()
+        gh = GH(tokens, transport)
+        for url in ("https://api.example.invalid/u", "http://api.github.com/u", "//api.example.invalid/u"):
+            with self.subTest(url=url), self.assertRaisesRegex(GHError, "invalid GitHub API URL"):
+                gh.request("demo-owner", "GET", url)
+        self.assertEqual(tokens.asked, [])
+        self.assertEqual(transport.calls, [])
+
+    def test_redirects_stay_on_the_api_origin(self):
+        handler = gh_mod._ApiRedirect()
+        request = urllib.request.Request(gh_mod.API + "/original")
+        result = handler.redirect_request(request, None, 302, "", {}, gh_mod.API + "/moved")
+        self.assertEqual(result.full_url, gh_mod.API + "/moved")
+        with self.assertRaisesRegex(GHError, "invalid GitHub API URL"):
+            handler.redirect_request(request, None, 302, "", {}, "https://api.example.invalid/moved")
+
+    def test_missing_credential(self):
+        t = Transport()
+        with self.assertRaises(GHError) as c:
+            GH(StaticTokens(token=None), t).request("o", "GET", "/x")
+        self.assertEqual((c.exception.status, str(c.exception)), (0, "HTTP 0 credential unavailable"))
+        self.assertEqual(t.calls, [])
+
+    def test_rate_headers_recorded(self):
+        t = Transport().push(200, {}, {"X-RateLimit-Remaining": "42", "X-RateLimit-Reset": "2000"})
+        gh = GH(StaticTokens(), t)
+        gh.request("o", "GET", "/x")
+        self.assertEqual(gh.rate["o"], {"remaining": 42, "reset": 2000})
+        t.push(200, {}, {"x-ratelimit-remaining": "5"})
+        gh.request("o", "GET", "/x")
+        self.assertEqual(gh.rate["o"], {"remaining": 5, "reset": 0})
+
+    def test_429_without_headers_backs_off_60s_per_token(self):
+        t = Transport().push(429, {})
+        gh = GH(PurposeTokens(), t)
+        with self.assertRaises(RateLimited) as c:  # callers treat a live limit as a wait, not a failure
+            gh.request("o", "GET", "/x")
+        self.assertEqual(c.exception.status, 429)
+        self.assertEqual(gh.backoff_until[gh.bucket("o")], 1060.0)
+        with self.assertRaises(RateLimited) as c:
+            gh.request("o", "GET", "/x")
+        self.assertEqual(str(c.exception), "HTTP 429 rate-limit backoff")
+        self.assertEqual(len(t.calls), 1)
+        # A different token for the same owner is unaffected
+        t.push(200, {"a": 1})
+        self.assertEqual(gh.request("o", "GET", "/x", purpose="plan"), (200, {"a": 1}))
+        self.clock.return_value = 1061.0
+        t.push(200, {"b": 2})
+        self.assertEqual(gh.request("o", "GET", "/x")[1], {"b": 2})
+
+    def test_403_retry_after_and_exhausted_reset(self):
+        t = Transport().push(403, {}, {"Retry-After": "5"})
+        gh = GH(StaticTokens(), t)
+        with self.assertRaises(RateLimited):
+            gh.request("o", "GET", "/x")
+        self.assertEqual(gh.backoff_until[gh.bucket("o")], 1005.0)
+        t.push(403, {}, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "5000"})
+        gh.backoff_until.clear()
+        with self.assertRaises(RateLimited):
+            gh.request("o", "GET", "/x")
+        self.assertEqual(gh.backoff_until[gh.bucket("o")], 5000.0)
+
+    def test_secondary_limit_403_without_retry_after_waits_a_minute(self):
+        t = Transport().push(403, {"message": "You have exceeded a secondary rate limit."},
+                             {"X-RateLimit-Remaining": "4000"})
+        gh = GH(StaticTokens(), t)
+        with self.assertRaises(RateLimited):
+            gh.request("o", "GET", "/runs", backoff="ledger")
+        self.assertEqual(gh.backoff_until[gh.bucket("o")], 1060.0)
+        with self.assertRaises(RateLimited):
+            gh.request("o", "GET", "/runs", backoff="ledger")
+        self.assertEqual(len(t.calls), 1)
+
+    def test_exhausted_primary_limit_pauses_every_caller_of_the_token(self):
+        for tokens, shared in ((PurposeTokens(), False), (StaticTokens(), True)):  # App tokens vs one PAT
+            with self.subTest(shared_token=shared):
+                self.clock.return_value = 1000.0
+                t = Transport().push(403, {}, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "5000"})
+                gh = GH(tokens, t)
+                with self.assertRaises(RateLimited):
+                    gh.request("o", "GET", "/runs", backoff="ledger")
+                with self.assertRaises(RateLimited) as c:
+                    gh.request("o", "GET", "/variables")  # routing shares the exhausted limit
+                self.assertEqual(str(c.exception), "HTTP 429 rate-limit backoff")
+                if shared:
+                    with self.assertRaises(RateLimited):
+                        gh.request("o", "GET", "/usage", purpose="plan")  # billing uses the same PAT
+                else:
+                    t.push(200, {"a": 1})
+                    self.assertEqual(gh.request("o", "GET", "/usage", purpose="plan"), (200, {"a": 1}))
+                self.assertEqual(len(t.calls), 1 if shared else 2)
+                self.clock.return_value = 5001.0
+                t.push(200, {"b": 2})
+                self.assertEqual(gh.request("o", "GET", "/variables")[1], {"b": 2})
+
+    def test_secondary_limit_on_ledger_reads_pauses_every_caller_of_the_token(self):
+        t = Transport().push(429, {}, {"Retry-After": "60", "X-RateLimit-Remaining": "4000"})
+        gh = GH(PurposeTokens(), t)
+        with self.assertRaises(RateLimited):
+            gh.request("o", "GET", "/runs", backoff="ledger")
+        with self.assertRaises(RateLimited):
+            gh.request("o", "GET", "/variables")  # sending while limited risks banning the integration
+        self.assertEqual(len(t.calls), 1)
+        t.push(200, {"a": 1})
+        self.assertEqual(gh.request("o", "GET", "/usage", purpose="plan"), (200, {"a": 1}))  # another token
+        self.clock.return_value = 1061.0
+        t.push(200, {"b": 2})
+        self.assertEqual(gh.request("o", "GET", "/variables")[1], {"b": 2})
+
+    def test_app_token_rotation_keeps_the_installation_pause_and_headroom(self):
+        provider = TokenProvider(runner=lambda cmd: proc(1), app=FakeApp(inst="inst-token-a", user="user-token-a"))
+        with patch.dict(os.environ, {"CIPOOL_TOKEN_DIR": "/nonexistent-cipool-tokens"}):
+            t = Transport().push(429, {}, {"Retry-After": "60"})
+            gh = GH(provider, t)
+            with self.assertRaises(RateLimited):
+                gh.request("o", "GET", "/runs", backoff="ledger")
+            provider.app._inst = "inst-token-b"  # GitHub App installation tokens are reissued about hourly
+            with self.assertRaises(RateLimited):
+                gh.request("o", "GET", "/variables")
+            self.assertEqual(len(t.calls), 1, "GitHub limits the installation, not the token")
+            t.push(200, {"u": 1})
+            self.assertEqual(gh.request("o", "GET", "/usage", purpose="plan")[1], {"u": 1})  # user limit is separate
+            self.assertNotEqual(gh.bucket("o", "plan"), gh.bucket("o"))
+
+            self.clock.return_value = 1061.0
+            t.push(200, {}, {"X-RateLimit-Remaining": "100", "X-RateLimit-Limit": "5000", "X-RateLimit-Reset": "4600"})
+            gh.request("o", "GET", "/variables")
+            provider.app._inst = "inst-token-c"
+            with self.assertRaises(RateLimited) as c:
+                gh.request("o", "GET", "/runs", backoff="ledger")
+            self.assertEqual(str(c.exception), "HTTP 429 rate-limit headroom kept for routing")
+            self.assertEqual(len(t.calls), 3)
+            self.assertNotIn("inst-token", repr(gh.limits) + repr(gh.backoff_until))
+
+    def test_shared_pat_keeps_one_bucket_for_every_purpose(self):
+        with patch.dict(os.environ, {_env_key("o"): "pat-synthetic"}):
+            provider = TokenProvider(runner=lambda cmd: proc(1), app=FakeApp())
+            gh = GH(provider, Transport())
+            self.assertEqual(gh.bucket("o"), gh.bucket("o", "plan"))
+            self.assertNotIn("pat-synthetic", repr(gh.bucket("o")))
+
+    def test_bucket_is_a_digest_and_none_without_a_token(self):
+        gh = GH(StaticTokens(token="tok-secret-value"), Transport())
+        self.assertNotIn("tok-secret-value", repr(gh.bucket("o")))
+        self.assertIsNone(GH(StaticTokens(token=None), Transport()).bucket("o"))
+
+    def test_ledger_reads_leave_headroom_for_routing(self):
+        t = Transport().push(200, {"a": 1}, {"X-RateLimit-Remaining": "999", "X-RateLimit-Limit": "5000",
+                                             "X-RateLimit-Reset": "4600"})
+        gh = GH(StaticTokens(), t)
+        gh.request("o", "GET", "/variables")
+        with self.assertRaises(RateLimited) as c:
+            gh.request("o", "GET", "/runs", backoff="ledger")
+        self.assertEqual(str(c.exception), "HTTP 429 rate-limit headroom kept for routing")
+        self.assertEqual(len(t.calls), 1)
+        t.push(200, {"b": 2}, {"X-RateLimit-Remaining": "998", "X-RateLimit-Limit": "5000",
+                               "X-RateLimit-Reset": "4600"})
+        self.assertEqual(gh.request("o", "GET", "/variables")[1], {"b": 2})  # routing still has headroom
+        with self.assertRaises(RateLimited):
+            gh.request("o", "GET", "/runs", backoff="ledger")  # still under the headroom in the same window
+        self.assertEqual(len(t.calls), 2, "no ledger read is sent before the reset")
+        self.clock.return_value = 4601.0  # the hourly window reset
+        t.push(200, {"c": 3})
+        self.assertEqual(gh.request("o", "GET", "/runs", backoff="ledger")[1], {"c": 3})
+
+    def test_malformed_rate_headers_do_not_break_requests(self):
+        t = Transport().push(429, {}, {"Retry-After": "soon", "X-RateLimit-Remaining": "many",
+                                       "X-RateLimit-Reset": "nan"})
+        gh = GH(StaticTokens(), t)
+        with self.assertRaises(GHError):
+            gh.request("o", "GET", "/x")
+        self.assertEqual(gh.backoff_until[gh.bucket("o")], 1060.0)
+        self.assertEqual(gh.rate["o"], {"remaining": 0, "reset": 0})
+
+    def test_plain_403_does_not_back_off(self):
+        t = Transport().push(403, {}, {"X-RateLimit-Remaining": "10"})
+        gh = GH(StaticTokens(), t)
+        with self.assertRaises(GHError) as c:
+            gh.request("o", "GET", "/x")
+        self.assertEqual(str(c.exception), "HTTP 403")
+        self.assertEqual(gh.backoff_until, {})
+
+    def test_etag_cache_and_304(self):
+        t = Transport().push(200, {"v": 1}, {"ETag": '"e1"'}).push(304, raw=b"")
+        gh = GH(StaticTokens(), t)
+        self.assertEqual(gh.request("o", "GET", "/x", use_etag=True), (200, {"v": 1}))
+        self.assertEqual(gh.request("o", "GET", "/x", use_etag=True), (304, {"v": 1}))
+        self.assertNotIn("If-None-Match", t.calls[0].headers)
+        self.assertEqual(t.calls[1].headers["If-None-Match"], '"e1"')
+
+    def test_no_etag_stored_without_flag_or_header(self):
+        t = Transport().push(200, {}, {"ETag": "e"}).push(200, {})
+        gh = GH(StaticTokens(), t)
+        gh.request("o", "GET", "/x")
+        gh.request("o", "GET", "/y", use_etag=True)
+        self.assertEqual(gh.etags, {})
+
+    def test_304_without_cache_returns_empty_body(self):
+        gh = GH(StaticTokens(), Transport().push(304, raw=b""))
+        self.assertEqual(gh.request("o", "GET", "/x", use_etag=True), (304, None))
+        self.assertEqual(gh.etags, {})
+
+    def test_auth_errors_drop_etag_and_401_invalidates_installation(self):
+        app = FakeApp()
+        key = ("o", "repo", "https://api.github.com/x")
+        for status in (401, 403, 404):
+            gh = GH(StaticTokens(app=app), Transport().push(status, {}))
+            gh.etags[key] = ("e", {})
+            with self.assertRaises(GHError) as c:
+                gh.request("o", "GET", "/x", use_etag=True)
+            self.assertEqual(c.exception.status, status)
+            self.assertNotIn(key, gh.etags)
+        self.assertEqual(app.invalidated, ["o"])
+
+    def test_401_on_user_purpose_keeps_installation_and_500_keeps_etag(self):
+        app = FakeApp()
+        gh = GH(StaticTokens(app=app), Transport().push(401, {}).push(500, {}))
+        with self.assertRaises(GHError):
+            gh.request("o", "GET", "/x", purpose="plan")
+        self.assertEqual(app.invalidated, [])
+        key = ("o", "repo", "https://api.github.com/x")
+        gh.etags[key] = ("e", {})
+        with self.assertRaises(GHError):
+            gh.request("o", "GET", "/x", use_etag=True)
+        self.assertIn(key, gh.etags)
+
+    def test_invalid_json(self):
+        for raw in (b"not json", b"\xff\xfe"):
+            with self.assertRaises(GHError) as c:
+                GH(StaticTokens(), Transport().push(200, raw=raw)).request("o", "GET", "/x")
+            self.assertEqual(str(c.exception), "HTTP 200 invalid GitHub JSON")
+
+
+class Helpers(unittest.TestCase):
+    def gh(self, *responses, kind="pat"):
+        self.t = Transport()
+        for r in responses:
+            self.t.push(*r)
+        return GH(StaticTokens(kind=kind), self.t)
+
+    def urls(self):
+        return [(c.method, c.url.replace("https://api.github.com", "")) for c in self.t.calls]
+
+    def test_kind_defaults_to_pat_without_kind_method(self):
+        tokens = SimpleNamespace(token=lambda o, p="repo": "t")
+        self.assertEqual(GH(tokens, Transport())._kind("o"), "pat")
+
+    def test_check_token_app_kind_uses_installation_endpoint(self):
+        gh = self.gh((200, {"repositories": []}), kind="app")
+        self.assertEqual(gh.check_token("Demo-Owner"), (200, "Demo-Owner"))
+        self.assertEqual(self.urls(), [("GET", "/installation/repositories?per_page=1")])
+
+    def test_check_token_user_login_must_match(self):
+        self.assertEqual(self.gh((200, {"login": "DEMO-owner"})).check_token("demo-owner", "plan"), (200, "DEMO-owner"))
+        self.assertEqual(self.urls(), [("GET", "/user")])
+        self.assertEqual(self.gh((200, {"login": "other-user"})).check_token("demo-owner"), (0, ""))
+        self.assertEqual(self.gh((200, None)).check_token("demo-owner"), (0, ""))
+        self.assertEqual(self.gh((401, {})).check_token("demo-owner"), (401, ""))
+
+    def test_paged_walks_pages_and_stops_on_short_page(self):
+        full = [{"i": n} for n in range(100)]
+        gh = self.gh((200, {"runners": full, "total_count": 101}), (200, {"runners": [{"i": 100}], "total_count": 101}))
+        self.assertEqual(len(gh.runners("o", "o/r")), 101)
+        self.assertEqual(self.urls(), [("GET", "/repos/o/r/actions/runners?per_page=100"),
+                                       ("GET", "/repos/o/r/actions/runners?per_page=100&page=2")])
+
+    def test_paged_query_separator_and_list_body(self):
+        gh = self.gh((200, [{"a": 1}]))
+        self.assertEqual(gh.list_repos("o"), [{"a": 1}])
+        self.assertEqual(self.urls(), [("GET", "/user/repos?affiliation=owner&sort=pushed&per_page=100")])
+
+    def test_paged_rejects_malformed_collections(self):
+        for body in ({"runners": "x"}, {"runners": [1]}, None, {"other": []}):
+            with self.assertRaises(GHError) as c:
+                self.gh((200, body)).runners("o", "o/r")
+            self.assertEqual(str(c.exception), "HTTP 0 unexpected GitHub collection response")
+
+    def test_paged_detects_incomplete_collection(self):
+        with self.assertRaises(GHError) as c:
+            self.gh((200, {"runners": [{}], "total_count": 5})).runners("o", "o/r")
+        self.assertEqual(str(c.exception), "HTTP 0 incomplete GitHub collection")
+
+    def test_paged_ignores_non_int_total(self):
+        self.assertEqual(self.gh((200, {"runners": [{}], "total_count": "5"})).runners("o", "o/r"), [{}])
+
+    def test_paged_limit(self):
+        full = [{}] * 100
+        gh = self.gh(*[(200, full)] * 100)
+        with self.assertRaises(GHError) as c:
+            gh.paged("o", "/x")
+        self.assertEqual(str(c.exception), "HTTP 0 GitHub collection exceeds polling limit")
+        self.assertEqual(len(self.t.calls), 100)
+        self.assertTrue(self.t.calls[-1].url.endswith("&page=100"))
+
+    def test_list_repos_app_kind(self):
+        gh = self.gh((200, {"repositories": [{"full_name": "o/r"}], "total_count": 1}), kind="app")
+        self.assertEqual(gh.list_repos("o"), [{"full_name": "o/r"}])
+        self.assertEqual(self.urls(), [("GET", "/installation/repositories?per_page=100")])
+
+    def test_require_private_repo(self):
+        for repo in ("other/r", "o", "o/"):
+            with self.assertRaises(GHError) as c:
+                self.gh().require_private_repo("o", repo)
+            self.assertEqual(str(c.exception), "HTTP 0 repository owner mismatch")
+            self.assertEqual(self.t.calls, [])
+        good = {"private": True, "archived": False, "full_name": "O/R"}
+        self.gh((200, good)).require_private_repo("o", "o/r")
+        self.assertEqual(self.urls(), [("GET", "/repos/o/r")])
+        bad = [dict(good, private=False), dict(good, archived=True), dict(good, archived=None),
+               dict(good, full_name="o/other"), [good]]
+        for body in bad:
+            with self.assertRaises(GHError) as c:
+                self.gh((200, body)).require_private_repo("o", "o/r")
+            self.assertEqual(str(c.exception), "HTTP 0 repository is not confirmed private and active")
+
+    def test_require_private_repo_checks_the_github_id_when_known(self):
+        good = {"private": True, "archived": False, "full_name": "o/r", "id": 41}
+        self.gh((200, good)).require_private_repo("o", "o/r", 41)
+        self.gh((200, good)).require_private_repo("o", "o/r")  # not yet bound by discovery
+        for body in (dict(good, id=42), {k: v for k, v in good.items() if k != "id"}):
+            with self.assertRaises(GHError) as c:
+                self.gh((200, body)).require_private_repo("o", "o/r", 41)
+            self.assertEqual(str(c.exception), "HTTP 0 repository was replaced under the same name")
+
+    def test_billing_usage(self):
+        gh = self.gh((200, {"usageItems": []}))
+        self.assertEqual(gh.billing_usage("o", 2026, 3), {"usageItems": []})
+        self.assertEqual(self.urls(), [("GET", "/users/o/settings/billing/usage?year=2026&month=3")])
+        self.assertEqual(gh.tokens.asked, [("o", "plan")])
+
+    def test_get_variable(self):
+        self.assertEqual(self.gh((200, {"value": "pool"})).get_variable("o", "o/r"), "pool")
+        self.assertEqual(self.urls(), [("GET", "/repos/o/r/actions/variables/CI_RUNNER")])
+        self.assertIsNone(self.gh((404, {})).get_variable("o", "o/r", "X"))
+        with self.assertRaises(GHError) as c:
+            self.gh((500, {})).get_variable("o", "o/r")
+        self.assertEqual(c.exception.status, 500)
+
+    def test_set_variable_patch_then_create_on_404(self):
+        self.gh((204, None)).set_variable("o", "o/r", "pool")
+        self.assertEqual(self.urls(), [("PATCH", "/repos/o/r/actions/variables/CI_RUNNER")])
+        self.assertEqual(self.t.calls[0].body, {"name": "CI_RUNNER", "value": "pool"})
+        self.gh((404, {}), (201, {})).set_variable("o", "o/r", "hosted", "V")
+        self.assertEqual(self.urls(), [("PATCH", "/repos/o/r/actions/variables/V"), ("POST", "/repos/o/r/actions/variables")])
+        self.assertEqual(self.t.calls[1].body, {"name": "V", "value": "hosted"})
+        with self.assertRaises(GHError):
+            self.gh((422, {})).set_variable("o", "o/r", "x")
+        self.assertEqual(len(self.t.calls), 1)
+
+    def _renewing(self, *responses, disable_on=1):
+        """GH whose token resolution disables the repository on the `disable_on`-th resolve, as a slow App renewal could."""
+        state = {"allowed": True, "resolves": 0}
+
+        def resolve(owner, purpose):
+            state["resolves"] += 1
+            if state["resolves"] == disable_on:
+                state["allowed"] = False
+            return "app", "inst-tok"
+        self.t = Transport()
+        for r in responses:
+            self.t.push(*r)
+        return GH(SimpleNamespace(resolve=resolve), self.t), state
+
+    def test_set_variable_rechecks_allow_after_token_resolution(self):
+        gh, state = self._renewing((204, None))
+        self.assertFalse(gh.set_variable("o", "o/r", "pool", allow=lambda: state["allowed"]))
+        self.assertEqual(self.t.calls, [])  # no PATCH after the repository was disabled
+        # The 404 -> POST path checks again after resolving the second credential.
+        gh, state = self._renewing((404, {}), (201, {}), disable_on=2)
+        self.assertFalse(gh.set_variable("o", "o/r", "pool", allow=lambda: state["allowed"]))
+        self.assertEqual(self.urls(), [("PATCH", "/repos/o/r/actions/variables/CI_RUNNER")])
+
+    def test_set_variable_sends_when_allow_holds(self):
+        checks = []
+        gh = self.gh((204, None))
+        self.assertTrue(gh.set_variable("o", "o/r", "pool", allow=lambda: checks.append(1) or True))
+        self.assertEqual(self.urls(), [("PATCH", "/repos/o/r/actions/variables/CI_RUNNER")])
+        self.assertEqual(len(checks), 2)  # once up front, once after the credential resolved
+        gh = self.gh((404, {}), (201, {}))
+        self.assertTrue(gh.set_variable("o", "o/r", "hosted", allow=lambda: True))
+        self.assertEqual(self.urls(), [("PATCH", "/repos/o/r/actions/variables/CI_RUNNER"),
+                                       ("POST", "/repos/o/r/actions/variables")])
+
+    def test_runs_and_jobs_use_etags(self):
+        gh = self.gh((200, {"workflow_runs": [{"id": 1}]}, {"ETag": "r"}), (200, {"jobs": [{"id": 2}]}, {"ETag": "j"}))
+        self.assertEqual(gh.runs("o", "o/r", "queued"), [{"id": 1}])
+        self.assertEqual(gh.run_jobs("o", "o/r", 9), [{"id": 2}])
+        self.assertEqual(self.urls(), [("GET", "/repos/o/r/actions/runs?status=queued&per_page=100"),
+                                       ("GET", "/repos/o/r/actions/runs/9/jobs?per_page=100")])
+        self.assertEqual(len(gh.etags), 2)
+
+    def test_jit_config(self):
+        gh = self.gh((201, {"encoded_jit_config": "ENC", "runner": {"id": 5}}))
+        self.assertEqual(gh.jit_config("o", "o/r", "w1", ["self-hosted"]), ("ENC", 5))
+        self.assertEqual(self.urls(), [("POST", "/repos/o/r/actions/runners/generate-jitconfig")])
+        self.assertEqual(self.t.calls[0].body, {"name": "w1", "runner_group_id": 1, "labels": ["self-hosted"],
+                                                "work_folder": "_work"})
+        for body in ([], {"runner": None}, {"runner": {"id": "5"}}, {"runner": {"id": True}}):
+            with self.assertRaises(GHError) as c:
+                self.gh((201, body)).jit_config("o", "o/r", "w", [])
+            self.assertEqual(str(c.exception), "HTTP 0 unexpected runner registration response")
+
+    def test_collaborator_permission(self):
+        gh = self.gh((200, {"permission": "write", "user": {"permissions": {"push": True}}}))
+        self.assertEqual(gh.collaborator_permission("o", "o/r", "main-user"), ("write", True))
+        self.assertEqual(self.urls(), [("GET", "/repos/o/r/collaborators/main-user/permission")])
+        self.assertEqual(self.gh((200, {"user": None})).collaborator_permission("o", "o/r", "u"), ("none", False))
+        self.assertEqual(self.gh((404, {})).collaborator_permission("o", "o/r", "u"), ("none", False))
+        with self.assertRaises(GHError):
+            self.gh((403, {})).collaborator_permission("o", "o/r", "u")
+
+    def test_invite_collaborator(self):
+        gh = self.gh((201, {"id": 77}))
+        self.assertEqual(gh.invite_collaborator("o", "o/r", "u"), (201, 77))
+        self.assertEqual(self.urls(), [("PUT", "/repos/o/r/collaborators/u")])
+        self.assertEqual(self.t.calls[0].body, {"permission": "push"})
+        self.assertEqual(self.gh((204, None)).invite_collaborator("o", "o/r", "u", "pull"), (204, None))
+        self.assertEqual(self.t.calls[0].body, {"permission": "pull"})
+
+    def test_invitations_use_user_purpose(self):
+        gh = self.gh((200, [{"id": 1}]), (204, None))
+        self.assertEqual(gh.my_invitations("main-user"), [{"id": 1}])
+        gh.accept_invitation("main-user", 1)
+        self.assertEqual(self.urls(), [("GET", "/user/repository_invitations?per_page=100"),
+                                       ("PATCH", "/user/repository_invitations/1")])
+        self.assertEqual(gh.tokens.asked, [("main-user", "user"), ("main-user", "user")])
+
+    def test_delete_runner(self):
+        self.gh((204, None)).delete_runner("o", "o/r", 3)
+        self.assertEqual(self.urls(), [("DELETE", "/repos/o/r/actions/runners/3")])
+        self.gh((404, {})).delete_runner("o", "o/r", 3)
+        with self.assertRaises(GHError) as c:
+            self.gh((500, {})).delete_runner("o", "o/r", 3)
+        self.assertEqual(c.exception.status, 500)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,206 @@
+# CIPool
+
+CIPool helps individuals and small teams share their own compute across private GitHub repositories.
+One controller tracks hosted Actions usage per GitHub account. For repositories and workflows you opt in,
+it can reserve hosted minutes by starting a fresh runner per job on Docker, Podman, or Kubernetes workers.
+
+**Start in dry run.** Connect GitHub, authorize usage reads, check a worker, review the workflow, and preview routing
+from the dashboard. Dry run reads GitHub and saves local settings. GitHub routing writes and runner starts
+require live mode.
+
+**GitHub chooses the runner from the workflow's `runs-on` target.** An explicit `ubuntu-latest` job waits for
+GitHub-hosted capacity and is subject to the repository owner's Actions billing. A local machine needs a
+GitHub-registered runner with matching labels, or a workflow that requests CIPool's pool labels. Editing a workflow
+applies to a new run. A billing failure does not switch an existing job to another runner. See
+[choose where jobs run](docs/KUBERNETES.md#choose-where-jobs-run).
+
+Today, each installation is operated by one trusted owner for accounts, repositories, and workers they control or
+are authorized to manage. One installation can connect multiple GitHub accounts, but CIPool does not provide tenant
+isolation or a hosted multi-customer service. For self-hosting, create an App owned by the operator and keep its
+private key in that operator's protected configuration; do not share App credentials between unrelated operators.
+See the [product direction in the roadmap](docs/ROADMAP.md#product-direction-decision-recorded-2026-12-04) for the
+future open-core and SaaS evaluation.
+
+Current limits:
+
+- **Dry run is the verified path.** In dry run CIPool reads usage, checks workers and shows what it would do, but
+  starts no runners and writes no repository variables. It has run in dry run against real GitHub accounts and
+  real Linux workers.
+- **Live mode has passed scoped canaries.** CIPool ran and cleaned up private ARM64 GitHub Actions jobs on two
+  K3s workers and one rootless Docker worker. The [live canary guide](docs/guides/going-live.md) covers the
+  prerequisites. Hosted fallback and drain during an active job still need end-to-end verification.
+- **Personal accounts and organizations.** Personal accounts are verified in dry run. Organization support is
+  built but has been tested only against simulated GitHub, never a real organization.
+
+## Five-minute dry run
+
+This path uses the published controller image on a Linux host with Docker. It needs:
+
+- a Linux host with Docker for the controller (the dashboard stays on that host's loopback);
+- a GitHub account with at least one private repository;
+- a Linux machine with Docker and SSH to lend as a worker.
+
+`OWNER` and `DIGEST` below are the image's owner and the digest that the `Controller image` workflow prints in the summary
+of a manual run on `main`. Always pin the digest. For a local build before an image is published,
+see [the Docker guide](docs/DOCKER.md#deploy).
+
+**1. Pull the controller image.** The GHCR package is public, so no registry credential is needed. Set `IMAGE` to
+the immutable digest from the controller image workflow summary:
+
+```sh
+IMAGE=ghcr.io/OWNER/cipool@sha256:DIGEST
+docker pull "$IMAGE"
+```
+
+**2. Create the controller's SSH key** in a volume, owned by the controller's user (uid 10001):
+
+```sh
+docker run --rm --user 0 --entrypoint sh -v cipool-ssh:/ssh "$IMAGE" -c \
+  'ssh-keygen -q -t ed25519 -N "" -C cipool-controller -f /ssh/id_ed25519 && touch /ssh/known_hosts && chown -R 10001:10001 /ssh && chmod 700 /ssh'
+```
+
+**3. Start the controller.** A fresh database starts in dry run:
+
+```sh
+docker run -d --name cipool --network host --read-only --tmpfs /tmp \
+  --tmpfs /home/cipool/.ssh:uid=10001,gid=10001,mode=0700 \
+  -v cipool-data:/data -v cipool-ssh:/run/cipool/ssh "$IMAGE" serve
+docker exec cipool cipool status    # first line: "mode: dry run"
+```
+
+`--network host` keeps the dashboard on the host's loopback. The dashboard refuses other bind addresses, so
+publishing a port with `-p` cannot reach it.
+
+**4. Open the dashboard.** On the host, open `http://127.0.0.1:8787`. From a workstation, tunnel first:
+
+```sh
+ssh -N -L 8787:127.0.0.1:8787 HOST
+```
+
+**5. Connect GitHub.** In **Get started**:
+
+1. Create the GitHub App (step 1). GitHub returns to Get started. In the App's settings on GitHub, tick
+   **Enable Device Flow**.
+2. Open the install link while signed in as the account, choose **Only select repositories** and pick one private
+   repository.
+3. Return to **Integrations** and select **Refresh inventory** (or run `docker exec cipool cipool discover`). The
+   selected repository appears in **Repositories**. With the default `auto_enable_private = false`, it stays disabled
+   until you review its workflows and enable it; personal repositories can be auto-enabled if that option is set.
+4. Select **Allow usage read** and enter the code at `https://github.com/login/device` as that account.
+
+**6. Add one worker.** In **Add a worker → Prepare the worker**, choose Linux. Set **Key usable from** to the
+controller's address, copy the script, and run it on the worker with `sudo sh`. That adds `cipool` to the
+`docker` group, which is root-equivalent, so use it only on a host dedicated to CI; on a host that runs other
+services, run `sudo CIPOOL_ROOTLESS=1 sh` instead ([Linux worker](docs/guides/linux-worker.md)). It prints the
+worker's host key fingerprints. Compare one with a scan from the controller, then pin it:
+
+```sh
+docker exec cipool sh -c 'ssh-keyscan -t ed25519 WORKER > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan'
+# only if that fingerprint matches the one the script printed:
+docker exec cipool sh -c 'cat /tmp/worker.scan >> /run/cipool/ssh/known_hosts'
+```
+
+Then enter `WORKER`, the login `cipool` and a slot limit, select **Register and check**, and enable the worker
+once every check passes.
+
+**7. See the dispatch preview.** Review the repository's workflows (see
+[Going live](docs/guides/going-live.md#make-a-repository-routable)), then enable it and preview routing:
+
+```sh
+docker exec cipool cipool discover    # load the repositories the App was just installed on
+docker exec cipool cipool repo OWNER/REPO --enable --verify-workflow
+docker exec cipool cipool router --repo OWNER/REPO
+```
+
+**Activity → Preview routing** shows where each repository would route. **Queue** lists jobs that ask for the pool
+labels: each reads "Would start a runner on" followed by the worker name, or the reason it waits. The queue stays
+empty until a workflow asks for the pool. Dry run does not write repository variables or start runners, but the enable command does record local state.
+
+For a long-running controller with Tailscale and remote access, use the
+[Docker Compose guide](docs/guides/controller-docker-compose.md). For every step in detail, follow
+[Onboarding](docs/ONBOARDING.md).
+
+## Installing from source
+
+The controller image includes the dashboard. For a source install with the dashboard, build it before installing the Python package:
+
+```sh
+cd web
+npm ci
+npm run build
+cd ..
+python3 -m pip install .
+```
+
+Building a wheel before the dashboard export exists produces a CLI/API-only package. Its root page returns 503 with build instructions. Build the export first when preparing a distributable wheel.
+
+## Features
+
+- Routing per account: hosted minutes first, then the pool before the allowance runs out, with a reserve and
+  hysteresis. Usage comes from GitHub's billing API or from an estimate built from job history.
+- One priority queue shared across accounts, repositories and workers, with repository priority, per-repository
+  caps and a one-hour priority boost per job.
+- Workers over SSH or on the controller host with [Docker, Colima, Docker Desktop, or Podman](docs/DOCKER.md#choose-a-worker-runtime), and opt-in Kubernetes namespace workers. The Docker bootstrap creates a dedicated `cipool` login, and Get started lets you select a discovered Tailscale peer.
+- One-job, non-root runner containers that receive their just-in-time config on stdin. Opt-in rootless Docker,
+  read-only root filesystem and egress network.
+- Per-worker allow-lists, worker heartbeats, stuck-runner detection and alerts (dashboard, plus ntfy).
+- Advice on which jobs suit the pool, with the hosted minutes they would save.
+- Historical queue and execution times for the same workflow job on GitHub-hosted and self-hosted runners.
+- A dashboard bound to loopback, and a CLI that covers the same actions.
+- Deploy as a systemd service, with Docker Compose and a Tailscale sidecar, or on Kubernetes and K3s.
+- For a tagged tailnet, give the controller its own tag and tag worker VMs at enrollment. The controller reaches
+  Docker workers over SSH and Kubernetes workers through the cluster API. Kubernetes job pods use ordinary
+  outbound HTTPS to GitHub. See [Tailscale setup](docs/guides/tailscale.md#kubernetes-workers-over-tailscale).
+
+## Where credentials live
+
+| Credential | Where it lives |
+|---|---|
+| GitHub App private key and client secret | The controller's private App directory, `~/.config/cipool/app` on a host or the App directory on its persistent volume. GitHub installation tokens are minted for each installation and held in memory. |
+| Personal GitHub billing sign-in | One protected `users/OWNER.json` under the App directory, with the access and refresh tokens for that account. Organizations read usage through their own App installation. |
+| Optional GitHub PAT | A protected file named for the account in `CIPOOL_TOKEN_DIR`, or injected as a per-owner environment variable. A host install can also use that owner's existing `gh` login. |
+| SSH and Kubernetes access | The controller's SSH identity and verified `known_hosts`, plus a scoped kubeconfig or service-account identity for Kubernetes. Mount private files separately from ordinary configuration. |
+| Tailscale enrollment | A one-time deployment secret for a sidecar. After enrollment, the sidecar keeps its identity in a private Compose volume or Kubernetes state Secret. A host install uses the host daemon's state. |
+
+CIPool's database records configuration, job and usage state. The controller delivers a single-use runner
+registration payload to each CIPool-managed runner. The repository-scoped registration credentials for standalone
+GitHub runners or ARC belong to their own deployment's secret store. See the
+[threat model](docs/security/THREAT_MODEL.md) for the trust boundaries.
+
+## How it works
+
+Each workflow job reads its `runs-on` from a repository variable, `CI_RUNNER`. Every 10 minutes the router reads
+each account's hosted usage and sets `CI_RUNNER` to `ubuntu-latest` while minutes remain, or to the pool labels
+`["self-hosted","fleet"]` when the account nears its allowance. In dry run it only records that decision and writes
+nothing. Every 15 seconds the dispatcher takes queued jobs that ask for the pool, in priority order, picks a worker with a free slot and enough CPU and memory, and starts a
+one-job runner there with a just-in-time registration from the GitHub App. GitHub then assigns a matching job to
+that runner. The controller is one Python process with SQLite. See [Architecture](docs/ARCHITECTURE.md) for the
+components and trust boundaries, and [Reference](docs/REFERENCE.md#how-it-works) for the routing rules.
+
+## Documentation
+
+| Page | What it covers |
+|---|---|
+| [Onboarding](docs/ONBOARDING.md) | The full first-time path, in order, in dry run |
+| [Guides](docs/guides/index.md) | One page per task: deploy, add workers, Tailscale, GitHub App, going live, rollback |
+| [Reference](docs/REFERENCE.md) | Commands, configuration, files, behavior details, known limitations |
+| [User journeys](docs/USER_JOURNEYS.md) | What each person does with CIPool, and the dashboard flows |
+| [Architecture](docs/ARCHITECTURE.md) | Components, deployment shapes and trust boundaries |
+| [Docker Compose](docs/DOCKER.md), [Kubernetes](docs/KUBERNETES.md), [GitHub App](docs/GITHUB_APP.md) | Deployment and setup reference |
+| [Dashboard architecture](docs/UI_ARCHITECTURE.md) | How the dashboard is built |
+| [Threat model](docs/security/THREAT_MODEL.md) | Security analysis |
+| [Roadmap](docs/ROADMAP.md) | What is built, what is planned, what still needs real-world checks |
+
+See [skills/](skills/) for CIPool dashboard, HTTP API and CLI operations and for attaching Playwright CLI to a signed-in browser.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup, repository hooks, tests and documentation
+rules, and [AGENTS.md](AGENTS.md) for repository guidance. Report vulnerabilities privately as described in
+[SECURITY.md](SECURITY.md).
+
+## License
+
+CIPool is licensed under the Apache License 2.0. See [LICENSE](LICENSE) for the full text.
+
+Built dashboards include bundled dependency and font notices in `third-party-licenses/`.

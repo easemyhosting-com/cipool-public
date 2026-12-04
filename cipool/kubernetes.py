@@ -1,0 +1,391 @@
+"""Kubernetes worker backend: one pod per job in a namespace the controller may create pods in.
+
+Driven by `kubectl` through the same injectable `run` as the Docker path, so there is no new Python dependency.
+
+How the JIT config reaches the pod: `kubectl run --stdin` creates the pod with `stdin: true, stdinOnce: true`,
+waits for it to run, attaches, and copies kubectl's own stdin into the container. The controller writes the config
+to kubectl's stdin, exactly as it does for `docker run -i`. The config is therefore never in the pod spec, its
+environment, an annotation, kubectl's argv or a log; only the runner process inside the container reads it.
+"""
+import json, re
+
+from .machines import (MAX_JOB_SECONDS, BACKENDS, NAME_RE, RUNNER_HOME_DIR, RUNNER_SCRATCH, WorkerBackend, _run, attached_launch,
+                       tmpfs_size, validate_runner_config)
+
+KIND = "kubernetes"
+CLASSES = ("always_on", "opportunistic")
+NAMESPACE_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+CONTEXT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@:/-]{0,252}")
+PATH_RE = re.compile(r"/[A-Za-z0-9._/-]{1,4095}")
+QUANTITY_RE = re.compile(r"[0-9]{1,9}(?:\.[0-9]{1,6})?(?:m|k|Ki|M|Mi|G|Gi|T|Ti)?")
+LABEL_VALUE_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?")
+POD_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+RESERVED_NAMESPACES = ("default", "kube-system", "kube-public", "kube-node-lease")
+RESOURCES = ("cpu", "memory", "ephemeral-storage")
+ARCHES = {"x64": "amd64", "arm64": "arm64"}
+KEYS = {"kubeconfig", "in_cluster", "context", "namespace", "slots", "class", "arch", "requests", "limits",
+        "scratch_medium"}
+# emptyDir medium for the writable paths under [runner] read_only_root: memory (tmpfs, like Docker) or node disk.
+SCRATCH_MEDIUMS = {"memory": "Memory", "disk": ""}
+STOP_WAIT_S = 60
+QUANTITY_UNITS = {"k": "Ki", "m": "Mi", "g": "Gi"}
+# Where a worker's pods live. Changing any of these while runners exist would point cleanup at the wrong pods.
+TARGET_KEYS = ("kubeconfig", "in_cluster", "context", "namespace")
+# Docker's --memory (bytes, or a b/k/m/g suffix) and --cpus (decimal CPUs), as [runner] and placement write them.
+DOCKER_MEMORY_RE = re.compile(r"([1-9][0-9]{0,12})([bkmgBKMG]?)")
+DOCKER_CPUS_RE = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,3})?")
+DOCKER_MEMORY_UNITS = {"": "", "b": "", "k": "Ki", "m": "Mi", "g": "Gi"}
+MANAGED_BY = "cipool"
+# How many pod names an identity finding lists. The rest are counted.
+AUDIT_NAMES_SHOWN = 5
+
+
+def pod_identity_problem(pod, worker_label, peer_labels=()):
+    """Why a pod in a runner namespace lacks CIPool identity for this worker, or None if it carries it.
+
+    Labels are a tag, not proof: anyone who can create pods here can copy them. The controller's runner records
+    prove ownership, and reconcile_machines already turns a tagged pod it has no record of into an orphan and
+    removes it. This check covers the pods that list() cannot see because they carry no tag or a wrong one.
+    A pod tagged for another configured worker that shares this namespace (peer_labels) belongs to that worker.
+    """
+    meta = (pod or {}).get("metadata") if isinstance(pod, dict) else None
+    labels = (meta or {}).get("labels") if isinstance(meta, dict) else None
+    labels = labels if isinstance(labels, dict) else {}
+    name = (meta or {}).get("name") if isinstance(meta, dict) else None
+    if labels.get("cipool") != "1":
+        return "no cipool label"
+    owner = labels.get("cipool.worker")
+    if not owner:
+        return "no cipool.worker label"
+    if owner != worker_label:
+        return None if owner in peer_labels else "unknown cipool.worker label"
+    # Pods created before cipool.runner existed lack it. A present label that names another pod was not set by us.
+    if "cipool.runner" in labels and labels["cipool.runner"] != name:
+        return "cipool.runner label does not match the pod name"
+    return None
+
+
+def label_value(text):
+    """A valid Kubernetes label value from free text (63 characters, alphanumeric at both ends). '' if none."""
+    value = re.sub(r"[^A-Za-z0-9_.-]", "-", (text or "").replace("/", "."))[:63]
+    return value.strip("_.-")
+
+
+def _resources(value, field):
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or any(k not in RESOURCES for k in value):
+        raise ValueError(f"{field} may set only {', '.join(RESOURCES)}")
+    for v in value.values():
+        if not isinstance(v, str) or not QUANTITY_RE.fullmatch(v):
+            raise ValueError(f"{field} values must be Kubernetes quantities such as '500m' or '2Gi'")
+    return dict(sorted(value.items()))
+
+
+def runner_limits(cfg):
+    """[runner] memory and cpus (Docker's --memory and --cpus) as Kubernetes limits, or {} when neither is set."""
+    limits = {}
+    memory, cpus = cfg.get("memory"), cfg.get("cpus")
+    if memory not in (None, ""):
+        match = DOCKER_MEMORY_RE.fullmatch(str(memory)) if type(memory) in (str, int) else None
+        if not match:
+            raise ValueError("[runner] memory must be a size such as '4096m' or '4g'")
+        limits["memory"] = match[1] + DOCKER_MEMORY_UNITS[match[2].lower()]
+    if cpus not in (None, ""):
+        text = str(cpus) if type(cpus) in (str, int, float) else ""
+        if not DOCKER_CPUS_RE.fullmatch(text) or float(text) <= 0:
+            raise ValueError("[runner] cpus must be a positive number of CPUs such as '2' or '1.5'")
+        limits["cpu"] = f"{round(float(text) * 1000)}m"
+    return limits
+
+
+def validate_worker(name, spec):
+    """Normalise one [kubernetes_workers.<name>] table, or raise ValueError. Never guesses a missing field."""
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name) or not LABEL_VALUE_RE.fullmatch(name):
+        raise ValueError("kubernetes_workers names must be letters, digits, '.', '_' or '-', alphanumeric at both ends")
+    if not isinstance(spec, dict) or set(spec) - KEYS:
+        raise ValueError(f"kubernetes_workers.{name} may set only: {', '.join(sorted(KEYS))}")
+    kubeconfig, in_cluster = spec.get("kubeconfig"), spec.get("in_cluster", False)
+    if type(in_cluster) is not bool:
+        raise ValueError(f"kubernetes_workers.{name}.in_cluster must be true or false")
+    if in_cluster == (kubeconfig is not None):
+        raise ValueError(f"kubernetes_workers.{name} needs exactly one of kubeconfig or in_cluster = true")
+    if kubeconfig is not None and (not isinstance(kubeconfig, str) or not PATH_RE.fullmatch(kubeconfig)
+                                   or ".." in kubeconfig.split("/")):
+        raise ValueError(f"kubernetes_workers.{name}.kubeconfig must be an absolute path without '..'")
+    context = spec.get("context")
+    if context is not None and (in_cluster or not isinstance(context, str) or not CONTEXT_RE.fullmatch(context)):
+        raise ValueError(f"kubernetes_workers.{name}.context must be a context name and needs a kubeconfig")
+    namespace = spec.get("namespace")
+    if not isinstance(namespace, str) or not NAMESPACE_RE.fullmatch(namespace):
+        raise ValueError(f"kubernetes_workers.{name}.namespace must be a Kubernetes namespace name")
+    if namespace in RESERVED_NAMESPACES:
+        raise ValueError(f"kubernetes_workers.{name}.namespace must be a dedicated namespace, not {namespace}")
+    slots = spec.get("slots")
+    if type(slots) is not int or not 1 <= slots <= 32:
+        raise ValueError(f"kubernetes_workers.{name}.slots must be 1-32")
+    worker_class = spec.get("class", "always_on")
+    if worker_class not in CLASSES:
+        raise ValueError(f"kubernetes_workers.{name}.class must be always_on or opportunistic")
+    arch = spec.get("arch", "")
+    if arch not in ("", *ARCHES):
+        raise ValueError(f"kubernetes_workers.{name}.arch must be x64 or arm64")
+    scratch_medium = spec.get("scratch_medium", "memory")
+    if scratch_medium not in SCRATCH_MEDIUMS:
+        raise ValueError(f"kubernetes_workers.{name}.scratch_medium must be memory or disk")
+    return {"kubeconfig": kubeconfig, "in_cluster": in_cluster, "context": context, "namespace": namespace,
+            "slots": slots, "class": worker_class, "arch": arch, "scratch_medium": scratch_medium,
+            "requests": _resources(spec.get("requests"), f"kubernetes_workers.{name}.requests"),
+            "limits": _resources(spec.get("limits"), f"kubernetes_workers.{name}.limits")}
+
+
+def validate_workers(workers):
+    if not isinstance(workers, dict):
+        raise ValueError("kubernetes_workers must be a table of worker tables")
+    return {name: validate_worker(name, spec) for name, spec in workers.items()}
+
+
+def sync_workers(db, workers):
+    """Register configured clusters. New rows arrive disabled; the config owns slots, class and arch.
+
+    The target (kubeconfig, in_cluster, context, namespace) may not change while the worker has runners that are
+    not gone: cleanup would delete pods by name on the new target and leave the old pods running.
+    """
+    rows = db.q("SELECT name,kind,backend FROM machines")
+    stored = {row["name"]: row["kind"] for row in rows}
+    backends = {row["name"]: row["backend"] for row in rows}
+    for name, w in workers.items():
+        if name in stored and stored[name] != KIND:
+            raise ValueError("Kubernetes inventory conflicts with a stored machine. Use a new machine name.")
+        if name not in stored:
+            continue
+        try:
+            old = json.loads(backends[name] or "{}")
+        except ValueError:
+            old = {}
+        old = old if isinstance(old, dict) else {}
+        if (any(old.get(k) != w[k] for k in TARGET_KEYS)
+                and db.one("SELECT 1 FROM runners WHERE machine=? AND state!='gone' LIMIT 1", (name,))):
+            raise ValueError(f"kubernetes_workers.{name}: kubeconfig, in_cluster, context and namespace cannot "
+                             "change while its runners are active. Restore the old values until they are gone, "
+                             "or use a new worker name.")
+    for name, w in workers.items():
+        backend = json.dumps(w, sort_keys=True)
+        db.x("""INSERT INTO machines(name,kind,host,slots,class,arch,backend) VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(name) DO UPDATE SET host=excluded.host, slots=excluded.slots, class=excluded.class,
+                  arch=excluded.arch, backend=excluded.backend""",
+             (name, KIND, f"{KIND}:{w['namespace']}", w["slots"], w["class"], w["arch"], backend))
+    for name, kind in stored.items():
+        if kind == KIND and name not in workers:
+            db.x("UPDATE machines SET online=0,enabled=0 WHERE name=?", (name,))
+
+
+def pod_overrides(name, repo, worker, runner_cfg):
+    """The pod spec for `kubectl run --overrides`. It holds no secret: the JIT config arrives on stdin."""
+    container = {
+        "name": name, "image": runner_cfg["image"], "command": [runner_cfg["entrypoint"]],
+        "stdin": True, "stdinOnce": True, "tty": False,
+        "securityContext": {"runAsNonRoot": True, "privileged": False, "allowPrivilegeEscalation": False,
+                            "capabilities": {"drop": ["ALL"]}},
+    }
+    resources = {k: dict(worker[k]) for k in ("requests", "limits") if worker.get(k)}
+    if not worker.get("limits"):
+        # The same caps Docker runners get from --memory and --cpus. Worker-level requests and limits win.
+        fallback = runner_limits(runner_cfg)
+        if fallback:
+            resources["limits"] = fallback
+            resources.setdefault("requests", dict(fallback))
+    if resources:
+        container["resources"] = resources
+    labels = {"cipool": "1", "cipool.worker": label_value(worker["machine"]), "cipool.runner": name,
+              "app.kubernetes.io/managed-by": MANAGED_BY}
+    if label_value(repo):
+        labels["cipool.repo"] = label_value(repo)
+    spec = {
+        "restartPolicy": "Never", "automountServiceAccountToken": False, "enableServiceLinks": False,
+        "activeDeadlineSeconds": runner_cfg.get("max_job_seconds", MAX_JOB_SECONDS),
+        "hostNetwork": False, "hostPID": False, "hostIPC": False,
+        "securityContext": {"runAsNonRoot": True, "runAsUser": runner_cfg["uid"], "runAsGroup": runner_cfg["gid"],
+                            "seccompProfile": {"type": "RuntimeDefault"}},
+        "containers": [container],
+    }
+    if worker.get("arch"):
+        spec["nodeSelector"] = {"kubernetes.io/arch": ARCHES[worker["arch"]]}
+    if runner_cfg.get("read_only_root"):
+        _read_only_root(spec, container, worker, runner_cfg)
+    return {"apiVersion": "v1", "kind": "Pod", "metadata": {"labels": labels}, "spec": spec}
+
+
+def _read_only_root(spec, container, worker, runner_cfg):
+    """readOnlyRootFilesystem plus a size-capped emptyDir at each path Docker gets a tmpfs at (machines.Executor)."""
+    size = tmpfs_size(runner_cfg)
+    empty_dir = {"sizeLimit": size[:-1] + QUANTITY_UNITS[size[-1]]}
+    medium = SCRATCH_MEDIUMS[worker.get("scratch_medium") or "memory"]
+    if medium:
+        empty_dir["medium"] = medium
+    paths = ("/tmp", *RUNNER_SCRATCH)
+    names = [f"cipool-scratch-{i}" for i in range(len(paths))]
+    spec["volumes"] = [{"name": n, "emptyDir": dict(empty_dir)} for n in names]
+    container["volumeMounts"] = [{"name": n, "mountPath": p} for n, p in zip(names, paths)]
+    container["securityContext"]["readOnlyRootFilesystem"] = True
+    # Make the scratch volumes' group explicit (Docker sets uid/gid on each tmpfs); restricted Pod Security allows it.
+    spec["securityContext"].update(fsGroup=runner_cfg["gid"], fsGroupChangePolicy="OnRootMismatch")
+    container["env"] = [{"name": "HOME", "value": RUNNER_HOME_DIR}]
+
+
+class KubernetesBackend(WorkerBackend):
+    kind = KIND
+    measures_headroom = False  # the cluster scheduler places pods; slots bound how many run at once
+
+    def __init__(self, machine, runner_cfg, run=_run):
+        super().__init__(machine, runner_cfg, run)
+        try:
+            stored = json.loads(machine.get("backend") or "")
+        except ValueError:
+            raise ValueError("Kubernetes worker settings are missing") from None
+        if not isinstance(stored, dict):
+            raise ValueError("Kubernetes worker settings are missing")
+        known = {k: stored.get(k) for k in KEYS if stored.get(k) not in (None, {}, "")}
+        self.worker = {**validate_worker(machine["name"], known), "machine": machine["name"]}
+
+    def _kubectl(self, *args):
+        w = self.worker
+        cmd = ["kubectl"]
+        if w["kubeconfig"]:
+            cmd += ["--kubeconfig", w["kubeconfig"]]
+        if w["context"]:
+            cmd += ["--context", w["context"]]
+        return cmd + ["--namespace", w["namespace"], *args]
+
+    def _selector(self):
+        return f"cipool=1,cipool.worker={label_value(self.worker['machine'])}"
+
+    def _can_i(self, resource, subresource=None):
+        extra = [f"--subresource={subresource}"] if subresource else []
+        return self.run(self._kubectl("auth", "can-i", "create", resource, *extra, "--request-timeout=10s"),
+                        timeout=15)
+
+    def check_connection(self):
+        try:
+            results = [self._can_i("pods"), self._can_i("pods", "attach")]
+        except TimeoutError:
+            return "timed_out"
+        except (OSError, ValueError):
+            return "worker_access"
+        if all(r.returncode == 0 and (r.stdout or "").strip() == "yes" for r in results):
+            return "ready"
+        # can-i prints "no" (exit 1) when the API answered but RBAC refused; anything else is a connection error.
+        if any((r.stdout or "").strip() == "no" for r in results):
+            return "worker_access"
+        return "unreachable"
+
+    def ping(self):
+        r = self._can_i("pods")
+        if r.returncode != 0 or (r.stdout or "").strip() != "yes":
+            return False, "Kubernetes unavailable"
+        return True, "kubernetes"
+
+    def capacity(self):
+        return None
+
+    def list(self):
+        r = self.run(self._kubectl("get", "pods", "-l", self._selector(), "-o", "json", "--request-timeout=20s"),
+                     timeout=30)
+        if r.returncode != 0:
+            raise RuntimeError("Kubernetes list failed")
+        try:
+            items = json.loads(r.stdout or "").get("items") or []
+        except (ValueError, AttributeError):
+            raise RuntimeError("Kubernetes list failed") from None
+        names = set()
+        for pod in items:
+            meta = (pod or {}).get("metadata") or {}
+            name = meta.get("name")
+            labels = meta.get("labels") or {}
+            if "cipool.runner" in labels and labels["cipool.runner"] != name:
+                continue  # The inventory audit reports it. Do not register it as an orphan.
+            phase = ((pod or {}).get("status") or {}).get("phase")
+            # A finished pod's runner is gone; leaving it out lets reap delete it and free the slot.
+            if isinstance(name, str) and POD_NAME_RE.fullmatch(name) and phase not in ("Succeeded", "Failed"):
+                names.add(name)
+        return names
+
+    def unidentified_pods(self, peer_labels=()):
+        """Every pod in the runner namespace that lacks this worker's CIPool identity, as (name, phase, reason).
+
+        Lists the whole namespace, not just label cipool=1, using the list right the controller already has. It
+        only reports: deleting a pod CIPool did not tag could remove something the operator placed there, so the
+        recovery (recreate the namespace) stays with the operator. Raises RuntimeError if the list fails.
+        """
+        r = self.run(self._kubectl("get", "pods", "-o", "json", "--request-timeout=20s"), timeout=30)
+        if r.returncode != 0:
+            raise RuntimeError("Kubernetes list failed")
+        try:
+            items = json.loads(r.stdout or "").get("items")
+        except (ValueError, AttributeError):
+            raise RuntimeError("Kubernetes list failed") from None
+        if not isinstance(items, list):
+            raise RuntimeError("Kubernetes list failed")
+        mine, peers = label_value(self.worker["machine"]), frozenset(peer_labels)
+        found = []
+        for pod in items:
+            reason = pod_identity_problem(pod, mine, peers)
+            if reason is None:
+                continue
+            meta = pod.get("metadata") if isinstance(pod, dict) else None
+            name = (meta or {}).get("name") if isinstance(meta, dict) else None
+            status = pod.get("status") if isinstance(pod, dict) else None
+            phase = (status or {}).get("phase") if isinstance(status, dict) else None
+            # Names and phases come from whoever created the pod; keep only well-formed ones for display.
+            found.append((name if isinstance(name, str) and POD_NAME_RE.fullmatch(name) else "(invalid name)",
+                          phase if isinstance(phase, str) and phase.isalpha() and len(phase) <= 20 else "Unknown",
+                          reason))
+        return sorted(found)
+
+    def start(self, name, repo, jit):
+        if not isinstance(name, str) or not POD_NAME_RE.fullmatch(name):
+            raise ValueError("bad runner name")
+        validate_runner_config(self.cfg)
+        if not isinstance(jit, str) or not jit or any(ch.isspace() for ch in jit):
+            raise ValueError("invalid runner bootstrap response")
+        overrides = pod_overrides(name, repo, self.worker, self.cfg)
+        args = self._kubectl("run", name, f"--image={self.cfg['image']}", "--restart=Never", "--stdin", "--quiet", "--pod-running-timeout=5m", "--override-type=merge",
+                             f"--overrides={json.dumps(overrides, sort_keys=True, separators=(',', ':'))}")
+        # No --rm: if kubectl's attach ended early, --rm would delete a pod mid-job. A finished pod drops out of
+        # list(), and reap deletes it.
+        attached_launch(self.run, args, jit + "\n")
+
+    def stop(self, name):
+        if not isinstance(name, str) or not POD_NAME_RE.fullmatch(name):
+            return
+        # Wait (bounded) until the pod is gone, so the caller frees the slot and deregisters only after the job
+        # has stopped. A pod that is already gone is success. --request-timeout bounds each API call, not the wait.
+        r = self.run(self._kubectl("delete", "pod", name, "--ignore-not-found", "--wait=true",
+                                   f"--timeout={STOP_WAIT_S}s", "--request-timeout=20s"), timeout=STOP_WAIT_S + 30)
+        if r.returncode == 0:
+            return
+        # Not list(): it hides finished pods, so a failed delete of one would look like success and leak the pod.
+        check = self.run(self._kubectl("get", "pod", name, "--ignore-not-found", "-o", "name",
+                                       "--request-timeout=20s"), timeout=30)
+        if check.returncode != 0 or (check.stdout or "").strip():
+            raise RuntimeError("Kubernetes could not remove runner pod")
+
+
+def peer_labels(workers, name):
+    """cipool.worker labels of the other configured workers whose pods share this worker's namespace."""
+    me = workers.get(name)
+    if not me:
+        return frozenset()
+    return frozenset(label_value(other) for other, w in workers.items()
+                     if other != name and all(w.get(k) == me.get(k) for k in TARGET_KEYS))
+
+
+def identity_alert(findings):
+    """The alert text for unidentified pods: a count and the first few names, never pod contents."""
+    names = [name for name, _phase, _reason in findings[:AUDIT_NAMES_SHOWN]]
+    more = len(findings) - len(names)
+    listed = ", ".join(names) + (f" and {more} more" if more else "")
+    return f"{len(findings)} pod(s) without CIPool identity in the runner namespace: {listed}"
+
+
+BACKENDS[KIND] = KubernetesBackend

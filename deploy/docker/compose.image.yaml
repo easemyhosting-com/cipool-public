@@ -1,0 +1,10 @@
+# Optional override: run the controller from a published image instead of building it from this checkout.
+# Add to the env file used with --env-file (docs/DOCKER.md#published-image):
+#   COMPOSE_FILE=compose.yaml:compose.image.yaml
+#   CIPOOL_IMAGE=ghcr.io/<owner>/cipool@sha256:<digest>      # pin by digest, from the workflow summary
+# Then, from deploy/docker (COMPOSE_FILE paths resolve from the working directory): docker compose --env-file $E pull cipool && docker compose --env-file $E up -d
+# Without this file, compose.yaml builds the image locally as before.
+services:
+  cipool:
+    build: !reset null
+    image: ${CIPOOL_IMAGE:?set CIPOOL_IMAGE to ghcr.io/<owner>/cipool@sha256:<digest>}

@@ -1,0 +1,150 @@
+name: Controller image
+
+# Builds the CIPool controller image (repository root Dockerfile), smoke-tests it offline, and publishes it on manual runs from main to
+# ghcr.io/<repository owner>/cipool with build provenance and an SBOM. See docs/DOCKER.md#published-image.
+
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - pyproject.toml
+      - cipool/**
+      - web/**
+      - deploy/container-ssh.conf
+      - deploy/docker/smoke.sh
+      - .github/workflows/controller-image.yml
+  push:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - pyproject.toml
+      - cipool/**
+      - web/**
+      - deploy/container-ssh.conf
+      - deploy/docker/smoke.sh
+      - .github/workflows/controller-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: controller-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and smoke-test (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pull requests smoke-test amd64. Main and manual runs also smoke-test arm64.
+        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["linux/amd64"]' || '["linux/amd64","linux/arm64"]') }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          push: false
+          provenance: false
+          tags: cipool:ci
+          cache-from: type=gha,scope=controller-${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}-${{ github.ref_name }}
+          cache-to: type=gha,mode=max,scope=controller-${{ matrix.platform == 'linux/arm64' && 'arm64' || 'amd64' }}-${{ github.ref_name }}
+      - name: Check the platform
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' cipool:ci)" = "$PLATFORM"
+      - name: Smoke test (no config, no network, dry run)
+        env:
+          DOCKER_DEFAULT_PLATFORM: ${{ matrix.platform }}
+        run: sh deploy/docker/smoke.sh cipool:ci
+
+  publish:
+    name: Publish to GHCR
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Image name and tags
+        id: meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.sha }}
+        run: |
+          # GHCR names must be lowercase.
+          image="ghcr.io/$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')/cipool"
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)
+          if ! printf '%s' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "::error::Unexpected version format in pyproject.toml"
+            exit 1
+          fi
+          # No `latest`: deployments pin a digest, and `main` names the newest build without implying a release.
+          {
+            echo "image=$image"
+            echo "tags=$image:$version-${SHA::12},$image:main"
+          } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          # SLSA provenance and an SBOM, stored in the registry next to the image.
+          provenance: mode=max
+          sbom: true
+          cache-from: |
+            type=gha,scope=controller-amd64-main
+            type=gha,scope=controller-arm64-main
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - name: Summary
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          {
+            echo "### Controller image published"
+            echo
+            echo "Pin it in the Compose env file (docs/DOCKER.md#published-image):"
+            echo
+            echo '```sh'
+            echo "COMPOSE_FILE=compose.yaml:compose.image.yaml"
+            echo "CIPOOL_IMAGE=$IMAGE@$DIGEST"
+            echo '```'
+            echo
+            echo "Tags: $TAGS"
+          } >> "$GITHUB_STEP_SUMMARY"

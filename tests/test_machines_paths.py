@@ -1,0 +1,259 @@
+"""SIMULATED: subprocess, sockets and Docker/SSH are faked. Nothing touches real hosts."""
+import json, os, subprocess, sys, unittest
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from cipool import machines
+from cipool.db import DB
+
+IMAGE = "registry.example/runner@sha256:" + "a" * 64
+CFG = {"image": IMAGE, "uid": 1000, "gid": 1000, "entrypoint": "/usr/local/bin/cipool-runner"}
+
+
+def res(code=0, out="", err=""):
+    return SimpleNamespace(returncode=code, stdout=out, stderr=err)
+
+
+class Recorder:
+    def __init__(self, *results):
+        self.results, self.calls = list(results), []
+
+    def __call__(self, cmd, input=None, timeout=60):
+        self.calls.append((cmd, input, timeout))
+        r = self.results.pop(0) if self.results else res()
+        if isinstance(r, BaseException):
+            raise r
+        return r
+
+
+class RunnerConfig(unittest.TestCase):
+    def test_rejects_root_or_non_int_ids_and_unverified_entrypoint(self):
+        for bad in ({"uid": 0}, {"gid": 0}, {"uid": "1000"}, {"gid": 2**31}):
+            with self.assertRaisesRegex(ValueError, "non-root"):
+                machines.validate_runner_config({**CFG, **bad})
+        with self.assertRaisesRegex(ValueError, "stdin-capable"):
+            machines.validate_runner_config({**CFG, "entrypoint": "/bin/sh"})
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            machines.validate_runner_config({**CFG, "image": "registry.example/runner:latest"})
+        machines.validate_runner_config(CFG)
+
+
+class Tailscale(unittest.TestCase):
+    def test_status_failures_return_empty(self):
+        self.assertEqual(machines.tailscale_status(Recorder(res(1))), (None, []))
+        self.assertEqual(machines.tailscale_status(Recorder(res(0, "not json"))), (None, []))
+        self.assertEqual(machines.tailscale_status(Recorder(res(0, "[1]"))), (None, []))
+        self.assertEqual(machines.tailscale_status(Recorder(res(0, '{"Self": null}'))), (None, []))
+
+    def test_status_prefers_ipv4_when_cluster_keeps_its_dns(self):
+        peer = {"HostName": "worker", "DNSName": "worker.example.ts.net.", "ID": "test-peer",
+                "TailscaleIPs": ["2001:db8::1", "192.0.2.42"]}
+        payload = json.dumps({"Self": peer, "Peer": {"test": peer}})
+        _, peers = machines.tailscale_status(Recorder(res(0, payload)), env={"CIPOOL_TAILSCALE_PREFER_IP": "1"})
+        self.assertEqual(peers[0]["host"], "192.0.2.42")
+        self.assertEqual(peers[0]["node_id"], "test-peer")
+
+    def test_cli_path_and_socket(self):
+        on_path = dict(which=lambda _: "/usr/bin/tailscale", isfile=lambda _: True)
+        app_only = dict(which=lambda _: None, isfile=lambda p: p == machines.MACOS_TAILSCALE)
+        self.assertEqual(machines.tailscale_cmd("ip", env={}, exists=lambda _: False, **on_path),
+                         ["/usr/bin/tailscale", "ip"])
+        self.assertEqual(machines.tailscale_cmd("ip", env={}, exists=lambda _: False, **app_only),
+                         [machines.MACOS_TAILSCALE, "ip"])
+        self.assertEqual(machines.tailscale_cmd("ip", env={}, which=lambda _: None, isfile=lambda _: False,
+                                               exists=lambda _: False),
+                         ["tailscale", "ip"])
+        env = {"CIPOOL_TAILSCALE": "/opt/ts", "CIPOOL_TAILSCALE_SOCKET": "/run/ts.sock"}
+        self.assertEqual(machines.tailscale_cmd("status", "--json", env=env, **app_only),
+                         ["/opt/ts", "--socket", "/run/ts.sock", "status", "--json"])
+
+    def test_configured_detection(self):
+        nothing = lambda _: False
+        self.assertFalse(machines.tailscale_configured({}, exists=nothing), "a bundled CLI alone is not a tailnet")
+        self.assertTrue(machines.tailscale_configured({"CIPOOL_TAILSCALE_SOCKET": "/run/ts.sock"}, exists=nothing))
+        self.assertTrue(machines.tailscale_configured({"CIPOOL_TAILSCALE": "/opt/ts"}, exists=nothing))
+        self.assertTrue(machines.tailscale_configured({}, exists=lambda p: p == "/var/run/tailscale/tailscaled.sock"))
+        self.assertTrue(machines.tailscale_configured({}, exists=lambda p: p == machines.MACOS_TAILSCALE))
+
+    def test_self_worker_flag(self):
+        self.assertTrue(machines.tailscale_self_worker({}))
+        self.assertTrue(machines.tailscale_self_worker({"CIPOOL_TAILSCALE_SELF_WORKER": "1"}))
+        self.assertFalse(machines.tailscale_self_worker({"CIPOOL_TAILSCALE_SELF_WORKER": "0"}))
+
+    def test_ip(self):
+        rec = Recorder(res(0, "192.0.2.1\n192.0.2.2\n"))
+        with mock.patch.dict(os.environ, {"CIPOOL_TAILSCALE": "tailscale"}), \
+                mock.patch.object(machines, "_tailscale_socket", return_value=None):
+            self.assertEqual(machines.tailscale_ip(rec), "192.0.2.1")
+        self.assertEqual(rec.calls[0][0], ["tailscale", "ip", "-4"])
+        self.assertIsNone(machines.tailscale_ip(Recorder(res(1, "192.0.2.1"))))
+        self.assertIsNone(machines.tailscale_ip(Recorder(res(0, ""))))
+        self.assertIsNone(machines.tailscale_ip(Recorder(OSError("no binary"))))
+
+
+class SyncSSH(unittest.TestCase):
+    def test_destination_reused_under_other_name_is_rejected_without_writes(self):
+        db = DB(":memory:")
+        self.addCleanup(db._mem.close)
+        machines.sync_ssh_hosts(db, {"w1": "w1.example.test"})
+        with self.assertRaisesRegex(ValueError, "another machine name"):
+            machines.sync_ssh_hosts(db, {"w1": "w1.example.test", "w2": "W1.example.test"})
+        self.assertEqual([r["name"] for r in db.q("SELECT name FROM machines")], ["w1"])
+
+
+class ExecutorPaths(unittest.TestCase):
+    def ssh(self, run, **m):
+        return machines.SSHExecutor({"name": "w", "kind": "ssh", "host": "w.example.test", **m}, CFG, run)
+
+    def test_base_command_is_abstract(self):
+        with self.assertRaises(NotImplementedError):
+            machines.Executor({"kind": "local"}, CFG)._command("true")
+
+    def test_check_connection_local_skips_socket(self):
+        with mock.patch.object(machines.socket, "create_connection") as conn:
+            ex = machines.LocalExecutor({"kind": "local"}, CFG, Recorder(res(0)))
+            self.assertEqual(ex.check_connection(), "ready")
+            conn.assert_not_called()
+            self.assertEqual(machines.LocalExecutor({"kind": "local"}, CFG, Recorder(res(1))).check_connection(),
+                             "docker_access")
+            self.assertEqual(machines.LocalExecutor({"kind": "local"}, CFG, Recorder(OSError())).check_connection(),
+                             "docker_access")
+            self.assertEqual(machines.LocalExecutor({"kind": "local"}, CFG, Recorder(TimeoutError())).check_connection(),
+                             "timed_out")
+
+    def test_check_connection_remote_paths(self):
+        rec = Recorder()
+        self.assertEqual(self.ssh(rec, host="bad host;rm").check_connection(), "unreachable")
+        self.assertEqual(self.ssh(rec, host=None).check_connection(), "unreachable")
+        self.assertEqual(rec.calls, [])
+        ok_sock = mock.MagicMock()
+        with mock.patch.object(machines.socket, "create_connection", return_value=ok_sock) as conn:
+            self.assertEqual(self.ssh(Recorder(res(255))).check_connection(), "worker_access")
+            conn.assert_called_with(("w.example.test", 22), timeout=2)
+            self.assertEqual(self.ssh(Recorder(OSError())).check_connection(), "worker_access")
+            self.assertEqual(self.ssh(Recorder(res(1))).check_connection(), "docker_access")
+            self.assertEqual(self.ssh(Recorder(res(0))).check_connection(), "ready")
+            # invalid ssh user -> _command raises ValueError -> worker_access, nothing executed
+            rec = Recorder()
+            self.assertEqual(self.ssh(rec, ssh_user="-oProxy=x").check_connection(), "worker_access")
+            self.assertEqual(rec.calls, [])
+        with mock.patch.object(machines.socket, "create_connection", side_effect=OSError):
+            self.assertEqual(self.ssh(Recorder(res(0))).check_connection(), "unreachable")
+
+    def test_ssh_command_shape_and_user(self):
+        cmd = self.ssh(Recorder(), ssh_user="ci")._command("echo hi")
+        self.assertEqual(cmd[-3:], ["--", "ci@w.example.test", "echo hi"])
+        self.assertIn("StrictHostKeyChecking=yes", cmd)
+        self.assertEqual(self.ssh(Recorder())._command("x")[-2], "w.example.test")
+
+    def test_list_failure_raises(self):
+        with self.assertRaisesRegex(RuntimeError, "list failed"):
+            self.ssh(Recorder(res(1))).list()
+
+    def test_start_rejects_bad_name_and_jit_before_running(self):
+        rec = Recorder()
+        ex = machines.LocalExecutor({"kind": "local"}, CFG, rec)
+        with self.assertRaisesRegex(ValueError, "bad runner name"):
+            ex.start("-bad", "o/r", "JIT")
+        for jit in ("", "a b", None, "x\ny"):
+            with self.assertRaisesRegex(ValueError, "bootstrap"):
+                ex.start("r1", "o/r", jit)
+        self.assertEqual(rec.calls, [])
+
+    def test_start_failure_raises_and_jit_only_on_stdin(self):
+        rec = Recorder(res(1))
+        ex = machines.LocalExecutor({"kind": "local"}, {**CFG, "memory": "2g", "cpus": 2}, rec)
+        with self.assertRaisesRegex(RuntimeError, "launch failed"):
+            ex.start("r1", "o/r", "SECRETJIT")
+        cmd, stdin, timeout = rec.calls[0]
+        self.assertEqual(stdin, "SECRETJIT\n")
+        self.assertNotIn("SECRETJIT", " ".join(cmd))
+        self.assertIn("--memory 2g", cmd[2])
+        self.assertIn("--cpus 2", cmd[2])
+
+    def test_stop_paths(self):
+        rec = Recorder()
+        machines.LocalExecutor({"kind": "local"}, CFG, rec).stop("bad name;")
+        self.assertEqual(rec.calls, [])
+        rec = Recorder(res(1), res(0, "r1\n"))
+        with self.assertRaisesRegex(RuntimeError, "could not remove"):
+            machines.LocalExecutor({"kind": "local"}, CFG, rec).stop("r1")
+        # rm failed but container already gone: tolerated
+        machines.LocalExecutor({"kind": "local"}, CFG, Recorder(res(1), res(0, "other\n"))).stop("r1")
+
+    def test_ssh_executor_invalid_destination(self):
+        with self.assertRaisesRegex(ValueError, "invalid SSH destination"):
+            self.ssh(Recorder(), host=123)._command("x")
+
+
+class RealLaunch(unittest.TestCase):
+    """Exercises the Popen path used with the default runner (subprocess faked)."""
+
+    def proc(self, wait):
+        p = mock.MagicMock()
+        p.stdin = mock.MagicMock()
+        p.wait.side_effect = wait
+        return p
+
+    def launch(self, p):
+        ex = machines.LocalExecutor({"kind": "local"}, CFG)
+        with mock.patch.object(machines.subprocess, "Popen", return_value=p) as popen, \
+             mock.patch.object(machines.threading, "Thread") as thread:
+            try:
+                ex._launch("docker run x", "JIT\n")
+            finally:
+                self.popen_args = popen.call_args
+                self.thread = thread
+        return p
+
+    def test_exit_zero_returns(self):
+        p = self.launch(self.proc([0]))
+        p.stdin.write.assert_called_once_with(b"JIT\n")
+        self.assertEqual(self.popen_args.args[0], ["sh", "-c", "docker run x"])
+        self.assertEqual(self.popen_args.kwargs["stdout"], subprocess.DEVNULL)
+        self.thread.assert_not_called()
+
+    def test_exit_nonzero_raises(self):
+        with self.assertRaisesRegex(RuntimeError, "launch failed"):
+            self.launch(self.proc([3]))
+
+    def test_still_running_is_reaped_in_background(self):
+        p = self.launch(self.proc(subprocess.TimeoutExpired("x", 0.2)))
+        p.terminate.assert_not_called()
+        self.thread.assert_called_once_with(target=p.wait, daemon=True)
+
+    def test_write_error_terminates(self):
+        p = self.proc([0])
+        p.stdin.write.side_effect = BrokenPipeError
+        with self.assertRaises(BrokenPipeError):
+            self.launch(p)
+        p.terminate.assert_called_once()
+        self.thread.assert_called_once_with(target=p.wait, daemon=True)
+
+
+class Labels(unittest.TestCase):
+    def test_no_arch(self):
+        self.assertEqual(machines.machine_labels({"name": "Box", "extra_labels": " gpu, ,big "}),
+                         ["self-hosted", "fleet", "linux", "m-box", "gpu", "big"])
+
+    def test_extra_labels_are_normalized(self):
+        self.assertEqual(machines.parse_extra_labels(" GPU, ,big,gpu,cuda-12.4,x_y "), ("gpu", "big", "cuda-12.4", "x_y"))
+        self.assertEqual(machines.parse_extra_labels(""), ())
+
+    def test_extra_labels_reject_unsafe_or_reserved_values(self):
+        for text in ("a b", "gpu;rm -rf", "ünicode", "-lead", ".dot", "x" * 51, "a" * 601,
+                     ",".join(f"l{i}" for i in range(11)),
+                     "self-hosted", "fleet", "FLEET", "x64", "arm64", "linux", "macos",
+                     "m-other-worker", "ubuntu-latest", "ubuntu-24.04", "windows-latest", "macos-15", "xcode-27"):
+            with self.subTest(text=text[:20]), self.assertRaises(ValueError):
+                machines.parse_extra_labels(text)
+
+    def test_stored_invalid_labels_are_dropped_one_by_one(self):
+        self.assertEqual(machines.machine_labels({"name": "Box", "arch": "x64",
+                                                  "extra_labels": "linux,gpu,ubuntu-latest,a b,GPU"}),
+                         ["self-hosted", "fleet", "x64", "linux", "m-box", "gpu"])
+
+
+if __name__ == "__main__":
+    unittest.main()

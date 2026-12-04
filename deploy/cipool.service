@@ -1,0 +1,24 @@
+[Unit]
+Description=cipool: shared CI runner pool (router, dispatcher, dashboard)
+After=network-online.target tailscaled.service docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cipool
+# Add the user to the docker group (or use rootless docker) so it can start runner containers.
+Environment=CIPOOL_HOME=/var/lib/cipool
+Environment=CIPOOL_APP_DIR=/var/lib/cipool/app
+Environment=CIPOOL_TOKEN_DIR=/etc/cipool/tokens
+ExecStart=/usr/local/bin/cipool serve
+Restart=always
+RestartSec=5
+# SIGTERM starts a drain of up to stop_grace_s (default 20 s); keep this above it.
+TimeoutStopSec=30
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cipool
+StateDirectory=cipool
+
+[Install]
+WantedBy=multi-user.target

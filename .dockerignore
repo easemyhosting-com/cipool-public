@@ -1,0 +1,45 @@
+# Allow only inputs read by the control-plane Dockerfile.
+**
+!pyproject.toml
+!LICENSE
+!cipool/
+cipool/**
+!cipool/*.py
+!cipool/worker_bootstrap/
+!cipool/worker_bootstrap/*.sh
+!deploy/
+deploy/**
+!deploy/container-ssh.conf
+
+# Keep local Python scratch files out of the package input.
+cipool/.*
+!web/
+web/**
+!web/package.json
+!web/package-lock.json
+!web/next.config.ts
+!web/postcss.config.mjs
+!web/tsconfig.json
+!web/scripts/
+!web/scripts/**
+!web/src/
+!web/src/**
+web/src/**/*.test.ts
+web/src/**/*.test.tsx
+web/src/test/
+
+# Never send credentials or local state, even if a path above is allowed later.
+**/.env
+**/.env.*
+**/*.env
+**/*.pem
+**/*.key
+**/id_ed25519*
+**/id_rsa*
+**/known_hosts
+**/*authkey*
+**/tokens/
+**/*.db
+**/*.sqlite*
+**/.coverage
+**/node_modules/

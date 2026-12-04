@@ -1,0 +1,113 @@
+@import "tailwindcss";
+
+@theme inline {
+  --color-ink: var(--harbor-ink);
+  --color-primary: var(--harbor-brand);
+  --color-primary-hover: color-mix(in srgb, var(--harbor-brand) 88%, var(--harbor-ink));
+  --color-on-brand: var(--harbor-on-brand);
+  --color-green: var(--harbor-green);
+  --color-ok: var(--harbor-ok);
+  --color-ok-wash: color-mix(in srgb, var(--harbor-green) 12%, var(--harbor-surface));
+  --color-orange: var(--harbor-amber);
+  --color-warn: var(--harbor-warn);
+  --color-warn-wash: color-mix(in srgb, var(--harbor-amber) 12%, var(--harbor-surface));
+  --color-err: var(--harbor-danger);
+  --color-err-wash: color-mix(in srgb, var(--harbor-danger) 10%, var(--harbor-surface));
+  --color-dry: var(--harbor-dry);
+  --color-dry-wash: color-mix(in srgb, var(--harbor-dry) 10%, var(--harbor-surface));
+  --color-dry-line: color-mix(in srgb, var(--harbor-dry) 40%, var(--harbor-line));
+  --color-fog: var(--harbor-bg);
+  --color-surface: var(--harbor-surface);
+  --color-line: var(--harbor-line);
+  --color-field: var(--harbor-field);
+  --color-gray: var(--harbor-field);
+  --color-slate: var(--harbor-muted);
+  --font-sans: "Bricolage Grotesque Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Red Hat Mono Variable", ui-monospace, monospace;
+}
+
+@layer base {
+  :root {
+    color-scheme: light;
+    --harbor-bg: #f1f4f8;
+    --harbor-surface: #fff;
+    --harbor-line: #d8dfe8;
+    --harbor-ink: #131f2c;
+    --harbor-muted: #566474;
+    --harbor-field: #78889a;
+    --harbor-brand: #1e4e8c;
+    --harbor-on-brand: #fff;
+    --harbor-green: #2b8a57;
+    --harbor-ok: #20613d;
+    --harbor-amber: #b06a00;
+    --harbor-warn: #825000;
+    --harbor-danger: #a12d28;
+    --harbor-dry: #7048b8;
+  }
+
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --harbor-bg: #0e1621;
+    --harbor-surface: #152231;
+    --harbor-line: #243447;
+    --harbor-ink: #e6edf5;
+    --harbor-muted: #93a3b5;
+    --harbor-field: #6a7e96;
+    --harbor-brand: #6fa3f0;
+    --harbor-on-brand: #0a1626;
+    --harbor-green: #5bd08a;
+    --harbor-ok: #5bd08a;
+    --harbor-amber: #f0a93b;
+    --harbor-warn: #f0a93b;
+    --harbor-danger: #ff7b72;
+    --harbor-dry: #b79bf2;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"], [data-theme="dark"]) {
+      color-scheme: dark;
+      --harbor-bg: #0e1621;
+      --harbor-surface: #152231;
+      --harbor-line: #243447;
+      --harbor-ink: #e6edf5;
+      --harbor-muted: #93a3b5;
+      --harbor-field: #6a7e96;
+      --harbor-brand: #6fa3f0;
+      --harbor-on-brand: #0a1626;
+      --harbor-green: #5bd08a;
+      --harbor-ok: #5bd08a;
+      --harbor-amber: #f0a93b;
+      --harbor-warn: #f0a93b;
+      --harbor-danger: #ff7b72;
+      --harbor-dry: #b79bf2;
+    }
+  }
+
+  html {
+    color: var(--harbor-ink);
+    background: var(--harbor-bg);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection {
+    background: var(--harbor-brand);
+    color: var(--harbor-on-brand);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--harbor-brand);
+    outline-offset: 2px;
+  }
+
+  input { caret-color: var(--harbor-brand); }
+
+  .font-mono, .tabular { font-variant-numeric: tabular-nums; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

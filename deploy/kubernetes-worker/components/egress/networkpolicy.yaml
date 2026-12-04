@@ -1,0 +1,44 @@
+# Pods in the runner namespace may only resolve names through the cluster DNS and open HTTPS connections. The
+# policy selects every pod there, not only CIPool's label (cipool=1): a pod created with a stolen credential need
+# not carry it. GitHub's runner needs outbound HTTPS on 443 only. Plain NetworkPolicy cannot match host names, so this allows 443 to any
+# public address; restricting it to GitHub's domains needs a CNI with FQDN policies (for example Cilium's
+# toFQDNs or Calico's domain-based policies) or an egress proxy.
+#
+# Excluded: private, carrier-grade NAT (also the tailnet) and link-local ranges, so jobs cannot reach
+# cluster services, the tailnet or a cloud metadata endpoint. Pod and service CIDRs in those ranges are covered.
+# Enforced only by a CNI that implements NetworkPolicy egress (Calico, Cilium; k3s's bundled controller does).
+# Not covered: the node the pod runs on. Kubernetes documents that ipBlock rules always allow traffic to and from
+# the pod's node, so services on the node's own addresses (kubelet, SSH, node ports) may stay reachable. Block
+# those with host firewall rules on the nodes or a CNI host-endpoint policy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cipool-runners-egress
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    # DNS. The labels match CoreDNS on kubeadm and k3s; change them if your resolver differs (NodeLocal DNSCache
+    # listens on a link-local address and needs its own rule).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 127.0.0.0/8]  # reserved ranges are excluded (dropped); hygiene: allow
+        - ipBlock:
+            cidr: ::/0
+            except: ["fc00::/7", "fe80::/10", "::1/128"]
+      ports:
+        - protocol: TCP
+          port: 443

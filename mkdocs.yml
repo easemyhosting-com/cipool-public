@@ -1,0 +1,71 @@
+# Documentation site configuration. Built with Zensical (https://zensical.org), which reads mkdocs.yml.
+# Kept within what Material for MkDocs 9.7 also reads, so `mkdocs build` is the fallback.
+# Build locally: pip install zensical==0.1.4 && zensical build && python3 scripts/docs_mermaid.py site
+# Not deployed while the repository is private; see docs/ROADMAP.md (Documentation).
+site_name: CIPool
+site_description: A shared CI runner pool with billing-aware routing for GitHub Actions.
+# Set to the public site URL, including the project subpath, when publishing.
+site_url: !ENV CIPOOL_DOCS_SITE_URL
+docs_dir: docs
+site_dir: site
+strict: false
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - search.highlight
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+nav:
+  - Home: index.md
+  - Getting started:
+      - Onboarding: ONBOARDING.md
+      - User journeys: USER_JOURNEYS.md
+      - GitHub App setup: GITHUB_APP.md
+  - Guides:
+      - Overview: guides/index.md
+      - Controller on Docker Compose: guides/controller-docker-compose.md
+      - Controller on Kubernetes or K3s: guides/controller-kubernetes.md
+      - Tailscale setup: guides/tailscale.md
+      - GitHub App and billing: guides/github-app-and-billing.md
+      - Add a Linux worker: guides/linux-worker.md
+      - Add a macOS worker: guides/macos-worker.md
+      - Kubernetes namespace as a worker: guides/kubernetes-namespace-worker.md
+      - Going live: guides/going-live.md
+      - Roll back or drain a worker: guides/rollback-and-drain.md
+  - Reference: REFERENCE.md
+  - Deploy:
+      - Docker Compose: DOCKER.md
+      - Kubernetes: KUBERNETES.md
+  - Design:
+      - Architecture: ARCHITECTURE.md
+      - Dashboard: UI_ARCHITECTURE.md
+      - FleetHub observations: FLEETHUB_OBSERVATION_REVIEW.md
+      - Threat model: security/THREAT_MODEL.md
+  - Roadmap: ROADMAP.md

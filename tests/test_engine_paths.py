@@ -1,0 +1,595 @@
+"""Engine path coverage. SIMULATED: fake GitHub transport, fake shell, fixed clock. No network."""
+import io, json, os, tempfile, threading, unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from test_cipool import NOW, FakeShell, add_machine, add_repo, make_engine, queue_job
+from cipool import engine
+from cipool.db import DB
+from cipool.engine import Engine, Service, load_config, percentile
+from cipool.github import GHError
+
+LINUX_SAMPLE = "linux 8\n0.5 0.5 0.5 1/1 1\nMemTotal: 16777216\nMemAvailable: 8388608\n"
+
+
+class ScriptShell(FakeShell):
+    """FakeShell with switchable docker ping/list/capacity results."""
+    def __init__(self):
+        super().__init__()
+        self.ping_fail = self.list_fail = self.capacity_raise = False
+        self.sample = ""
+
+    def __call__(self, cmd, input=None, timeout=60):
+        text = " ".join(cmd)
+        if "docker info" in text and self.ping_fail:
+            self.cmds.append(cmd)
+            return SimpleNamespace(returncode=1, stdout="", stderr="down")
+        if "docker ps" in text and self.list_fail:
+            self.cmds.append(cmd)
+            return SimpleNamespace(returncode=1, stdout="", stderr="")
+        if "uname -s" in text:
+            self.cmds.append(cmd)
+            if self.capacity_raise:
+                raise TimeoutError
+            return SimpleNamespace(returncode=0, stdout=self.sample, stderr="")
+        return super().__call__(cmd, input, timeout)
+
+
+def engine_with(shell=None, live=True, **cfg):
+    e, db, g, sh = make_engine(live=live)
+    if shell is not None:
+        e.run = sh = shell
+    e.cfg.update(cfg)
+    return e, db, g, sh
+
+
+def docker_runs(sh):
+    return [c for c in sh.cmds if "docker run" in " ".join(c)]
+
+
+class Config(unittest.TestCase):
+    def test_invalid_usage_settings_stop_startup(self):
+        from cipool.engine import DEFAULTS
+        bad = [("enabled", "yes"), ("uncalibrated_margin", -1), ("uncalibrated_margin", float("nan")),
+               ("calibration_max_age_days", 0), ("calibration_max_age_days", -3), ("min_coverage", 0),
+               ("min_coverage", 1.2), ("min_coverage", True), ("min_calibration_minutes", "30"),
+               ("max_requests_per_cycle", 0), ("max_requests_per_cycle", 2.5), ("max_requests_per_cycle", True),
+               ("max_runs_per_cycle", -1), ("rates_usd", {"linux": "cheap"})]
+        for key, value in bad:
+            with self.subTest(key=key, value=value):
+                cfg = json.loads(json.dumps(DEFAULTS))
+                cfg["usage"] = {key: value}
+                with self.assertRaises(ValueError):
+                    Engine(self.memory_db(), gh=object(), cfg=cfg)
+        cfg = json.loads(json.dumps(DEFAULTS))
+        cfg["usage"] = {"min_coverage": 1, "uncalibrated_margin": 0, "max_requests_per_cycle": 50,
+                        "rates_usd": {"linux": "0.006"}}
+        Engine(self.memory_db(), gh=object(), cfg=cfg)  # boundary values and a quoted rate are accepted
+
+    def memory_db(self):
+        db = DB(":memory:")
+        self.addCleanup(db._mem.close)
+        return db
+
+    def test_load_config_merges_tables_and_replaces_scalars(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "c.toml")
+            with open(path, "w") as f:
+                f.write('stuck_minutes = 3\nfleet_labels = ["self-hosted"]\n[runner]\nuid = 2000\n')
+            cfg = load_config(path)
+        self.assertEqual(cfg["stuck_minutes"], 3)
+        self.assertEqual(cfg["fleet_labels"], ["self-hosted"])
+        self.assertEqual(cfg["runner"]["uid"], 2000)
+        self.assertEqual(cfg["runner"]["gid"], 1000)  # merged, not replaced
+        self.assertEqual(load_config(os.path.join("/nonexistent", "x.toml"))["stuck_minutes"], 15)
+
+    def test_invalid_runner_config_sets_live_blocker(self):
+        e, db, *_ = make_engine()
+        cfg = json.loads(json.dumps(e.cfg))
+        cfg["runner"]["image"] = ""
+        blocked = Engine(db, gh=e.gh, cfg=cfg, run=FakeShell(), now=lambda: NOW)
+        self.assertTrue(blocked.live_blocker)
+        self.assertIsNone(e.live_blocker)
+
+    def test_notify_posts_only_when_configured(self):
+        e, *_ = make_engine()
+        with mock.patch.object(engine.urllib.request, "urlopen") as urlopen:
+            e.notify("k", "key", "nothing")
+            urlopen.assert_not_called()
+            e.cfg["ntfy_url"] = "https://ntfy.example/topic"
+            e.notify("machine-down", "m1", "probe failed")
+        req = urlopen.call_args[0][0]
+        self.assertEqual(req.full_url, "https://ntfy.example/topic")
+        self.assertEqual(req.data, b"machine-down: probe failed")
+        self.assertEqual(req.get_method(), "POST")
+
+
+class Discovery(unittest.TestCase):
+    def test_discover_skips_when_discovery_lock_is_held(self):
+        e, db, g, _ = make_engine()
+        with db.operation("discovery"):
+            e.discover()
+        self.assertEqual(g.calls, [])
+
+    def test_local_arch_token_kind_errors_and_failed_checks(self):
+        e, db, g, sh = make_engine()
+        add_machine(db, "box")
+        db.x("UPDATE machines SET arch='' WHERE name='box'")
+        db.x("INSERT INTO owners(login) VALUES('carol')")
+        e.gh.tokens.accounts = lambda: ["alice", "bob", "carol"]
+        e.gh.tokens.kind = mock.Mock(side_effect=RuntimeError("source down"))
+        e.gh.check_token = lambda login: (401, None) if login == "carol" else (200, None)
+        def list_repos(login):
+            if login == "bob":
+                raise GHError(502, "bad gateway")
+            return [{"owner": {"login": "alice"}, "full_name": "alice/app", "name": "app", "private": True}]
+        e.gh.list_repos = list_repos
+        add_repo(db, "carol/kept")
+        e.discover()
+        self.assertEqual(db.one("SELECT arch FROM machines WHERE name='box'")["arch"], "x64")
+        rows = {r["login"]: r for r in db.q("SELECT * FROM owners")}
+        self.assertEqual((rows["alice"]["token_ok"], rows["alice"]["token_kind"]), (1, ""))
+        self.assertEqual((rows["carol"]["token_ok"], rows["carol"]["token_note"]), (0, "token check HTTP 401"))
+        self.assertIn("repo list failed", rows["bob"]["token_note"])
+        self.assertEqual(db.one("SELECT enabled, accessible FROM repos WHERE full_name='alice/app'"),
+                         {"enabled": 0, "accessible": 1})
+        # a failed token check must not mark that owner's repos inaccessible
+        self.assertEqual(db.one("SELECT accessible FROM repos WHERE full_name='carol/kept'")["accessible"], 1)
+
+
+class Collection(unittest.TestCase):
+    def test_stale_run_records_completed_state(self):
+        e, db, g, _ = make_engine()
+        add_repo(db, "alice/app")
+        queue_job(g, "alice/app", 7)
+        e.collect()
+        g.runs_["alice/app"] = []
+        g.jobs_[7] = [{"id": 7, "status": "completed", "conclusion": "success", "labels": ["self-hosted", "fleet"]},
+                      {"id": 8, "status": "in_progress", "labels": []}]
+        e.collect()
+        self.assertEqual(db.one("SELECT status, conclusion FROM jobs WHERE id=7"), {"status": "completed", "conclusion": "success"})
+        self.assertIsNone(db.one("SELECT 1 FROM jobs WHERE id=8"))
+
+    def test_poll_failure_alerts_except_rate_limit(self):
+        e, db, g, _ = make_engine(live=False)
+        add_repo(db, "alice/app")
+        add_repo(db, "bob/lib")
+        def runs(owner, repo, status):
+            raise GHError(429) if owner == "alice" else ValueError("bad payload")
+        e.gh.runs = runs
+        e.collect()
+        self.assertEqual(e.errors, {"alice/app": 429, "bob/lib": 0})
+        alerts = {r["key"] for r in db.q("SELECT key FROM alerts WHERE kind='poll-failed' AND resolved_at IS NULL")}
+        self.assertEqual(alerts, {"bob/lib"})
+        # jobs_checked_at stays cleared so stale demand is never dispatched
+        self.assertIsNone(db.one("SELECT jobs_checked_at FROM repos WHERE full_name='bob/lib'")["jobs_checked_at"])
+
+
+class Reconcile(unittest.TestCase):
+    def test_backoff_skips_probe(self):
+        e, db, _, sh = make_engine()
+        add_machine(db, "m1")
+        db.x("UPDATE machines SET backoff_until=? WHERE name='m1'", (NOW + 60,))
+        e.reconcile_machines()
+        self.assertEqual(sh.cmds, [])
+
+    def test_probe_failure_backoff_and_alert_threshold(self):
+        sh = ScriptShell(); sh.ping_fail = True
+        e, db, *_ = engine_with(sh)
+        add_machine(db, "m1")
+        db.x("UPDATE machines SET fail_count=2 WHERE name='m1'")
+        e.reconcile_machines()
+        m = db.one("SELECT * FROM machines WHERE name='m1'")
+        self.assertEqual((m["fail_count"], m["online"], m["backoff_until"]), (3, 1, NOW + 120))
+        self.assertTrue(db.one("SELECT 1 FROM alerts WHERE kind='machine-down' AND key='m1'"))
+
+    def test_probe_failure_below_threshold_no_alert(self):
+        sh = ScriptShell(); sh.list_fail = True
+        e, db, *_ = engine_with(sh)
+        add_machine(db, "m1")
+        e.reconcile_machines()
+        self.assertEqual(db.one("SELECT fail_count FROM machines")["fail_count"], 1)
+        self.assertIsNone(db.one("SELECT 1 FROM alerts"))
+
+    def test_gone_container_revived_as_orphan_and_capacity_sampled(self):
+        sh = ScriptShell(); sh.sample = LINUX_SAMPLE
+        e, db, *_ = engine_with(sh)
+        add_machine(db, "m1")
+        sh.containers.update({"cipool-m1-a", "cipool-m1-b", "cipool-m1-busy"})
+        db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('cipool-m1-busy','m1','alice/app','busy',?)", (NOW - 999,))
+        db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('cipool-m1-a','m1','alice/app','gone',?)", (NOW - 999,))
+        db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('cipool-m1-new','m1','alice/app','idle',?)", (NOW - 5,))
+        e.reconcile_machines()
+        states = {r["name"]: r["state"] for r in db.q("SELECT name,state FROM runners")}
+        self.assertEqual(states, {"cipool-m1-a": "orphan", "cipool-m1-b": "orphan", "cipool-m1-new": "idle", "cipool-m1-busy": "busy"})
+        m = db.one("SELECT * FROM machines WHERE name='m1'")
+        self.assertEqual((m["cpu_cores"], m["ram_total_mib"], m["ram_available_mib"], m["capacity_checked_at"]),
+                         (8, 16384, 8192, NOW))
+
+    def test_capacity_probe_error_leaves_old_reading(self):
+        sh = ScriptShell(); sh.capacity_raise = True
+        e, db, *_ = engine_with(sh)
+        add_machine(db, "m1")
+        e.reconcile_machines()
+        m = db.one("SELECT * FROM machines")
+        self.assertIsNone(m["capacity_checked_at"])
+        self.assertEqual(m["fail_count"], 0)
+
+
+class SpawnAndReap(unittest.TestCase):
+    def setUp(self):
+        self.e, self.db, self.g, self.sh = make_engine()
+        add_repo(self.db, "alice/app")
+        add_machine(self.db, "m1")
+
+    def test_spawn_aborts_when_live_mode_drops_after_repo_check(self):
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        answers = iter([True, False])
+        plan = self.e.dispatch(apply=True, can_apply=lambda: next(answers))
+        self.assertEqual(plan[0]["action"], "wait")
+        self.assertEqual(self.db.q("SELECT * FROM runners"), [])
+        self.assertEqual(docker_runs(self.sh), [])
+        self.assertFalse(any("generate-jitconfig" in p for _, p in self.g.calls))
+
+    def test_reap_does_nothing_in_dry_run(self):
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','stopping',?)", (NOW,))
+        self.e.reap(apply=False)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+        self.assertEqual(self.sh.cmds, [])
+
+    def test_reap_stops_when_live_mode_drops(self):
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','stopping',?)", (NOW,))
+        self.e.reap(apply=True, can_apply=lambda: False)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+
+    def test_reap_admits_no_cleanup_write_when_shutdown_starts_during_runner_lookup(self):
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','stopping',?)", (NOW,))
+
+        def runners(owner, repo):
+            self.e.draining.set()
+            return [{"name": "r1", "id": 5, "busy": False}]
+
+        self.e.gh.runners = runners
+        self.e.reap(apply=True)
+        self.assertEqual(self.g.deleted, [])
+        self.assertEqual(self.sh.cmds, [])
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+
+    def test_reap_paths(self):
+        rows = [("young", "m1", "starting", NOW - 10, None),
+                ("offline", "m2", "stopping", NOW - 10, None),
+                ("busy", "m1", "stopping", NOW - 10, None),
+                ("unregistered", "m1", "stopping", NOW - 10, None)]
+        add_machine(self.db, "m2", online=0)
+        for name, m, st, at, rid in rows:
+            self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at,runner_id) VALUES(?,?,'alice/app',?,?,?)",
+                      (name, m, st, at, rid))
+        self.g.runners_["alice/app"] = [{"name": "busy", "id": 5, "busy": True, "status": "online"}]
+        self.e.reap(apply=True)
+        states = {r["name"]: r["state"] for r in self.db.q("SELECT name,state FROM runners")}
+        self.assertEqual(states, {"young": "starting", "offline": "stopping", "busy": "busy", "unregistered": "gone"})
+        self.assertEqual(self.g.deleted, [])  # nothing registered, no runner id: no GitHub delete
+
+
+class TickAndStats(unittest.TestCase):
+    def test_tick_skips_when_dispatch_lock_held(self):
+        e, db, g, sh = make_engine()
+        with db.operation("dispatch"):
+            e.tick()
+        self.assertEqual(sh.cmds, [])
+        self.assertIsNone(e.plan_checked_at)
+
+    def test_tick_live_reaps_and_skips_inventory_when_discovery_busy(self):
+        e, db, g, sh = make_engine()
+        add_machine(db, "m1")
+        db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('cipool-m1-x','m1','alice/app','stopping',?)", (NOW,))
+        with db.operation("discovery"):
+            e.tick()
+        self.assertFalse(any(c[-2:] == ["status", "--json"] for c in sh.cmds))
+        self.assertEqual(db.one("SELECT state FROM runners")["state"], "gone")
+        self.assertEqual(e.plan_checked_at, NOW)
+
+    def test_stats_ignore_rows_without_created_at(self):
+        e, db, *_ = make_engine()
+        db.x("""INSERT INTO jobs(id,repo,labels,status,conclusion,created_at,started_at,completed_at)
+                VALUES(1,'alice/app','[]','completed','success',NULL,?,?)""", (NOW - 20, NOW - 10))
+        db.x("""INSERT INTO jobs(id,repo,labels,status,conclusion,created_at,started_at,completed_at)
+                VALUES(2,'alice/app','["self-hosted","fleet"]','completed','failure',?,?,?)""", (NOW - 30, NOW - 20, NOW - 10))
+        self.assertEqual(e.stats(), [{"repo": "alice/app", "runner": "pool", "jobs": 1, "queue_p50": 10.0,
+                                      "queue_p90": 10.0, "run_p50": 10.0, "run_p90": 10.0, "failed": 1}])
+        self.assertIsNone(percentile([], 50))
+
+
+class Workers(unittest.TestCase):
+    def test_add_ssh_worker_validation(self):
+        e, db, *_ = make_engine()
+        with self.assertRaisesRegex(ValueError, "SSH login"):
+            e.add_ssh_worker("w", "w.example", "", 2, "always_on")
+        with self.assertRaisesRegex(ValueError, "1–32"):
+            e.add_ssh_worker("w", "w.example", "ci", 0, "always_on")
+        with self.assertRaisesRegex(ValueError, "worker class"):
+            e.add_ssh_worker("w", "w.example", "ci", 2, "spot")
+        self.assertEqual(db.q("SELECT * FROM machines"), [])
+        e.add_ssh_worker("w", "w.example", "ci", 2, "always_on")
+        self.assertEqual(db.one("SELECT kind, enabled, slots FROM machines"), {"kind": "manual", "enabled": 0, "slots": 2})
+
+
+class SnapshotHealthService(unittest.TestCase):
+    def test_snapshot_marks_pool_and_prioritizable_jobs(self):
+        e, db, g, _ = make_engine()
+        add_repo(db, "alice/app")
+        queue_job(g, "alice/app", 1)
+        queue_job(g, "alice/app", 2, labels=("ubuntu-latest",))
+        e.collect()
+        jobs = {j["id"]: j for j in e.snapshot()["queue"]}
+        self.assertEqual((jobs[1]["pool"], jobs[1]["can_prioritize"]), (True, True))
+        self.assertEqual((jobs[2]["pool"], jobs[2]["can_prioritize"]), (False, False))
+
+    def test_snapshot_reports_repo_caps_for_the_dashboard(self):
+        e, db, *_ = make_engine()
+        add_repo(db, "alice/app")
+        db.x("UPDATE repos SET max_slots=2, expected_job_minutes=12, concurrent_jobs=3 WHERE full_name='alice/app'")
+        repo = next(r for r in e.snapshot()["repos"] if r["full_name"] == "alice/app")
+        self.assertEqual((repo["max_slots"], repo["expected_job_minutes"], repo["concurrent_jobs"]), (2, 12, 3))
+
+    def test_health_staleness_and_auth_with_app(self):
+        e, *_ = make_engine()
+        e.loop_health = {"discover": {"ok": True, "checked_at": NOW},
+                         "tick": {"ok": True, "checked_at": NOW},
+                         "router": {"ok": True, "checked_at": NOW - 10_000}}
+        h = e.health()
+        self.assertFalse(h["ok"])
+        self.assertEqual({k: v["stale"] for k, v in h["loops"].items()}, {"discover": False, "tick": False, "router": True})
+        e.loop_health["router"]["checked_at"] = NOW
+        self.assertTrue(e.health()["ok"])
+        app = mock.Mock(); app.status.return_value = {"configured": True}
+        e.gh.tokens.app = app
+        self.assertEqual(e.auth_status(), {"configured": True})
+        app.status.assert_called_once_with(["alice", "bob"])
+
+    def test_service_loop_records_health_and_alerts(self):
+        e, db, *_ = make_engine(live=False)
+        svc = Service(e)
+        calls = []
+        def ok():
+            calls.append("ok")
+        def bad():
+            svc.stop_ev.set()
+            raise RuntimeError("boom")
+        svc.stop_ev.wait = lambda every: svc.stop_ev.set() if calls else None
+        svc._loop("discover", ok, 0)
+        self.assertEqual(e.loop_health["discover"], {"ok": True, "checked_at": NOW})
+        svc.stop_ev.clear()
+        svc._loop("tick", bad, 0)
+        self.assertEqual(e.loop_health["tick"], {"ok": False, "checked_at": NOW})
+        self.assertTrue(db.one("SELECT 1 FROM alerts WHERE kind='service-error' AND key='tick'"))
+
+    def test_service_continues_after_failure_to_persist_an_alert(self):
+        e, db, *_ = make_engine(live=False)
+        svc = Service(e)
+        cycle = mock.Mock(side_effect=RuntimeError("cycle"))
+
+        def run():
+            if cycle.call_count:
+                svc.stop_ev.set()
+                return
+            cycle()
+
+        with mock.patch.object(db, "raise_alert", side_effect=OSError("test")), mock.patch("sys.stderr") as stderr:
+            svc._loop("tick", run, 0)
+        cycle.assert_called_once_with()
+        self.assertTrue(e.loop_health["tick"]["ok"])
+        written = "".join(c.args[0] for c in stderr.write.call_args_list)
+        self.assertIn("cipool: tick cycle failed\nTraceback", written)
+        self.assertIn("RuntimeError: cycle", written)
+        self.assertIn("cipool: could not record the tick cycle failure\nTraceback", written)
+        self.assertIn("OSError: test", written)
+
+    def test_loop_failure_logging_survives_a_broken_stderr(self):
+        with mock.patch("sys.stderr") as stderr:
+            stderr.write.side_effect = BrokenPipeError()
+            try:
+                raise RuntimeError("cycle")
+            except RuntimeError:
+                engine._log_failure("cipool: tick cycle failed")
+
+    def test_service_start_runs_each_loop_then_stops(self):
+        e, db, *_ = make_engine(live=False)
+        e.cfg.update(discovery_interval_s=3600, loop_interval_s=3600, router_interval_s=3600)
+        ran = {name: threading.Event() for name in ("discover", "tick", "router")}
+        e.discover = lambda: ran["discover"].set()
+        e.tick = lambda: ran["tick"].set()
+        e.router.run = lambda apply, can_apply: (self.assertFalse(apply), ran["router"].set())
+        svc = Service(e)
+        svc.start()
+        for ev in ran.values():
+            self.assertTrue(ev.wait(5))
+        svc.stop()
+        for t in svc.threads:
+            t.join(5)
+            self.assertFalse(t.is_alive())
+
+
+    def test_router_sends_no_variable_write_after_stop(self):
+        """stop() during a live router cycle: the write that has not gone out yet is refused, not sent."""
+        e, db, g, _ = make_engine(live=True)
+        add_repo(db, "alice/app")
+        add_machine(db, "m1")
+        g.usage["alice"] = {"usageItems": [{"product": "Actions", "sku": "Actions Linux", "unitType": "Minutes",
+                                            "quantity": 1900, "repositoryName": "app"}]}
+        svc = Service(e)
+        read = e.gh.get_variable
+
+        def stop_during_read(login, repo):
+            svc.stop()  # SIGTERM arrives while the router reads the live value
+            return read(login, repo)
+        with mock.patch.object(e.gh, "get_variable", side_effect=stop_during_read):
+            svc._route()
+        self.assertEqual([c for c in g.calls if c[0] in ("PATCH", "POST") and "variables" in c[1]], [])
+        self.assertNotIn("alice/app", g.vars)
+        with mock.patch.object(e.gh, "get_variable", side_effect=read):
+            Service(e)._route()  # a running service still writes
+        self.assertIn("alice/app", g.vars)
+
+
+class ServiceDrain(unittest.TestCase):
+    """R4 graceful stop. SIMULATED: real threads, fake GitHub and shell; no supervisor or signal is involved."""
+
+    def _service(self, grace_s, blocker):
+        e, db, *_ = make_engine(live=False)
+        e.cfg.update(discovery_interval_s=3600, loop_interval_s=3600, router_interval_s=3600)
+        e.tick = lambda: None
+        e.router.run = lambda apply, can_apply: None
+        e.discover = blocker
+        svc = Service(e, stop_grace_s=grace_s)
+        return e, svc
+
+    def test_stop_waits_for_a_running_cycle_to_finish(self):
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def discover():
+            started.set()
+            release.wait(5)
+            finished.set()
+        e, svc = self._service(5, discover)
+        svc.start()
+        self.assertTrue(started.wait(5))
+        threading.Timer(0.2, release.set).start()
+        self.assertEqual(svc.stop(), [])
+        self.assertTrue(finished.is_set(), "stop() returned before the running cycle finished")
+        self.assertTrue(e.draining.is_set())
+        self.assertFalse(any(t.is_alive() for t in svc.threads))
+
+    def test_stop_gives_up_after_the_grace_period_and_names_the_loop(self):
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def discover():
+            started.set()
+            release.wait(5)
+        e, svc = self._service(0.1, discover)
+        svc.start()
+        self.assertTrue(started.wait(5))
+        self.assertEqual(svc.stop(), ["discover"])
+
+    def test_grace_comes_from_config_and_is_validated(self):
+        e, *_ = make_engine(live=False)
+        self.assertEqual(Service(e).stop_grace_s, 20)
+        e.cfg["stop_grace_s"] = 45
+        self.assertEqual(Service(e).stop_grace_s, 45)
+        for bad in (-1, 601, 2.5, "20", True):
+            with self.assertRaisesRegex(ValueError, "stop_grace_s"):
+                engine.validate_stop_grace(bad)
+
+    def _live_engine(self):
+        e, db, g, sh = make_engine()
+        add_repo(db, "alice/app")
+        add_machine(db, "m1")
+        queue_job(g, "alice/app", 1)
+        e._sync_inventory = e.reconcile_machines = lambda: None  # probes are covered elsewhere; keep m1 online
+        return e, db, g, sh
+
+    def test_draining_tick_launches_and_reaps_nothing(self):
+        e, db, g, sh = self._live_engine()
+        db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('old','m1','alice/app','stopping',?)", (NOW,))
+        e.draining.set()
+        e.tick()
+        self.assertEqual(e.last_plan[0]["action"], "spawn")  # planned, not launched
+        self.assertEqual(docker_runs(sh), [])
+        self.assertFalse(any("generate-jitconfig" in p for _, p in g.calls))
+        self.assertEqual(db.one("SELECT state FROM runners WHERE name='old'")["state"], "stopping")
+
+    def test_drain_during_a_launch_leaves_the_runner_for_the_next_start(self):
+        """Stop arrives after GitHub minted the JIT config: no container starts; the row stays for the next reap."""
+        e, db, g, sh = self._live_engine()
+        mint = e.gh.jit_config
+
+        def mint_then_stop(*args, **kwargs):
+            result = mint(*args, **kwargs)
+            e.draining.set()
+            return result
+        with mock.patch.object(e.gh, "jit_config", side_effect=mint_then_stop):
+            e.tick()
+        self.assertEqual(docker_runs(sh), [])
+        self.assertEqual(db.one("SELECT state FROM runners")["state"], "stopping")
+        first = db.one("SELECT name FROM runners")["name"]
+        e.draining.clear()  # the next start
+        e.now = lambda: NOW + 3600  # past the spawn grace, so reap cleans the leftover row
+        e.tick()
+        self.assertEqual(db.one("SELECT state FROM runners WHERE name=?", (first,))["state"], "gone")
+
+    def test_draining_health_pass_does_not_reap(self):
+        e, db, g, sh = make_engine()
+        add_repo(db, "alice/app")
+        add_machine(db, "m1")
+        report = {"machines": {}, "stuck_runners": [{"name": "r1", "machine": "m1", "repo": "alice/app",
+                                                    "reasons": ["x"], "reason": "x", "auto_unblock": "reap"}]}
+        e.draining.set()
+        with mock.patch.object(e, "health_report", return_value=report), \
+                mock.patch.object(e, "_unblock") as unblock:
+            e.health_pass()
+        unblock.assert_not_called()
+
+
+class ServiceWatchdog(unittest.TestCase):
+    """Simulated: fake clock and fake exit; the decision is checked without running the watchdog thread."""
+
+    def setUp(self):
+        self.e, self.db, *_ = make_engine(live=False)
+        self.clock = [NOW]
+        self.e.now = lambda: self.clock[0]
+        self.exits = []
+        self.svc = Service(self.e, hang_limit_s=900, exit=self.exits.append)
+        self.svc.stop_ev.wait = lambda every: self.svc.stop_ev.set()  # one cycle per _loop call
+
+    def test_long_hung_cycle_triggers_exit(self):
+        seen = []
+        def hangs():
+            self.clock[0] += 901
+            seen.append(self.svc.hung_loops(self.e.now()))
+        self.svc._loop("router", hangs, 0)
+        self.assertEqual(seen, [[("router", 901)]])
+        self.svc.cycle_started["router"] = NOW  # the same cycle, still running
+        self.svc.stop_ev.clear()
+        ticks = iter([False, True])
+        self.svc.stop_ev.wait = lambda every: next(ticks)
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            self.svc._watch()
+        self.assertEqual(self.exits, [3])
+        self.assertIn("router cycle running 901s (limit 900s)", err.getvalue())
+
+    def test_cycle_that_raised_does_not_trigger_exit(self):
+        def fails():
+            self.clock[0] += 5
+            raise RuntimeError("boom")
+        self.svc._loop("tick", fails, 0)
+        self.clock[0] += 10_000
+        self.assertEqual(self.svc.hung_loops(self.e.now()), [])
+        self.assertTrue(self.db.one("SELECT 1 FROM alerts WHERE kind='service-error' AND key='tick'"))
+
+    def test_fast_cycle_does_not_trigger_exit(self):
+        seen = []
+        def quick():
+            self.clock[0] += 899
+            seen.append(self.svc.hung_loops(self.e.now()))
+        self.svc._loop("discover", quick, 0)
+        self.assertEqual(seen, [[]])
+
+    def test_finished_cycle_clears_its_start_time(self):
+        during = []
+        self.svc._loop("discover", lambda: during.append(dict(self.svc.cycle_started)), 0)
+        self.assertEqual(during, [{"discover": NOW}])
+        self.assertEqual(self.svc.cycle_started, {})
+
+    def test_watchdog_stays_quiet_until_stopped_when_nothing_hangs(self):
+        self.svc.cycle_started["tick"] = NOW
+        self.clock[0] += 900
+        ticks = iter([False, False, True])
+        self.svc.stop_ev.wait = lambda every: next(ticks)
+        self.svc._watch()
+        self.assertEqual(self.exits, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

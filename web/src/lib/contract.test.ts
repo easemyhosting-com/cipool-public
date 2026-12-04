@@ -1,0 +1,47 @@
+// Contract tests: fixtures are real responses captured from the controller (tests/preview_dashboard.py fleet,
+// simulated GitHub and machines). If the Python payload changes shape, these fail.
+import { describe, expect, it } from "vitest";
+import integrations from "@/test/fixtures/integrations.json";
+import onboarding from "@/test/fixtures/onboarding.json";
+import state from "@/test/fixtures/state.json";
+import { FleetStateSchema, IntegrationsSchema, OnboardingSchema } from "./types";
+
+describe("controller payload contract", () => {
+  it("parses /api/v1/integrations", () => {
+    const parsed = IntegrationsSchema.parse(integrations);
+    expect(parsed.integrations.map((c) => c.id)).toContain("github_app");
+    expect(new Set(parsed.integrations.map((c) => c.group))).toEqual(new Set(["github", "compute", "observability", "optional"]));
+  });
+
+  it("parses /api/v1/onboarding with six ordered steps", () => {
+    const parsed = OnboardingSchema.parse(onboarding);
+    expect(parsed.total).toBe(6);
+    expect(parsed.steps.map((s) => s.id)).toEqual([
+      "connect_github", "authorize_billing", "choose_repositories", "add_worker", "review_routing", "go_live",
+    ]);
+  });
+
+  it("parses /api/v1/state and normalizes SQLite flags to numbers", () => {
+    const parsed = FleetStateSchema.parse(state);
+    expect(parsed.machines.length).toBeGreaterThan(0);
+    for (const m of parsed.machines) expect(typeof m.enabled).toBe("number");
+  });
+
+  it("accepts accounts from controllers that predate the usage ledger", () => {
+    const older = structuredClone(integrations) as { github: { accounts: Record<string, unknown>[] } };
+    expect(older.github.accounts.length).toBeGreaterThan(0);
+    for (const account of older.github.accounts) {
+      for (const field of ["usage_mode", "usage_source", "pool_minutes", "pool_saved_usd"]) delete account[field];
+    }
+    const parsed = IntegrationsSchema.parse(older);
+    for (const account of parsed.github.accounts) {
+      expect(account).toMatchObject({ usage_mode: "auto", usage_source: null, pool_minutes: 0, pool_saved_usd: 0 });
+    }
+  });
+
+  it("rejects payloads with unknown statuses", () => {
+    const broken = structuredClone(integrations);
+    broken.integrations[0].status = "mystery";
+    expect(IntegrationsSchema.safeParse(broken).success).toBe(false);
+  });
+});

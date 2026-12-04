@@ -1,0 +1,191 @@
+"use client";
+import Link from "next/link";
+import { useEffect, useRef, useState } from "react";
+import { Button } from "@/components/Button";
+import { Fact, FeedbackLine, PAGE, useAction } from "@/components/Operations";
+import { Banner, PageHeader } from "@/components/PageHeader";
+import { StatusPill } from "@/components/StatusPill";
+import { api } from "@/lib/api";
+import { healthOverrides } from "@/lib/operations";
+import type { FleetState } from "@/lib/types";
+import { usePoll } from "@/lib/usePoll";
+
+type Action = ReturnType<typeof useAction>;
+
+const HEALTH: Record<string, { label: string; unit: string; help: string }> = {
+  heartbeat_retention_h: { label: "Heartbeat history", unit: "h", help: "How long worker heartbeats are kept (1–168)." },
+  stale_heartbeat_s: { label: "Silent after", unit: "s", help: "No successful heartbeat for this long marks a worker silent (30–86400)." },
+  stuck_runner_s: { label: "Stuck after", unit: "s", help: "A runner busy this long with no completed job is stuck (600–432000)." },
+  auto_unblock: { label: "Auto unblock", unit: "", help: "off, report (raise an alert) or reap (remove stuck runners, drain silent workers)." },
+};
+const SOURCE: Record<string, string> = { worker: "Worker override", settings: "Saved setting", config: "config.toml", default: "Default" };
+
+function Mode({ data, action }: { data: FleetState; action: Action }) {
+  const [confirming, setConfirming] = useState(false);
+  const launchButton = useRef<HTMLButtonElement>(null);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const restoreFocus = useRef(false);
+  const busy = action.pending !== null;
+  const showConfirmation = confirming && !data.live && !data.live_blocker;
+  useEffect(() => {
+    if (showConfirmation) {
+      cancelButton.current?.focus();
+    } else if (restoreFocus.current) {
+      launchButton.current?.focus();
+      restoreFocus.current = false;
+    }
+  }, [showConfirmation]);
+
+  function cancel() {
+    restoreFocus.current = true;
+    setConfirming(false);
+  }
+
+  if (data.live) {
+    return (
+      <div className="flex flex-col gap-3">
+        <p className="text-[13px] leading-5">
+          The controller writes <code className="font-mono">CI_RUNNER</code> on GitHub and starts runner containers.
+          Switching to dry run stops new writes and launches; running jobs finish.
+        </p>
+        <div>
+          <Button disabled={busy} onClick={() => void action.run("mode", "Switched to dry run. No new runners start and no variables change.", () => api.setMode(false), false)}>
+            Switch to dry run
+          </Button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-col gap-3">
+      <p className="text-[13px] leading-5">
+        The controller records routing decisions and plans placement, but starts no runners and changes nothing on GitHub.
+      </p>
+      {data.live_blocker ? (
+        <p className="rounded-lg bg-warn-wash px-3 py-2 text-[13px] text-warn">
+          <span className="font-semibold">Live mode is blocked:</span> {data.live_blocker} Fix <code className="font-mono">[runner]</code> in
+          config.toml, then restart the controller.
+        </p>
+      ) : confirming ? (
+        <div role="group" aria-label="Confirm live mode" className="flex flex-col gap-3 rounded-xl border border-warn/40 bg-warn-wash p-4"
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && !busy) {
+              event.preventDefault();
+              cancel();
+            }
+          }}>
+          <p className="text-[13px] leading-5 text-ink">
+            <span className="font-semibold">Go live?</span> CIPool can change GitHub variables and start runner containers on enabled
+            workers. Go live only with the owner&apos;s approval, after the dry-run acceptance checks in{" "}
+            <Link href="/get-started/" className="font-medium underline underline-offset-2">Get started</Link>, starting with one canary repository.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="primary" disabled={busy}
+              onClick={() => void action.run("mode", "Live mode on. Routing and runner launches start on the next tick.", () => api.setMode(true), false).then(() => setConfirming(false))}>
+              {action.pending === "mode" ? "Switching…" : "Yes, go live"}
+            </Button>
+            <Button ref={cancelButton} disabled={busy} onClick={cancel}>Cancel</Button>
+          </div>
+        </div>
+      ) : (
+        <div>
+          <Button ref={launchButton} variant="primary" disabled={busy} onClick={() => setConfirming(true)}>Go live…</Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Health({ data }: { data: FleetState }) {
+  const overrides = data.machines
+    .map((m) => ({ name: m.name, values: healthOverrides(m.health_override) }))
+    .filter((m) => Object.keys(m.values).length);
+  return (
+    <div className="flex flex-col gap-3">
+      <ul>
+        {Object.entries(data.health_settings).map(([key, s]) => (
+          <li key={key} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 border-t border-line py-2.5">
+            <span className="min-w-[9rem] text-[13px] font-semibold">{HEALTH[key]?.label ?? key}</span>
+            <span className="tabular font-mono text-[13px]">{s.value}{HEALTH[key]?.unit ?? ""}</span>
+            <StatusPill tone="neutral">{SOURCE[s.source] ?? s.source}</StatusPill>
+            <span className="w-full text-xs text-slate">{HEALTH[key]?.help} <code className="font-mono">{key}</code></span>
+          </li>
+        ))}
+      </ul>
+      {overrides.length ? (
+        <div className="flex flex-col gap-1">
+          <h3 className="text-[13px] font-semibold">Worker overrides</h3>
+          <ul className="text-[13px]">
+            {overrides.map((m) => (
+              <li key={m.name} className="border-t border-line py-2">
+                <span className="font-medium">{m.name}</span>{" "}
+                <span className="font-mono text-xs text-slate">{Object.entries(m.values).map(([k, v]) => `${k}=${v}`).join(" · ")}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      <p className="text-xs leading-5 text-slate">
+        A worker override wins over a saved setting, which wins over <code className="font-mono">[health]</code> in config.toml, then the default.
+        The dashboard has no write action for these; change them on the controller with{" "}
+        <code className="font-mono text-ink">cipool settings set KEY VALUE [--machine NAME]</code> or{" "}
+        <code className="font-mono text-ink">cipool settings unset KEY</code>.
+      </p>
+    </div>
+  );
+}
+
+function Section({ id, title, children }: { id: string; title: string; children: React.ReactNode }) {
+  return (
+    <section aria-labelledby={id} className="flex flex-col gap-3 border-t border-line pt-5">
+      <h2 id={id} className="text-lg font-semibold tracking-[-0.015em]">{title}</h2>
+      {children}
+    </section>
+  );
+}
+
+export default function SettingsPage() {
+  const { data, error, loading, refresh } = usePoll(api.state);
+  const action = useAction(data?.live ?? false, refresh);
+
+  return (
+    <div className={`${PAGE} max-w-[880px]`}>
+      <PageHeader title="Settings" description="Controller mode, worker health thresholds, placement and routing defaults." />
+      {error ? <Banner tone="error">Could not load settings: {error}</Banner> : null}
+      {loading && !data ? <p className="text-sm text-slate">Loading settings…</p> : null}
+      <FeedbackLine feedback={action.feedback} />
+      {data ? (
+        <>
+          <section aria-labelledby="mode" className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 id="mode" className="text-lg font-semibold tracking-[-0.015em]">Controller mode</h2>
+              <StatusPill tone={data.live ? "ok" : "warn"}>{data.live ? "Live" : "Dry run"}</StatusPill>
+            </div>
+            <Mode data={data} action={action} />
+          </section>
+
+          <Section id="health" title="Worker health"><Health data={data} /></Section>
+
+          <Section id="placement" title="Placement and routing">
+            <dl className="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
+              <Fact term="Resource-aware placement">
+                {data.placement_enabled ? "On: runners need CPU and RAM headroom on the worker" : "Off: slots alone limit runners"}
+              </Fact>
+              <Fact term="Pool labels"><span className="font-mono">{data.fleet_labels.join(", ") || "–"}</span></Fact>
+              <Fact term="Main account">{data.main_account || "Not set"}</Fact>
+              <Fact term="Usage ledger">{data.usage_ledger_enabled ? "On: estimates available" : "Off"}</Fact>
+              <Fact term="Readings count as fresh for"><span className="font-mono">{data.freshness_s}s</span></Fact>
+            </dl>
+            <p className="text-xs leading-5 text-slate">
+              These come from <code className="font-mono">config.toml</code> (<code className="font-mono">[placement]</code>,{" "}
+              <code className="font-mono">fleet_labels</code>, <code className="font-mono">main_account</code>,{" "}
+              <code className="font-mono">[usage]</code>) and change after a controller restart. Per-account allowance and reserve are on{" "}
+              <Link href="/accounts/" className="font-medium text-ink underline underline-offset-2">Accounts</Link>; worker slots and class on{" "}
+              <Link href="/workers/" className="font-medium text-ink underline underline-offset-2">Workers</Link>.
+            </p>
+          </Section>
+        </>
+      ) : null}
+    </div>
+  );
+}

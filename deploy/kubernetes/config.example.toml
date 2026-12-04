@@ -1,0 +1,3 @@
+# Add DNS names or IPv4 addresses reachable from the pod.
+# [ssh_hosts]
+# worker-a = "worker-a.example.test"

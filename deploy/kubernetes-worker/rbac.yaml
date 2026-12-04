@@ -1,0 +1,42 @@
+# What the CIPool controller needs in the runner namespace, and nothing else. No cluster-wide rights, no
+# secrets, no exec, no logs.
+#   pods create/get/list/watch/delete: `kubectl run` creates a pod and watches it start; list finds CIPool's
+#     pods (label cipool=1) and, unfiltered, any pod without CIPool identity (reported, never deleted); delete
+#     removes a finished or stuck CIPool pod.
+#   pods/attach create: `kubectl run --stdin` attaches to write the JIT config to the runner's stdin.
+#     Clusters older than Kubernetes 1.31 authorise the WebSocket attach as `get`; add "get" there if attach
+#     is refused.
+# `kubectl auth can-i` (the connection check) needs no rule: every authenticated identity may ask.
+#
+# Identity: a controller outside the cluster uses this ServiceAccount through a kubeconfig holding a
+# short-lived token (`kubectl create token cipool-pod-launcher -n cipool-runners --duration=24h`). A controller
+# running in the cluster binds its own ServiceAccount instead: change the subject below.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cipool-pod-launcher
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cipool-pod-launcher
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/attach"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cipool-pod-launcher
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cipool-pod-launcher
+subjects:
+  - kind: ServiceAccount
+    name: cipool-pod-launcher

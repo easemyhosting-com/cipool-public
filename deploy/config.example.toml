@@ -1,0 +1,91 @@
+# ~/.config/cipool/config.toml (all optional; defaults shown)
+main_account = ""   # account that gets write access to the others' repos
+fleet_labels = ["self-hosted", "fleet"]
+router_interval_s = 600
+# Seconds a stopping controller waits for running cycles (0-600). Keep the supervisor's stop timeout above it.
+stop_grace_s = 20
+stuck_minutes = 15
+# Days before a tailnet node that was never enabled, and that Tailscale no longer lists, is removed. 0 keeps it.
+stale_node_days = 7
+idle_timeout_s = 300
+auto_enable_private = false      # true: newly discovered private repos join the pool automatically (never for organizations)
+organization_allowance_minutes = 2000  # starting allowance for a newly found organization; depends on its plan
+self_hosted_counts_against_quota = false
+apply_sku_multipliers = true     # set false if the usage API already multiplies Windows/macOS minutes
+ntfy_url = ""                    # e.g. https://ntfy.sh/your-secret-topic
+
+[placement]
+enabled = true                   # false uses slot-only admission and optional runner caps
+cpus_per_runner = 1.0
+memory_mib_per_runner = 1024
+reserve_cpus = 0.25
+reserve_memory_mib = 512
+
+[health]
+# Defaults shown. The settings table (`cipool settings set`) and per-worker overrides take precedence.
+# heartbeat_retention_h = 24     # 1-168
+# stale_heartbeat_s = 300        # 30-86400; no successful heartbeat for this long = worker silent
+# stuck_runner_s = 21600         # 600-432000; running this long with no completed job = stuck
+# auto_unblock = "off"           # off | report (alert) | reap (remove stuck runners, drain silent workers)
+
+[runner]
+# Live mode requires a verified digest and an entrypoint that reads JIT from stdin.
+# cipool's default image is built from runner/ and published by the runner-image workflow; pin the digest printed
+# in that workflow's summary (docs/DOCKER.md#runner-image). For that image set uid = 1001 and gid = 1001, its
+# non-root `runner` user. Workers pull it from GHCR, which needs a pull login unless the package is public.
+image = ""                       # ghcr.io/OWNER/cipool-runner@sha256:<digest>, or registry.example/runner@sha256:<digest>
+entrypoint = ""                  # /usr/local/bin/cipool-runner
+uid = 1000                       # 1001 for cipool's runner image
+gid = 1000                       # 1001 for cipool's runner image
+memory = ""                      # e.g. "4g"
+cpus = ""                        # e.g. "2"
+# Opt-in hardening (docs/DOCKER.md#runner-hardening). Off when absent; unknown [runner] keys are rejected.
+# read_only_root = true          # read-only root; tmpfs at /tmp, _work, _diag, HOME and the JIT state directory
+# tmpfs_size = "1g"              # cap for each of those mounts (1m-64g); tmpfs counts against `memory`
+# network = "cipool-egress"      # Docker network you created on every worker; "host" refused, "none" breaks runners
+
+# Usage ledger (estimates from job history, calibration, pool savings). All keys optional.
+# [usage]
+# enabled = true
+# uncalibrated_margin = 0.25      # safety margin for accounts in estimate mode without calibration
+# min_coverage = 0.5              # the ledger must have seen at least this share of real usage to be a fallback
+# min_calibration_minutes = 30
+# calibration_max_age_days = 45
+# max_requests_per_cycle = 300   # Actions listing requests across all accounts per router cycle
+#
+# [usage.rates_usd]               # USD per minute, GitHub-hosted standard runners
+# linux = 0.006
+# linux_arm = 0.005
+# linux_slim = 0.002
+# windows = 0.010
+# macos = 0.062
+
+# [recommend]                     # `cipool recommend`: advice only, never changes routing
+# max_pool_minutes = 15           # p90 job duration (billed minutes) at or below which a job suits the pool
+# min_runs = 3                    # fewer runs in the window: not enough data
+# lookback_days = 0               # 0 = this month to date
+
+# Optional FleetHub reporting. Map local machine names to existing resource IDs.
+# [fleethub]
+# url = "https://fleethub.example.test"
+#
+# [fleethub.machines]
+# ci-host = "registered-resource-id"
+
+# Optional fixed Docker hosts reachable over SSH, including from Kubernetes.
+# [ssh_hosts]
+# worker-a = "worker-a.example.test"
+
+# Optional Kubernetes namespaces as workers: one runner pod per job (unit-tested only; see docs/KUBERNETES.md).
+# Needs kubectl on the controller and the RBAC in deploy/kubernetes-worker. Arrives disabled; enable it in the
+# dashboard. Use exactly one of kubeconfig (absolute path) or in_cluster = true.
+# [kubernetes_workers.cluster-a]
+# kubeconfig = "/etc/cipool/kubeconfig-runners"
+# context = "runners"
+# namespace = "cipool-runners"
+# slots = 2
+# class = "opportunistic"
+# arch = "x64"
+# requests = { cpu = "1", memory = "2Gi" }
+# limits = { memory = "4Gi" }
+# scratch_medium = "memory"      # emptyDir backing under [runner] read_only_root: memory (default) or disk

@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cipool"
+version = "0.0.1"
+description = "Shared CI runner pool with billing-aware routing and a priority queue"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = [
+    "opentelemetry-api>=1.45,<2",
+    "opentelemetry-sdk>=1.45,<2",
+    "opentelemetry-exporter-otlp-proto-http>=1.45,<2",
+    "prometheus-client>=0.23,<1",
+]
+
+[project.scripts]
+cipool = "cipool.cli:main"
+
+[tool.setuptools]
+packages = ["cipool"]
+[tool.setuptools.package-data]
+cipool = ["web_dist/**/*", "worker_bootstrap/*.sh"]

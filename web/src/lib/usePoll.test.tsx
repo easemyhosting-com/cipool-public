@@ -1,0 +1,73 @@
+import { act, renderHook, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { usePoll } from "./usePoll";
+
+function setVisibility(state: DocumentVisibilityState) {
+  Object.defineProperty(document, "visibilityState", { configurable: true, get: () => state });
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  setVisibility("visible");
+});
+
+describe("usePoll", () => {
+  it("loads once on mount and reports data", async () => {
+    const load = vi.fn(async () => ({ n: 1 }));
+    const { result } = renderHook(() => usePoll(load, 1000));
+    expect(result.current.loading).toBe(true);
+    await waitFor(() => expect(result.current.data).toEqual({ n: 1 }));
+    expect(result.current).toMatchObject({ loading: false, error: null });
+    expect(load).toHaveBeenCalledOnce();
+  });
+
+  it("polls only while the tab is visible", async () => {
+    vi.useFakeTimers();
+    let n = 0;
+    const load = vi.fn(async () => ++n);
+    const { result } = renderHook(() => usePoll(load, 1000));
+    await act(async () => {});
+    expect(result.current.data).toBe(1);
+
+    setVisibility("hidden");
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+    expect(load).toHaveBeenCalledTimes(1);
+
+    setVisibility("visible");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(result.current.data).toBe(2);
+  });
+
+  it("keeps the last good data when a later load fails, then clears the error on recovery", async () => {
+    let fail: unknown = null;
+    const load = vi.fn(async () => {
+      if (fail) throw fail;
+      return "snapshot";
+    });
+    const { result } = renderHook(() => usePoll(load, 60000));
+    await waitFor(() => expect(result.current.data).toBe("snapshot"));
+
+    fail = new Error("controller unavailable");
+    await act(() => result.current.refresh());
+    expect(result.current).toMatchObject({ data: "snapshot", error: "controller unavailable" });
+
+    fail = "not an Error";
+    await act(() => result.current.refresh());
+    expect(result.current.error).toBe("Could not reach the controller.");
+
+    fail = null;
+    await act(() => result.current.refresh());
+    expect(result.current.error).toBeNull();
+  });
+
+  it("stops polling after unmount", async () => {
+    vi.useFakeTimers();
+    const load = vi.fn(async () => 1);
+    const { unmount } = renderHook(() => usePoll(load, 1000));
+    await act(async () => {});
+    unmount();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(load).toHaveBeenCalledOnce();
+  });
+});

@@ -1,0 +1,254 @@
+name: Verification
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verification-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  runner-canary:
+    name: Hosted documentation smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - name: Check documentation source links
+        run: python scripts/docs_source_links.py check
+
+  python:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.14']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install runtime dependencies
+        run: python -m pip install --disable-pip-version-check .
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+      - name: Check the installed package
+        run: |
+          cd "$RUNNER_TEMP"
+          cipool --help
+          python -c 'from importlib.resources import files; assert files("cipool").joinpath("worker_bootstrap").is_dir()'
+
+  dashboard:
+    name: Shipped config and hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Parse shipped configuration
+        run: |
+          python3 -m json.tool deploy/github-app-manifest.json > /dev/null
+          python3 -c 'import pathlib, tomllib; tomllib.loads(pathlib.Path("deploy/config.example.toml").read_text())'
+      - name: Install pinned secret scanner
+        run: |
+          case "$RUNNER_ARCH" in
+            ARM64)
+              arch=arm64
+              sha=e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080
+              ;;
+            X64)
+              arch=x64
+              sha=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+              ;;
+            *) echo "Unsupported Gitleaks architecture: $RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          tools="$RUNNER_TEMP/cipool-tools"
+          mkdir -p "$tools"
+          cd "$tools"
+          curl --retry 3 -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_${arch}.tar.gz" -o gitleaks.tar.gz
+          printf '%s  gitleaks.tar.gz\n' "$sha" | sha256sum --check
+          tar -xzf gitleaks.tar.gz gitleaks
+          printf '%s\n' "$tools" >> "$GITHUB_PATH"
+      - name: Check PII and secrets hygiene
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            BASE_SHA=0000000000000000000000000000000000000000
+          fi
+          printf 'HEAD %s refs/heads/main %s\n' "$HEAD_SHA" "$BASE_SHA" |
+            python3 scripts/check_hygiene.py --mode push
+
+  web:
+    name: Dashboard (Next.js)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.1
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install
+        run: npm ci --no-audit --no-fund
+      - name: Audit dashboard dependencies
+        run: npm audit --audit-level=high
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Unit and component tests
+        run: npm test
+      - name: Build static export
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: npm run build
+      - name: Serve the export from the controller
+        working-directory: .
+        run: |
+          python -m pip install --disable-pip-version-check .
+          python -m unittest tests.test_setup_status
+
+  e2e:
+    name: Dashboard end-to-end (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.1
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install the controller's runtime dependencies
+        working-directory: .
+        run: python -m pip install --disable-pip-version-check .
+      - name: Install
+        run: npm ci --no-audit --no-fund
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Build the dashboard before starting the Playwright server
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: npm run build
+      # Playwright and the disposable controller must reach each other over loopback.
+      - name: End-to-end tests
+        env:
+          CIPOOL_PYTHON: python
+          CIPOOL_E2E_SKIP_BUILD: '1'
+        run: npm run test:e2e
+      - name: Preserve repository edits across polls at scale
+        env:
+          CIPOOL_PYTHON: python
+          CIPOOL_E2E_SCENARIO: scale
+          CIPOOL_E2E_SKIP_BUILD: '1'
+        run: npm run test:e2e -- scale.spec.ts
+      - name: Upload the report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-report
+          path: web/playwright-report/
+          retention-days: 7
+
+  container:
+    name: Container and Kubernetes packaging
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Render Kubernetes manifests
+        run: kubectl kustomize deploy/kubernetes
+      - name: Render Kubernetes manifests with the Tailscale sidecar
+        run: kubectl kustomize deploy/kubernetes-tailscale
+      - name: Render the Kubernetes worker example with the egress policy
+        run: kubectl kustomize deploy/kubernetes-worker-egress
+      - name: Build and smoke-test the control plane
+        shell: bash
+        run: |
+          docker build --tag cipool:ci .
+          container=$(docker run --detach --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --tmpfs /data:uid=10001,gid=10001,mode=0700 cipool:ci)
+          trap 'docker rm -f "$container" >/dev/null' EXIT
+          docker exec "$container" python -c 'import os; assert os.getuid() == 10001'
+          docker exec "$container" kubectl version --client
+          for _ in {1..10}; do
+            if docker exec "$container" python -c "from urllib.request import urlopen; urlopen('http://127.0.0.1:8787/healthz', timeout=2).close()" 2>/dev/null; then
+              docker exec "$container" python -c "import json; from urllib.request import urlopen; response = urlopen('http://127.0.0.1:8787/api/state'); assert json.load(response)['live'] is False"
+              docker exec "$container" python -c "from urllib.request import urlopen; body = urlopen('http://127.0.0.1:8787/integrations/').read(); assert b'cipool' in body"
+              docker stop --time 5 "$container" >/dev/null
+              test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" = 0
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$container"
+          exit 1
+
+  docs-site:
+    name: Documentation site build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Build with Zensical
+        env:
+          CIPOOL_DOCS_SITE_URL: https://example.invalid/cipool/
+        run: |
+          python -m pip install --disable-pip-version-check zensical==0.1.4
+          zensical build
+          python3 scripts/docs_mermaid.py site
+          test -s site/assets/javascripts/mermaid-12.4.1.min.js
+          test -s site/index.html
+          test -s site/search.json
+          grep -q 'class="mermaid"' site/ARCHITECTURE/index.html
+          grep -q 'href="/cipool/ONBOARDING/"' site/404.html
+      - name: Verify source links with a synthetic publication URL
+        env:
+          CIPOOL_SOURCE_BASE_URL: https://example.invalid/OWNER/REPO/blob/main
+        run: |
+          python3 scripts/docs_source_links.py check
+          python3 scripts/docs_source_links.py rewrite site --require-base
+          grep -q "${CIPOOL_SOURCE_BASE_URL}/cipool/" site/FLEETHUB_OBSERVATION_REVIEW/index.html

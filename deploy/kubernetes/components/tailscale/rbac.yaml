@@ -1,0 +1,48 @@
+# Kubernetes API access for the Tailscale sidecar only. The controller container gets no token.
+#
+# containerboot (tailscale/tailscale v1.104.7, cmd/containerboot/settings.go setupKube and
+# kube/kubeclient/client.go CheckSecretPermissions) needs get and update on the TS_KUBE_SECRET Secret and
+# uses patch when it has it (it records the node ID and addresses and removes a consumed auth key).
+# It needs create only when that Secret does not exist yet, and create cannot be limited to a name
+# (docs/k8s/role.yaml upstream). So the Secret is created below and the Role grants no create.
+# Upstream's example Role also grants events get/create/patch; that is optional (the client skips events
+# without it) and is left out.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cipool-tailscale
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cipool-tailscale-state
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["cipool-tailscale-state"]
+    verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cipool-tailscale-state
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cipool-tailscale-state
+subjects:
+  - kind: ServiceAccount
+    name: cipool-tailscale
+---
+# Tailscale writes the node's state (machine key, node key, profile) into this Secret. The manifest has no
+# data, so re-applying it never removes what tailscaled wrote: kubectl apply only prunes keys it applied,
+# and server-side apply leaves fields owned by another manager. Flux additionally creates it only once.
+# Deleting this Secret logs the node out; the next start needs a fresh auth key.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cipool-tailscale-state
+  annotations:
+    kustomize.toolkit.fluxcd.io/ssa: IfNotPresent
+type: Opaque

@@ -1,0 +1,96 @@
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fakeController, stateFixture, type Post, type Route } from "@/test/controller";
+
+let routes: Record<string, Route>;
+let posts: Post[];
+beforeEach(() => ({ routes, posts } = fakeController()));
+afterEach(() => vi.unstubAllGlobals());
+
+const { default: SettingsPage } = await import("./page");
+
+const section = async (name: string) => (await screen.findByRole("heading", { level: 2, name })).closest("section") as HTMLElement;
+
+function withState(edit: (data: ReturnType<typeof stateFixture>) => void) {
+  const data = stateFixture();
+  edit(data);
+  routes["/api/v1/state"] = { body: data };
+}
+
+describe("Settings page", () => {
+  it("shows dry run and hides Go live while the runner config blocks it", async () => {
+    withState((d) => {
+      d.live_blocker = "runner.image must be pinned by digest.";
+    });
+    render(<SettingsPage />);
+    const mode = await section("Controller mode");
+    expect(within(mode).getByText("Dry run")).toBeInTheDocument();
+    expect(mode).toHaveTextContent("Live mode is blocked: runner.image must be pinned by digest.");
+    expect(within(mode).queryByRole("button", { name: /Go live/ })).not.toBeInTheDocument();
+  });
+
+  it("asks for confirmation before going live and sends POST /api/v1/mode", async () => {
+    withState((d) => {
+      d.live_blocker = "";
+    });
+    render(<SettingsPage />);
+    const mode = await section("Controller mode");
+    await userEvent.click(within(mode).getByRole("button", { name: "Go live…" }));
+    const confirm = within(mode).getByRole("group", { name: "Confirm live mode" });
+    expect(confirm).toHaveTextContent("CIPool can change GitHub variables and start runner containers");
+    await userEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    expect(posts).toHaveLength(0);
+    await userEvent.click(within(mode).getByRole("button", { name: "Go live…" }));
+    await userEvent.click(within(mode).getByRole("button", { name: "Yes, go live" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toMatchObject({ url: "/api/v1/mode", body: { live: true }, headers: { "X-CiPool": "1" } });
+  });
+
+  it("shows the controller's reason when going live is refused", async () => {
+    withState((d) => {
+      d.live_blocker = "";
+    });
+    routes["/api/v1/mode"] = { status: 400, body: { error: "runner.entrypoint is required" } };
+    render(<SettingsPage />);
+    await userEvent.click(await screen.findByRole("button", { name: "Go live…" }));
+    await userEvent.click(screen.getByRole("button", { name: "Yes, go live" }));
+    expect(await screen.findByText("Not saved: runner.entrypoint is required")).toBeInTheDocument();
+  });
+
+  it("switches a live controller back to dry run without a prompt", async () => {
+    withState((d) => {
+      d.live = true;
+    });
+    render(<SettingsPage />);
+    const mode = await section("Controller mode");
+    expect(within(mode).getByText("Live")).toBeInTheDocument();
+    await userEvent.click(within(mode).getByRole("button", { name: "Switch to dry run" }));
+    await waitFor(() => expect(posts[0]).toMatchObject({ url: "/api/v1/mode", body: { live: false } }));
+  });
+
+  it("lists health settings with their source, worker overrides and the CLI to change them", async () => {
+    withState((d) => {
+      d.health_settings.auto_unblock = { value: "report", source: "settings" } as unknown as typeof d.health_settings.auto_unblock;
+      d.machines = d.machines.map((m) => (m.name === "laptop" ? { ...m, health_override: '{"stale_heartbeat_s": 900}' } : m)) as typeof d.machines;
+    });
+    render(<SettingsPage />);
+    const health = await section("Worker health");
+    const unblock = within(health).getByText("Auto unblock").closest("li")!;
+    expect(unblock).toHaveTextContent("report");
+    expect(unblock).toHaveTextContent("Saved setting");
+    expect(within(health).getByText("Silent after").closest("li")).toHaveTextContent("300sDefault");
+    expect(within(health).getByText("stale_heartbeat_s=900")).toBeInTheDocument();
+    expect(within(health).getByText("cipool settings set KEY VALUE [--machine NAME]")).toBeInTheDocument();
+    expect(within(health).queryByRole("button")).not.toBeInTheDocument();
+    const placement = await section("Placement and routing");
+    expect(placement).toHaveTextContent("On: runners need CPU and RAM headroom");
+    expect(placement).toHaveTextContent("fleet, self-hosted");
+  });
+
+  it("reports load errors", async () => {
+    routes["/api/v1/state"] = { status: 500, body: { error: "database locked" } };
+    render(<SettingsPage />);
+    expect(await screen.findByText("Could not load settings: database locked")).toBeInTheDocument();
+  });
+});

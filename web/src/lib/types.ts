@@ -1,0 +1,411 @@
+// Runtime schemas for the controller's /api/v1 responses (cipool/setup_status.py, engine snapshot).
+// Responses are parsed here once; components trust the inferred types.
+import { z } from "zod";
+
+export const ConnectorStatusSchema = z.enum(["connected", "configured", "needs_action", "not_connected", "optional", "planned"]);
+export const ConnectorGroupSchema = z.enum(["github", "compute", "observability", "optional"]);
+export const ConnectorActionSchema = z
+  .enum(["invite", "create_app", "authorize_billing", "add_worker", "configure_runner"])
+  .nullable();
+
+export const ConnectorSchema = z.object({
+  id: z.string(),
+  group: ConnectorGroupSchema,
+  name: z.string(),
+  status: ConnectorStatusSchema,
+  summary: z.string(),
+  action: ConnectorActionSchema,
+});
+
+export const UsageModeSchema = z.enum(["auto", "estimate"]);
+export const UsageSourceSchema = z.enum(["exact", "estimated"]).nullable();
+
+export const GitHubAccountSchema = z.object({
+  login: z.string(),
+  private_repos: z.number().int(),
+  repo_access: z.boolean(),
+  app_access: z.boolean().default(false),
+  billing_authorized: z.boolean(),
+  remaining_minutes: z.number().nullable(),
+  // Controllers from before the usage ledger omit these; use the values the controller sends when unknown.
+  usage_mode: UsageModeSchema.default("auto"),
+  usage_source: UsageSourceSchema.default(null),
+  pool_minutes: z.number().default(0),
+  pool_saved_usd: z.number().default(0),
+  next_action: z.enum(["authorize_billing", "install_app"]).nullable(),
+});
+
+export const BillingSetupSchema = z.object({
+  owner: z.string().optional(),
+  pending: z.boolean().optional(),
+  message: z.string().optional(),
+  user_code: z.string().optional(),
+  verification_url: z.string().url().optional(),
+});
+
+export const IntegrationsSchema = z.object({
+  integrations: z.array(ConnectorSchema),
+  github: z.object({
+    configured: z.boolean(),
+    slug: z.string(),
+    app_owner: z.string().nullable().default(null),
+    app_owner_type: z.enum(["user", "organization"]).nullable().default(null),
+    install_url: z.string().url().nullable(),
+    accounts: z.array(GitHubAccountSchema),
+  }),
+  billing_setup: BillingSetupSchema.default({}), // older controllers omit the block
+});
+
+export const StepStateSchema = z.enum(["done", "active", "todo", "locked"]);
+export const OnboardingStepSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  state: StepStateSchema,
+  summary: z.string(),
+});
+export const AcceptanceCheckSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  state: z.enum(["done", "todo", "manual"]),
+});
+export const OnboardingSchema = z.object({
+  completed: z.number().int(),
+  total: z.number().int(),
+  live: z.boolean(),
+  steps: z.array(OnboardingStepSchema),
+  acceptance: z.array(AcceptanceCheckSchema),
+});
+
+export const ConnectionResultSchema = z.enum(["ready", "unreachable", "worker_access", "docker_access", "timed_out"]);
+const ContainerRuntimeSchema = z.enum(["", "docker", "colima", "docker_desktop", "podman"]).catch("");
+const ConnectionDetailSchema = z.object({
+  status: ConnectionResultSchema,
+  container_runtime: ContainerRuntimeSchema,
+});
+/** The controller stores a check as an object; accept a bare status from older controllers. */
+const ConnectionPayloadSchema = z.union([
+  ConnectionResultSchema,
+  ConnectionDetailSchema.transform((c) => c.status),
+]);
+
+const flag = z.union([z.number(), z.boolean()]).transform(Number);
+// Fields newer than some controllers: missing or null become "" or null.
+const text = z.string().nullish().transform((v) => v ?? "");
+const time = z.number().nullish().transform((v) => v ?? null);
+
+const TailscaleStateSchema = z.object({
+  state: z.enum(["not_installed", "logged_out", "connected", "unknown"]).default("unknown"),
+  detail: text,
+}).default({ state: "unknown", detail: "" });
+
+export const TailscaleConnectSchema = z.object({
+  state: z.enum(["connected", "logged_out", "not_installed", "sidecar"]),
+  detail: z.string(),
+  login_url: z.string().regex(/^https:\/\/login\.tailscale\.com\/a\/[A-Za-z0-9_-]+$/).nullable(),
+});
+
+export const OwnerSchema = z.object({
+  login: z.string(),
+  enabled: flag,
+  allowance_minutes: z.number(),
+  reserve_minutes: z.number(),
+  token_ok: flag,
+  last_target: z.string().nullable().transform((v) => v ?? ""),
+  used: z.number().nullable(),
+  remaining: z.number().nullable(),
+  usage_mode: z.string().nullable().transform((v) => (v === "estimate" ? ("estimate" as const) : ("auto" as const))),
+  usage_source: z.string().nullable().transform((v) => (v === "exact" || v === "estimated" ? v : null)),
+  estimate_used: z.number().nullable(),
+  coverage: z.number().nullable(),
+  hosted_usd: z.number().nullable(),
+  pool_minutes: z.number().nullable().transform((v) => v ?? 0),
+  pool_saved_usd: z.number().nullable().transform((v) => v ?? 0),
+  account_type: z.string().nullish().transform((v) => (v === "organization" ? ("organization" as const) : ("user" as const))),
+  // Routing settings and the latest usage read. Older controllers omit some of these.
+  hysteresis_minutes: z.number().default(0),
+  reserve: z.number().nullish().transform((v) => v ?? null),
+  checked_at: time,
+  fail_count: z.number().int().nullish().transform((v) => v ?? 0),
+  billing_note: text,
+  token_note: text,
+  token_kind: text,
+});
+export const RunnerSchema = z.object({ name: z.string(), repo: text, state: z.string() });
+export const StuckRunnerSchema = z.object({
+  name: z.string(),
+  machine: z.string(),
+  repo: text,
+  state: z.string(),
+  reason: z.string(),
+  auto_unblock: z.string(),
+});
+export const HeartbeatSchema = z.object({ ts: z.number(), ok: flag, detail: text });
+/** How a worker runs jobs (engine.backend_summary). Older controllers send the stored config string or nothing. */
+export const BackendSchema = z.object({
+  type: z.enum(["docker_local", "docker_ssh", "kubernetes", "unknown"]).catch("unknown"),
+  namespace: z.string().nullish().transform((v) => v ?? null),
+  measures_headroom: z.boolean().default(true),
+});
+export const MachineSchema = z.object({
+  name: z.string(),
+  node_id: text,
+  class: z.enum(["always_on", "opportunistic"]),
+  enabled: flag,
+  slots: z.number().int(),
+  online: flag,
+  busy: z.number().int(),
+  waiting: z.number().int(),
+  backoff_until: z.number().nullable().transform((v) => v ?? 0),
+  cpu_cores: z.number().nullable(),
+  cpu_load: z.number().nullable(),
+  ram_available_mib: z.number().nullable(),
+  capacity_checked_at: z.number().nullable(),
+  kind: z.string().default("ssh"),
+  ssh_user: text,
+  os: text,
+  arch: text,
+  allowed: text,
+  docker_mode: text,
+  container_runtime: ContainerRuntimeSchema,
+  detail: text,
+  last_seen: time,
+  probe_checked_at: time,
+  in_inventory: z.boolean().default(true),
+  ever_enabled: flag.default(0),
+  connection: ConnectionPayloadSchema.nullish().transform((v) => v ?? null),
+  runners: z.array(RunnerSchema).default([]),
+  heartbeat: HeartbeatSchema.nullish().transform((v) => v ?? null),
+  failed_probes_1h: z.number().int().default(0),
+  silent: z.boolean().default(false),
+  stuck_runners: z.array(StuckRunnerSchema).default([]),
+  backend: z.unknown().optional().transform((v) => {
+    const parsed = BackendSchema.safeParse(v);
+    return parsed.success ? parsed.data : null;
+  }),
+  health_override: text, // JSON object of per-worker health settings, set with `cipool settings set --machine`
+});
+export const RepoSchema = z.object({
+  full_name: z.string(),
+  owner: z.string(),
+  private: flag,
+  archived: flag,
+  accessible: flag.default(1),
+  enabled: flag,
+  priority: z.number().int(),
+  max_slots: z.number().int(),
+  expected_job_minutes: time,
+  concurrent_jobs: time,
+  ci_runner: text,
+  workflow_verified: flag,
+});
+export const JobSchema = z.object({
+  id: z.number().int(),
+  repo: z.string(),
+  job_name: z.string().nullable().transform((v) => v ?? ""),
+  workflow: z.string().nullable().transform((v) => v ?? ""),
+  status: z.string(),
+  created_at: z.number(),
+  is_fork: flag,
+  priority: z.number().nullable(),
+  prioritized: flag,
+  pool: z.boolean(),
+  can_prioritize: z.boolean(),
+  html_url: text,
+  runner_name: text,
+  started_at: time,
+});
+export const PlanRowSchema = z.object({
+  job_id: z.number().int(),
+  action: z.string(),
+  machine: z.string().optional(),
+  reason: z.string(),
+});
+export const AlertSchema = z.object({
+  id: z.number().int(),
+  ts: z.number(),
+  kind: z.string(),
+  key: z.string().nullable(),
+  detail: z.string().nullable().transform((v) => v ?? ""),
+  resolved_at: z.number().nullable(),
+});
+export const DecisionSchema = z.object({
+  id: z.number().int(),
+  ts: z.number(),
+  owner: text,
+  repo: z.string(),
+  target: z.string(),
+  reason: text,
+  applied: flag,
+});
+export const FinishedJobSchema = z.object({
+  repo: z.string(),
+  job_name: text,
+  conclusion: text,
+  created_at: time,
+  started_at: time,
+  completed_at: time,
+  runner_name: text,
+  html_url: text,
+});
+export const TimingSchema = z.object({
+  repo: z.string(),
+  runner: z.string(),
+  jobs: z.number().int().default(0),
+  queue_p50: time,
+  queue_p90: time,
+  run_p50: time,
+  run_p90: time,
+  failed: z.number().int().default(0),
+});
+export const HealthSettingSchema = z.object({ value: z.union([z.number(), z.string()]), source: z.string() });
+export const LoopSchema = z.object({ ok: z.boolean().optional(), checked_at: time, stale: z.boolean().default(true) });
+export const SignInSchema = z.object({
+  signed_in: z.boolean().default(false),
+  expires_in_s: time,
+  refreshable: z.boolean().default(false),
+  refused: z.string().optional(),
+});
+export const AuthSchema = z.object({
+  configured: z.boolean().default(false),
+  slug: text,
+  owners: z.record(z.string(), SignInSchema).default({}),
+  refused: z.string().optional(),
+  billing_setup: BillingSetupSchema.default({}),
+});
+
+export const FleetStateSchema = z.object({
+  now: z.number(),
+  live: z.boolean(),
+  owners: z.array(OwnerSchema),
+  machines: z.array(MachineSchema),
+  tailscale: TailscaleStateSchema,
+  queue: z.array(JobSchema),
+  plan: z.array(PlanRowSchema),
+  alerts: z.array(AlertSchema),
+  freshness_s: z.number(),
+  repos: z.array(RepoSchema).default([]),
+  live_blocker: text,
+  plan_checked_at: time,
+  fleet_labels: z.array(z.string()).default([]),
+  decisions: z.array(DecisionSchema).default([]),
+  recent: z.array(FinishedJobSchema).default([]),
+  stats: z.array(TimingSchema).default([]),
+  stuck_runners: z.array(StuckRunnerSchema).default([]),
+  health_settings: z.record(z.string(), HealthSettingSchema).default({}),
+  health: z.object({ ok: z.boolean().default(false), loops: z.record(z.string(), LoopSchema).default({}) }).default({ ok: false, loops: {} }),
+  placement_enabled: z.boolean().default(false),
+  usage_ledger_enabled: z.boolean().default(false),
+  main_account: text,
+  auth: AuthSchema.default({ configured: false, slug: "", owners: {}, billing_setup: {} }),
+});
+
+export const OkSchema = z.object({ ok: z.literal(true) });
+/** One row of a dry-run router pass (POST /api/v1/router, which never writes to GitHub). */
+export const RouterRowSchema = z.object({
+  owner: z.string(),
+  repo: z.string(),
+  target: z.string(),
+  reason: text,
+  used: z.number().nullable(),
+  remaining: z.number().nullable(),
+  changed: z.boolean().default(false),
+});
+export const RouterPreviewSchema = z.array(RouterRowSchema);
+export const RoutingPreviewStatusSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.enum(["idle", "queued", "running", "failed", "stopped", "stale"]) }),
+  z.object({ status: z.literal("complete"), rows: RouterPreviewSchema }),
+]);
+export const CheckMachineSchema = z.object({
+  connection: z.union([
+    ConnectionDetailSchema,
+    ConnectionResultSchema.transform((status) => ConnectionDetailSchema.parse({ status })),
+  ]),
+}).transform(({ connection }) => ({ connection: connection.status, container_runtime: connection.container_runtime }));
+export const BillingStartSchema = z.object({ url: z.string().url(), code: z.string() });
+export const AppStartSchema = z.object({ url: z.string().url(), manifest: z.unknown() });
+export const WorkerSystemSchema = z.enum(["linux", "macos"]);
+export const WorkerBootstrapSchema = z.object({
+  system: WorkerSystemSchema,
+  login: z.string(),
+  allow_from: z.string(),
+  has_key: z.boolean(),
+  script: z.string().nullable(),
+});
+
+/** GET /api/v1/recommendations: read-only advice from the usage ledger (cipool/recommend.py). */
+export const VerdictSchema = z.enum(["pool", "keep_hosted", "already_pool", "insufficient_data"]);
+const JobTimingSchema = z.object({
+  samples: z.number().int(),
+  run_p50_seconds: z.number(),
+  run_p90_seconds: z.number(),
+  queue_samples: z.number().int(),
+  queue_p50_seconds: z.number().nullable(),
+  queue_p90_seconds: z.number().nullable(),
+});
+
+export const RecommendationSchema = z.object({
+  owner: z.string(),
+  repo: z.string(),
+  workflow: z.string(),
+  job: z.string(),
+  runs: z.number().int(),
+  minutes: z.number(),
+  median_minutes: z.number(),
+  p90_minutes: z.number(),
+  timing: z.object({
+    hosted: JobTimingSchema.optional(),
+    self_hosted: JobTimingSchema.optional(),
+    unknown: JobTimingSchema.optional(),
+  }).default({}),
+  kinds: z.array(z.string()),
+  recommendation: VerdictSchema,
+  reason: z.string(),
+  saved_minutes: z.number(),
+  saved_usd: z.number(),
+});
+export const RecommendationsSchema = z.object({
+  window: z.object({ start: z.number(), end: z.number(), days: z.number().int(), label: z.string() }),
+  settings: z.object({ max_pool_minutes: z.number(), min_runs: z.number(), lookback_days: z.number() }),
+  recommendations: z.array(RecommendationSchema),
+  totals: z.object({
+    saved_minutes: z.number(),
+    saved_usd: z.number(),
+    candidates: z.number().int(),
+    unattributed_jobs: z.number().int(),
+    unattributed_minutes: z.number(),
+  }),
+  owners: z.array(z.object({ owner: z.string(), allowance_minutes: z.number(), remaining_minutes: z.number().nullable() })),
+});
+
+export type ConnectorStatus = z.infer<typeof ConnectorStatusSchema>;
+export type ConnectorGroup = z.infer<typeof ConnectorGroupSchema>;
+export type ConnectorAction = z.infer<typeof ConnectorActionSchema>;
+export type Connector = z.infer<typeof ConnectorSchema>;
+export type GitHubAccount = z.infer<typeof GitHubAccountSchema>;
+export type BillingSetup = z.infer<typeof BillingSetupSchema>;
+export type IntegrationsResponse = z.infer<typeof IntegrationsSchema>;
+export type StepState = z.infer<typeof StepStateSchema>;
+export type OnboardingStep = z.infer<typeof OnboardingStepSchema>;
+export type AcceptanceCheck = z.infer<typeof AcceptanceCheckSchema>;
+export type OnboardingResponse = z.infer<typeof OnboardingSchema>;
+export type ContainerRuntime = z.infer<typeof ContainerRuntimeSchema>;
+export type ConnectionResult = z.infer<typeof ConnectionResultSchema>;
+export type WorkerSystem = z.infer<typeof WorkerSystemSchema>;
+export type WorkerBootstrap = z.infer<typeof WorkerBootstrapSchema>;
+export type UsageMode = z.infer<typeof UsageModeSchema>;
+export type Owner = z.infer<typeof OwnerSchema>;
+export type Machine = z.infer<typeof MachineSchema>;
+export type Repo = z.infer<typeof RepoSchema>;
+export type StuckRunner = z.infer<typeof StuckRunnerSchema>;
+export type Job = z.infer<typeof JobSchema>;
+export type PlanRow = z.infer<typeof PlanRowSchema>;
+export type Alert = z.infer<typeof AlertSchema>;
+export type FleetState = z.infer<typeof FleetStateSchema>;
+export type RouterRow = z.infer<typeof RouterRowSchema>;
+export type Decision = z.infer<typeof DecisionSchema>;
+export type FinishedJob = z.infer<typeof FinishedJobSchema>;
+export type Timing = z.infer<typeof TimingSchema>;
+export type Verdict = z.infer<typeof VerdictSchema>;
+export type Recommendation = z.infer<typeof RecommendationSchema>;
+export type Recommendations = z.infer<typeof RecommendationsSchema>;
+export type SignIn = z.infer<typeof SignInSchema>;

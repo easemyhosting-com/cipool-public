@@ -1,0 +1,97 @@
+// Derivations for the Overview screen from /api/v1/state. Kept pure so they are unit tested.
+import type { Alert, FleetState, Job, Machine, Owner, PlanRow } from "./types";
+
+export type { FleetState, Machine } from "./types";
+
+export type Target = "pool" | "hosted" | "unknown";
+
+export function minutesRow(o: Owner) {
+  const used = o.used ?? null;
+  const fraction = used === null || !o.allowance_minutes ? null : Math.min(1, Math.max(0, used / o.allowance_minutes));
+  const target: Target = o.last_target === "fleet" ? "pool" : o.last_target ? "hosted" : "unknown";
+  return {
+    login: o.login, remaining: o.remaining, fraction, target, reserve: o.reserve ?? o.reserve_minutes, readable: o.token_ok === 1,
+    source: o.usage_source, poolMinutes: o.pool_minutes,
+  };
+}
+
+export type WorkerStatus = "online" | "backoff" | "offline" | "disabled";
+
+export function workerStatus(m: Machine, now: number): WorkerStatus {
+  if (!m.enabled) return "disabled";
+  if (m.backoff_until > now) return "backoff";
+  return m.online ? "online" : "offline";
+}
+
+/** Kubernetes workers report no CPU or memory headroom: the cluster scheduler places pods. */
+export function measuresHeadroom(m: Pick<Machine, "kind" | "backend">): boolean {
+  return m.backend ? m.backend.measures_headroom : m.kind !== "kubernetes";
+}
+
+export function headroom(m: Machine, now: number, freshness: number): string {
+  if (!measuresHeadroom(m)) return "Not measured · the cluster schedules pods";
+  if (m.capacity_checked_at === null || now - m.capacity_checked_at > freshness) return "No fresh reading";
+  const parts: string[] = [];
+  if (m.cpu_cores !== null && m.cpu_load !== null) parts.push(`CPU ${Math.max(0, m.cpu_cores - m.cpu_load).toFixed(1)} free`);
+  if (m.ram_available_mib !== null) parts.push(`${Math.round(m.ram_available_mib / 1024)} GiB free`);
+  return parts.join(" · ") || "No fresh reading";
+}
+
+/** Explain the dispatch plan without implying that a runner has already started. */
+export function waitReason(job: Job, plan: PlanRow[]): string {
+  const p = plan.find((row) => row.job_id === job.id);
+  if (job.is_fork) return "Event is not eligible for pool dispatch";
+  if (!job.can_prioritize) return "Repository or job eligibility is not confirmed";
+  if (p?.action === "spawn") return p.machine ? `Would start a runner on ${p.machine}` : "Would start a runner";
+  if (p) return p.reason.replace("compatible machine", "compatible worker");
+  return "Waiting for a fresh dispatch plan";
+}
+
+export function queuedPoolJobs(state: FleetState): Job[] {
+  return state.queue.filter((j) => j.status === "queued" && j.pool);
+}
+
+export function age(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  return `${Math.floor(s / 86400)}d`;
+}
+
+export function summary(state: FleetState): string {
+  const enabled = state.machines.filter((m) => m.enabled);
+  const slots = enabled.reduce((n, m) => n + m.slots, 0);
+  const busy = enabled.reduce((n, m) => n + m.busy, 0);
+  const queued = queuedPoolJobs(state).length;
+  return `${queued} ${queued === 1 ? "job" : "jobs"} queued · ${busy} of ${slots} slots busy · ${state.live ? "live" : "routing in dry run"}`;
+}
+
+export const ALERT_TITLES: Record<string, string> = {
+  "ledger-sync-slow": "Usage scan exceeded the routing window",
+  "unidentified-containers": "Unexpected containers on the worker",
+  "unidentified-pods": "Unexpected pods in the runner namespace",
+  "stuck-runner": "Runner needs attention",
+  "worker-silent": "Worker heartbeat is overdue",
+  "stuck-job": "Job waiting too long",
+  "machine-down": "Worker backing off",
+  "all-machines-down": "No workers available",
+  "fleet-offline": "Pool offline",
+  "spawn-failed": "Runner failed to start",
+  "cleanup-failed": "Runner cleanup failed",
+  "usage-unreadable": "Usage can't be read",
+  "variable-write": "Routing variable not written",
+  "poll-failed": "GitHub polling failed",
+  "service-error": "Controller loop failed",
+};
+
+/** Minutes CIPool ran on the pool this month, and what they would have cost on hosted Linux runners. */
+export function poolTotals(state: FleetState) {
+  const minutes = state.owners.reduce((n, o) => n + o.pool_minutes, 0);
+  const usd = state.owners.reduce((n, o) => n + o.pool_saved_usd, 0);
+  return { minutes, usd: Math.round(usd * 100) / 100 };
+}
+
+export function openAlerts(state: FleetState): Alert[] {
+  return state.alerts.filter((a) => a.resolved_at === null);
+}

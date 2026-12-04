@@ -1,0 +1,13 @@
+[Unit]
+Description=cipool weekly maintenance (pull runner image, prune)
+After=network-online.target docker.service
+Wants=network-online.target
+[Service]
+Type=oneshot
+User=cipool
+Environment=CIPOOL_HOME=/var/lib/cipool
+ExecStart=/usr/local/bin/cipool maintain --apply
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cipool
+PrivateTmp=true

@@ -1,0 +1,71 @@
+// One phone-width smoke per screen: it renders its heading and the page never scrolls sideways at 390 px.
+import { expect, noHorizontalScroll, test } from "./fixtures";
+
+const SCREENS = [
+  ["/", "Overview"],
+  ["/queue/", "Queue"],
+  ["/workers/", "Workers"],
+  ["/repositories/", "Repositories"],
+  ["/accounts/", "Accounts"],
+  ["/activity/", "Activity"],
+  ["/recommendations/", "Recommendations"],
+  ["/get-started/", "Set up your CI pool"],
+  ["/integrations/", "Integrations"],
+  ["/settings/", "Settings"],
+] as const;
+
+test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+
+for (const [path, title] of SCREENS) {
+  test(`${path} fits a 390 px screen`, async ({ page }) => {
+    await page.goto(path);
+    await expect(page.getByRole("heading", { level: 1, name: title })).toBeVisible();
+    // Wait for the controller data, then open every folded section so its content counts too.
+    await expect(page.getByText(/^Loading/)).toHaveCount(0);
+    await page.locator("main details").evaluateAll((all) => all.forEach((d) => d.setAttribute("open", "")));
+    await noHorizontalScroll(page);
+  });
+}
+
+test("keyboard users can skip navigation and open worker registration", async ({ page }) => {
+  await page.goto("/workers/");
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("link", { name: "Skip to main content" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("main")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", { name: "Refresh inventory" })).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", { name: "Add worker" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("form", { name: "Add a worker" })).toBeVisible();
+});
+
+test("the open worker registration fits at 320 px", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto("/workers/");
+  await page.getByRole("button", { name: "Add worker" }).click();
+  const form = page.getByRole("form", { name: "Add a worker" });
+  await expect(form.getByLabel("SSH address")).toBeVisible();
+  await expect(form.getByLabel("Login")).toBeVisible();
+  await noHorizontalScroll(page);
+  expect(await form.evaluate((element) => element.scrollWidth)).toBeLessThanOrEqual(320);
+});
+
+test("Overview follows system appearance and keeps its measures in view", async ({ page }) => {
+  test.skip(process.env.CIPOOL_E2E_SCENARIO === "empty", "Usage gauges require account data.");
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  await page.goto("/");
+  await expect(page.getByRole("region", { name: "Hosted minutes" })).toBeVisible();
+  await expect(page.getByText(/CIPool starts no runners/)).toBeVisible();
+  await expect(page.locator("html")).toHaveCSS("background-color", "rgb(14, 22, 33)");
+  await expect(page.locator("body")).toHaveCSS("font-family", /Bricolage Grotesque Variable/);
+  for (const width of [320, 760, 1280]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.reload();
+    await expect(page.getByRole("region", { name: "Hosted minutes" })).toBeVisible();
+    await test.step(`fits ${width} px`, () => noHorizontalScroll(page));
+  }
+  await page.emulateMedia({ colorScheme: "light" });
+  await expect(page.locator("html")).toHaveCSS("background-color", "rgb(241, 244, 248)");
+});

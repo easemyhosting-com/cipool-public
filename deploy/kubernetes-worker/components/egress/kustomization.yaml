@@ -1,0 +1,9 @@
+# Opt-in egress limit for CIPool runner pods: DNS to the cluster resolver and TCP 443 to addresses outside private
+# ranges, nothing else. See docs/KUBERNETES.md#runner-egress. Not included by deploy/kubernetes-worker; add
+#   components:
+#     - components/egress
+# to that kustomization, or apply the example overlay: kubectl apply -k deploy/kubernetes-worker-egress
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - networkpolicy.yaml

@@ -1,0 +1,74 @@
+# Refuses any pod in a runner namespace that would receive a ServiceAccount token. CIPool's runner pods set
+# automountServiceAccountToken: false and use the default ServiceAccount, so they pass. A pod created with a
+# stolen controller credential (including one created after the controller gave up on it) cannot ask for a
+# token for cipool-pod-launcher or any other ServiceAccount, so it cannot turn the short-lived credential into
+# one the kubelet keeps refreshing.
+#
+# Cluster-scoped: it applies only to namespaces labelled cipool.example.io/runner-namespace=true (namespace.yaml).
+# The controller's Role cannot edit namespaces or admission policies, so it cannot remove the label or the policy.
+# Needs Kubernetes 1.30 or later (admissionregistration.k8s.io/v1).
+#
+# Matches CREATE only. The checked fields (automountServiceAccountToken, serviceAccountName, volumes, env) cannot change
+# after a pod is created, and a set deadline can only be shortened. Allow metadata-only updates, such as
+# clearing a finalizer on a pod that predates this policy.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: cipool-runner-pod-policy
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  validations:
+    - expression: "has(object.spec.automountServiceAccountToken) && object.spec.automountServiceAccountToken == false"
+      message: "runner pods must set automountServiceAccountToken: false"
+    - expression: "!has(object.spec.serviceAccountName) || object.spec.serviceAccountName == 'default'"
+      message: "runner pods must use the default ServiceAccount"
+    - expression: >-
+        !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.projected) ||
+        !has(v.projected.sources) || v.projected.sources.all(s, !has(s.serviceAccountToken)))
+      message: "runner pods must not mount a projected ServiceAccount token"
+    # Runner pods read no Secret: the JIT config arrives on stdin. A pod that passes the checks above could still
+    # read a Secret in the namespace (an old token Secret, a leftover credential) through a volume, a projected
+    # source, env or envFrom. Refuse all four in containers and initContainers.
+    - expression: "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.secret))"
+      message: "runner pods must not mount Secrets"
+    - expression: >-
+        !has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.projected) ||
+        !has(v.projected.sources) || v.projected.sources.all(s, !has(s.secret)))
+      message: "runner pods must not project Secrets"
+    - expression: >-
+        object.spec.containers.all(c, !has(c.env) || c.env.all(e, !has(e.valueFrom) ||
+        !has(e.valueFrom.secretKeyRef))) && (!has(object.spec.initContainers) ||
+        object.spec.initContainers.all(c, !has(c.env) || c.env.all(e, !has(e.valueFrom) ||
+        !has(e.valueFrom.secretKeyRef))))
+      message: "runner pods must not read Secrets into env"
+    - expression: >-
+        object.spec.containers.all(c, !has(c.envFrom) || c.envFrom.all(e, !has(e.secretRef))) &&
+        (!has(object.spec.initContainers) ||
+        object.spec.initContainers.all(c, !has(c.envFrom) || c.envFrom.all(e, !has(e.secretRef))))
+      message: "runner pods must not load Secrets with envFrom"
+    - expression: >-
+        has(object.spec.activeDeadlineSeconds) && object.spec.activeDeadlineSeconds >= 1 &&
+        object.spec.activeDeadlineSeconds <= 432000
+      message: "runner pods must have an active deadline between 1 and 432000 seconds"
+    - expression: >-
+        !has(object.spec.terminationGracePeriodSeconds) ||
+        object.spec.terminationGracePeriodSeconds <= 30
+      message: "runner pods must terminate within 30 seconds after stopping"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: cipool-runner-pod-policy
+spec:
+  policyName: cipool-runner-pod-policy
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        cipool.example.io/runner-namespace: "true"

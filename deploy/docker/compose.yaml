@@ -1,0 +1,221 @@
+# cipool controller on a single Docker host, joined to a tailnet through a Tailscale sidecar.
+# See docs/DOCKER.md. From this directory:
+#   tar -C "$CIPOOL_PRIVATE_DIR" -cf - . | docker compose run --rm -T seed   # copy private files in (and after edits)
+#   docker compose up -d --build
+#
+# CIPOOL_PRIVATE_DIR is a private directory outside the repository with:
+#   config/config.toml      copy of ../kubernetes/config.example.toml
+#   ssh/id_ed25519          controller key; ssh/known_hosts with verified worker host keys
+#   tokens/                 optional GitHub token files
+#   tailscale/ts_authkey    tagged, pre-approved Tailscale auth key, used once at first login
+#   oauth/                  only for remote access (profile "remote"): google-client-secret, cookie-secret,
+#                           allowed-emails (one address per line). See docs/DOCKER.md#remote-access.
+# Files are copied into the "private" volume rather than bind-mounted, so ownership is right for the
+# non-root controller and it works on Docker Desktop and colima, whose VMs only see some host paths.
+name: cipool
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  restart: unless-stopped
+
+x-private: &private
+  type: volume
+  source: private
+  read_only: true
+
+services:
+  network:
+    # Keep the bridge and published port alive across Tailscale process or container restarts.
+    <<: *hardened
+    image: alpine/socat:1.8.1.3@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe
+    user: "65534:65534"
+    init: true
+    entrypoint: ["/bin/sleep", "infinity"]
+    networks: [cipool]
+    # The dashboard is published on host loopback only, via the forwarder below. The dashboard checks that
+    # the Host header names its own port, so the host port and the controller's port are the same number.
+    ports: ["127.0.0.1:${CIPOOL_DASHBOARD_PORT:-8787}:${CIPOOL_DASHBOARD_PORT:-8787}"]
+
+  tailscale:
+    image: tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
+    environment:
+      TS_HOSTNAME: ${CIPOOL_TS_HOSTNAME:-cipool}
+      TS_AUTHKEY: file:/run/cipool/tailscale/ts_authkey
+      TS_AUTH_ONCE: "true"
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SOCKET: /var/run/tailscale/tailscaled.sock
+      TS_USERSPACE: "false"
+      TS_ACCEPT_DNS: "true"          # MagicDNS names for discovered workers
+      # Tailscale Serve (tailnet-only HTTPS). "off" serves nothing; "dashboard" sends
+      # https://<node>.<tailnet>.ts.net (for example cipool.example.ts.net) to the sign-in proxy below, never straight to the dashboard.
+      TS_SERVE_CONFIG: /etc/cipool-serve/${CIPOOL_TS_SERVE:-off}.json
+    devices: [/dev/net/tun:/dev/net/tun]
+    cap_add: [NET_ADMIN, NET_RAW]
+    volumes:
+      - ts-state:/var/lib/tailscale
+      - ts-socket:/var/run/tailscale
+      - ./serve:/etc/cipool-serve:ro
+      - {<<: *private, target: /run/cipool/tailscale, volume: {subpath: tailscale}}
+    network_mode: service:network
+    depends_on:
+      network:
+        condition: service_started
+        restart: true
+    restart: unless-stopped
+
+  cipool:
+    <<: *hardened
+    build: ../..
+    image: cipool:local
+    network_mode: service:network
+    depends_on:
+      network:
+        condition: service_started
+        restart: true
+      tailscale:
+        condition: service_started
+    user: "10001:10001"
+    command: ["serve", "--port", "${CIPOOL_DASHBOARD_PORT:-8787}"]
+    # SIGTERM starts a drain of up to stop_grace_s (default 20 s); Docker's own default would kill it after 10 s.
+    stop_grace_period: 30s
+    environment:
+      CIPOOL_TAILSCALE_SIDECAR: "1"
+      CIPOOL_TAILSCALE_SOCKET: /var/run/tailscale/tailscaled.sock
+      CIPOOL_TOKEN_DIR: /run/cipool/tokens
+      # https://<node>.<tailnet>.ts.net (for example cipool.example.ts.net) when remote access is on; empty keeps the dashboard loopback-only.
+      CIPOOL_DASHBOARD_URL: ${CIPOOL_DASHBOARD_URL:-}
+    volumes:
+      - state:/data
+      - ts-socket:/var/run/tailscale:ro
+      - {<<: *private, target: /etc/cipool, volume: {subpath: config}}
+      - {<<: *private, target: /run/cipool/ssh, volume: {subpath: ssh}}
+      - {<<: *private, target: /run/cipool/tokens, volume: {subpath: tokens}}
+    tmpfs:
+      - /tmp
+      - /home/cipool/.ssh:uid=10001,gid=10001,mode=0700
+    # Visibility only: Docker marks the container unhealthy but does not restart it. A hung service loop is
+    # caught by the controller's own watchdog, which exits so restart: unless-stopped applies (docs/DOCKER.md).
+    healthcheck:
+      test:
+        - CMD
+        - /opt/cipool/bin/python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${CIPOOL_DASHBOARD_PORT:-8787}/healthz', timeout=4)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  # The dashboard only accepts loopback connections. This forwards the bridge address (never the tailnet
+  # interface) to it, so the published host port reaches it and tailnet peers and other containers do not.
+  dashboard:
+    <<: *hardened
+    image: alpine/socat:1.8.1.3@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe
+    network_mode: service:network
+    depends_on:
+      network:
+        condition: service_started
+        restart: true
+      cipool:
+        condition: service_started
+    user: "65534:65534"
+    environment:
+      PORT: ${CIPOOL_DASHBOARD_PORT:-8787}
+    # The bridge address and gateway are read from the live network, so they always match whatever subnet
+    # Docker assigned. bind= keeps the listener off the tailnet interface; range= accepts only connections
+    # Docker relays from the published host port (they arrive from the bridge gateway), so other containers
+    # on this network cannot reach the dashboard.
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        dev=$$(ip route show default | awk '{for (i = 1; i < NF; i++) if ($$i == "dev") { print $$(i + 1); exit }}')
+        gw=$$(ip route show default | awk '{for (i = 1; i < NF; i++) if ($$i == "via") { print $$(i + 1); exit }}')
+        addr=$$(ip -4 -o addr show dev "$$dev" | awk '{ split($$4, a, "/"); print a[1]; exit }')
+        case "$$dev" in ""|tailscale*) echo "no bridge default route (got '$$dev')" >&2; exit 1 ;; esac
+        [ -n "$$gw" ] && [ -n "$$addr" ] || { echo "bridge gateway or address not found" >&2; exit 1; }
+        echo "forwarding $$addr:$$PORT (from $$gw only) to 127.0.0.1:$$PORT"
+        exec socat "TCP-LISTEN:$$PORT,bind=$$addr,range=$$gw/32,fork,reuseaddr" "TCP:127.0.0.1:$$PORT"
+
+  # Remote access (profile "remote"): Google sign-in limited to the addresses in oauth/allowed-emails.
+  # Tailscale Serve terminates tailnet HTTPS and proxies to this listener on the shared loopback; only
+  # signed-in requests reach the dashboard. Nothing listens on the tailnet interface except Serve.
+  auth:
+    <<: *hardened
+    profiles: [remote]
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.15.6@sha256:c3415e8660af553f5e18f5d90db050614c02493c0ac6260ac59442f6d9b12048
+    network_mode: service:network
+    depends_on:
+      network:
+        condition: service_started
+        restart: true
+      cipool:
+        condition: service_started
+    user: "65532:65532"
+    environment:
+      OAUTH2_PROXY_CLIENT_ID: ${CIPOOL_GOOGLE_CLIENT_ID:-}  # empty: oauth2-proxy refuses to start
+    command:
+      - --provider=google
+      - --http-address=127.0.0.1:4180
+      - --upstream=http://127.0.0.1:${CIPOOL_DASHBOARD_PORT:-8787}/
+      - --redirect-url=${CIPOOL_DASHBOARD_URL:-}/oauth2/callback
+      - --client-secret-file=/run/cipool/oauth/google-client-secret
+      - --cookie-secret-file=/run/cipool/oauth/cookie-secret
+      # Only the listed addresses: no --email-domain, so a whole domain is never admitted.
+      - --authenticated-emails-file=/run/cipool/oauth/allowed-emails
+      - --reverse-proxy=true
+      # Do not log OAuth request URIs: the GitHub App manifest callback carries a one-use code in its query string.
+      - --request-logging=false
+      - --trusted-proxy-ip=127.0.0.1/32
+      - --pass-host-header=true
+      - --skip-provider-button=true
+      - --cookie-name=_cipool_oauth2
+      - --cookie-secure=true
+      - --cookie-httponly=true
+      - --cookie-samesite=lax
+      - --cookie-expire=8h
+      - --cookie-refresh=1h
+      - --scope=openid email
+    volumes:
+      - {<<: *private, target: /run/cipool/oauth, volume: {subpath: oauth}}
+
+  # One-off: replace the private volume's contents with a tar stream on stdin. Directories are updated in
+  # place, never replaced: running containers mount them by subpath and would keep seeing a deleted copy.
+  # Restart cipool afterwards so it rereads config.toml.
+  seed:
+    profiles: [seed]
+    image: alpine/socat:1.8.1.3@sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe
+    network_mode: none
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-euc"]
+    command:
+      - |
+        cd /private
+        umask 077
+        rm -rf ./incoming && mkdir incoming && tar -C incoming -xf -
+        test -f incoming/config/config.toml || { echo "missing config/config.toml" >&2; exit 1; }
+        test -f incoming/ssh/id_ed25519 || { echo "missing ssh/id_ed25519" >&2; exit 1; }
+        mkdir -p incoming/tokens incoming/tailscale incoming/oauth && touch incoming/ssh/known_hosts
+        for d in config ssh tokens tailscale oauth; do
+          mkdir -p "./$$d" && find "./$$d" -mindepth 1 -delete && cp -R "incoming/$$d/." "./$$d/"
+        done
+        rm -rf incoming
+        chown -R 10001:10001 config ssh tokens && chown -R 0:0 tailscale && chown -R 65532:65532 oauth
+        find config ssh tokens tailscale oauth -type f -exec chmod 0400 {} +
+        chmod 0500 config ssh tokens oauth && chmod 0700 tailscale
+        echo "private volume updated"
+    volumes:
+      - private:/private
+
+networks:
+  cipool:
+    ipam:
+      config:
+        - subnet: ${CIPOOL_BRIDGE_SUBNET:-10.87.87.0/24}  # hygiene: allow (outside Docker's automatic pools)
+
+volumes:
+  state:
+  private:
+  ts-state:
+  ts-socket:

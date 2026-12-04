@@ -1,0 +1,181 @@
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fakeController, stateFixture, type Post, type Route } from "@/test/controller";
+
+vi.mock("@/components/WorkerBootstrap", () => ({ WorkerBootstrap: () => null }));
+
+let routes: Record<string, Route>;
+let posts: Post[];
+beforeEach(() => ({ routes, posts } = fakeController()));
+afterEach(() => vi.unstubAllGlobals());
+
+const { default: WorkersPage } = await import("./page");
+
+const row = async (name: string) => {
+  const heading = await screen.findByRole("heading", { level: 2, name });
+  return heading.closest("li") as HTMLElement;
+};
+
+function withMachine(name: string, over: Record<string, unknown>) {
+  const data = stateFixture();
+  data.machines = data.machines.map((m) => (m.name === name ? { ...m, ...over } : m)) as typeof data.machines;
+  routes["/api/v1/state"] = { body: data };
+}
+
+describe("Workers page", () => {
+  it("shows a Kubernetes worker's namespace and that headroom is not measured", async () => {
+    withMachine("spare", {
+      kind: "kubernetes", enabled: 1, slots: 2, capacity_checked_at: null, docker_mode: "", ssh_user: "",
+      backend: { type: "kubernetes", namespace: "ci-runners", measures_headroom: false },
+    });
+    render(<WorkersPage />);
+    const cluster = await row("spare");
+    expect(within(cluster).getByText("Kubernetes · namespace ci-runners")).toBeInTheDocument();
+    expect(within(cluster).getByText("Not measured · the cluster schedules pods")).toBeInTheDocument();
+    expect(within(cluster).getByText("One pod per job")).toBeInTheDocument();
+    expect(within(cluster).getByText(/^Linux/)).toBeInTheDocument();
+    expect(within(cluster).queryByText("Edit slots, class and allow-list")).not.toBeInTheDocument();
+    expect(within(cluster).getByText(/come from/)).toHaveTextContent("[kubernetes_workers.spare]");
+  });
+
+  it("falls back to the kind when an older controller sends the stored backend config", async () => {
+    withMachine("builder", { backend: '{"namespace":"x"}' });
+    render(<WorkersPage />);
+    expect(within(await row("builder")).getByText("Docker over SSH · registered")).toBeInTheDocument();
+  });
+
+  it("lists every worker with state, slots, platform, Docker mode, backend and allow-list", async () => {
+    render(<WorkersPage />);
+    const laptop = await row("laptop");
+    expect(within(laptop).getByText("Offline")).toBeInTheDocument();
+    expect(within(laptop).getByText("Only alice")).toBeInTheDocument();
+    expect(within(laptop).getByText("Rootless Docker")).toBeInTheDocument();
+    expect(within(laptop).getByText(/macOS/)).toBeInTheDocument();
+    const ciHost = await row("ci-host");
+    expect(within(ciHost).getByText("In use")).toBeInTheDocument();
+    expect(within(ciHost).getByText("2 busy / 4 slots")).toBeInTheDocument();
+    expect(within(ciHost).getByRole("list", { name: "Runners on ci-host" })).toHaveTextContent("cipool-fixture-1");
+    expect(within(await row("build-node")).getByText("Rootful Docker")).toBeInTheDocument();
+    const builder = await row("builder");
+    expect(within(builder).getByText("Docker over SSH · registered")).toBeInTheDocument();
+    expect(within(builder).getByText("Backing off")).toBeInTheDocument();
+    expect(within(builder).getByText(/Docker probe failed · retry in/)).toBeInTheDocument();
+    expect(within(await row("spare")).getByText("Paused")).toBeInTheDocument();
+    expect(screen.getByText(/Dry run\./)).toBeInTheDocument();
+  });
+
+  it("drains a worker with the X-CiPool header and says what dry run does", async () => {
+    render(<WorkersPage />);
+    await userEvent.click(within(await row("ci-host")).getByRole("button", { name: "Drain" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toMatchObject({ url: "/api/v1/machine", body: { name: "ci-host", enabled: false }, headers: { "X-CiPool": "1" } });
+    expect(await screen.findByText(/Draining ci-host.*Dry run: the controller records this/)).toBeInTheDocument();
+  });
+
+  it("resumes a paused worker that has slots", async () => {
+    withMachine("build-node", { enabled: 0, ever_enabled: 1 });
+    render(<WorkersPage />);
+    await userEvent.click(within(await row("build-node")).getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(posts[0]).toMatchObject({ url: "/api/v1/machine", body: { name: "build-node", enabled: true } }));
+  });
+
+  it("enables a new worker only after its connection check passed", async () => {
+    withMachine("spare", { slots: 2 });
+    render(<WorkersPage />);
+    const spare = await row("spare");
+    expect(within(spare).queryByRole("button", { name: /Enable|Resume/ })).not.toBeInTheDocument();
+    expect(within(spare).getByText("Check the connection, then enable it.")).toBeInTheDocument();
+  });
+
+  it("enables a checked worker with one slot", async () => {
+    withMachine("spare", { connection: { status: "ready", checked_at: 1 } });
+    render(<WorkersPage />);
+    const spare = await row("spare");
+    expect(within(spare).getByText(/Passed\. Docker works on the controller host/)).toBeInTheDocument();
+    await userEvent.click(within(spare).getByRole("button", { name: "Enable with 1 slot" }));
+    await waitFor(() => expect(posts[0]).toMatchObject({ body: { name: "spare", enabled: true, slots: 1 } }));
+  });
+
+  it("checks a connection without the dry-run note", async () => {
+    routes["/api/v1/check-machine"] = { body: { connection: { status: "docker_access", checked_at: 1 } } };
+    render(<WorkersPage />);
+    await userEvent.click(within(await row("builder")).getByRole("button", { name: "Check connection to builder" }));
+    const status = await screen.findByText(/builder: Signed in, but Docker isn't usable/);
+    expect(status).not.toHaveTextContent("Dry run");
+    expect(posts[0]).toMatchObject({ url: "/api/v1/check-machine", body: { name: "builder" } });
+  });
+
+  it("saves only the settings that changed", async () => {
+    render(<WorkersPage />);
+    const builder = await row("builder");
+    await userEvent.click(within(builder).getByText("Edit slots, class and allow-list"));
+    const save = within(builder).getByRole("button", { name: "Save settings" });
+    expect(save).toBeDisabled();
+    const slots = within(builder).getByLabelText(/Total slots/);
+    await userEvent.clear(slots);
+    await userEvent.type(slots, "40");
+    expect(within(builder).getByText("Enter 0–32")).toBeInTheDocument();
+    expect(save).toBeDisabled();
+    await userEvent.clear(slots);
+    await userEvent.type(slots, "3");
+    await userEvent.selectOptions(within(builder).getByLabelText("Class"), "opportunistic");
+    await userEvent.type(within(builder).getByLabelText(/Only run/), "alice, bob/worker");
+    await userEvent.clear(within(builder).getByLabelText("Worker login"));
+    await userEvent.type(within(builder).getByLabelText("Worker login"), "ci");
+    await userEvent.click(save);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]!.body).toEqual({ name: "builder", slots: 3, class: "opportunistic", allowed: "alice, bob/worker", ssh_user: "ci" });
+  });
+
+  it("shows the controller's reason when a change is rejected", async () => {
+    routes["/api/v1/machine"] = { status: 400, body: { error: "slots cannot be lower than the number of active runners" } };
+    render(<WorkersPage />);
+    await userEvent.click(within(await row("ci-host")).getByRole("button", { name: "Drain" }));
+    expect(await screen.findByText("Not saved: slots cannot be lower than the number of active runners")).toBeInTheDocument();
+  });
+
+  it("reports health problems and how to unblock a stuck runner", async () => {
+    withMachine("ci-host", {
+      silent: true, failed_probes_1h: 2, heartbeat: { ts: stateFixture().now - 120, ok: 0, detail: "probe failed" },
+      stuck_runners: [{ name: "cipool-fixture-1", machine: "ci-host", repo: "alice/api", state: "busy", reason: "worker silent", auto_unblock: "off" }],
+    });
+    render(<WorkersPage />);
+    const ciHost = await row("ci-host");
+    expect(within(ciHost).getByText("No successful heartbeat recently")).toBeInTheDocument();
+    expect(within(ciHost).getByText("2 failed probes in the last hour")).toBeInTheDocument();
+    expect(within(ciHost).getByText("Failed · 2m ago")).toBeInTheDocument();
+    expect(within(ciHost).getByText("cipool unblock cipool-fixture-1")).toBeInTheDocument();
+  });
+
+  it("explains workers that left the inventory and draining workers", async () => {
+    withMachine("ci-host", { enabled: 0, in_inventory: false });
+    render(<WorkersPage />);
+    const ciHost = await row("ci-host");
+    expect(within(ciHost).getByText("Draining")).toBeInTheDocument();
+    expect(within(ciHost).getByText(/Restore its private inventory entry/)).toBeInTheDocument();
+    expect(within(ciHost).getByText(/Wait for the listed runners to exit/)).toBeInTheDocument();
+    expect(within(ciHost).queryByRole("button", { name: /Check connection/ })).not.toBeInTheDocument();
+  });
+
+  it("opens the add-worker form and refreshes the inventory", async () => {
+    render(<WorkersPage />);
+    const add = await screen.findByRole("button", { name: "Add worker" });
+    await userEvent.click(add);
+    expect(add).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("form", { name: "Add a worker" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Refresh inventory" }));
+    await waitFor(() => expect(posts[0]).toMatchObject({ url: "/api/v1/discover", body: {} }));
+  });
+
+  it("states live mode and shows load errors and an empty fleet", async () => {
+    routes["/api/v1/state"] = { body: { ...stateFixture(), live: true, machines: [] } };
+    const { unmount } = render(<WorkersPage />);
+    expect(await screen.findByText(/No workers yet/)).toBeInTheDocument();
+    expect(screen.getByText(/Live\./)).toBeInTheDocument();
+    unmount();
+    routes["/api/v1/state"] = { status: 500, body: { error: "database locked" } };
+    render(<WorkersPage />);
+    expect(await screen.findByText("Could not load workers: database locked")).toBeInTheDocument();
+  });
+});

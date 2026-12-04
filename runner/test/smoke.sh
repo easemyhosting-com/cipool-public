@@ -1,0 +1,100 @@
+#!/bin/sh
+# Smoke test for the CIPool runner image. Needs Docker; no GitHub token, and the container gets no network.
+# Usage: runner/test/smoke.sh SMOKE_IMAGE
+# SMOKE_IMAGE is the Dockerfile's `smoke` target (docker build --target smoke runner), which is the release image
+# with runner/test/stub-listener.sh in place of the runner listener.
+#
+# Starts the image the way cipool/machines.py Executor.start does (same flags, JIT config on stdin), once as by
+# default and once with the [runner] read_only_root flags, then checks: the stub got the config via ACTIONS_RUNNER_INPUT_JITCONFIG,
+# no /proc/*/cmdline in the container and no host `ps` line holds it, `docker inspect` does not show it, the process
+# is non-root, and bad input fails closed before the listener starts. Simulated: no real runner or GitHub involved.
+set -eu
+image=${1:?usage: smoke.sh SMOKE_IMAGE}
+FAKE_JIT=Q0lQT09MLVNNT0tFLUZBS0UtSklULUNPTkZJRy1OT1QtQS1TRUNSRVQ=
+NEEDLE='Q0lQT09MLVNNT0tFLUZBS0UtSklULUNPTkZJRy1OT1QtQS1TRUNSRV[Q]'
+user=${CIPOOL_SMOKE_USER:-1001:1001}
+name=cipool-smoke-$$
+work=${RUNNER_TEMP:-$HOME/.cache}/cipool-smoke-$$
+failures=0
+
+pass() { echo "ok   $1"; }
+fail() { echo "FAIL $1"; failures=$((failures + 1)); }
+
+mkdir -p "$work"
+trap 'rm -rf "$work"; docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+out=$work/out
+
+# The controller's flags (Executor.start), plus no network. $extra adds the read_only_root flags for one run.
+# --log-driver none is kept, so the stub's output comes back only over the attached stream.
+extra=
+run_runner() {
+    # shellcheck disable=SC2086 # $extra is a list of flags
+    docker run -i --rm --name "$name" --network none \
+        --user "$1" --pids-limit 1024 --security-opt no-new-privileges --cap-drop ALL --log-driver none \
+        $extra --entrypoint /usr/local/bin/cipool-runner "$image"
+}
+
+# The flags Executor.start adds for [runner] read_only_root = true (tmpfs_size "1g"), for the image's 1001:1001.
+scratch=rw,exec,nosuid,nodev,size=1g
+owned=$scratch,uid=1001,gid=1001,mode=0700
+RO_FLAGS="--read-only --env HOME=/home/runner/_home --tmpfs /tmp:$scratch,mode=1777
+    --tmpfs /home/runner/_work:$owned --tmpfs /home/runner/_diag:$owned --tmpfs /home/runner/_home:$owned
+    --tmpfs /home/runner/.cipool:$owned"
+
+# 1. Valid input: the stub must see the config and pass its checks, and the host must not see the config.
+printf '%s\n' "$FAKE_JIT" > "$work/valid"
+valid_run() {
+    label=$1
+    run_runner "$user" < "$work/valid" > "$out" 2>&1 &
+    pid=$!
+    seen=0
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+        if [ "$(docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null || true)" = true ]; then seen=1; break; fi
+        sleep 0.2
+    done
+    if [ "$seen" = 1 ]; then
+        if docker inspect "$name" | grep -q "$NEEDLE"; then fail "$label: docker inspect shows the config"; else
+            pass "$label: docker inspect does not show the config"; fi
+        if pgrep -f "$NEEDLE" >/dev/null 2>&1; then fail "$label: host ps shows the config"; else
+            pass "$label: host ps does not show the config"; fi
+    else
+        fail "$label: container never reached the running state"
+    fi
+    if wait "$pid"; then pass "$label: listener stub exited 0"; else fail "$label: listener stub exited non-zero"; fi
+    sed 's/^/    /' "$out"
+    if grep -q '^stub: FAIL' "$out"; then fail "$label: stub checks"
+    elif grep -q '^stub: ok' "$out"; then pass "$label: stub checks"
+    else fail "$label: no stub output on the attached stream"; fi
+}
+valid_run default
+if grep -q '^stub: info root is writable' "$out"; then pass "default: root is writable"; else
+    fail "default: root is writable"; fi
+extra=$RO_FLAGS
+valid_run read-only
+if grep -q '^stub: info root is read-only' "$out"; then pass "read-only: root is read-only"; else
+    fail "read-only: root is read-only"; fi
+extra=
+
+# 2. Bad input must fail closed: exit 64, listener never started, input never echoed.
+expect_reject() {
+    label=$1 input=$2 as=${3:-$user}
+    set +e
+    run_runner "$as" < "$input" > "$out" 2>&1
+    code=$?
+    set -e
+    if [ "$code" = 64 ] && ! grep -q '^stub:' "$out"; then pass "rejects $label"; else
+        fail "rejects $label (exit $code)"; sed 's/^/    /' "$out"; fi
+    if grep -q "$NEEDLE" "$out"; then fail "error output for $label echoes the input"; fi
+}
+: > "$work/none";                                expect_reject "no input" "$work/none"
+printf '\n' > "$work/empty";                     expect_reject "an empty line" "$work/empty"
+printf '   \t \n' > "$work/blank";               expect_reject "a whitespace-only line" "$work/blank"
+printf '%s extra\n' "$FAKE_JIT" > "$work/two";   expect_reject "two tokens" "$work/two"
+printf '%s\r\n' "$FAKE_JIT" > "$work/crlf";      expect_reject "a trailing CR" "$work/crlf"
+printf ' %s\n' "$FAKE_JIT" > "$work/lead";       expect_reject "leading whitespace" "$work/lead"
+head -c 65537 /dev/zero | tr '\0' A > "$work/big"; printf '\n' >> "$work/big"
+expect_reject "input over 64 KiB" "$work/big"
+expect_reject "running as root" "$work/valid" 0:0
+
+if [ "$failures" -ne 0 ]; then echo "$failures check(s) failed"; exit 1; fi
+echo "all runner image smoke checks passed"

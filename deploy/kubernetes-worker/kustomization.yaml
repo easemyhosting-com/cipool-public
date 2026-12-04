@@ -1,0 +1,10 @@
+# Opt-in example: a namespace where CIPool may run one-job runner pods, and the minimal RBAC for the
+# controller's identity there. Not part of deploy/kubernetes and never applied by default.
+# Review it, then: kubectl apply -k deploy/kubernetes-worker
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: cipool-runners
+resources:
+  - namespace.yaml
+  - rbac.yaml
+  - policy.yaml

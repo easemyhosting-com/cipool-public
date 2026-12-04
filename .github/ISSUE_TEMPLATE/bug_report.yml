@@ -1,0 +1,77 @@
+name: Bug report
+description: Report a reproducible problem with CIPool
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not report security vulnerabilities here. Follow [SECURITY.md](../../SECURITY.md) instead.
+        Replace real tokens, hostnames, IP addresses, account names and domains with placeholders before pasting.
+  - type: input
+    id: version
+    attributes:
+      label: CIPool version or commit
+      description: The output of `cipool --help` is not enough; give the commit SHA or the release tag.
+      placeholder: "e.g. 1a2b3c4 or v0.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: Deployment shape
+      options:
+        - Host service (systemd)
+        - Docker Compose with Tailscale sidecar
+        - Kubernetes
+        - Other (describe in steps)
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      description: A fresh database starts in dry run.
+      options:
+        - Dry run
+        - Live
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps, using synthetic examples such as example-owner/example-repo and worker-1.
+      placeholder: |
+        1. Run `cipool ...`
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Paste relevant log lines or dashboard output. Before pasting, remove tokens, JIT payloads, private keys,
+        real hostnames, IP addresses, account names and domains. Replace each with a placeholder.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I removed tokens, keys, hostnames, IP addresses, account names and domains from this report.
+          required: true
+        - label: I checked the README and docs/ONBOARDING.md for a documented limitation that matches this problem.
+          required: false

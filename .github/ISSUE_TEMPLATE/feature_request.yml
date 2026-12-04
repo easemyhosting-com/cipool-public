@@ -1,0 +1,51 @@
+name: Feature request
+description: Suggest a change or a new capability
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [the roadmap](../../docs/ROADMAP.md) first; the request may already be planned.
+        Do not report security vulnerabilities here. Follow [SECURITY.md](../../SECURITY.md) instead.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Describe the behavior you would like. Keep it to one focused change where you can.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Routing and billing
+        - Dispatcher and placement
+        - Workers and SSH or Tailscale
+        - Dashboard and CLI
+        - Deployment (host, Compose, Kubernetes)
+        - Runner image and isolation
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: checkboxes
+    id: guardrails
+    attributes:
+      label: Guardrails
+      options:
+        - label: The change keeps dry run as the default and keeps admission explicit.
+          required: false
+        - label: The change does not weaken runner isolation, credential handling or the dashboard bind and auth.
+          required: false

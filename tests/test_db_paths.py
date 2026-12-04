@@ -1,0 +1,154 @@
+"""SIMULATED: SQLite store paths on temporary files. No network, GitHub or Docker."""
+import fcntl, os, sqlite3, sys, tempfile, unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from cipool import db as dbmod
+from cipool.db import DB
+
+
+def columns(path, table):
+    with sqlite3.connect(path) as c:
+        return {row[1] for row in c.execute(f"PRAGMA table_info({table})")}
+
+
+class DefaultHome(unittest.TestCase):
+    def test_env_override_and_fallback(self):
+        with mock.patch.dict(os.environ, {"CIPOOL_HOME": "/srv/cipool-test"}):
+            self.assertEqual(dbmod.default_home(), "/srv/cipool-test")
+        env = {k: v for k, v in os.environ.items() if k != "CIPOOL_HOME"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("os.path.expanduser", return_value="/srv/tester"):
+            self.assertEqual(dbmod.default_home(), "/srv/tester/.local/share/cipool")
+
+    def test_no_path_uses_default_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"CIPOOL_HOME": os.path.join(tmp, "nested")}):
+                d = DB()
+            self.assertEqual(d.path, os.path.realpath(os.path.join(tmp, "nested", "cipool.db")))
+            self.assertTrue(os.path.exists(d.path))
+
+
+class FileBacked(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = os.path.join(self.tmp.name, "store", "cipool.db")
+
+    def test_migration_adds_missing_columns_to_old_schema(self):
+        os.makedirs(os.path.dirname(self.path))
+        with sqlite3.connect(self.path) as c:
+            c.execute("CREATE TABLE repos(full_name TEXT PRIMARY KEY, owner TEXT)")
+            c.execute("CREATE TABLE runners(name TEXT PRIMARY KEY)")
+            c.execute("INSERT INTO repos VALUES('alice/app','alice')")
+        DB(self.path)
+        self.assertTrue({"workflow_verified", "jobs_checked_at", "accessible", "github_id"} <= columns(self.path, "repos"))
+        self.assertIn("labels", columns(self.path, "runners"))
+        with sqlite3.connect(self.path) as c:
+            # Older versions kept repositories that left the account; rows wait for discovery to confirm them.
+            self.assertEqual(c.execute("SELECT accessible, workflow_verified FROM repos").fetchone(), (0, 0))
+            c.execute("UPDATE repos SET accessible=1")  # discovery saw it
+        DB(self.path)  # idempotent: second open adds nothing and does not fail
+        with sqlite3.connect(self.path) as c:
+            self.assertEqual(c.execute("SELECT accessible FROM repos").fetchone(), (1,), "a later open keeps the flag")
+        self.assertIn("labels", columns(self.path, "runners"))
+
+    def test_failed_migration_rolls_back_earlier_alters(self):
+        os.makedirs(os.path.dirname(self.path))
+        with sqlite3.connect(self.path) as c:
+            c.execute("CREATE TABLE repos(full_name TEXT PRIMARY KEY, owner TEXT)")
+            c.execute("CREATE TABLE base(name TEXT)")
+            c.execute("CREATE VIEW runners AS SELECT name FROM base")  # ALTER on a view fails
+        with self.assertRaises(sqlite3.OperationalError):
+            DB(self.path)
+        self.assertNotIn("accessible", columns(self.path, "repos"), "repos ALTER must be rolled back")
+
+    def test_legacy_database_installs_ledger_cache_invalidation(self):
+        os.makedirs(os.path.dirname(self.path))
+        with sqlite3.connect(self.path) as c:
+            c.execute("CREATE TABLE repos(full_name TEXT PRIMARY KEY, owner TEXT, private INTEGER)")
+            c.execute("INSERT INTO repos VALUES('alice/app','alice',1)")
+        db = DB(self.path)
+        self.assertEqual(db.q("SELECT * FROM usage_frozen_history"), [])
+        db.x("UPDATE repos SET accessible=1,github_id=1 WHERE full_name='alice/app'")
+        for owner in ("alice", "bob"):
+            db.x("INSERT INTO usage_frozen_history(owner,month) VALUES(?,0)", (owner,))
+
+        reopened = DB(self.path)
+        reopened.x("UPDATE repos SET private=1,accessible=1,github_id=1 WHERE full_name='alice/app'")
+        self.assertEqual(len(reopened.q("SELECT owner FROM usage_frozen_history")), 2)
+        reopened.x("UPDATE repos SET github_id=2 WHERE full_name='alice/app'")
+        self.assertEqual(reopened.q("SELECT owner FROM usage_frozen_history"), [{"owner": "bob"}])
+
+    def test_x_q_one_and_settings_on_file(self):
+        d = DB(self.path)
+        self.assertFalse(d.is_live())
+        d.put("apply", 1)
+        self.assertTrue(d.is_live())
+        d.put("apply", "0")
+        self.assertEqual(d.get("apply"), "0")
+        self.assertEqual(d.get("missing", "dflt"), "dflt")
+        self.assertEqual(d.x("UPDATE repos SET enabled=1 WHERE full_name='none/none'"), 0)
+        self.assertIsNone(d.one("SELECT * FROM repos"))
+        # Connections are closed per call: a second independent connection sees committed data.
+        with sqlite3.connect(self.path) as c:
+            self.assertEqual(c.execute("SELECT value FROM settings WHERE key='apply'").fetchone(), ("0",))
+
+    def test_x_rolls_back_and_reraises(self):
+        d = DB(self.path)
+        d.x("INSERT INTO settings(key,value) VALUES('k','v')")
+        with self.assertRaises(sqlite3.IntegrityError):
+            d.x("INSERT INTO settings(key,value) VALUES('k','other')")
+        self.assertEqual(d.get("k"), "v")
+        mem = DB(":memory:")
+        self.addCleanup(mem._mem.close)
+        mem.x("INSERT INTO settings(key,value) VALUES('k','v')")
+        with self.assertRaises(sqlite3.IntegrityError):
+            mem.x("INSERT INTO settings(key,value) VALUES('k','other')")
+        self.assertEqual(mem.get("k"), "v")
+        mem.put("after", "ok")  # connection still usable after rollback
+        self.assertEqual(mem.get("after"), "ok")
+
+    def test_file_operation_lock_non_blocking_when_held(self):
+        d = DB(self.path)
+        with open(f"{d.path}.dispatch.lock", "a") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            with d.operation("dispatch", blocking=False) as got:
+                self.assertFalse(got)
+            fcntl.flock(other, fcntl.LOCK_UN)
+        with d.operation("dispatch", blocking=False) as got:
+            self.assertTrue(got)
+
+
+class MemoryOperation(unittest.TestCase):
+    def test_non_blocking_when_held_does_not_release_others_lock(self):
+        d = DB(":memory:")
+        self.addCleanup(d._mem.close)
+        with d.operation("router") as outer:
+            self.assertTrue(outer)
+            with d.operation("router", blocking=False) as inner:
+                self.assertFalse(inner)
+            self.assertTrue(d._operations["router"].locked(), "failed acquire must not release the holder's lock")
+        self.assertFalse(d._operations["router"].locked())
+
+
+class Alerts(unittest.TestCase):
+    def setUp(self):
+        self.d = DB(":memory:")
+        self.addCleanup(self.d._mem.close)
+
+    def test_notifier_failure_is_swallowed_and_alert_kept(self):
+        def boom(*a):
+            raise RuntimeError("ntfy down")
+        self.assertTrue(self.d.raise_alert("machine_down", "m1", "x", notifier=boom))
+        self.assertEqual(len(self.d.q("SELECT * FROM alerts WHERE resolved_at IS NULL")), 1)
+        calls = []
+        self.assertFalse(self.d.raise_alert("machine_down", "m1", "x", notifier=lambda *a: calls.append(a)))
+        self.assertEqual(calls, [], "duplicate open alert does not notify")
+        self.d.resolve_alert("machine_down", "m1")
+        self.assertTrue(self.d.raise_alert("machine_down", "m1", "again", notifier=lambda *a: calls.append(a)))
+        self.assertEqual(calls, [("machine_down", "m1", "again")])
+
+
+if __name__ == "__main__":
+    unittest.main()

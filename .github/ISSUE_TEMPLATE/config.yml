@@ -1,0 +1,3 @@
+# GitHub adds a "Report a security vulnerability" link to the issue chooser from SECURITY.md once private
+# vulnerability reporting is enabled, so no contact link with a hard-coded repository URL is needed here.
+blank_issues_enabled: false

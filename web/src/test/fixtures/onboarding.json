@@ -1,0 +1,70 @@
+{
+    "completed": 3,
+    "total": 6,
+    "live": false,
+    "steps": [
+        {
+            "id": "connect_github",
+            "title": "Connect GitHub",
+            "state": "active",
+            "summary": "3 accounts with App access"
+        },
+        {
+            "id": "authorize_billing",
+            "title": "Allow reading usage",
+            "state": "todo",
+            "summary": "0 of 3 accounts covered (0 exact, 0 estimated)"
+        },
+        {
+            "id": "choose_repositories",
+            "title": "Choose repositories",
+            "state": "done",
+            "summary": "3 private repos discovered · 3 enabled"
+        },
+        {
+            "id": "add_worker",
+            "title": "Add a worker",
+            "state": "done",
+            "summary": "4 workers \u00b7 9 slots"
+        },
+        {
+            "id": "review_routing",
+            "title": "Review workflows and routing",
+            "state": "done",
+            "summary": "Verify each enabled workflow, then preview routing"
+        },
+        {
+            "id": "go_live",
+            "title": "Go live on one canary repo",
+            "state": "locked",
+            "summary": "Needs a verified, digest-pinned runner image"
+        }
+    ],
+    "acceptance": [
+        {
+            "id": "access_status",
+            "label": "Repo and billing access work for each account",
+            "state": "todo"
+        },
+        {
+            "id": "worker_access",
+            "label": "Worker connection check passes",
+            "state": "todo"
+        },
+        {
+            "id": "worker_isolation",
+            "label": "Container workers on shared hosts run rootless",
+            "state": "manual"
+        },
+        {
+            "id": "slot_limit",
+            "label": "Dispatch preview respects worker slot limits",
+            "state": "manual"
+        },
+        {
+            "id": "drain",
+            "label": "Dispatch preview skips drained workers",
+            "state": "manual"
+        }
+    ]
+}

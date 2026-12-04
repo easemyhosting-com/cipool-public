@@ -1,0 +1,136 @@
+{
+    "integrations": [
+        {
+            "id": "github_app",
+            "group": "github",
+            "name": "GitHub App",
+            "status": "not_connected",
+            "summary": "No App configured",
+            "action": "create_app"
+        },
+        {
+            "id": "billing",
+            "group": "github",
+            "name": "Usage access",
+            "status": "not_connected",
+            "summary": "Create the GitHub App first",
+            "action": null
+        },
+        {
+            "id": "token_fallback",
+            "group": "github",
+            "name": "Token fallback",
+            "status": "optional",
+            "summary": "Not used",
+            "action": null
+        },
+        {
+            "id": "ssh_workers",
+            "group": "compute",
+            "name": "SSH workers",
+            "status": "connected",
+            "summary": "4 workers \u00b7 9 slots",
+            "action": null
+        },
+        {
+            "id": "tailscale",
+            "group": "compute",
+            "name": "Tailscale",
+            "status": "not_connected",
+            "summary": "Discovery off",
+            "action": null
+        },
+        {
+            "id": "runner_image",
+            "group": "compute",
+            "name": "Runner image",
+            "status": "needs_action",
+            "summary": "Required for live mode",
+            "action": "configure_runner"
+        },
+        {
+            "id": "ntfy",
+            "group": "observability",
+            "name": "ntfy alerts",
+            "status": "not_connected",
+            "summary": "Dashboard only",
+            "action": null
+        },
+        {
+            "id": "prometheus",
+            "group": "observability",
+            "name": "Prometheus",
+            "status": "not_connected",
+            "summary": "Metrics listener off",
+            "action": null
+        },
+        {
+            "id": "otlp",
+            "group": "observability",
+            "name": "OTLP tracing",
+            "status": "not_connected",
+            "summary": "No endpoint",
+            "action": null
+        },
+        {
+            "id": "fleethub",
+            "group": "optional",
+            "name": "FleetHub",
+            "status": "optional",
+            "summary": "0 machines mapped",
+            "action": null
+        },
+        {
+            "id": "kubernetes_arc",
+            "group": "optional",
+            "name": "Kubernetes ARC",
+            "status": "planned",
+            "summary": "Read-only view of ARC scale sets",
+            "action": null
+        }
+    ],
+    "github": {
+        "configured": false,
+        "slug": "",
+        "install_url": null,
+        "accounts": [
+            {
+                "login": "alice",
+                "private_repos": 2,
+                "repo_access": true,
+                "billing_authorized": false,
+                "remaining_minutes": 180.0,
+                "usage_mode": "auto",
+                "usage_source": null,
+                "pool_minutes": 0,
+                "pool_saved_usd": 0,
+                "next_action": null
+            },
+            {
+                "login": "bob",
+                "private_repos": 2,
+                "repo_access": true,
+                "billing_authorized": false,
+                "remaining_minutes": 1590.0,
+                "usage_mode": "auto",
+                "usage_source": null,
+                "pool_minutes": 0,
+                "pool_saved_usd": 0,
+                "next_action": null
+            },
+            {
+                "login": "carol",
+                "private_repos": 0,
+                "repo_access": false,
+                "billing_authorized": false,
+                "remaining_minutes": null,
+                "usage_mode": "auto",
+                "usage_source": null,
+                "pool_minutes": 0,
+                "pool_saved_usd": 0,
+                "next_action": null
+            }
+        ]
+    },
+    "billing_setup": {}
+}

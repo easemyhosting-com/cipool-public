@@ -1,0 +1,417 @@
+# Reference
+
+Commands, configuration, files, behavior details and limitations. For a first run, start with the README's
+five-minute dry run or [Onboarding](ONBOARDING.md); for a task, pick a [guide](guides/index.md).
+
+## Requirements
+
+Python 3.11+ (standard library plus `prometheus-client` and OpenTelemetry packages for service metrics and traces).
+The host also needs the tools for the configured workers and authentication path, such as `openssl`, `docker`, `ssh`,
+`tailscale`, or optionally `gh`.
+
+## Run it as a host service
+
+From a checkout, build the dashboard (see [Fleet dashboard and capacity](#fleet-dashboard-and-capacity)), then
+install the package and start it:
+
+```sh
+(cd web && npm ci && npm run build)
+pip install .
+cipool serve                          # dashboard at http://127.0.0.1:8787
+```
+
+A fresh database starts in dry run. Set `CIPOOL_SSH_IDENTITY` to the controller's private key path before you
+prepare workers: the bootstrap script embeds its public half. For remote access, run
+`ssh -N -L 8787:127.0.0.1:8787 ci-host` on your workstation and open `http://127.0.0.1:8787`.
+
+Run it as a service: `deploy/cipool.service` (systemd), plus `deploy/cipool-maintain.timer` for weekly upkeep.
+To run it in Docker with a Tailscale sidecar, see [Docker Compose deployment](DOCKER.md). CIPool looks for
+the CLI on `PATH`, in standard and Homebrew locations, and in the macOS app. The lookup also recognizes
+Windows Program Files installations. Use `CIPOOL_TAILSCALE` for a custom CLI path. Status and discovery
+both check `CIPOOL_TAILSCALE_SOCKET` first, then `TS_SOCKET`, then standard daemon socket paths.
+`cipool status` reports Tailscale as not installed, logged out or connected.
+Optional settings: `deploy/config.example.toml` (alerts via ntfy, runner image, reserve and timing options).
+
+## Published controller image
+
+CI publishes a multi-arch controller image to `ghcr.io/OWNER/cipool`, with build provenance and an SBOM. The run
+summary of the `Controller image` workflow on `main` prints the digest. The README's five-minute dry run starts it
+on a Linux Docker host, in dry run, with the dashboard on the host's loopback:
+
+```sh
+IMAGE=ghcr.io/OWNER/cipool@sha256:DIGEST
+docker run --rm --user 0 --entrypoint sh -v cipool-ssh:/ssh "$IMAGE" -c \
+  'ssh-keygen -q -t ed25519 -N "" -C cipool-controller -f /ssh/id_ed25519 && touch /ssh/known_hosts && chown -R 10001:10001 /ssh && chmod 700 /ssh'
+docker run -d --name cipool --network host --read-only --tmpfs /tmp \
+  --tmpfs /home/cipool/.ssh:uid=10001,gid=10001,mode=0700 \
+  -v cipool-data:/data -v cipool-ssh:/run/cipool/ssh "$IMAGE" serve
+```
+
+The first command creates the controller's SSH key in a volume owned by the controller's user (uid 10001). The
+second mounts `/data` for the database and App credentials, and `/run/cipool/ssh` for the key and `known_hosts`
+(the image sets `CIPOOL_SSH_IDENTITY` to the key there). It also mounts a tmpfs at `/home/cipool/.ssh` for SSH
+connection sockets, as the Compose file does, because the root filesystem is read-only.
+
+`--network host` keeps the dashboard on loopback. It refuses other bind addresses, so `-p` publishing cannot reach
+it. The CLI works through `docker exec cipool cipool status`. The controller GHCR package is public by owner choice,
+so pulls do not need registry credentials even while the source repository stays private. Pin the image by digest.
+For a long-running deployment with Tailscale and remote access, use [Docker Compose](DOCKER.md#published-image) with
+the same image.
+
+## Command reference
+
+Everything in the dashboard is also in the CLI:
+`cipool status | queue | machines | repos | decisions | stats | recommend | watch`. Run `cipool COMMAND --help` for every flag.
+
+| Command | Purpose |
+|---|---|
+| `serve [--bind IP] [--port N] [--live]` | Run router, dispatcher and dashboard on an IPv4 loopback address. |
+| `discover` | Refresh accounts, repos, tailnet machines |
+| `machine NAME --enable --slots N --class always_on\|opportunistic --ssh-user U --labels a,b --allow OWNER,OWNER/REPO` | Pool machines; `--allow` limits a worker to those accounts or repositories (`''` allows all) |
+| `repo OWNER/REPO --enable --priority 0-9 --max-slots N --verify-workflow\|--revoke-workflow` | Repos in the pool (9 is served first) |
+| `owner NAME --allowance N --reserve N --hysteresis N` | Billing per account (dashboard API also accepts `usage_mode`: `auto` or `estimate`) |
+| `router [--apply] [--owner X] [--repo Y]` | Preview routing, or reconcile a full repo name with `--apply` while in live mode |
+| `queue` | Show jobs, their IDs, priority, and assigned runner when known |
+| `prioritize JOB_ID [--undo]` | Move a queued pool request up the provisioning order for up to an hour |
+| `mode live\|dry` | Global safety switch |
+| `app create\|install\|status` | GitHub App (see [GitHub App setup](GITHUB_APP.md)) |
+| `auth login OWNER\|status\|check` | Billing sign-in for personal accounts, token checks (status codes only) |
+| `access plan\|apply --yes\|accept\|verify` | Make the main account a write collaborator |
+| `workflow lint\|patch FILE [--write]` | Add the `CI_RUNNER` contract to workflows |
+| `maintain [--apply]` | Disk report; pull runner image and prune |
+| `stats [--days N]` | Queue and run times, hosted vs pool |
+| `recommend [--owner X] [--days N]` | Advice only: which jobs are small enough for the pool, which should stay hosted, and the hosted minutes and USD moving them would save (default: this month to date) |
+| `health` | Read-only worker health: last heartbeat age, load, RAM, failed probes in the last hour, stuck runners and why |
+| `unblock RUNNER [--force]` | Remove a stuck runner's container and deregister it; refuses a runner not classified stuck unless `--force` |
+| `settings get\|set\|unset KEY [VALUE] [--machine NAME]` | Health settings (below); `--machine` reads or writes that worker's override |
+
+`cipool worker bootstrap --os linux|macos [--from CIDRS]` prints the worker bootstrap script (the controller key path comes from
+`CIPOOL_SSH_IDENTITY`). `cipool fleethub [--apply]` previews or publishes FleetHub observations.
+
+Use `cipool machine NAME --container-engine docker|podman` to select the CLI on a disabled container worker after
+its active runners have left. See [worker runtime selection](DOCKER.md#choose-a-worker-runtime).
+
+## How it works
+
+1. **Workflow contract**. The example in `templates/ci.yml` routes trusted `push` and `workflow_dispatch` events.
+   Other events and an unset variable use the hosted fallback. Review every workflow that can request pool labels before
+   marking a repository verified. An available runner can match work independently of cipool's poller.
+2. **Router** (every 10 min): remaining = allowance minus hosted minutes on private repos (with Windows 2x and macOS 10x).
+   Above the reserve (plus hysteresis when already on the pool) the variable is `"ubuntu-latest"`; otherwise
+   `["self-hosted","fleet"]`. It writes only when the value changes. Unreadable usage pauses variable writes and alerts after 3 failures.
+   No pool machine online but minutes left: hosted. Nothing left and nothing online: pool anyway, with an alert.
+   **Usage ledger:** each cycle also records finished jobs in the account's private repos (installation token, Actions read),
+   rounds each job up to whole minutes, and prices it. While exact usage is readable, the ledger is calibrated against it.
+   If the exact reading later fails (expired or revoked token), routing continues on the calibrated estimate, as long as the
+   ledger saw at least half of the real usage, and the usage alert says so. Accounts whose owners won't do the read-only
+   sign-in can use `usage_mode = estimate`: routing uses the ledger plus a safety margin (25% by default) and never calls the
+   billing endpoint. The ledger also reports minutes that ran on the pool and the hosted cost they avoided.
+3. **Dispatcher** (every 15 s): for each queued job asking for `fleet`, ordered by repo priority then age, pick a compatible machine with a free
+   slot and sufficient recent CPU/RAM headroom (always-on first), mint a just-in-time runner for that repo and start an ephemeral container there. Local machines use
+   Docker directly. Remote workers use SSH over the tailnet or an explicitly configured address. cipool passes the JIT payload through stdin and discards bootstrap output.
+4. **Safety**: private repos only (enforced), fork-PR jobs never dispatched, containers run non-root with `no-new-privileges`, no host mounts,
+   no privileged mode, dashboard bound to loopback, writes check the request origin and header. Remote operators use authenticated SSH forwarding
+   or the optional tailnet sign-in proxy. Workers can be limited to chosen accounts or repositories, and extra runner labels cannot claim
+   cipool's own or GitHub-hosted labels.
+5. **Alerts** (dashboard, plus ntfy if configured): stuck job, all machines down, machine down, runner start failed, usage unreadable, variable write failed.
+
+## Credentials
+
+Per owner, first match wins: `CIPOOL_TOKEN_<OWNER>` env var, `~/.config/cipool/tokens/<owner>` file, GitHub App
+(installation token for repo work, device-flow user token for billing), then `gh auth token --user <owner>`.
+`gh auth switch` is never used and no token is stored in the database or logs. A token file, or a GitHub App
+file, that other users can read is refused (use `chmod 600`). A refused token file leaves that account without a
+credential instead of falling back to another source; `cipool auth status` shows the reason.
+
+## Files and names
+
+| Item | Path or name |
+|---|---|
+| Database | `$CIPOOL_HOME/cipool.db` (default `~/.local/share/cipool/`) |
+| Config | `~/.config/cipool/config.toml` (or `$CIPOOL_CONFIG`) |
+| App credentials | `~/.config/cipool/app/` (0600) |
+| Token files | `~/.config/cipool/tokens/` (0600) |
+| systemd | `cipool.service`, `cipool-maintain.service`, `cipool-maintain.timer` |
+| Runner containers | `cipool-<machine>-<id>`, label `cipool=1` |
+| Heartbeat history | `machine_heartbeats` table in the database, one row per worker per dispatch cycle |
+| Health settings | `settings` table (`cipool settings`), per-worker overrides in `machines.health_override` |
+
+## Which jobs belong on the pool
+
+`cipool recommend` (and `GET /api/v1/recommendations?owner=X&days=N`) groups the usage ledger by repository,
+workflow and job and labels each group:
+
+- `pool`: every hosted run used a standard Linux runner (`ubuntu-*` or `ubuntu-slim`), there are at least
+  `min_runs` runs, and the 90th-percentile duration is at most `max_pool_minutes`. The saving is that job's hosted
+  Linux minutes in the window, weighted and priced like the ledger.
+- `keep_hosted`: Windows, macOS, Arm, larger or other unrecognized runners, or a p90 over the threshold.
+- `already_pool`: every run used the pool. `insufficient_data`: too few runs.
+
+The window defaults to this month to date, since the hosted allowance resets monthly. Settings, all optional:
+
+```toml
+[recommend]
+max_pool_minutes = 15   # p90, in billed minutes
+min_runs = 3
+lookback_days = 0       # 0 = month to date
+```
+
+The dashboard's **Recommendations** screen shows the same data per account. This is advice only. CIPool never edits
+workflows or routing because of it; the owner changes `runs-on` (for
+example with `cipool workflow patch`). The ledger stores workflow and job names from this version on. Jobs recorded
+earlier are fetched once more on the next scan to fill in this month's names without counting their minutes twice;
+anything older shows only as "unattributed minutes". Verified with simulated job history only.
+
+## Worker health
+
+Each dispatch cycle records a heartbeat per enabled worker from the existing Docker probe and CPU/RAM reading
+(no extra SSH calls). `cipool health` and the dashboard state (`/api/state`: `heartbeat`, `failed_probes_1h`,
+`silent` and `stuck_runners` per machine, plus top-level `stuck_runners` and `health_settings`) show the result.
+A runner is **stuck** when its container has run longer than `stuck_runner_s` with no completed job, or when its
+worker has had no successful heartbeat for `stale_heartbeat_s` (reason `worker silent`).
+
+| Key | Default | Range | Meaning |
+|---|---|---|---|
+| `heartbeat_retention_h` | 24 | 1-168 | Hours of heartbeat history kept |
+| `stale_heartbeat_s` | 300 | 30-86400 | Seconds without a successful heartbeat before a worker is silent |
+| `stuck_runner_s` | 21600 | 600-432000 | Seconds a runner may run with no completed job (6 h is GitHub's hosted job limit) |
+| `auto_unblock` | `off` | `off`, `report`, `reap` | `off` records only; `report` raises an alert per stuck runner; `reap` removes stuck runners and drains silent workers |
+
+A per-worker override (`cipool settings set KEY VALUE --machine NAME`) beats the settings table
+(`cipool settings set KEY VALUE`), which beats `[health]` in `config.toml`, which beats the defaults. Unknown keys
+and out-of-range values are refused; an invalid `[health]` section stops the controller at startup. Changes apply
+on the next cycle without a restart. With `reap`, cipool removes only the stuck runner's own container
+(`docker rm -f` by its tracked name) and deregisters its just-in-time runner; a silent worker is drained like
+**Drain worker** and an alert is raised. It never restarts Docker or reboots a host. In dry run, `reap` makes no
+change: for a stuck runner on a reachable worker it raises the alert and records one "would reap" decision row,
+because removing a container and deregistering a runner on GitHub are writes. For a silent worker, cipool drains it
+in dry run as well, since that only stops new placements, and records a drain row instead. To unblock by hand, run `cipool health`, then `cipool unblock RUNNER`; a manual unblock is a live
+action and is refused in dry run.
+
+## Fleet dashboard and capacity
+
+The dashboard opens at `/`: Overview, Queue, Workers, Repositories, Accounts, Activity, Recommendations, Get
+started, Integrations and Settings. Workers covers drain and resume, connection checks, slots, class, allow-list and
+adding a worker, and shows how each worker runs jobs (Docker on the controller host, Docker over SSH, or Kubernetes
+with its namespace, where headroom is not measured); Queue covers prioritizing a job; Repositories covers enabling a repository and its priority and
+caps; Accounts covers each account's usage, allowance, reserve and hysteresis and the usage sign-in; Activity covers
+alerts (with resolve), routing decisions, router previews, worker health, finished jobs and timings; Recommendations
+shows, per account, the jobs to move to the pool, keep hosted, already pooled or with too few runs, with minutes and
+cost (read-only, see [Which jobs belong on the pool](#which-jobs-belong-on-the-pool)); Settings covers
+switching between dry run and live (with confirmation, and blocked until the runner config is valid) and shows the
+health settings. Get started and Integrations create the GitHub App. Every write states when the controller is in
+dry run. The classic single-file dashboard and its `/classic` route were removed once the browser end-to-end tests
+covered every action it had. Old `/next/...` links redirect. See the [dashboard architecture](UI_ARCHITECTURE.md). Build it with Node 24.22.1:
+
+```sh
+cd web && npm ci && npm run build   # writes cipool/web_dist, then `cipool serve` serves it at /
+npm test                            # Vitest unit, contract and component tests
+npm run test:e2e                    # Playwright in Chromium against the simulated preview controller
+```
+
+The container image builds the dashboard automatically. Without a build, `/` answers 503 with a plain-text message
+that says how to build it; the API and the `cipool` command still work.
+
+The usage ledger estimates hosted usage from visible workflow jobs and reports pool savings for the current month.
+The router waits for a complete scan of the account's accessible private repositories before using an estimate.
+Set `[usage].max_requests_per_cycle` to change the shared limit of 300 Actions listing requests per router cycle.
+A scan can span multiple cycles. The service keeps the next page in memory and saves finished jobs in SQLite.
+After a scan spans cycles, the collector rechecks for newer runs and older reruns through a fixed cutoff. Large
+rechecks can take several cycles. For repositories with a known GitHub ID, the collector can reuse verified
+history more than 65 days old, measured at the start of each UTC day. It reuses a range after verifying its run
+list and ingesting every completed attempt. It relists younger history and any older range with unfinished work.
+The stored ranges reset when the account's repository scope changes or the UTC month rolls over.
+
+When a cutoff is older than one router interval, observed usage can still justify routing to the pool. The router
+needs fresher usage for an estimate-based move to hosted runners. Reusing verified history reduces requests on
+later scans. The first scan and scans with large recent histories can still exceed the write deadline (300 s with
+the default 600 s interval). An account whose fresh scan finishes after the deadline stays on its current target
+when switching back to hosted would depend on an estimate.
+This condition is reported live. When an account's ledger sync takes longer than the write window, the router opens
+a `ledger-sync-slow` alert for that account (shown under Activity, and sent to ntfy in live mode). The alert closes
+after a sync that finishes inside the window, or when the account is no longer routed. With the metrics listener on,
+`cipool_router_ledger_sync_seconds` (histogram), `cipool_router_ledger_sync_slow_total`,
+`cipool_router_slow_sync_accounts`, `cipool_router_write_window_seconds` and `cipool_router_deferred_writes` let
+you graph and alert on it; for example, alert when `cipool_router_slow_sync_accounts > 0` for longer than an hour.
+These metrics carry no account or repository labels. The alert and metrics are covered by simulated tests only.
+Exact billing decisions are applied before the collector starts. Savings collection continues for accessible
+private repositories when routing is disabled. With `self_hosted_counts_against_quota` enabled, both billing and the
+estimate count self-hosted minutes toward the allowance. The `apply_sku_multipliers` setting controls whether the
+billing response still needs weighting. The ledger always weights raw job durations. If a job with recorded runtime
+has an unrecognized runner label, the affected estimate is unavailable until the runner can be identified.
+`ubuntu-slim` jobs are priced at their own rate. If GitHub reports an executed job without a start time, the
+collector reads that attempt again on later scans, and the estimate is unavailable until the duration is known.
+Rates in `[usage].rates_usd` must be non-negative numbers. Before writing a routing variable, the router confirms that
+the account's allowance, reserve, hysteresis, usage mode and repository reserve settings are unchanged. A
+calibrated fallback also requires the calibration to remain valid. When GitHub rate-limits a credential, every
+request that shares its limit waits until GitHub allows it again. With a GitHub App, the limit belongs to the
+account's installation, so a reissued installation token keeps the wait; the billing sign-in has its own limit. A
+personal access token serves both and shares one limit. Routing writes and runner launches are deferred, not
+reported as failures. Ledger reads stop while less than 20% of the credential's hourly limit remains, leaving
+headroom for routing and runner registration. Invalid `[usage]` settings stop the controller at startup. A billing reading taken before the UTC month ends is not published or used for
+alerts in the new month. A stale scan routes to the pool only if the pool is still online when the variable is
+written. Discovery records each repository's GitHub ID. If a repository is deleted and another one is created
+under the same name, the new one is disabled and must be reviewed and enabled again. Any scan in progress restarts,
+and the account needs a new calibration. Routing writes and runner launches compare the live repository's ID with the
+recorded one, so a replacement gets neither even before discovery notices it. A billing reading taken while
+discovery changes the repository scope still routes but does not calibrate. Queued jobs whose workflow run no
+longer exists are dropped instead of failing every poll. A repository stored before this release keeps its admission when its ID is
+first recorded only if GitHub created it before cipool last saw it. Otherwise review and enable it again. Until the
+first discovery after upgrading lists them, stored repositories are not polled, routed, given runners or counted by the ledger, because
+older releases kept repositories that had left the account.
+Calibration is rejected when the ledger saw more than 5% above the billed usage, because that billing reading
+lagged or missed work. Calibrations recorded before repository IDs were tracked are ignored, so after upgrading, the calibrated
+fallback is unavailable until the next exact billing reading.
+See the [billing roadmap](ROADMAP.md) for the remaining real-account checks.
+
+Workers and Queue show active work, current host readings, and why requests are waiting. Repositories and
+Accounts group discovered repos by owner. Activity shows applied routing changes, dry-run previews, open alerts,
+and timings.
+
+Use **Prioritize** or `cipool prioritize JOB_ID` to move a queued request up for up to one hour. Use
+**Undo priority** or `cipool prioritize JOB_ID --undo` to restore normal ordering. GitHub assigns matching
+jobs to the runners that cipool provisions.
+
+The default admission budget is 1 CPU and 1 GiB per runner, with 0.25 CPU and 512 MiB kept available on
+the host. Adjust the `[placement]` settings for your workflows. Enabled placement applies the same CPU
+and RAM limits to the containers and requires fresh readings. Linux and macOS samples use one-minute
+load and available memory. macOS reports host estimates. Set `enabled = false` in `[placement]` for
+slot-only admission, which uses the optional limits under `[runner]`.
+
+To see the board with a disposable database and fake GitHub and machine I/O:
+
+```sh
+python3 tests/preview_dashboard.py fleet
+python3 tests/preview_dashboard.py empty
+python3 tests/preview_dashboard.py scale
+```
+
+Run one at a time and open `http://127.0.0.1:8877`.
+
+## Runner image required for live mode
+
+cipool builds a default runner image from `runner/` (GitHub's official runner plus a stdin entrypoint) and
+publishes it to GHCR from CI; see [Runner image](DOCKER.md#runner-image) for pinning it and what it lacks
+compared with `ubuntu-latest`. It is not yet verified on a real worker. Any image must be digest-pinned with
+`/usr/local/bin/cipool-runner` as its bootstrap. The bootstrap must read one JIT payload from stdin as the configured
+non-root UID/GID, keep that payload out of process arguments, environment, files and logs, and exit after one job.
+The upstream command-line JIT example does not meet this contract. Docker runs the image without host mounts,
+with dropped capabilities and no new privileges. Verify the image on an isolated test host before enabling live mode.
+
+For Kubernetes workers, `[runner] max_job_seconds` sets the pod's active deadline. It accepts 1 to 432000 seconds
+and defaults to five days, including startup time. Docker workers continue to use the job's workflow timeout.
+
+Opt-in runner hardening, off by default: `[runner] read_only_root = true` runs runners with a read-only root
+filesystem with size-capped scratch space (`tmpfs_size`) for the workspace, `/tmp`, logs and `HOME`: tmpfs mounts on
+Docker, `emptyDir` volumes on Kubernetes (memory- or disk-backed, per worker `scratch_medium`). It needs a runner image from this version or later. `[runner] network = "<name>"` attaches Docker
+runners to a network you created, so your firewall can limit their egress. CIPool does not manage firewall rules.
+See [Runner hardening](DOCKER.md#runner-hardening) for the rules, what breaks, and the Kubernetes
+NetworkPolicy example. Checked on a local Docker host only, never with a real job.
+
+## Items to verify live (they cannot be proven without real GitHub)
+
+Verified against three personal accounts on 2026-12-01, in dry run:
+
+- The billing endpoint accepts the App user token (Device Flow, `Plan: read` only). A `gh` CLI token without the
+  `user` scope gets HTTP 404.
+- The response is `{"usageItems": [...]}`. Each item has `date` as a UTC timestamp (`2026-11-01T00:00:00Z`),
+  `product`, `sku` (for example `Actions Linux`, `Actions Linux ARM`, `Actions storage`), `unitType` (`Minutes` or
+  `GigabyteHours`), `quantity`, `pricePerUnit`, `grossAmount`, `discountAmount`, `netAmount`, and
+  `repositoryName` as the bare repository name. Included usage appears as `discountAmount`; `netAmount` was 0.
+- App installation tokens and App user tokens each reported a limit of 5,000 requests an hour.
+- GitHub accepts `plan` in the App manifest: the billing sign-in asks only for `Plan: read`.
+- Installing the App on an account works only in the browser while signed in as that account. GitHub has no API
+  for it, so `gh` cannot do it. Each account's billing sign-in is a separate Device Flow code, one at a time.
+
+Still to verify:
+
+- Whether `quantity` is already multiplied for Windows and macOS (`apply_sku_multipliers`). The accounts checked
+  had only Linux usage.
+- Verify the configured image, its stdin bootstrap and a repo-level JIT runner in group 1. Check required steps with hardening enabled.
+- Whether `gh run rerun --failed` picks up a changed `CI_RUNNER`.
+- Self-hosted minute policy (`self_hosted_counts_against_quota`).
+- GitHub automatically cancels self-hosted jobs after [24 hours in the queue](https://docs.github.com/en/actions/reference/limits).
+
+After verifying the image and workflow, run `cipool auth check` and `cipool router --repo OWNER/CANARY`.
+Enable one machine and use `cipool mode live` followed by `cipool router --apply --repo OWNER/CANARY`.
+Run a trusted canary and confirm the runner name in the GitHub job view. Switch back to dry and delete the
+variable to check the hosted fallback on a fresh run.
+
+## Known limitations
+
+- The allowance is counted in minutes, with Windows at 2x and macOS at 10x. GitHub now states included usage as a
+  dollar amount charged at per-runner rates. Standard Linux x64 minutes ($0.006) match it exactly. Other runners are
+  approximate: Linux arm64 ($0.005) and Linux slim ($0.002) cost less than CIPool counts, and Windows (about 1.67x)
+  and macOS (about 10.3x) differ from the fixed multipliers. An account with many such minutes reaches its real limit
+  at a different point than CIPool estimates.
+- A started runner is tied to one repo while it waits (idle timeout 5 minutes by default).
+- Each runner gets the labels `self-hosted`, `fleet`, its architecture (`x64` or `arm64`), `linux` and `m-<worker>`.
+  Extra labels (`--labels`, at most ten from `a-z0-9._-`) cannot repeat these or name GitHub-hosted runners such as
+  `ubuntu-latest`. Extra labels are matched when choosing a machine, but waiting-runner coverage does not distinguish them yet.
+- Organization accounts are supported through an App installation with Organization Administration (read), but
+  have been tested only with fakes, never against a real organization. The organization billing response is assumed
+  to match the personal one. The organization's included minutes are not read: set its allowance by hand.
+- Estimated usage only covers repositories the App is installed on, and it can't see storage or other metered products.
+  Calibration and the safety margin compensate. Estimates are labelled in the dashboard.
+- An uncalibrated estimate counts only runs that still exist. If an account joins midway through the month after
+  runs were deleted, the estimate can undercount usage and route to hosted runners too early.
+- No job preemption, no timing-based routing, no webhook. Jobs needing macOS or Windows stay on hosted runners.
+- The dashboard has no login of its own. Reach it on the host's loopback, through an SSH tunnel, or behind an
+  authenticating HTTPS proxy (`CIPOOL_DASHBOARD_URL`). The Docker Compose deployment includes an optional one:
+  Tailscale Serve plus Google sign-in ([remote access](DOCKER.md#remote-access)). A full sign-in through it
+  has not been verified against Google yet.
+- Tailscale status is refreshed every dispatch cycle. Slow GitHub or Docker calls can delay observations.
+- The Kubernetes worker backend has been tested with a fake `kubectl` and on a throwaway local cluster with a stand-in
+  runner image; it has never run a real job.
+  It needs `kubectl` on the controller host, reports no CPU or memory headroom, and its pods cannot run Docker.
+- Discovery offers only Linux and macOS tailnet nodes as workers. Workers that run Tailscale SSH need a tailnet
+  SSH rule for the `cipool` login (see [Docker Compose deployment](DOCKER.md#workers-that-run-tailscale-ssh)).
+- The Linux worker bootstrap enables lingering for `cipool` (`loginctl enable-linger`, as root) and skips it on
+  hosts without `loginctl`.
+- Discovered tailnet nodes that were never enabled are removed once Tailscale has not listed them for
+  `stale_node_days` (default 7).
+- By default the Linux worker bootstrap gives `cipool` the `docker` group, which is root-equivalent on that host.
+  On hosts that run other services, run it with `CIPOOL_ROOTLESS=1` for a rootless Docker daemon owned by
+  `cipool` instead ([rootless Docker workers](DOCKER.md#rootless-docker-workers)). Rootless mode has only
+  been tested against fake commands; it has not been run on a real host. `cipool machines` shows each worker's Docker mode.
+- The base Kubernetes manifests have no Tailscale sidecar, so the pod only reaches workers its cluster network can
+  route to. The opt-in [Tailscale sidecar component](KUBERNETES.md#tailscale-sidecar) adds one; it has been
+  rendered and tested but not yet run on a real cluster.
+- GitHub gives an available runner a matching job. cipool prioritizes runner provisioning for a repo, so another matching job in that repo can take the runner.
+- Stopping the controller drains for up to `stop_grace_s` seconds ([stopping](DOCKER.md#stopping)). A GitHub or
+  Docker request already sent when the stop began can still complete afterwards, including a `CI_RUNNER` write.
+
+## Rollback
+
+See [Roll back or drain a worker](guides/rollback-and-drain.md).
+
+## Take a worker offline
+
+See [Roll back or drain a worker](guides/rollback-and-drain.md#drain-a-worker).
+
+## Tests
+
+    python3 -m unittest discover -s tests    # simulated GitHub and machine executors
+    (cd web && npm test)                     # dashboard unit, contract and component tests
+    python3 scripts/check_hygiene.py --mode repo
+    python3 scripts/check_hygiene.py --install-hooks
+
+The Python suite uses simulated GitHub and machine I/O. Verify integrations with real services separately.
+The hygiene checker loads optional private patterns from `.hygiene-local-patterns` or `~/.config/cipool/hygiene-patterns.txt`.
+
+Enable the repository hooks in each checkout with `git config --local core.hooksPath .githooks`. The `pre-commit`,
+`commit-msg`, and `pre-push` hooks scan staged changes, commit messages and identities, and outgoing history.
+GitHub Actions scans the proposed commit range. `CONTRIBUTING.md` at the repository root has the full checklist.
+
+## Optional FleetHub integration
+
+cipool can report fresh host memory observations to FleetHub without exposing the cipool dashboard or changing
+FleetHub inventory. Enable it with the optional `[fleethub]` and `[fleethub.machines]` config sections. Map each
+machine you want to report to an existing FleetHub resource ID. Only the resource ID, observation timestamps,
+and estimated used memory are sent. CPU load stays in cipool because FleetHub's observation contract expects
+CPU utilization as a percentage.
+
+Run `cipool fleethub` to preview the number of fresh readings. Configure the scoped
+`FLEETHUB_OBSERVATION_KEY` in the environment for this command, then run `cipool fleethub --apply`.
+FleetHub displays these as external observations. Publishing is independent of cipool routing mode. You can
+schedule the command separately if you want ongoing reports. See `deploy/config.example.toml`.

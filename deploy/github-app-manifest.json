@@ -1,0 +1,20 @@
+{
+  "name": "cipool",
+  "url": "https://github.com",
+  "description": "Billing-aware CI routing and a shared self-hosted runner pool.",
+  "public": true,
+  "redirect_url": "http://127.0.0.1:8788/callback",
+  "hook_attributes": {
+    "url": "https://example.invalid/cipool-unused",
+    "active": false
+  },
+  "default_permissions": {
+    "metadata": "read",
+    "actions": "read",
+    "actions_variables": "write",
+    "administration": "write",
+    "plan": "read",
+    "organization_administration": "read"
+  },
+  "default_events": []
+}

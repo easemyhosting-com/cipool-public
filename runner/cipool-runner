@@ -1,0 +1,79 @@
+#!/bin/sh
+# cipool-runner: entrypoint of the CIPool runner image.
+#
+# The controller starts the container with `docker run -i ... --entrypoint /usr/local/bin/cipool-runner` and writes
+# the runner's just-in-time (JIT) config to stdin as one line. This script reads that line, checks it, and execs the
+# runner listener with the config in ACTIONS_RUNNER_INPUT_JITCONFIG.
+#
+# Why an environment variable of this process and not an argument:
+# - argv of every process is world-readable on the worker host (/proc/<pid>/cmdline, `ps`), so the config is never
+#   passed as `--jitconfig <value>`;
+# - `docker run -e` would store it in the container config, visible to `docker inspect`; the variable is set here,
+#   inside the container, so Docker never sees it.
+# The runner reads ACTIONS_RUNNER_INPUT_<ARG> for any command-line option and removes the variable from its own
+# environment block, so job steps it starts do not inherit it. Source (actions/runner):
+#   src/Runner.Listener/CommandSettings.cs, CommandSettings constructor: "Store and remove any args passed via
+#   environment variables" (prefix ACTIONS_RUNNER_INPUT_, then Environment.SetEnvironmentVariable(key, null)).
+#   src/Runner.Listener/CommandSettings.cs, GetJitConfig() reads the "jitconfig" argument.
+# Residual exposure: the kernel keeps the exec-time environment in /proc/<pid>/environ of the listener, readable by
+# the same uid and root (not by other users). Job steps run as the same uid inside this container. See
+# docs/security/THREAT_MODEL.md.
+#
+# The listener is exec'd directly instead of through run.sh: run.sh and run-helper.sh are bash processes that would
+# stay alive for the whole job with the config in their environ. The cost is that the runner's in-place self-update
+# and restart loop (exit code 2/3/4 handling in run-helper.sh) is not used; the container exits instead, and the
+# image is rebuilt when GitHub releases a new runner.
+#
+# The only writes here are placeholders in $RUNNER_HOME/.cipool (see below); the input is never written. The container
+# runs with --rm, so whatever the runner writes under its root goes away with the container.
+set -eu
+umask 077
+
+RUNNER_HOME=${CIPOOL_RUNNER_HOME:-/home/runner}
+MAX_BYTES=65536
+
+fail() {
+    # Never include the input in a message.
+    printf 'cipool-runner: %s\n' "$1" >&2
+    exit 64
+}
+
+if [ "$(id -u)" = 0 ]; then
+    fail "refusing to run as root; set [runner] uid and gid to the image's runner user"
+fi
+
+line=
+if ! IFS= read -r line; then
+    # No newline before EOF. Accept a final unterminated line, reject nothing at all.
+    [ -n "$line" ] || fail "no JIT config on stdin"
+fi
+
+[ -n "$line" ] || fail "empty JIT config on stdin"
+[ "${#line}" -le "$MAX_BYTES" ] || fail "JIT config on stdin is larger than $MAX_BYTES bytes"
+# The JIT config is base64. Anything else (spaces, tabs, CR, control characters, a second token) fails closed. The
+# class is spelled out so it does not depend on the locale's collation. Shells drop NUL bytes when reading, so a NUL
+# cannot be detected here; the controller only ever sends the base64 string GitHub returned.
+B64=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=
+case $line in
+    *[!$B64]*) fail "JIT config on stdin is not a single base64 token" ;;
+esac
+
+listener=$RUNNER_HOME/bin/Runner.Listener
+[ -x "$listener" ] || fail "runner listener not found"
+
+# In the image, .runner, .credentials and .credentials_rsaparams are symlinks into .cipool/, so the listener can write
+# the decoded JIT config under a read-only root (a tmpfs is mounted there). The listener reads those files at startup
+# before it writes them, and a symlink with no target makes it crash, so create the targets first. .runner must hold
+# JSON; '{}' is what the listener then replaces with the JIT config. printf, not `: >`: a failed redirection on a special
+# builtin would exit the shell before fail() could explain why.
+state=$RUNNER_HOME/.cipool
+[ -d "$state" ] || mkdir "$state" 2>/dev/null || fail "runner state directory $state is missing"
+{ printf '{}' > "$state/.runner" && printf '{}' > "$state/.credentials" && printf '' > "$state/.credentials_rsaparams"; } \
+    2>/dev/null || fail "runner state directory $state is not writable"
+
+cd "$RUNNER_HOME"
+ACTIONS_RUNNER_INPUT_JITCONFIG=$line
+export ACTIONS_RUNNER_INPUT_JITCONFIG
+unset line
+# stdin is closed for the runner: it needs no more input from the controller.
+exec "$listener" run </dev/null

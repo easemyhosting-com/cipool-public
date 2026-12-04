@@ -1,0 +1,18 @@
+# Used only for the working-tree scan (`check_hygiene.py --mode repo` runs `gitleaks dir --config` with it).
+# Git-history scans (staged, push, CI) use gitleaks' defaults with no allowlist, so a force-added file under these
+# paths is still caught. Keeps every default rule; only skips generated, gitignored output that `gitleaks dir`
+# would otherwise walk: Next.js writes random preview-mode keys into web/.next on every build, and
+# Browser-automation page captures (.playwright-cli/, .playwright-mcp/) can hold tokens from the page under test.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Generated build output and installed dependencies (all gitignored)"
+paths = [
+  '''(^|/)web/node_modules/''',
+  '''(^|/)web/\.next/''',
+  '''(^|/)web/out/''',
+  '''(^|/)cipool/web_dist/''',
+  '''(^|/)\.playwright-cli/''',
+  '''(^|/)\.playwright-mcp/''',
+]

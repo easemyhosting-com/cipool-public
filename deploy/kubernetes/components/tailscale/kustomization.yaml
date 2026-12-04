@@ -1,0 +1,23 @@
+# Opt-in Tailscale sidecar for the cipool pod: the Kubernetes counterpart of deploy/docker/compose.yaml's
+# tailscale service. See docs/KUBERNETES.md#tailscale-sidecar.
+#
+# Why a Component and not an overlay: a Component is a reusable patch set that any kustomization can mix in
+# with `components:`, next to its own image, ConfigMap and Secret changes. A private overlay that already
+# builds on deploy/kubernetes adds one line instead of having to build on top of a second overlay.
+# A Component cannot be rendered alone, so deploy/kubernetes-tailscale is the smallest kustomization that uses
+# it; CI renders that. The base deploy/kubernetes does not include it and renders exactly as before.
+#
+# The Serve files in serve/ are copies of deploy/docker/serve/*.json: kustomize only loads files at or below
+# the kustomization root, so the Compose files cannot be referenced from here. tests/test_deploy_files.py
+# fails if the copies drift.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - rbac.yaml
+patches:
+  - path: sidecar.yaml
+configMapGenerator:
+  - name: cipool-tailscale-serve
+    files:
+      - serve/off.json
+      - serve/dashboard.json

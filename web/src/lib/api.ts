@@ -1,0 +1,125 @@
+import type { z } from "zod";
+import {
+  AppStartSchema,
+  BillingStartSchema,
+  CheckMachineSchema,
+  FleetStateSchema,
+  IntegrationsSchema,
+  OkSchema,
+  OnboardingSchema,
+  RecommendationsSchema,
+  TailscaleConnectSchema,
+  RoutingPreviewStatusSchema,
+  WorkerBootstrapSchema,
+} from "./types";
+import type { WorkerSystem } from "./types";
+
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+const TIMEOUT_MS = 8000;
+const WORKER_CHECK_TIMEOUT_MS = 35000;
+const BOOTSTRAP_TIMEOUT_MS = 15000;
+
+function errorMessage(body: unknown, status: number): string {
+  if (body && typeof body === "object" && "error" in body && typeof body.error === "string") return body.error;
+  return `Request failed (HTTP ${status})`;
+}
+
+async function request<S extends z.ZodType>(path: string, schema: S, init?: RequestInit, timeoutMs = TIMEOUT_MS): Promise<z.infer<S>> {
+  const response = await fetch(path, { ...init, signal: AbortSignal.timeout(timeoutMs), cache: "no-store" });
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch {
+    body = null;
+  }
+  if (!response.ok) throw new ApiError(errorMessage(body, response.status), response.status);
+  const parsed = schema.safeParse(body);
+  if (!parsed.success) throw new ApiError("The controller sent a response this dashboard doesn't understand.", response.status);
+  return parsed.data;
+}
+
+/** Writes need the X-CiPool header; the controller rejects cross-site posts without it. */
+function post<S extends z.ZodType>(kind: string, body: Record<string, unknown>, schema: S, timeoutMs = TIMEOUT_MS): Promise<z.infer<S>> {
+  return request(`/api/v1/${kind}`, schema, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-CiPool": "1" },
+    body: JSON.stringify(body),
+  }, timeoutMs);
+}
+
+export interface NewWorker {
+  name: string;
+  host: string;
+  user: string;
+  slots: number;
+  class: "always_on" | "opportunistic";
+}
+
+export interface MachineChanges {
+  enabled?: boolean;
+  slots?: number;
+  class?: "always_on" | "opportunistic";
+  allowed?: string;
+  ssh_user?: string;
+}
+
+export interface RepoChanges {
+  enabled?: boolean;
+  workflow_verified?: boolean;
+  priority?: number;
+  max_slots?: number;
+  expected_job_minutes?: number;
+  concurrent_jobs?: number;
+}
+
+export interface OwnerChanges {
+  enabled?: boolean;
+  allowance_minutes?: number;
+  reserve_minutes?: number;
+  hysteresis_minutes?: number;
+}
+
+export const api = {
+  integrations: () => request("/api/v1/integrations", IntegrationsSchema),
+  onboarding: () => request("/api/v1/onboarding", OnboardingSchema),
+  state: () => request("/api/v1/state", FleetStateSchema),
+  /** Advice only. `days` 0 is this month to date (the controller's default window). */
+  recommendations: (days = 0) => request(`/api/v1/recommendations?days=${days}`, RecommendationsSchema),
+  discover: () => post("discover", {}, OkSchema),
+  connectTailscale: () => post("tailscale-connect", {}, TailscaleConnectSchema, 35_000),
+  /** `from` null keeps the controller's default key restriction; "" allows any address. */
+  workerBootstrap: (system: WorkerSystem, from: string | null = null) =>
+    request(
+      `/api/v1/worker-bootstrap?os=${system}${from === null ? "" : `&from=${encodeURIComponent(from)}`}`,
+      WorkerBootstrapSchema,
+      undefined,
+      BOOTSTRAP_TIMEOUT_MS,
+    ),
+  addWorker: (worker: NewWorker) => post("add-worker", { ...worker }, OkSchema),
+  checkMachine: (name: string) => post("check-machine", { name }, CheckMachineSchema, WORKER_CHECK_TIMEOUT_MS),
+  enableMachine: ({ name, slots }: { name: string; slots: number }) => post("machine", { name, enabled: true, slots }, OkSchema),
+  /** One validated change to a worker; the controller applies all fields or none. */
+  setMachine: (name: string, changes: MachineChanges) => post("machine", { name, ...changes }, OkSchema),
+  setRepo: (fullName: string, changes: RepoChanges) => post("repo", { full_name: fullName, ...changes }, OkSchema),
+  setOwner: (login: string, changes: OwnerChanges) => post("owner", { login, ...changes }, OkSchema),
+  resolveAlert: (id: number) => post("alert-resolve", { id }, OkSchema),
+  /** Runs the router without applying anything; it reads usage from GitHub and writes no variables. */
+  startRoutingPreview: () => post("router-preview", {}, OkSchema),
+  routingPreviewStatus: () => request("/api/v1/router-preview", RoutingPreviewStatusSchema),
+  setMode: (live: boolean) => post("mode", { live }, OkSchema),
+  prioritize: (id: number, prioritized: boolean) => post("priority", { id, prioritized }, OkSchema),
+  setUsageMode: ({ login, mode }: { login: string; mode: "auto" | "estimate" }) =>
+    post("owner", { login, usage_mode: mode }, OkSchema),
+  startBilling: (owner: string) => post("github-billing", { owner }, BillingStartSchema),
+  startApp: ({ owner, name, organization }: { owner: string; name: string; organization: boolean }) =>
+    post("github-app", { owner, name, organization }, AppStartSchema),
+};

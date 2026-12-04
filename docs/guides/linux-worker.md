@@ -1,0 +1,82 @@
+# Add a Linux worker
+
+For the owner or machine keeper who lends a Linux machine with Docker to the pool. The controller reaches it over
+SSH as a dedicated `cipool` login and starts one-job runner containers there. Linux is the recommended worker.
+
+> **Verified on.** Real services, dry run, for the default mode: the bootstrap ran on real Linux hosts, their host
+> keys were pinned, and the connection check passed from a controller on Docker Compose. No runner has been
+> started on a worker. The lingering step is checked against code only; its effect on CPU has not been measured.
+> Rootless mode (`CIPOOL_ROOTLESS=1`) is covered by simulated tests with fake commands and files; it has never run
+> on a real host.
+
+## Before you start
+
+- A Linux host with Docker installed and running, `sudo`, and an SSH server the controller can reach on port 22.
+- A running controller with its SSH key ([Compose](controller-docker-compose.md), the
+  [published image](../REFERENCE.md#published-controller-image), or [Kubernetes](controller-kubernetes.md)).
+- On a host that runs other services, plan for rootless mode. It needs the `uidmap` and
+  `docker-ce-rootless-extras` packages, `slirp4netns` or `pasta`, systemd, cgroup v2, unprivileged user namespaces,
+  and a range of at least 65536 IDs for `cipool` in both `/etc/subuid` and `/etc/subgid`. The full list is in
+  [rootless Docker workers](../DOCKER.md#rootless-docker-workers).
+
+## Steps
+
+1. **Get the bootstrap script.** In the dashboard, open **Add a worker → Prepare the worker** and choose Linux.
+   The script holds the controller's public key. When the controller is on a tailnet, the key is limited to
+   tailnet addresses; otherwise set **Key usable from** to the controller's address. The same script comes from
+   `cipool worker bootstrap --os linux --from CIDRS` or `GET /api/v1/worker-bootstrap?os=linux`.
+
+2. **Run it on the worker** as root. Choose one:
+
+   ```sh
+   sudo sh cipool-worker.sh                    # host dedicated to CI: cipool joins the docker group
+   sudo CIPOOL_ROOTLESS=1 sh cipool-worker.sh  # host that runs other services: rootless Docker for cipool
+   ```
+
+   It creates the `cipool` login, installs the controller's key with `restrict`, enables lingering for `cipool`
+   (`loginctl enable-linger`, skipped where `loginctl` is missing), and prints the host key fingerprints. The
+   `docker` group is root-equivalent on that host, which is why shared hosts should use rootless mode. Running the
+   script again rotates the key.
+
+3. **Pin the host key.** Scan once from the controller into a file, compare that file's fingerprint with the one
+   the script printed, and append the same file to the controller's `known_hosts` only if they match. Pinning
+   the saved scan, not a second scan, means the key you compared is the key you trust:
+
+   | Controller | Scan and compare | Pin |
+   |---|---|---|
+   | Docker Compose | `docker compose --env-file "$E" exec -T cipool ssh-keyscan -t ed25519 WORKER > worker.scan; ssh-keygen -lf worker.scan` | Append `worker.scan` (the raw `ssh-keyscan` lines, not the fingerprint) to `ssh/known_hosts` in the private directory, then seed again |
+   | Published image | `docker exec cipool sh -c 'ssh-keyscan -t ed25519 WORKER > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan'` | `docker exec cipool sh -c 'cat /tmp/worker.scan >> /run/cipool/ssh/known_hosts'` |
+   | Kubernetes | Scan from a machine on the same network path | Update the `known_hosts` key of the `cipool-ssh` Secret, then restart the pod |
+
+4. **Register and check.** Enter the worker's SSH address, the login `cipool`, a class (always on, or
+   opportunistic and used last) and a slot limit, then select **Register and check**. It checks port 22, the SSH
+   login and Docker access, and installs nothing. **Enable worker** unlocks once all three pass. For a peer that
+   discovery found on the tailnet, the CLI does the same, run inside the controller (`cip` on Compose,
+   `kubectl -n cipool exec deployment/cipool -c cipool -- cipool` on Kubernetes):
+
+   ```sh
+   cipool machine NAME --ssh-user cipool --slots 1
+   cipool machine NAME --enable
+   ```
+
+5. **Optional: limit the worker** to some accounts or repositories with **Machine settings → Only run**, or
+   `cipool machine NAME --allow OWNER,OWNER/REPO`. An empty list allows every enabled repository.
+
+## Verify
+
+- **Register and check** shows port 22, SSH login and Docker access as passing.
+- `cipool machines` lists the worker as enabled with its slots. After its next probe, the `docker` column reads
+  `rootful`, or `rootless` if you used rootless mode.
+- **Workers** shows a recent heartbeat, and `cipool health` shows no failed probes.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| "Install Docker on this host first." | The script found no `docker` command. Install Docker and run it again. |
+| Rootless mode stops and says "Nothing was changed on this host." | A prerequisite is missing; the message names it. Install it, or add the `/etc/subuid` and `/etc/subgid` range, and run again. It also refuses while `cipool=1` containers run on the system daemon: drain the worker first. |
+| The check says the SSH login failed, and the worker runs Tailscale SSH | The tailnet policy has no `accept` rule for `cipool` ([Tailscale setup](tailscale.md#workers-that-run-tailscale-ssh)). |
+| The check says the SSH login failed on a plain SSH worker | The host key is not in `known_hosts` (the controller uses strict host key checking), or **Key usable from** excludes the controller's address. Pin the key, or regenerate the script with the right range and run it again. |
+| "WARNING: loginctl enable-linger cipool failed." | Each controller login will start and stop the user manager. Check `loginctl` on the host. |
+| A queued job says "No compatible worker allows this repository" | Every free worker's allow-list excludes the repository. Add it under **Only run** or clear the list. |
+| The `docker` column reads `unknown` | The worker has not been probed since it was enabled. Wait for the next dispatch cycle. |

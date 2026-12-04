@@ -1,0 +1,137 @@
+# Going live
+
+For the owner, after the dry-run acceptance, who wants one real job to run on the pool. Live mode starts runners
+and writes `CI_RUNNER`, so it needs the owner's explicit approval. Start with one private canary repository and
+one worker, and keep the [rollback](rollback-and-drain.md) steps at hand.
+
+> **Verification.** CIPool started, ran, and cleaned up real ARM64 jobs in a private canary on two K3s workers
+> and a rootless Docker worker.
+> The jobs explicitly requested their worker labels. The controller returned to dry run afterward.
+> The routing-variable, active-job drain, and hosted fallback drill below still need end-to-end verification.
+
+## Before you start
+
+Run the controller's `cipool` commands below inside the controller: `cip` on Docker Compose
+([helper](controller-docker-compose.md)), `docker exec cipool cipool` for the published image, or
+`kubectl -n cipool exec deployment/cipool -c cipool -- cipool` on Kubernetes. `cipool workflow` only reads and
+edits files in your repository checkout and can run anywhere cipool is installed.
+
+Do not go live until every item holds:
+
+- [ ] Dry-run acceptance is done: repository and billing access return 200 for each account, SSH and Docker
+      access pass on the worker, and the dispatch preview respects slot limits and worker drain
+      ([Onboarding](../ONBOARDING.md#9-review-in-dry-run)).
+- [ ] The canary is a private repository you control, with every workflow reviewed (next section).
+- [ ] A verified runner image is pinned by digest under `[runner]` (below).
+- [ ] Each worker can pull that image: a GHCR login with only `read:packages` as the worker's `cipool` login, or a
+      public package.
+- [ ] Workers on hosts that run other services use rootless Docker: the `docker` column of `cipool machines` reads
+      `rootless`. This item is required here even though the controller does not enforce it: the setup checklist
+      reports it, but live mode can be switched on without it, so check it yourself.
+- [ ] Recommended on shared hosts: `read_only_root = true` and a `network` with egress firewall rules
+      ([runner hardening](../DOCKER.md#runner-hardening)). Run the canary with both on.
+- [ ] The owner has approved going live.
+
+During the approved live canary, drain the worker while a canary job is running. Verify that CIPool starts
+no new runners there and that the job finishes before the worker is taken offline. Check slot sharing across
+accounts and repositories before expanding live use beyond the canary.
+
+## Make a repository routable
+
+A workflow job reads its target from the `CI_RUNNER` repository variable. With the variable unset it stays on its
+hosted runner. The example in `templates/ci.yml` routes trusted `push` and `workflow_dispatch` events only; pull
+requests stay hosted.
+
+```sh
+cipool workflow lint .github/workflows/ci.yml           # each runs-on line: routed, routable or left alone
+cipool workflow patch .github/workflows/ci.yml          # preview the one-line change
+cipool workflow patch .github/workflows/ci.yml --write  # apply it
+```
+
+Merge the change. Then review every workflow in the repository that can request the pool labels, because an
+available runner can take any matching job in that repository. Only then mark it verified:
+
+```sh
+cipool repo OWNER/CANARY --enable --verify-workflow
+```
+
+## Pin the runner image
+
+Take the digest from the `runner-image` workflow's job summary and pin it:
+
+```toml
+[runner]
+image = "ghcr.io/OWNER/cipool-runner@sha256:DIGEST"
+entrypoint = "/usr/local/bin/cipool-runner"
+uid = 1001
+gid = 1001
+```
+
+The image is GitHub's official runner plus a stdin entrypoint. It lacks most of `ubuntu-latest`'s tools, `sudo`
+cannot work, and there is no Docker socket, so workflows may need setup steps
+([what the image does not have](../DOCKER.md#what-the-image-does-not-have)). Any other image must meet the same
+contract and needs the owner's approval ([Runner image required for live mode](../REFERENCE.md#runner-image-required-for-live-mode)).
+
+## Run the canary
+
+Live mode is global: the router and dispatcher act on every enabled repository and worker, not only the canary.
+First disable every other one. `cipool repos` and `cipool machines` list them, and only the canary and `WORKER`
+may read `yes` in the `use` column.
+
+```sh
+cipool auth check
+cipool repos                                  # then: cipool repo OWNER/OTHER --disable for each other one
+cipool machines                               # then: cipool machine OTHER --disable for each other one
+cipool machine WORKER --enable --slots 1      # one worker only
+cipool router --repo OWNER/CANARY             # dry-run preview: target must read fleet
+cipool mode live                              # or Settings → Go live…
+cipool router --apply --repo OWNER/CANARY
+```
+
+The router decides per account, and `--repo` only limits which repository it shows and writes. While the
+account's remaining allowance (`left`) is above its `reserve`, or no enabled worker is online while allowance remains, the
+target is `hosted` and the canary stays on GitHub-hosted runners. Raising the reserve cannot change that while no
+worker is online, so first confirm that `cipool machines` shows `WORKER` online, which needs the enabled worker to
+pass the running service's probe. Only then, to send the canary to the pool while `left` is above `reserve`, note the
+current `reserve`, raise it above `left` (`cipool owner OWNER --reserve N`), repeat the preview until it reads
+`fleet`, and set the reserve back after the drill.
+
+Run a trusted workflow in the canary, then confirm in the GitHub job view that a CIPool runner ran it. Runner
+containers are named `cipool-WORKER-ID`, and each runner carries the label `m-WORKER`.
+
+## Rollback drill
+
+Do this right after the canary, while you watch:
+
+```sh
+cipool mode dry
+cipool repo OWNER/CANARY --disable
+gh variable delete CI_RUNNER -R OWNER/CANARY
+```
+
+A variable write already in flight normally ends within 185 seconds, so after 185 seconds or one router interval,
+whichever is longer, check that `gh variable list -R OWNER/CANARY` shows no `CI_RUNNER` ([details](rollback-and-drain.md#roll-back-a-repository)). This check cannot prove that no write is still in flight, so repeat it after another router interval with the `cipool` controller stopped on the host or deployment, and delete `CI_RUNNER` again with `gh variable delete CI_RUNNER -R OWNER/CANARY` if it has come back. Then start the controller again, still in dry mode, before the `cipool status` checks in the Verify section, because the drill stops the controller and the status and dashboard commands need it running. While the controller is stopped, check only the variable and the runner pods (`gh variable list` and `kubectl -n cipool-runners get pods`, or the runner containers on a host worker). Run `cipool status`, `cipool machines` and the dashboard checks after the controller is started again.
+Start a fresh run and confirm it uses a GitHub-hosted runner. Record both results in the roadmap.
+
+## Verify
+
+- The canary job ran on a CIPool runner, and `sudo -u cipool -H docker ps --filter label=cipool=1` on the worker is
+  empty afterwards ([rootless and macOS workers](rollback-and-drain.md#drain-a-worker)). On a Kubernetes namespace worker, `docker ps` cannot see the runner pod: run `kubectl -n cipool-runners get pods` instead and confirm no runner pod remains.
+- **Activity** shows the routing decision, and no `spawn-failed` alert is open.
+- After the drill, `cipool status` reports dry run and a fresh run used a hosted runner.
+
+Still to confirm against live GitHub, so watch for them during the canary: whether billing `quantity` is already
+multiplied for Windows and macOS, the image's stdin bootstrap with a repository-level just-in-time runner in
+group 1, whether `gh run rerun --failed` picks up a changed `CI_RUNNER`, and the self-hosted minute policy
+([full list](../REFERENCE.md#items-to-verify-live-they-cannot-be-proven-without-real-github)).
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| **Go live** is not offered | The runner configuration is invalid; Settings shows why. Check `image`, `entrypoint`, `uid` and `gid`. `[runner]` rejects unknown keys. |
+| A `spawn-failed` alert names the worker | The launch failed. Common causes: the worker cannot pull the image (no GHCR login), the `network` does not exist on that worker, or an image older than this version under `read_only_root` ("Read-only file system"). |
+| The job stays queued | The repository is not enabled and verified, its variable was not written, or no compatible worker has a free slot. **Queue** shows the reason. |
+| `sudo apt-get install` fails in a job | Runners use `no-new-privileges`. Use setup actions that install into the tool cache. |
+| `container:` jobs, `services:` or `docker build` fail | Runners have no Docker socket. Keep those jobs hosted. |
+| Writes fail with "No space left on device" | Under `read_only_root`, a mount hit `tmpfs_size` or the memory limit. Raise `memory` and `tmpfs_size` together. |

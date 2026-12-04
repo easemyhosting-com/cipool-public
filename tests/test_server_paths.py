@@ -1,0 +1,568 @@
+"""SIMULATED: dashboard handler paths over a real loopback socket with a simulated engine.
+
+No network beyond 127.0.0.1, no GitHub, Docker or SSH. GitHub App onboarding is replaced by a fake.
+"""
+import http.client, io, json, os, sys, tempfile, threading, unittest
+from contextlib import closing
+from email.message import Message
+from http.server import ThreadingHTTPServer
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from test_cipool import add_machine, add_repo, make_engine
+from cipool import server
+from cipool.server import WEB_CSP, apply_change, make_handler, resolve_bind, resolve_web_file, serve
+
+JSON = {"Content-Type": "application/json", "X-CiPool": "1"}
+
+
+class FakeOnboarding:
+    """Stands in for DashboardOnboarding, which talks to GitHub."""
+
+    def __init__(self, app):
+        self.app, self.calls, self.fail = app, [], None
+
+    def _maybe_fail(self):
+        if self.fail:
+            raise self.fail
+
+    def billing_status(self):
+        return {"alice": {"status": "pending"}}
+
+    def finish_app(self, state, code):
+        self.calls.append(("finish", state, code))
+        self._maybe_fail()
+
+    def start_app(self, owner, name, redirect, organization):
+        self.calls.append(("start_app", owner, name, redirect, organization))
+        self._maybe_fail()
+        return {"url": "https://github.example/apps/new"}
+
+    def start_billing(self, owner):
+        self.calls.append(("billing", owner))
+        self._maybe_fail()
+        return {"url": "https://github.example/billing"}
+
+
+class Base(unittest.TestCase):
+    onboarding = False
+    env = {}
+
+    def setUp(self):
+        self.e, self.db, self.gh, self.sh = make_engine(live=False)
+        add_repo(self.db, "alice/api")
+        add_machine(self.db, "box", slots=3)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        with open(os.path.join(self.tmp.name, "index.html"), "w") as f:
+            f.write("<!doctype html><title>cipool next</title>")
+        os.makedirs(os.path.join(self.tmp.name, "_next"))
+        with open(os.path.join(self.tmp.name, "_next", "app.js"), "w") as f:
+            f.write("console.log(1)")
+        with open(os.path.join(self.tmp.name, "about.html"), "w") as f:
+            f.write("<p>about</p>")
+        with open(os.path.join(self.tmp.name, "data.bin"), "w") as f:
+            f.write("x")
+        self.fake = None
+        with patch.dict(os.environ, self.env):
+            if self.onboarding:
+                self.e.gh.tokens.app = object()
+                with patch.object(server, "DashboardOnboarding", self._make_fake):
+                    handler = make_handler(self.e, web_root=self.tmp.name)
+                del self.e.gh.tokens.app
+            else:
+                handler = make_handler(self.e, web_root=self.tmp.name)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.port = self.server.server_port
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.addCleanup(self._stop)
+        self.addCleanup(self.db._mem.close)
+
+    def _make_fake(self, app):
+        self.fake = FakeOnboarding(app)
+        return self.fake
+
+    def _stop(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+
+    def request(self, method, path, body=None, headers=None):
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as c:
+            c.request(method, path, body=body, headers=headers or {})
+            r = c.getresponse()
+            return r.status, dict(r.getheaders()), r.read()
+
+    def get(self, path):
+        status, _, body = self.request("GET", path)
+        return status, json.loads(body)
+
+    def post(self, path, data, headers=JSON):
+        status, _, body = self.request("POST", path, json.dumps(data) if not isinstance(data, (str, bytes)) else data,
+                                       headers)
+        return status, json.loads(body)
+
+
+class Reads(Base):
+    def test_security_headers_on_json(self):
+        status, headers, body = self.request("GET", "/api/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "application/json")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(headers["Content-Length"], str(len(body)))
+        self.assertEqual(json.loads(body)["auth"]["billing_setup"], {})
+
+    def test_localhost_alias_accepted_and_foreign_host_rejected(self):
+        self.assertEqual(self.request("GET", "/api/state", headers={"Host": f"localhost:{self.port}"})[0], 200)
+        status, _, body = self.request("GET", "/api/state", headers={"Host": "evil.example"})
+        self.assertEqual((status, json.loads(body)), (403, {"error": "invalid dashboard origin"}))
+        self.assertEqual(self.request("GET", "/api/state", headers={"Origin": f"http://127.0.0.1:{self.port}"})[0], 200)
+        self.assertEqual(self.request("GET", "/api/state", headers={"Origin": f"https://127.0.0.1:{self.port}"})[0], 403)
+
+    def test_healthz_reports_stale_loops_as_503_then_200(self):
+        status, _, body = self.request("GET", "/healthz")
+        self.assertEqual(status, 503)
+        self.assertFalse(json.loads(body)["ok"])
+        for name in ("discover", "tick", "router"):
+            self.e.loop_health[name] = {"ok": True, "checked_at": self.e.now()}
+        status, _, body = self.request("GET", "/healthz")
+        self.assertEqual((status, json.loads(body)["ok"]), (200, True))
+
+    def test_unknown_get_is_404(self):
+        status, _, body = self.request("GET", "/nope")
+        self.assertEqual((status, json.loads(body)), (404, {"error": "not found"}))
+        self.assertEqual(self.request("GET", "/healthz?x=1")[0], 404)
+
+    def test_index_html_alias(self):
+        status, headers, body = self.request("GET", "/index.html")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
+        self.assertIn(b"cipool next", body.lower())  # the new dashboard's root page
+
+    def test_next_assets(self):
+        status, headers, body = self.request("GET", "/_next/app.js")
+        self.assertEqual((status, body), (200, b"console.log(1)"))
+        self.assertEqual(headers["Content-Type"], "text/javascript; charset=utf-8")
+        self.assertNotIn("Content-Security-Policy", headers)
+        status, headers, body = self.request("GET", "/about")
+        self.assertEqual((status, body), (200, b"<p>about</p>"))
+        self.assertEqual(headers["Content-Security-Policy"], WEB_CSP)
+        self.assertEqual(self.request("GET", "/")[0], 200)
+        self.assertEqual(self.request("GET", "/data.bin")[0], 404)  # unknown extension
+        self.assertEqual(self.request("GET", "/nextish")[0], 404)
+        self.assertEqual(self.request("GET", "/next/about")[0], 308)
+
+    def test_callback_without_onboarding_is_404(self):
+        self.assertEqual(self.request("GET", "/github/app/callback?state=s&code=c")[0], 404)
+
+    def test_github_writes_without_onboarding_are_400(self):
+        for kind in ("github-app", "github-billing"):
+            status, body = self.post(f"/api/{kind}", {"owner": "alice"})
+            self.assertEqual(status, 400)
+            self.assertIn("unavailable", body["error"])
+
+
+class Draining(Base):
+    def test_stopping_controller_refuses_dashboard_changes(self):
+        """R4: once the service starts stopping, a request that reached the handler makes no change."""
+        self.db.raise_alert("stuck-job", "1", "queued")
+        alert_id = self.db.one("SELECT id FROM alerts")["id"]
+        self.e.draining.set()
+        status, body = self.post("/api/alert-resolve", {"id": alert_id})
+        self.assertEqual((status, body), (503, {"error": "controller is stopping"}))
+        self.assertIsNone(self.db.one("SELECT resolved_at FROM alerts")["resolved_at"])
+        self.assertEqual(self.request("GET", "/api/state")[0], 200)  # reads still answer
+        self.e.draining.clear()
+        self.assertEqual(self.post("/api/alert-resolve", {"id": alert_id}), (200, {"ok": True}))
+
+
+class ResolveWebFile(unittest.TestCase):
+    def test_rejects_traversal_and_foreign_prefix(self):
+        with tempfile.TemporaryDirectory() as root:
+            open(os.path.join(root, "a.js"), "w").close()
+            self.assertIsNone(resolve_web_file("/other/a.js", root))
+            self.assertIsNone(resolve_web_file("/a\\b", root))
+            self.assertIsNone(resolve_web_file("/./a.js", root))
+            self.assertIsNone(resolve_web_file("/next/a.js", root))  # legacy prefix redirects instead
+            self.assertIsNone(resolve_web_file("a.js", root))
+            self.assertEqual(resolve_web_file("/a.js", root), os.path.realpath(os.path.join(root, "a.js")))
+
+    def test_symlink_out_of_root_is_rejected(self):
+        with tempfile.TemporaryDirectory() as outside, tempfile.TemporaryDirectory() as root:
+            secret = os.path.join(outside, "secret.html")
+            open(secret, "w").close()
+            os.symlink(secret, os.path.join(root, "leak.html"))
+            self.assertIsNone(resolve_web_file("/leak", root))
+            self.assertIsNone(resolve_web_file("/leak.html", root))
+
+
+class Writes(Base):
+    def test_post_guards(self):
+        self.assertEqual(self.post("/api/mode", {"live": False}, {})[0], 403)
+        self.assertEqual(self.post("/api/mode", {"live": False}, {**JSON, "Host": "evil.example"})[0], 403)
+        status, body = self.post("/api/mode", "x" * 10, {**JSON, "Content-Length": "16385"})
+        self.assertEqual((status, body), (413, {"error": "invalid body length"}))
+        self.assertEqual(self.post("/api/mode", "[1]")[0], 400)
+        self.assertEqual(self.post("/api/mode", "not json"), (400, {"error": "expected a JSON object"}))
+        self.assertEqual(self.post("/api/mode", "", {**JSON, "Content-Length": "abc"})[0], 400)
+        self.assertEqual(self.post("/api/unknown", {})[0], 404)
+        self.assertEqual(self.post("/other/mode", {})[0], 404)
+
+    def test_negative_content_length_is_413(self):
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as c:
+            c.putrequest("POST", "/api/mode")
+            c.putheader("X-CiPool", "1")
+            c.putheader("Content-Length", "-1")
+            c.endheaders()
+            r = c.getresponse()
+            self.assertEqual(r.status, 413)
+
+    def test_empty_body_is_empty_object(self):
+        self.assertEqual(self.post("/api/mode", ""), (400, {"error": "live must be true or false"}))
+
+    def test_mode_live_validates_runner_config(self):
+        self.e.cfg["runner"]["image"] = "registry.example/unpinned:latest"
+        status, body = self.post("/api/mode", {"live": True})
+        self.assertEqual(status, 400)
+        self.assertTrue(body["error"])
+        self.assertEqual(self.db.get("apply"), "0")
+        self.e.cfg["runner"]["image"] = "registry.example/test@sha256:" + "0" * 64
+        self.assertEqual(self.post("/api/v1/mode", {"live": True}), (200, {"ok": True}))
+        self.assertEqual(str(self.db.get("apply")), "1")
+
+    def test_apply_change_type_error_becomes_invalid_value(self):
+        with patch.object(server, "apply_change", side_effect=TypeError("boom")):
+            self.assertEqual(self.post("/api/repo", {"full_name": "alice/api"}), (400, {"error": "invalid value"}))
+
+    def test_router(self):
+        status, body = self.post("/api/router", {})
+        self.assertEqual(status, 200)
+        self.assertIsInstance(body, list)
+        self.assertEqual({row["owner"] for row in body} >= {"alice"}, True)
+
+    def test_router_refuses_a_second_preview_until_the_first_finishes(self):
+        entered, release = threading.Event(), threading.Event()
+        responses = []
+
+        def preview(*, apply, rotate=True):
+            self.assertFalse(apply)
+            self.assertFalse(rotate, "a preview must not advance the scheduled account rotation")
+            entered.set()
+            if not release.wait(4):
+                raise TimeoutError("test did not release the preview")
+            return []
+
+        with patch.object(self.e.router, "run", side_effect=preview):
+            first = threading.Thread(target=lambda: responses.append(self.post("/api/v1/router", {})))
+            first.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(self.post("/api/router", {})[0], 409)
+            finally:
+                release.set()
+                first.join(4)
+            self.assertEqual(responses, [(200, [])])
+            self.assertEqual(self.post("/api/v1/router", {}), (200, []))
+
+    def test_background_preview_reports_progress_and_rejects_overlap(self):
+        entered, release = threading.Event(), threading.Event()
+        original = self.e.router._run
+
+        def slow_preview(*args):
+            self.assertFalse(args[0])
+            entered.set()
+            if not release.wait(4):
+                raise TimeoutError("test did not release the preview")
+            return original(*args)
+
+        with patch.object(self.e.router, "_run", side_effect=slow_preview):
+            self.assertEqual(self.get("/api/v1/router-preview"), (200, {"status": "idle"}))
+            self.assertEqual(self.post("/api/v1/router-preview", {}), (202, {"ok": True}))
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(self.get("/api/v1/router-preview"), (200, {"status": "running"}))
+                self.assertEqual(self.post("/api/v1/router-preview", {})[0], 409)
+                self.assertEqual(self.post("/api/router", {})[0], 409)
+            finally:
+                release.set()
+                self.e.routing_preview.worker().join(4)
+            status, result = self.get("/api/v1/router-preview")
+            self.assertEqual(status, 200)
+            self.assertEqual(result["status"], "complete")
+            self.assertTrue(result["rows"])
+            self.db.x("UPDATE repos SET accessible=0 WHERE full_name='alice/api'")
+            self.assertEqual(self.get("/api/v1/router-preview"), (200, {"status": "stale"}))
+
+    def test_background_preview_can_stop_while_queued(self):
+        with self.db.operation("router"):
+            self.assertEqual(self.post("/api/v1/router-preview", {})[0], 202)
+            self.assertEqual(self.get("/api/v1/router-preview"), (200, {"status": "queued"}))
+            self.e.draining.set()
+            self.assertEqual(self.post("/api/v1/router-preview", {})[0], 503)
+        self.e.routing_preview.worker().join(4)
+        self.assertEqual(self.get("/api/v1/router-preview"), (200, {"status": "stopped"}))
+
+    def test_check_machine(self):
+        self.assertEqual(self.post("/api/check-machine", {"name": 5}), (404, {"error": "unknown machine"}))
+        self.assertEqual(self.post("/api/check-machine", {"name": "ghost"})[0], 404)
+        with patch.object(self.e, "check_machine", return_value={"status": "ok", "checked_at": 1}):
+            self.assertEqual(self.post("/api/check-machine", {"name": "box"}),
+                             (200, {"connection": {"status": "ok", "checked_at": 1}}))
+
+    def test_first_worker_admission_requires_a_ready_check_for_its_login(self):
+        self.db.x("UPDATE machines SET enabled=0, ever_enabled=0 WHERE name='box'")
+        payload = {"name": "box", "enabled": True}
+        self.assertEqual(self.post("/api/v1/machine", payload)[0], 400)
+        machine = self.db.one("SELECT host,ssh_user FROM machines WHERE name='box'")
+        self.e.connection_checks["box"] = (*machine.values(), {"status": "ready", "checked_at": 1})
+        self.assertEqual(self.post("/api/v1/machine", {**payload, "ssh_user": "different"})[0], 400)
+        self.assertEqual(self.post("/api/v1/machine", payload)[0], 200)
+        self.e.connection_checks.clear()
+        self.assertEqual(self.post("/api/v1/machine", {**payload, "enabled": False})[0], 200)
+        self.assertEqual(self.post("/api/v1/machine", payload)[0], 200)
+
+    def test_repository_with_revoked_access_cannot_be_enabled(self):
+        self.db.x("UPDATE repos SET accessible=0, enabled=0, workflow_verified=0 WHERE full_name='alice/api'")
+        status, _, body = self.request("GET", "/api/v1/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["repos"][0]["accessible"], 0)
+        payload = {"full_name": "alice/api", "enabled": True, "workflow_verified": True}
+        self.assertEqual(self.post("/api/v1/repo", payload)[0], 400)
+        row = self.db.one("SELECT enabled,workflow_verified FROM repos WHERE full_name='alice/api'")
+        self.assertEqual(row, {"enabled": 0, "workflow_verified": 0})
+
+    def test_priority(self):
+        self.assertEqual(self.post("/api/priority", {"id": "1", "prioritized": True})[0], 400)
+        self.assertEqual(self.post("/api/priority", {"id": 1, "prioritized": 1})[0], 400)
+        status, body = self.post("/api/priority", {"id": 999, "prioritized": True})
+        self.assertEqual(status, 409)
+        self.assertIn("prioritized", body["error"])
+        with patch.object(self.e, "prioritize", return_value=None) as prio:
+            self.assertEqual(self.post("/api/priority", {"id": 7, "prioritized": False}), (200, {"ok": True}))
+        prio.assert_called_once_with(7, False)
+
+    def test_alert_resolve(self):
+        self.db.x("INSERT INTO alerts(id,ts,kind,key,detail) VALUES(1,1,'k','synthetic','d')")
+        self.assertEqual(self.post("/api/alert-resolve", {"id": "1"}), (400, {"error": "invalid alert id"}))
+        self.assertEqual(self.post("/api/alert-resolve", {"id": 1}), (200, {"ok": True}))
+        self.assertIsNotNone(self.db.one("SELECT resolved_at FROM alerts WHERE id=1")["resolved_at"])
+
+    def test_add_worker(self):
+        status, body = self.post("/api/add-worker", {"name": "w", "host": "w.test", "user": "", "slots": 2,
+                                                     "class": "always_on"})
+        self.assertEqual((status, body), (400, {"error": "Enter a worker name and SSH login."}))
+        with patch.object(self.e, "add_ssh_worker") as add:
+            self.assertEqual(self.post("/api/add-worker", {"name": "w", "host": "w.test", "user": "ci", "slots": 2,
+                                                           "class": "always_on"}), (200, {"ok": True}))
+        add.assert_called_once_with("w", "w.test", "ci", 2, "always_on")
+        with patch.object(self.e, "add_ssh_worker", side_effect=OSError("down")):
+            status, body = self.post("/api/add-worker", {})
+        self.assertEqual(status, 502)
+        self.assertIn("Setup could not start", body["error"])
+
+    def test_discover_runs_once_at_a_time(self):
+        release, started = threading.Event(), threading.Event()
+
+        def slow():
+            started.set()
+            release.wait(5)
+
+        with patch.object(self.e, "discover", side_effect=slow):
+            self.assertEqual(self.post("/api/discover", {}), (202, {"ok": True}))
+            self.assertTrue(started.wait(5))
+            self.assertEqual(self.post("/api/discover", {}), (409, {"error": "discovery already running"}))
+            release.set()
+            for _ in range(200):
+                status, _ = self.post("/api/discover", {})
+                if status == 202:
+                    break
+                threading.Event().wait(0.01)
+            self.assertEqual(status, 202)
+
+
+class Onboarding(Base):
+    onboarding = True
+
+    def test_state_includes_billing_status(self):
+        status, _, body = self.request("GET", "/api/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["auth"]["billing_setup"], {"alice": {"status": "pending"}})
+
+    def test_callback_does_not_finish_setup_during_shutdown(self):
+        self.e.draining.set()
+        status, _, _ = self.request("GET", "/github/app/callback?state=abc&code=xyz")
+        self.assertEqual(status, 503)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_callback_success_without_a_dashboard_build_says_so(self):
+        status, headers, body = self.request("GET", "/github/app/callback?state=abc&code=xyz")
+        self.assertEqual(status, 200)  # no dashboard build in web_root
+        self.assertTrue(body.startswith(b"GitHub App created. The CIPool dashboard is not built"))
+        self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(self.fake.calls, [("finish", "abc", "xyz")])
+        self.request("GET", "/github/app/callback")
+        self.assertEqual(self.fake.calls[-1], ("finish", "", ""))
+
+    def test_callback_returns_to_get_started_when_the_dashboard_is_built(self):
+        os.makedirs(os.path.join(self.tmp.name, "get-started"))
+        with open(os.path.join(self.tmp.name, "get-started", "index.html"), "w") as page:
+            page.write("<!doctype html>")
+        status, headers, _ = self.request("GET", "/github/app/callback?state=abc&code=xyz")
+        self.assertEqual((status, headers["Location"]), (303, "/get-started/"))
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(self.fake.calls, [("finish", "abc", "xyz")])
+
+    def test_callback_errors(self):
+        self.fake.fail = ValueError("state expired")
+        status, headers, body = self.request("GET", "/github/app/callback?state=a&code=b")
+        self.assertEqual((status, body), (400, b"state expired"))
+        self.assertEqual(headers["Content-Type"], "text/plain; charset=utf-8")
+        self.fake.fail = RuntimeError("github down")
+        status, _, body = self.request("GET", "/github/app/callback?state=a&code=b")
+        self.assertEqual(status, 502)
+        self.assertNotIn(b"github down", body)
+
+    def test_callback_rejects_foreign_origin(self):
+        self.assertEqual(self.request("GET", "/github/app/callback", headers={"Host": "evil.example"})[0], 403)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_start_app_uses_request_host(self):
+        status, body = self.post("/api/github-app", {"owner": "alice", "name": "pool", "organization": True})
+        self.assertEqual((status, body), (200, {"url": "https://github.example/apps/new"}))
+        self.assertEqual(self.fake.calls[-1], ("start_app", "alice", "pool",
+                                               f"http://127.0.0.1:{self.port}/github/app/callback", True))
+        self.post("/api/github-app", {"owner": "alice", "name": "pool", "organization": "yes"})
+        self.assertIs(self.fake.calls[-1][-1], False)
+
+    def test_start_billing(self):
+        self.assertEqual(self.post("/api/v1/github-billing", {"owner": "bob"}),
+                         (200, {"url": "https://github.example/billing"}))
+        self.fake.fail = KeyError("x")
+        self.assertEqual(self.post("/api/github-billing", {"owner": "bob"})[0], 502)
+        self.fake.fail = ValueError("pick an owner")
+        self.assertEqual(self.post("/api/github-billing", {}), (400, {"error": "pick an owner"}))
+
+
+class PublicOrigin(Base):
+    onboarding = True
+    env = {"CIPOOL_DASHBOARD_URL": "https://ci.example.test/"}
+
+    def test_redirect_uses_public_origin(self):
+        status, _ = self.post("/api/github-app", {"owner": "alice", "name": "pool"},
+                              {**JSON, "Host": "ci.example.test", "Origin": "https://ci.example.test"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.fake.calls[-1][3], "https://ci.example.test/github/app/callback")
+
+    def test_redirect_uses_public_origin_when_proxy_rewrites_host_to_loopback(self):
+        # The reverse proxy rewrites Host and Origin to the controller's loopback address for its origin checks.
+        local_origin = f"http://127.0.0.1:{self.port}"
+        status, _ = self.post("/api/github-app", {"owner": "alice", "name": "pool"},
+                              {**JSON, "Host": f"127.0.0.1:{self.port}", "Origin": local_origin})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.fake.calls[-1][3], "https://ci.example.test/github/app/callback")
+
+
+class BadPublicUrl(unittest.TestCase):
+    def test_invalid_dashboard_urls_are_rejected(self):
+        e, db, _, _ = make_engine(live=False)
+        for url in ("http://ci.example.test", "https://", "https://u@ci.example.test", "https://ci.example.test/x",
+                    "https://ci.example.test?q=1", "https://ci.example.test#f"):
+            with patch.dict(os.environ, {"CIPOOL_DASHBOARD_URL": url}), self.assertRaises(ValueError, msg=url):
+                make_handler(e)
+
+
+class DirectHandler(unittest.TestCase):
+    """Drive the handler class without a socket to cover non-default bind addresses."""
+
+    def setUp(self):
+        self.e, self.db, _, _ = make_engine(live=False)
+        self.H = make_handler(self.e, web_root=tempfile.mkdtemp())
+
+    def call(self, address, host, method="GET", path="/api/state"):
+        h = self.H.__new__(self.H)
+        h.server = SimpleNamespace(server_address=address)
+        h.headers = Message()
+        if host is not None:
+            h.headers["Host"] = host
+        h.command, h.path, h.request_version, h.requestline = method, path, "HTTP/1.1", f"{method} {path} HTTP/1.1"
+        h.client_address = ("127.0.0.1", 1)
+        h.rfile, h.wfile = io.BytesIO(), io.BytesIO()
+        getattr(h, "do_" + method)()
+        return int(h.wfile.getvalue().split(b" ", 2)[1])
+
+    def test_port_80_accepts_bare_host(self):
+        self.assertEqual(self.call(("127.0.0.1", 80), "127.0.0.1"), 200)
+        self.assertEqual(self.call(("127.0.0.1", 80), "localhost"), 200)
+        self.assertEqual(self.call(("127.0.0.1", 80), "localhost:80"), 200)
+
+    def test_other_loopback_has_no_localhost_alias(self):
+        self.assertEqual(self.call(("127.0.0.2", 8080), "127.0.0.2:8080"), 200)
+        self.assertEqual(self.call(("127.0.0.2", 8080), "localhost:8080"), 403)
+        self.assertEqual(self.call(("127.0.0.2", 8080), None), 403)
+
+    def test_head_non_static_is_405(self):
+        self.assertEqual(self.call(("127.0.0.1", 8080), "127.0.0.1:8080", "HEAD", "/api/state"), 405)
+
+
+class ApplyChange(unittest.TestCase):
+    def setUp(self):
+        self.e, self.db, _, _ = make_engine(live=False)
+        add_repo(self.db, "alice/api")
+        add_repo(self.db, "alice/old", enabled=0, archived=1)
+        add_machine(self.db, "box")
+
+    def test_validation_errors(self):
+        db = self.db
+        self.assertEqual(apply_change(db, "thing", {}), "unknown change")
+        self.assertEqual(apply_change(db, "repo", {}), "full_name is required")
+        self.assertEqual(apply_change(db, "repo", {"full_name": ""}), "full_name is required")
+        self.assertEqual(apply_change(db, "repo", {"full_name": "alice/none"}), "unknown repo")
+        self.assertEqual(apply_change(db, "repo", {"full_name": "alice/api", "enabled": 1}),
+                         "enabled must be true or false")
+        self.assertEqual(apply_change(db, "repo", {"full_name": "alice/api", "owner": "x"}), "unknown field owner")
+        self.assertEqual(apply_change(db, "machine", {"name": "box", "ssh_user": 5}), "invalid ssh_user")
+        self.assertTrue(apply_change(db, "machine", {"name": "box", "extra_labels": "x" * 101})
+                        .startswith("invalid extra_labels"))
+        self.assertEqual(apply_change(db, "machine", {"name": "box", "class": "big"}), "invalid class")
+        self.assertIn("reserved", apply_change(db, "machine", {"name": "box", "extra_labels": "gpu,ubuntu-latest"}))
+        self.assertIsNone(apply_change(db, "machine", {"name": "box", "extra_labels": " GPU,big "}))
+        self.assertEqual(db.one("SELECT extra_labels FROM machines WHERE name='box'")["extra_labels"], "gpu,big")
+        self.assertEqual(apply_change(db, "repo", {"full_name": "alice/api", "priority": True}), "priority must be 0-9")
+        self.assertEqual(apply_change(db, "repo", {"full_name": "alice/old", "enabled": True}),
+                         "archived repos cannot be enabled")
+        self.assertEqual(apply_change(db, "mode", {"live": 1}), "live must be true or false")
+
+    def test_noop_and_updates(self):
+        before = self.db.one("SELECT * FROM repos WHERE full_name='alice/api'")
+        self.assertIsNone(apply_change(self.db, "repo", {"full_name": "alice/api"}))
+        self.assertEqual(self.db.one("SELECT * FROM repos WHERE full_name='alice/api'"), before)
+        self.assertIsNone(apply_change(self.db, "machine", {"name": "box", "class": "opportunistic", "slots": 4}))
+        row = self.db.one("SELECT class, slots FROM machines WHERE name='box'")
+        self.assertEqual((row["class"], row["slots"]), ("opportunistic", 4))
+        self.assertIsNone(apply_change(self.db, "repo", {"full_name": "alice/old", "enabled": False}))
+
+
+class Serve(unittest.TestCase):
+    def test_serve_binds_loopback_only(self):
+        e, db, _, _ = make_engine(live=False)
+        with patch.object(server.telemetry, "configure") as configure:
+            srv = serve(e, None, 0)
+        try:
+            configure.assert_called_once_with()
+            self.assertEqual(srv.server_address[0], "127.0.0.1")
+        finally:
+            srv.server_close()
+        for bad in ("0.0.0.0", "192.0.2.1", "::1", "localhost"):
+            with self.assertRaises(SystemExit):
+                resolve_bind(bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

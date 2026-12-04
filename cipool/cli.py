@@ -1,0 +1,568 @@
+"""cipool command line. Reads/writes the same SQLite file the service uses."""
+import argparse, json, os, signal, sys, time
+
+from . import access as acc, maint, observations
+from .appauth import AppAuth, run_manifest_flow
+from .db import DB
+from .engine import Engine, Service, load_config
+from .server import apply_change, resolve_bind, serve
+from .machines import validate_runner_config
+
+
+def _dur(s):
+    s = max(0, int(s))
+    return f"{s}s" if s < 90 else f"{s // 60}m" if s < 5400 else f"{s / 3600:.1f}h"
+
+
+def _table(rows, cols):
+    if not rows:
+        print("(none)")
+        return
+    w = [max(len(c), *(len(str(r.get(c, ""))) for r in rows)) for c in cols]
+    print("  ".join(c.ljust(x) for c, x in zip(cols, w)))
+    for r in rows:
+        print("  ".join(str(r.get(c, "")).ljust(x) for c, x in zip(cols, w)))
+
+
+def cmd_status(e, a):
+    s = e.snapshot()
+    print(f"mode: {'LIVE' if s['live'] else 'dry run (no runner starts or routing writes)'}")
+    ts = s.get("tailscale") or {}
+    print(f"tailscale: {ts.get('state', 'unknown').replace('_', ' ')} ({ts.get('detail', '')})")
+    if ts.get("state") != "connected":
+        print("  " + TAILSCALE_WHY)
+    print("\nowners")
+    _table([{"owner": o["login"], "type": o.get("account_type") or "user", "target": o["last_target"] or "?",
+             "used": "?" if o["used"] is None else round(o["used"]),
+             "allowance": o["allowance_minutes"], "token": "ok" if o["token_ok"] else "BAD"} for o in s["owners"] if o["enabled"]],
+           ["owner", "type", "target", "used", "allowance", "token"])
+    for o in s["owners"]:
+        if o["enabled"] and o.get("billing_note"):
+            print(f"  {o['login']}: {o['billing_note']}")
+    print("\nmachines")
+    _table([{"name": m["name"], "state": "online" if m["online"] else "offline", "slots": m["slots"], "busy": m["busy"],
+             "waiting": m["waiting"], "class": m["class"], "runtime": _machine_runtime(m)}
+            for m in s["machines"] if m["enabled"]],
+           ["name", "state", "slots", "busy", "waiting", "class", "runtime"])
+    q = [j for j in s["queue"] if j["status"] == "queued"]
+    print(f"\nqueue: {len(q)} queued, {len(s['queue']) - len(q)} running")
+    open_alerts = [x for x in s["alerts"] if not x["resolved_at"]]
+    print(f"open alerts: {len(open_alerts)}")
+    for x in open_alerts:
+        print(f"  ! {x['kind']}: {x['detail']}")
+
+
+def cmd_tailscale(e, a):
+    if a.action == "connect":
+        result = e.connect_tailscale()
+        print(result["detail"])
+        if result.get("login_url"):
+            print("\nOpen this URL to finish sign-in:\n" + result["login_url"])
+        if result["state"] == "connected":
+            print("Run `cipool discover` to refresh the worker inventory.")
+        elif result["state"] == "sidecar":
+            print("See docs/guides/tailscale.md for the Docker Compose and Kubernetes setup steps.")
+        elif result["state"] == "not_installed":
+            print("Install Tailscale on the controller host, then run `cipool tailscale connect` again.")
+        return
+
+    snapshot = e.snapshot()
+    state = snapshot.get("tailscale") or {}
+    peers = [m for m in snapshot["machines"] if m.get("node_id")]
+    online = sum(bool(m.get("online")) for m in peers)
+    print(f"Tailscale: {state.get('state', 'unknown').replace('_', ' ')} · {online} of {len(peers)} worker peers online")
+    if state.get("detail"):
+        print("  " + state["detail"])
+    if state.get("state") == "connected":
+        print("Run `cipool discover` to refresh the worker inventory.")
+    else:
+        print("Run `cipool tailscale connect` for the host login flow or sidecar setup steps.")
+
+
+def cmd_queue(e, a):
+    s = e.snapshot()
+    now = time.time()
+    _table([{"id": j["id"], "pri": "boosted" if j["prioritized"] else j["priority"],
+             "repo": j["repo"], "job": j["job_name"], "state": j["status"],
+             "age": _dur(now - j["created_at"]) if j["created_at"] else "", "runner": j["runner_name"] or ""}
+            for j in s["queue"]], ["id", "pri", "repo", "job", "state", "age", "runner"])
+
+
+def cmd_prioritize(e, a):
+    err = e.prioritize(a.id, not a.undo)
+    if err:
+        sys.exit(err)
+    print("priority restored" if a.undo else "provisioning prioritized for up to one hour")
+
+
+def _machine_runtime(machine):
+    return machine.get("container_runtime") or ("kubernetes" if machine["kind"] == "kubernetes" else "unknown")
+
+
+def cmd_machines(e, a):
+    _table([{"name": m["name"], "use": "yes" if m["enabled"] else "no", "slots": m["slots"],
+             "online": "yes" if m["online"] else "no", "class": m["class"], "host": m["host"], "os": m["os"],
+             "runtime": _machine_runtime(m), "busy": m["busy"], "waiting": m["waiting"],
+             "docker": m.get("docker_mode") or "unknown", "allowed": m.get("allowed") or "all"}
+            for m in e.snapshot()["machines"]],
+           ["name", "use", "slots", "online", "class", "host", "os", "runtime", "docker", "allowed", "busy", "waiting"])
+
+
+def cmd_repos(e, a):
+    rows = [r for r in e.snapshot()["repos"] if not r["archived"]]
+    _table([{"repo": r["full_name"], "use": "yes" if r["enabled"] else "no", "pri": r["priority"],
+             "max": r["max_slots"], "private": "yes" if r["private"] else "NO", "CI_RUNNER": r["ci_runner"] or ""} for r in rows],
+           ["repo", "use", "pri", "max", "private", "CI_RUNNER"])
+
+
+def cmd_decisions(e, a):
+    _table([{"when": time.strftime("%m-%d %H:%M", time.localtime(d["ts"])), "repo": d["repo"], "target": d["target"],
+             "applied": d["applied"], "reason": d["reason"][:70]} for d in e.snapshot()["decisions"]],
+           ["when", "repo", "target", "applied", "reason"])
+
+
+def _change(e, kind, data):
+    err = apply_change(e.db, kind, data)
+    if err:
+        sys.exit("error: " + err)
+    print("ok")
+
+
+def cmd_repo(e, a):
+    d = {"full_name": a.name}
+    if a.enable: d["enabled"] = True
+    if a.disable: d["enabled"] = False
+    if a.priority is not None: d["priority"] = a.priority
+    if a.max_slots is not None: d["max_slots"] = a.max_slots
+    if a.verify_workflow: d["workflow_verified"] = True
+    if a.revoke_workflow: d["workflow_verified"] = False
+    _change(e, "repo", d)
+
+
+def cmd_machine(e, a):
+    d = {"name": a.name}
+    if a.enable: d["enabled"] = True
+    if a.disable: d["enabled"] = False
+    if a.slots is not None: d["slots"] = a.slots
+    if a.cls: d["class"] = a.cls
+    if a.ssh_user is not None: d["ssh_user"] = a.ssh_user
+    if a.labels is not None: d["extra_labels"] = a.labels
+    if a.allow is not None: d["allowed"] = a.allow
+    if getattr(a, "container_engine", None):
+        if len(d) != 1:
+            sys.exit("Set the container engine separately from other worker changes.")
+        try:
+            e.set_container_engine(a.name, a.container_engine)
+        except ValueError as error:
+            sys.exit(str(error))
+        print("ok")
+        return
+    _change(e, "machine", d)
+
+
+def cmd_owner(e, a):
+    d = {"login": a.name}
+    if a.allowance is not None: d["allowance_minutes"] = a.allowance
+    if a.reserve is not None: d["reserve_minutes"] = a.reserve
+    if a.hysteresis is not None: d["hysteresis_minutes"] = a.hysteresis
+    if a.enable: d["enabled"] = True
+    if a.disable: d["enabled"] = False
+    _change(e, "owner", d)
+
+
+def cmd_mode(e, a):
+    if a.value == "live":
+        validate_runner_config(e.cfg["runner"])
+    _change(e, "mode", {"live": a.value == "live"})
+
+
+def cmd_discover(e, a):
+    e.discover()
+    print("accounts, repositories and tailnet machines refreshed")
+    cmd_machines(e, a)
+
+
+def cmd_router(e, a):
+    if a.apply:
+        validate_runner_config(e.cfg["runner"])
+        if not e.db.is_live():
+            sys.exit("enable live mode before applying routing")
+    rows = e.router.run(apply=a.apply, owner_filter=a.owner, repo_filter=a.repo, can_apply=e.db.is_live)
+    minutes = lambda value: round(value) if value is not None else "unknown"
+    _table([{"repo": r["repo"], "target": r["target"], "used": minutes(r["used"]), "reserve": round(r["reserve"]),
+             "left": minutes(r["remaining"]), "written": "yes" if r["applied"] else "no", "reason": r["reason"][:80]} for r in rows],
+           ["repo", "target", "used", "reserve", "left", "written", "reason"])
+    if not a.apply:
+        print("\n(dry run: no CI_RUNNER variable was written; use --apply to write)")
+
+
+def cmd_watch(e, a):
+    try:
+        while True:
+            os.system("clear")
+            cmd_status(e, a)
+            print()
+            cmd_queue(e, a)
+            time.sleep(a.every)
+    except KeyboardInterrupt:
+        pass
+
+
+# --- GitHub App and auth ------------------------------------------------------
+TAILSCALE_WHY = ("Without Tailscale, discovery lists no peers; register workers by SSH address instead. "
+                 "Discovery reads the local daemon's peer list and needs no Tailscale admin permission.")
+ADMINISTRATION_WHY = (
+    "Why Administration (repository) read and write: GitHub requires it to create the just-in-time runners cipool "
+    "starts for a repository, and the collaborator-access feature uses it. Without it, runner creation fails, "
+    "jobs stay on GitHub-hosted runners, and nothing is pooled.")
+def _app(e):
+    app = getattr(e.gh.tokens, "app", None) or AppAuth()
+    return app
+
+
+def cmd_app(e, a):
+    app = _app(e)
+    if a.action == "create":
+        slug = run_manifest_flow(a.app_name, a.org, a.port, not a.no_browser)
+        print(f"created GitHub App '{slug}'. Next: enable Device Flow in its settings, then `cipool app install`.")
+        print(ADMINISTRATION_WHY)
+    elif not app.configured():
+        sys.exit("no GitHub App configured yet: run `cipool app create`")
+    elif a.action == "install":
+        print(f"Install the App on each account (signed in as that account):\n  https://github.com/apps/{app.config()['slug']}/installations/new")
+        print(ADMINISTRATION_WHY)
+    elif a.action == "status":
+        print(f"app: {app.config()['slug']} (id {app.config()['app_id']})")
+        try:
+            _table(app.installations(), ["account", "type", "id", "repository_selection", "suspended"])
+        except Exception as ex:  # noqa: BLE001
+            print(f"could not list installations: {ex}")
+
+
+def cmd_auth(e, a):
+    app = _app(e)
+    if a.action == "login":
+        if not a.owner:
+            sys.exit("usage: cipool auth login OWNER")
+        if not app.configured():
+            sys.exit("no GitHub App configured yet: run `cipool app create`")
+        stored = e.db.one("SELECT account_type FROM owners WHERE lower(login)=lower(?)", (a.owner,))
+        if stored and stored["account_type"] == "organization":
+            sys.exit(f"{a.owner} is an organization: it does not sign in. CIPool reads its usage with the App "
+                     "installation once an organization owner accepts the Organization Administration (read) permission.")
+        dev = app.device_start()
+        print(f"\nOpen {dev['verification_uri']} signed in as '{a.owner}' and enter the code:  {dev['user_code']}\n"
+              "Waiting for approval...", flush=True)
+        login = app.device_poll(dev, a.owner)
+        print(f"signed in as {login}")
+    elif a.action == "status":
+        for o in e.db.q("SELECT login, account_type FROM owners ORDER BY login"):
+            billing = ("installation (organization)" if o["account_type"] == "organization"
+                       else e.gh.tokens.kind(o["login"], "plan"))
+            print(f"{o['login']:<24} repo token: {e.gh.tokens.kind(o['login'], 'repo'):<7} billing token: {billing}")
+            refused = getattr(e.gh.tokens, "refused", {}).get(o["login"])
+            if refused:
+                print(f"{'':<24} token file refused: {refused}")
+    elif a.action == "check":
+        rows = []
+        for o in e.db.q("SELECT login FROM owners ORDER BY login"):
+            lg = o["login"]
+            repo_status, _ = e.gh.check_token(lg)
+            try:
+                import datetime
+                d = datetime.datetime.now(datetime.timezone.utc)
+                e.gh.billing_usage(lg, d.year, d.month); plan_status = 200
+            except Exception as ex:  # noqa: BLE001
+                plan_status = getattr(ex, "status", 0)
+            rows.append({"owner": lg, "repo_access": repo_status, "billing": plan_status,
+                         "repo_via": e.gh.tokens.kind(lg, "repo"), "billing_via": e.gh.tokens.kind(lg, "plan")})
+        _table(rows, ["owner", "repo_access", "billing", "repo_via", "billing_via"])
+        print("\n(status codes only; 200 is good. No token value is ever printed.)")
+
+
+# --- Phase 0 access -----------------------------------------------------------
+def cmd_access(e, a):
+    main = e.cfg["main_account"]
+    if not main:
+        sys.exit("set main_account in the cipool config before using access commands")
+    if a.action == "plan":
+        p = acc.plan(e.gh, e.db, main, a.owner and {a.owner})
+        print(f"main account: {main}\nneeds an invite: {len(p['need'])}   already write access: {len(p['ok'])}   archived (skipped): {len(p['archived'])}")
+        _table(p["need"], ["owner", "repo", "private", "permission"])
+        for x in p["errors"]: print("  error:", x)
+        print("\n(dry run: nothing changed. After you approve, run `cipool access apply --yes`.)")
+    elif a.action == "apply":
+        p = acc.plan(e.gh, e.db, main, a.owner and {a.owner})
+        if not a.yes:
+            sys.exit(f"{len(p['need'])} invites would be sent. Re-run with --yes to send them.")
+        _table(acc.apply(e.gh, p, main), ["repo", "result", "invitation"])
+        print(f"\nNow run `cipool access accept` (uses {main}'s own gh login).")
+    elif a.action == "accept":
+        _table(acc.accept(e.gh, e.db, main), ["repo", "result"])
+    elif a.action == "verify":
+        v = acc.verify(e.gh, e.db, main)
+        print(f"write access confirmed on {v['ok']} repos; missing: {v['missing'] or 'none'}; archived skipped: {v['archived']}")
+        for x in v["errors"]: print("  error:", x)
+
+
+# --- workflow contract, maintenance, stats --------------------------------------
+def cmd_workflow(e, a):
+    text = open(a.path).read()
+    if a.action == "lint":
+        _table(maint.lint(text), ["line", "kind", "text"])
+        print("\nrouted = reads CI_RUNNER; hosted-linux = can be routed (`cipool workflow patch`); other = left alone on purpose")
+    else:
+        new, changed = maint.patch(text)
+        if not changed:
+            print("nothing to change"); return
+        print(maint.diff(text, new, os.path.basename(a.path)))
+        if a.write:
+            open(a.path, "w").write(new); print(f"updated lines {changed}")
+        else:
+            print("(preview only: add --write to modify the file)")
+
+
+def cmd_maintain(e, a):
+    for row in maint.maintain(e.db, e.cfg, e.run, a.apply, a.machine):
+        print(f"{row['machine']}\n  disk:   {row['disk']}\n  docker: {row['docker']}")
+        for x in row["actions"]: print("  -", x)
+    if not a.apply:
+        print("\n(report only: add --apply to pull the runner image and prune)")
+
+
+def cmd_stats(e, a):
+    f = lambda v: "" if v is None else _dur(v)
+    _table([{"repo": r["repo"], "runner": r["runner"], "jobs": r["jobs"], "queue p50": f(r["queue_p50"]), "queue p90": f(r["queue_p90"]),
+             "run p50": f(r["run_p50"]), "run p90": f(r["run_p90"]), "failed": r["failed"]} for r in e.stats(a.days)],
+           ["repo", "runner", "jobs", "queue p50", "queue p90", "run p50", "run p90", "failed"])
+
+
+def cmd_recommend(e, a):
+    try:
+        r = e.recommendations(a.owner, a.days)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    label = {"pool": "pool", "already_pool": "already pool", "keep_hosted": "keep hosted",
+             "insufficient_data": "not enough data"}
+    _table([{"repo": x["repo"], "workflow": x["workflow"], "job": x["job"], "runs": x["runs"],
+             "p90 min": f"{x['p90_minutes']:g}", "kinds": ",".join(x["kinds"]),
+             "recommendation": label[x["recommendation"]], "saved min": x["saved_minutes"] or "",
+             "why": x["reason"]} for x in r["recommendations"]],
+           ["repo", "workflow", "job", "runs", "p90 min", "kinds", "recommendation", "saved min", "why"])
+    timing_rows = [{"repo": x["repo"], "workflow": x["workflow"], "job": x["job"],
+                    "runner": kind, "samples": timing["samples"],
+                    "run p50/p90 (s)": f"{timing['run_p50_seconds']:g}/{timing['run_p90_seconds']:g}",
+                    "queue samples": timing["queue_samples"],
+                    "queue p50/p90 (s)": (f"{timing['queue_p50_seconds']:g}/{timing['queue_p90_seconds']:g}"
+                                         if timing["queue_samples"] else "")}
+                   for x in r["recommendations"] for kind, timing in x["timing"].items()]
+    if timing_rows:
+        print("\nMeasured job timing")
+        _table(timing_rows, ["repo", "workflow", "job", "runner", "samples", "run p50/p90 (s)",
+                             "queue samples", "queue p50/p90 (s)"])
+    t = r["totals"]
+    print(f"\n{r['window']['label']}: moving {t['candidates']} job(s) to the pool would save about "
+          f"{t['saved_minutes']} hosted minutes (${t['saved_usd']:.2f}).")
+    for o in r["owners"]:
+        if o["remaining_minutes"] is not None:
+            print(f"  {o['owner']}: {o['remaining_minutes']} of {o['allowance_minutes']} hosted minutes left")
+    if t["unattributed_minutes"]:
+        print(f"{t['unattributed_minutes']} minutes from {t['unattributed_jobs']} job(s) have no workflow name "
+              "yet (recorded by an older version); the next ledger scan fills in this month's.")
+    print("Advice only: CIPool does not change workflows or routing because of it. Savings assume the job had "
+          "run on the pool for the whole window.")
+
+
+def cmd_fleethub(e, a):
+    key = os.environ.get("FLEETHUB_OBSERVATION_KEY", "") if a.apply else None
+    try:
+        statuses, skipped = observations.publish(e.db, e.cfg.get("fleethub", {}), e.now(),
+                                                  max(30, e.cfg["loop_interval_s"] * 3), key=key)
+    except ValueError as error:
+        sys.exit(str(error))
+    if not a.apply:
+        print(f"preview: {len(statuses)} fresh observations, {skipped} skipped")
+        return
+    outcomes = ", ".join(f"HTTP {status}" if status else "connection failed" for status in statuses) or "none sent"
+    print(f"FleetHub: {outcomes}. Skipped: {skipped}.")
+    if any(status not in (200, 201) for status in statuses):
+        sys.exit(1)
+
+
+def cmd_health(e, a):
+    report = e.health_report()
+    now = e.now()
+    stuck = {}
+    for item in report["stuck_runners"]:
+        stuck.setdefault(item["machine"], []).append(f"{item['name']} ({item['reason']})")
+    rows = []
+    for name, m in report["machines"].items():
+        beat = m["heartbeat"]
+        if not m["enabled"] and not beat and name not in stuck:
+            continue
+        rows.append({"machine": name, "heartbeat": "never" if not beat else _dur(now - beat["ts"]) + " ago" +
+                     ("" if beat["ok"] else f" ({beat['detail']})"),
+                     "load": "" if not beat or beat["load1"] is None else beat["load1"],
+                     "ram MiB": "" if not beat or beat["ram_available_mib"] is None else beat["ram_available_mib"],
+                     "failed 1h": m["failed_probes_1h"], "silent": "yes" if m["silent"] else "no",
+                     "stuck": "; ".join(stuck.get(name, [])) or "-"})
+    _table(rows, ["machine", "heartbeat", "load", "ram MiB", "failed 1h", "silent", "stuck"])
+    mode = e.health_settings()["auto_unblock"]
+    print(f"\nauto_unblock: {mode['value']} (from {mode['source']})")
+
+
+def cmd_unblock(e, a):
+    err = e.unblock(a.runner, force=a.force)
+    if err:
+        sys.exit("error: " + err)
+    print(f"{a.runner}: container removed and runner deregistered")
+
+
+def cmd_settings(e, a):
+    try:
+        if a.action == "get":
+            current = e.health_settings(a.machine)
+            keys = [a.key] if a.key else list(current)
+            for key in keys:
+                if key not in current:
+                    raise ValueError(f"unknown setting {key!r}; known: {', '.join(current)}")
+            _table([{"key": k, "value": current[k]["value"], "source": current[k]["source"]} for k in keys],
+                   ["key", "value", "source"])
+            return
+        if not a.key:
+            raise ValueError(f"settings {a.action} needs a KEY")
+        if a.action == "set":
+            if a.value is None:
+                raise ValueError("settings set needs a VALUE")
+            e.set_health_setting(a.key, a.value, a.machine)
+        else:
+            e.set_health_setting(a.key, None, a.machine)
+    except ValueError as error:
+        sys.exit(f"error: {error}")
+    print("ok")
+
+
+def cmd_serve(e, a):
+    bind = resolve_bind(a.bind)
+    if a.live or e.db.is_live():
+        validate_runner_config(e.cfg["runner"])
+    srv = serve(e, bind, a.port)
+    if a.live:
+        e.db.put("apply", "1")
+    svc = Service(e)
+
+    def terminate(_signum, _frame):
+        raise KeyboardInterrupt
+
+    previous = signal.signal(signal.SIGTERM, terminate)
+    try:
+        svc.start()
+        print(f"cipool {'LIVE' if e.db.is_live() else 'dry-run'} · dashboard http://{bind}:{a.port}", flush=True)
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        # Drain within the supervisor's stop timeout. A second SIGTERM or Ctrl-C ends the wait.
+        try:
+            still_running = svc.stop()
+            if still_running:
+                print(f"cipool: stopped before {', '.join(still_running)} finished; "
+                      "its unsent writes were not sent", file=sys.stderr, flush=True)
+        except KeyboardInterrupt:
+            print("cipool: stop signal repeated; exiting without waiting", file=sys.stderr, flush=True)
+        finally:
+            srv.server_close()
+            signal.signal(signal.SIGTERM, previous)
+
+
+def cmd_worker(e, a):
+    try:
+        r = e.worker_bootstrap(a.os, getattr(a, "allow_from", None))
+    except ValueError as error:
+        sys.exit(str(error))
+    if not r["has_key"]:
+        sys.exit("no controller SSH key: set CIPOOL_SSH_IDENTITY to the controller's private key path")
+    print(r["script"], end="")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="cipool", description="Shared CI runner pool with billing-aware routing")
+    p.add_argument("--db"); p.add_argument("--config")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("serve", help="run the service (router, dispatcher, dashboard)")
+    s.add_argument("--bind"); s.add_argument("--port", type=int, default=8787)
+    s.add_argument("--live", action="store_true", help="start in live mode (default: whatever was last saved, initially dry run)")
+    s.set_defaults(fn=cmd_serve)
+    for n, f, h in (("status", cmd_status, "summary"), ("queue", cmd_queue, "queued and running jobs"),
+                    ("machines", cmd_machines, "pool machines"), ("repos", cmd_repos, "repositories"),
+                    ("decisions", cmd_decisions, "recent router decisions"), ("discover", cmd_discover, "refresh accounts, repos, tailnet")):
+        sub.add_parser(n, help=h).set_defaults(fn=f)
+    ts = sub.add_parser("tailscale", help="check or connect the controller to Tailscale")
+    ts.add_argument("action", choices=["status", "connect"], nargs="?", default="status")
+    ts.set_defaults(fn=cmd_tailscale)
+    priority = sub.add_parser("prioritize", help="temporarily prioritize runner provisioning for a queued job")
+    priority.add_argument("id", type=int, help="GitHub job ID")
+    priority.add_argument("--undo", action="store_true")
+    priority.set_defaults(fn=cmd_prioritize)
+    w = sub.add_parser("watch", help="live terminal view"); w.add_argument("--every", type=int, default=3); w.set_defaults(fn=cmd_watch)
+    r = sub.add_parser("router", help="one-shot router run (dry run unless --apply)")
+    r.add_argument("--apply", action="store_true"); r.add_argument("--owner"); r.add_argument("--repo"); r.set_defaults(fn=cmd_router)
+    x = sub.add_parser("repo", help="enable/disable a repo, set priority"); x.add_argument("name", help="owner/repo")
+    x.add_argument("--enable", action="store_true"); x.add_argument("--disable", action="store_true")
+    x.add_argument("--priority", type=int); x.add_argument("--max-slots", type=int)
+    trust = x.add_mutually_exclusive_group()
+    trust.add_argument("--verify-workflow", action="store_true", help="confirm pool labels are limited to trusted jobs")
+    trust.add_argument("--revoke-workflow", action="store_true")
+    x.set_defaults(fn=cmd_repo)
+    m = sub.add_parser("machine", help="enable/disable a machine, set slots"); m.add_argument("name")
+    m.add_argument("--enable", action="store_true"); m.add_argument("--disable", action="store_true")
+    m.add_argument("--slots", type=int); m.add_argument("--class", dest="cls", choices=["always_on", "opportunistic"])
+    m.add_argument("--ssh-user"); m.add_argument("--labels", help="extra runner labels, comma separated")
+    m.add_argument("--allow", metavar="LIST",
+                   help="accounts (OWNER) or repositories (OWNER/REPO) this worker may run, comma separated; '' allows all")
+    m.add_argument("--container-engine", choices=("docker", "podman"),
+                   help="select a container engine after draining and disabling the worker")
+    m.set_defaults(fn=cmd_machine)
+    o = sub.add_parser("owner", help="billing owner settings"); o.add_argument("name")
+    o.add_argument("--allowance", type=int); o.add_argument("--reserve", type=int); o.add_argument("--hysteresis", type=int)
+    o.add_argument("--enable", action="store_true"); o.add_argument("--disable", action="store_true"); o.set_defaults(fn=cmd_owner)
+    md = sub.add_parser("mode", help="live or dry"); md.add_argument("value", choices=["live", "dry"]); md.set_defaults(fn=cmd_mode)
+    ap = sub.add_parser("app", help="GitHub App: create, install, status"); ap.add_argument("action", choices=["create", "install", "status"])
+    ap.add_argument("--org", help="create the App under an organisation instead of your user"); ap.add_argument("--app-name", default="cipool")
+    ap.add_argument("--port", type=int, default=8788); ap.add_argument("--no-browser", action="store_true"); ap.set_defaults(fn=cmd_app)
+    au = sub.add_parser("auth", help="per-account sign-in and token checks"); au.add_argument("action", choices=["login", "status", "check"])
+    au.add_argument("owner", nargs="?"); au.set_defaults(fn=cmd_auth)
+    ac = sub.add_parser("access", help="make the main account a write collaborator (plan is a dry run)")
+    ac.add_argument("action", choices=["plan", "apply", "accept", "verify"]); ac.add_argument("--owner"); ac.add_argument("--yes", action="store_true"); ac.set_defaults(fn=cmd_access)
+    wf = sub.add_parser("workflow", help="lint or patch a workflow file for CI_RUNNER routing"); wf.add_argument("action", choices=["lint", "patch"])
+    wf.add_argument("path"); wf.add_argument("--write", action="store_true"); wf.set_defaults(fn=cmd_workflow)
+    mt = sub.add_parser("maintain", help="disk report; --apply pulls the runner image and prunes"); mt.add_argument("--apply", action="store_true"); mt.add_argument("--machine"); mt.set_defaults(fn=cmd_maintain)
+    st = sub.add_parser("stats", help="queue and run times per repo and runner type"); st.add_argument("--days", type=int, default=7); st.set_defaults(fn=cmd_stats)
+    rc = sub.add_parser("recommend", help="which jobs suit the pool and which should stay hosted (advice only)")
+    rc.add_argument("--owner"); rc.add_argument("--days", type=int, help="last N days (default: this month to date)")
+    rc.set_defaults(fn=cmd_recommend)
+    wk = sub.add_parser("worker", help="print the script that prepares a worker's dedicated login")
+    wk.add_argument("action", choices=["bootstrap"]); wk.add_argument("--os", required=True, choices=["linux", "macos"])
+    wk.add_argument("--from", dest="allow_from", help="CIDRs the controller key may connect from; 'any' for no limit "
+                    "(default: tailnet ranges when this controller is on Tailscale)")
+    wk.set_defaults(fn=cmd_worker)
+    hl = sub.add_parser("health", help="worker heartbeats and stuck runners (read only)")
+    hl.set_defaults(fn=cmd_health)
+    ub = sub.add_parser("unblock", help="remove a stuck runner's container and deregister it")
+    ub.add_argument("runner", help="runner name, as shown by `cipool health`")
+    ub.add_argument("--force", action="store_true", help="reap even if the runner is not classified stuck")
+    ub.set_defaults(fn=cmd_unblock)
+    se = sub.add_parser("settings", help="health settings: get, set or unset (global, or per worker with --machine)")
+    se.add_argument("action", choices=["get", "set", "unset"]); se.add_argument("key", nargs="?")
+    se.add_argument("value", nargs="?"); se.add_argument("--machine", help="read or write this worker's override")
+    se.set_defaults(fn=cmd_settings)
+    hub = sub.add_parser("fleethub", help="preview or publish mapped host observations")
+    hub.add_argument("--apply", action="store_true")
+    hub.set_defaults(fn=cmd_fleethub)
+    a = p.parse_args(argv)
+    e = Engine(DB(a.db), cfg=load_config(a.config))
+    a.fn(e, a)
+
+
+if __name__ == "__main__":
+    main()

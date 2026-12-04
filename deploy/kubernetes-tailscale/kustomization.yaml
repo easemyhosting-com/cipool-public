@@ -1,0 +1,12 @@
+# The base deployment plus the Tailscale sidecar component. Render with:
+#   kubectl kustomize deploy/kubernetes-tailscale
+# It lives beside deploy/kubernetes, not inside it: kustomize refuses an overlay whose base directory
+# contains the overlay (a cycle). A private overlay normally lists the same component next to its own
+# image, config and Secrets instead of building on this one.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: cipool
+resources:
+  - ../kubernetes
+components:
+  - ../kubernetes/components/tailscale

@@ -1,0 +1,32 @@
+# Pod Security Admission "restricted" rejects any pod that is not non-root, has privilege escalation, keeps
+# capabilities or lacks a seccomp profile. CIPool's runner pods meet it, so a stolen controller credential
+# still cannot start a privileged pod here.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cipool-runners
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    # Selects this namespace for the token policy in policy.yaml.
+    cipool.example.io/runner-namespace: "true"
+---
+# Caps how many pods the controller's credential can create in this namespace. Keep it at or a little above
+# the worker's slots.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: cipool-runner-pods
+spec:
+  hard:
+    pods: "8"
+---
+# Runner pods accept no inbound connections; they only connect out to GitHub. Selects every pod in the namespace,
+# not only CIPool's label: a pod created with a stolen credential need not carry it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cipool-runners-no-ingress
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]

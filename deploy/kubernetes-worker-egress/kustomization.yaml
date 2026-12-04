@@ -1,0 +1,9 @@
+# Example: the worker namespace and RBAC from deploy/kubernetes-worker plus the opt-in egress NetworkPolicy.
+# kubectl apply -k deploy/kubernetes-worker-egress
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: cipool-runners
+resources:
+  - ../kubernetes-worker
+components:
+  - ../kubernetes-worker/components/egress

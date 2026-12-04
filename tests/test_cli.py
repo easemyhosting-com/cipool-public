@@ -1,0 +1,758 @@
+"""CLI tests. SIMULATED: GitHub, SSH/Docker, FleetHub and the HTTP server are faked.
+The SQLite database, config loading, change validation and workflow linting are real."""
+import contextlib, io, json, os, runpy, signal, sys, tempfile, time, unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from cipool import cli
+from cipool.db import DB
+from cipool.engine import Engine
+
+DIGEST = "ghcr.io/example/runner@sha256:" + "a" * 64
+GOOD_RUNNER = f'[runner]\nimage = "{DIGEST}"\nentrypoint = "/usr/local/bin/cipool-runner"\nuid = 1000\ngid = 1000\n'
+
+
+HUB = '[fleethub]\nurl = "https://fleethub.example"\n[fleethub.machines]\nworker-a = "res_synthetic01"\n'
+
+
+class FakeApp:
+    def __init__(self, configured=True, installs=None, fail=None):
+        self._configured, self._installs, self._fail = configured, installs or [], fail
+        self.polled = []
+
+    def configured(self): return self._configured
+    def config(self): return {"slug": "example-app", "app_id": 42}
+    def status(self, owners): return {"configured": self._configured, "slug": "example-app", "owners": {}}
+
+    def installations(self):
+        if self._fail:
+            raise self._fail
+        return self._installs
+
+    def device_start(self):
+        return {"verification_uri": "https://github.example/login/device", "user_code": "ABCD-1234"}
+
+    def device_poll(self, dev, owner):
+        self.polled.append((dev["user_code"], owner))
+        return owner
+
+
+class FakeTokens:
+    def __init__(self, app=None):
+        self.app = app
+
+    def kind(self, owner, purpose="repo"):
+        return {"repo": "app", "plan": "pat"}[purpose]
+
+
+class HTTPStatusError(Exception):
+    def __init__(self, status):
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
+class FakeGH:
+    rate = {}
+
+    def __init__(self, app=None):
+        self.tokens = FakeTokens(app)
+        self.billing_fail = {}
+        self.billing_calls = []
+
+    def check_token(self, login):
+        return (200 if login == "acct-one" else 401), None
+
+    def billing_usage(self, login, year, month):
+        self.billing_calls.append((login, year, month))
+        if login in self.billing_fail:
+            raise self.billing_fail[login]
+        return {}
+
+
+class CLITestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db_path = os.path.join(self.tmp.name, "cipool.db")
+        self.cfg_path = os.path.join(self.tmp.name, "config.toml")
+        self.write_config("")
+        self.gh = FakeGH(FakeApp())
+        self.engines = []
+
+    def write_config(self, text):
+        with open(self.cfg_path, "w") as f:
+            f.write(text)
+
+    def db(self):
+        return DB(self.db_path)
+
+    def seed(self):
+        db = self.db()
+        db.x("INSERT INTO owners(login, enabled, token_ok, last_target, used, allowance_minutes) VALUES('acct-one',1,1,'pool',12.4,2000)")
+        db.x("INSERT INTO owners(login, enabled, token_ok) VALUES('acct-two',1,0)")
+        db.x("INSERT INTO owners(login, enabled) VALUES('acct-off',0)")
+        db.x("INSERT INTO repos(full_name, owner, name, private, enabled, priority, ci_runner) VALUES('acct-one/app','acct-one','app',1,1,7,'pool')")
+        db.x("INSERT INTO repos(full_name, owner, name, private) VALUES('acct-one/site','acct-one','site',0)")
+        db.x("INSERT INTO repos(full_name, owner, name, private, archived) VALUES('acct-one/old','acct-one','old',1,1)")
+        db.x("INSERT INTO machines(name, host, enabled, online, slots, class, os) VALUES('worker-a','192.0.2.1',1,1,2,'always_on','linux')")
+        db.x("INSERT INTO machines(name, host, enabled, online, slots) VALUES('worker-b','192.0.2.2',0,0,0)")
+        db.x("INSERT INTO runners(name, machine, repo, state) VALUES('r1','worker-a','acct-one/app','busy')")
+        db.x("INSERT INTO runners(name, machine, repo, state) VALUES('r2','worker-a','acct-one/app','idle')")
+        now = time.time()
+        db.x("INSERT INTO jobs(id, repo, job_name, status, labels, created_at) VALUES(101,'acct-one/app','build','queued','[]',?)", (now - 30,))
+        db.x("INSERT INTO jobs(id, repo, job_name, status, labels, created_at, runner_name) VALUES(102,'acct-one/app','test','in_progress','[]',NULL,'r1')")
+        db.x("INSERT INTO alerts(ts, kind, key, detail) VALUES(?, 'machine-down', 'worker-b', 'worker-b unreachable')", (now,))
+        db.x("INSERT INTO alerts(ts, kind, key, detail, resolved_at) VALUES(?, 'old', 'x', 'fixed already', ?)", (now, now))
+        db.x("INSERT INTO decisions(ts, owner, repo, target, reason, applied) VALUES(?, 'acct-one', 'acct-one/app', 'pool', ?, 1)",
+             (now, "R" * 100))
+        return db
+
+    def make_engine(self, db, cfg=None):
+        self.assertEqual(db.path, os.path.realpath(self.db_path))
+        e = Engine(db, gh=self.gh, cfg=cfg, run=mock.Mock(side_effect=AssertionError("no shell in tests")))
+        self.engines.append(e)
+        if hasattr(self, "on_engine"):
+            self.on_engine(e)
+        return e
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        code = 0
+        with mock.patch.object(cli, "Engine", side_effect=self.make_engine), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                cli.main(["--db", self.db_path, "--config", self.cfg_path, *argv])
+            except SystemExit as ex:
+                code = ex.code
+        return code, out.getvalue(), err.getvalue()
+
+
+class HelperTests(unittest.TestCase):
+    def test_dur_formats_seconds_minutes_hours_and_clamps_negative(self):
+        self.assertEqual(cli._dur(-5), "0s")
+        self.assertEqual(cli._dur(89), "89s")
+        self.assertEqual(cli._dur(90), "1m")
+        self.assertEqual(cli._dur(5399), "89m")
+        self.assertEqual(cli._dur(5400), "1.5h")
+
+    def test_table_aligns_columns_and_reports_empty(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli._table([], ["a"])
+            cli._table([{"a": "xx", "b": 1}, {"a": "y"}], ["a", "b"])
+        self.assertEqual(out.getvalue().splitlines(), ["(none)", "a   b", "xx  1", "y    "])
+
+
+class ReadCommandTests(CLITestCase):
+    def test_status_summarises_enabled_owners_machines_queue_and_open_alerts(self):
+        self.seed()
+        code, out, _ = self.run_cli("status")
+        self.assertEqual(code, 0)
+        self.assertIn("mode: dry run (no runner starts or routing writes)", out)
+        self.assertRegex(out, r"acct-one\s+user\s+pool\s+12\s+2000\s+ok")
+        self.assertRegex(out, r"acct-two\s+user\s+\?\s+\?\s+2000\s+BAD")
+        self.assertNotIn("acct-off", out)
+        self.assertRegex(out, r"worker-a\s+online\s+2\s+1\s+1\s+always_on")
+        self.assertNotIn("worker-b  ", out)
+        self.assertIn("queue: 1 queued, 1 running", out)
+        self.assertIn("open alerts: 1", out)
+        self.assertIn("  ! machine-down: worker-b unreachable", out)
+        self.assertNotIn("fixed already", out)
+
+    def test_status_reports_live_mode(self):
+        self.db().put("apply", "1")
+        _, out, _ = self.run_cli("status")
+        self.assertIn("mode: LIVE", out)
+        self.assertIn("queue: 0 queued, 0 running", out)
+
+    def test_queue_lists_jobs_with_age_and_boost(self):
+        db = self.seed()
+        db.x("UPDATE jobs SET priority_until=? WHERE id=101", (time.time() + 600,))
+        _, out, _ = self.run_cli("queue")
+        lines = out.splitlines()
+        self.assertEqual(lines[0].split(), ["id", "pri", "repo", "job", "state", "age", "runner"])
+        self.assertRegex(lines[1], r"^101\s+boosted\s+acct-one/app\s+build\s+queued\s+3\ds\s*$")
+        self.assertRegex(lines[2], r"^102\s+7\s+acct-one/app\s+test\s+in_progress\s+r1\s*$")
+
+    def test_machines_lists_all_machines(self):
+        self.seed()
+        _, out, _ = self.run_cli("machines")
+        self.assertRegex(out, r"worker-a\s+yes\s+2\s+yes\s+always_on\s+192\.0\.2\.1\s+linux")
+        self.assertRegex(out, r"worker-b\s+no\s+0\s+no\s+always_on\s+192\.0\.2\.2")
+        self.assertRegex(out, r"(?m)^worker-a\s+.*\s1\s+1\s*$")
+
+    def test_status_and_machines_report_the_same_worker_runtime(self):
+        self.seed().x("UPDATE machines SET container_runtime='podman' WHERE name='worker-a'")
+        _, status, _ = self.run_cli("status")
+        _, machines, _ = self.run_cli("machines")
+        for out in (status, machines):
+            self.assertRegex(out, r"(?m)^worker-a\s+.*\bpodman\b")
+
+    def test_repos_hides_archived_and_flags_public(self):
+        self.seed()
+        _, out, _ = self.run_cli("repos")
+        self.assertRegex(out, r"acct-one/app\s+yes\s+7\s+0\s+yes\s+pool")
+        self.assertRegex(out, r"acct-one/site\s+no\s+5\s+0\s+NO")
+        self.assertNotIn("acct-one/old", out)
+
+    def test_decisions_truncates_reason(self):
+        self.seed()
+        _, out, _ = self.run_cli("decisions")
+        self.assertIn("R" * 70, out)
+        self.assertNotIn("R" * 71, out)
+        self.assertRegex(out, r"acct-one/app\s+pool\s+1\s+R")
+
+    def test_stats_formats_percentiles_and_blank_values(self):
+        rows = [{"repo": "acct-one/app", "runner": "pool", "jobs": 3, "queue_p50": 30, "queue_p90": None,
+                 "run_p50": 600, "run_p90": 7200, "failed": 1}]
+        self.on_engine = lambda e: setattr(e, "stats", mock.Mock(return_value=rows))
+        _, out, _ = self.run_cli("stats", "--days", "3")
+        self.engines[0].stats.assert_called_once_with(3)
+        self.assertRegex(out, r"acct-one/app\s+pool\s+3\s+30s\s+10m\s+2\.0h\s+1")
+
+    def test_stats_with_real_engine_and_no_jobs(self):
+        _, out, _ = self.run_cli("stats")
+        self.assertIn("(none)", out)
+
+
+class ChangeCommandTests(CLITestCase):
+    def test_repo_change_updates_database(self):
+        self.seed()
+        code, out, _ = self.run_cli("repo", "acct-one/app", "--disable", "--priority", "3", "--max-slots", "4", "--verify-workflow")
+        self.assertEqual((code, out.strip()), (0, "ok"))
+        r = self.db().one("SELECT * FROM repos WHERE full_name='acct-one/app'")
+        self.assertEqual((r["enabled"], r["priority"], r["max_slots"], r["workflow_verified"]), (0, 3, 4, 1))
+        self.run_cli("repo", "acct-one/app", "--enable", "--revoke-workflow")
+        r = self.db().one("SELECT * FROM repos WHERE full_name='acct-one/app'")
+        self.assertEqual((r["enabled"], r["workflow_verified"]), (1, 0))
+
+    def test_repo_change_rejects_public_repo(self):
+        self.seed()
+        code, out, _ = self.run_cli("repo", "acct-one/site", "--enable")
+        self.assertEqual(code, "error: public repos are never allowed on the pool")
+        self.assertEqual(out, "")
+        self.assertEqual(self.db().one("SELECT enabled FROM repos WHERE full_name='acct-one/site'")["enabled"], 0)
+
+    def test_repo_mutually_exclusive_trust_flags(self):
+        self.seed()
+        code, _, err = self.run_cli("repo", "acct-one/app", "--verify-workflow", "--revoke-workflow")
+        self.assertEqual(code, 2)
+        self.assertIn("not allowed with argument", err)
+
+    def test_machine_change_updates_database(self):
+        self.seed()
+        code, out, _ = self.run_cli("machine", "worker-b", "--enable", "--slots", "3", "--class", "opportunistic",
+                                    "--ssh-user", "builder", "--labels", "gpu,big")
+        self.assertEqual((code, out.strip()), (0, "ok"))
+        m = self.db().one("SELECT * FROM machines WHERE name='worker-b'")
+        self.assertEqual((m["enabled"], m["slots"], m["class"], m["ssh_user"], m["extra_labels"]),
+                         (1, 3, "opportunistic", "builder", "gpu,big"))
+        self.run_cli("machine", "worker-b", "--disable")
+        self.assertEqual(self.db().one("SELECT enabled FROM machines WHERE name='worker-b'")["enabled"], 0)
+
+    def test_machine_unknown_name_exits_with_error(self):
+        code, _, _ = self.run_cli("machine", "worker-missing", "--slots", "1")
+        self.assertEqual(code, "error: unknown machine")
+
+    def test_owner_change_updates_database(self):
+        self.seed()
+        code, _, _ = self.run_cli("owner", "acct-two", "--allowance", "3000", "--reserve", "50", "--hysteresis", "10", "--disable")
+        self.assertEqual(code, 0)
+        o = self.db().one("SELECT * FROM owners WHERE login='acct-two'")
+        self.assertEqual((o["allowance_minutes"], o["reserve_minutes"], o["hysteresis_minutes"], o["enabled"]), (3000, 50, 10, 0))
+        self.run_cli("owner", "acct-two", "--enable")
+        self.assertEqual(self.db().one("SELECT enabled FROM owners WHERE login='acct-two'")["enabled"], 1)
+
+    def test_owner_out_of_range_rejected(self):
+        self.seed()
+        code, _, _ = self.run_cli("owner", "acct-two", "--allowance", "-1")
+        self.assertEqual(code, "error: allowance_minutes must be 0-1000000")
+
+    def test_mode_dry_writes_setting(self):
+        self.db().put("apply", "1")
+        code, out, _ = self.run_cli("mode", "dry")
+        self.assertEqual((code, out.strip()), (0, "ok"))
+        self.assertFalse(self.db().is_live())
+
+    def test_mode_live_requires_pinned_runner(self):
+        with self.assertRaisesRegex(ValueError, "pinned by SHA-256 digest"):
+            self.run_cli("mode", "live")
+        self.assertFalse(self.db().is_live())
+
+    def test_mode_live_with_verified_runner(self):
+        self.write_config(GOOD_RUNNER)
+        code, out, _ = self.run_cli("mode", "live")
+        self.assertEqual((code, out.strip()), (0, "ok"))
+        self.assertTrue(self.db().is_live())
+
+    def test_prioritize_and_undo(self):
+        self.on_engine = lambda e: setattr(e, "prioritize", mock.Mock(return_value=None))
+        code, out, _ = self.run_cli("prioritize", "101")
+        self.assertEqual(code, 0)
+        self.engines[0].prioritize.assert_called_once_with(101, True)
+        self.assertIn("provisioning prioritized for up to one hour", out)
+        _, out, _ = self.run_cli("prioritize", "101", "--undo")
+        self.engines[1].prioritize.assert_called_once_with(101, False)
+        self.assertIn("priority restored", out)
+
+    def test_prioritize_error_exits(self):
+        code, out, _ = self.run_cli("prioritize", "999")
+        self.assertIsInstance(code, str)
+        self.assertTrue(code)
+        self.assertEqual(out, "")
+
+
+class RouterDiscoverTests(CLITestCase):
+    ROWS = [{"repo": "acct-one/app", "target": "pool", "used": 10.6, "reserve": 200.2, "remaining": None,
+             "applied": False, "reason": "x" * 100}]
+
+    def _mock_router(self, rows=None):
+        self.on_engine = lambda e: setattr(e.router, "run", mock.Mock(return_value=rows or self.ROWS))
+
+    def test_router_dry_run_prints_table_and_note(self):
+        self._mock_router()
+        code, out, _ = self.run_cli("router", "--owner", "acct-one", "--repo", "acct-one/app")
+        self.assertEqual(code, 0)
+        call = self.engines[0].router.run.call_args
+        self.assertEqual(call.kwargs["apply"], False)
+        self.assertEqual((call.kwargs["owner_filter"], call.kwargs["repo_filter"]), ("acct-one", "acct-one/app"))
+        self.assertRegex(out, r"acct-one/app\s+pool\s+11\s+200\s+unknown\s+no\s+x{80}\s*$|acct-one/app\s+pool\s+11\s+200\s+unknown\s+no\s+x{80}")
+        self.assertNotIn("x" * 81, out)
+        self.assertIn("(dry run: no CI_RUNNER variable was written", out)
+
+    def test_router_apply_requires_live_mode(self):
+        self.write_config(GOOD_RUNNER)
+        self._mock_router()
+        code, _, _ = self.run_cli("router", "--apply")
+        self.assertEqual(code, "enable live mode before applying routing")
+        self.engines[0].router.run.assert_not_called()
+
+    def test_router_apply_requires_verified_runner(self):
+        self._mock_router()
+        with self.assertRaises(ValueError):
+            self.run_cli("router", "--apply")
+
+    def test_router_apply_when_live(self):
+        self.write_config(GOOD_RUNNER)
+        self.db().put("apply", "1")
+        rows = [dict(self.ROWS[0], applied=True, remaining=33.3)]
+        self._mock_router(rows)
+        code, out, _ = self.run_cli("router", "--apply")
+        self.assertEqual(code, 0)
+        self.assertTrue(self.engines[0].router.run.call_args.kwargs["apply"])
+        self.assertRegex(out, r"pool\s+11\s+200\s+33\s+yes")
+        self.assertNotIn("dry run", out)
+
+    def test_discover_refreshes_then_lists_machines(self):
+        self.seed()
+        self.on_engine = lambda e: setattr(e, "discover", mock.Mock())
+        code, out, _ = self.run_cli("discover")
+        self.assertEqual(code, 0)
+        self.engines[0].discover.assert_called_once_with()
+        self.assertIn("accounts, repositories and tailnet machines refreshed", out)
+        self.assertIn("worker-a", out)
+
+
+class WatchTests(CLITestCase):
+    def test_watch_clears_renders_and_stops_on_interrupt(self):
+        self.seed()
+        with mock.patch.object(cli.os, "system") as system, \
+                mock.patch.object(cli.time, "sleep", side_effect=[None, KeyboardInterrupt]) as sleep:
+            code, out, _ = self.run_cli("watch", "--every", "7")
+        self.assertEqual(code, 0)
+        system.assert_called_with("clear")
+        self.assertEqual(system.call_count, 2)
+        self.assertEqual(sleep.call_args_list, [mock.call(7), mock.call(7)])
+        self.assertEqual(out.count("queue: 1 queued, 1 running"), 2)
+        self.assertEqual(out.count("id   pri"), 2)
+
+
+class AppAuthTests(CLITestCase):
+    def test_app_create_runs_manifest_flow(self):
+        with mock.patch.object(cli, "run_manifest_flow", return_value="example-app") as flow:
+            code, out, _ = self.run_cli("app", "create", "--org", "example-org", "--app-name", "pool", "--port", "9999", "--no-browser")
+        self.assertEqual(code, 0)
+        flow.assert_called_once_with("pool", "example-org", 9999, False)
+        self.assertIn("created GitHub App 'example-app'", out)
+
+    def test_app_falls_back_to_default_app_auth_when_tokens_have_none(self):
+        self.gh = FakeGH(app=None)
+        with mock.patch.object(cli, "AppAuth", return_value=FakeApp(configured=False)) as ctor:
+            code, _, _ = self.run_cli("app", "install")
+        ctor.assert_called_once_with()
+        self.assertEqual(code, "no GitHub App configured yet: run `cipool app create`")
+
+    def test_app_install_prints_link(self):
+        _, out, _ = self.run_cli("app", "install")
+        self.assertIn("https://github.com/apps/example-app/installations/new", out)
+
+    def test_app_status_lists_installations(self):
+        self.gh = FakeGH(FakeApp(installs=[{"account": "acct-one", "id": 7, "repository_selection": "selected", "suspended": False}]))
+        _, out, _ = self.run_cli("app", "status")
+        self.assertIn("app: example-app (id 42)", out)
+        self.assertRegex(out, r"acct-one\s+7\s+selected\s+False")
+
+    def test_app_status_reports_listing_failure(self):
+        self.gh = FakeGH(FakeApp(fail=RuntimeError("HTTP 500")))
+        code, out, _ = self.run_cli("app", "status")
+        self.assertEqual(code, 0)
+        self.assertIn("could not list installations: HTTP 500", out)
+
+    def test_auth_login_requires_owner(self):
+        code, _, _ = self.run_cli("auth", "login")
+        self.assertEqual(code, "usage: cipool auth login OWNER")
+
+    def test_auth_login_requires_configured_app(self):
+        self.gh = FakeGH(FakeApp(configured=False))
+        code, _, _ = self.run_cli("auth", "login", "acct-one")
+        self.assertEqual(code, "no GitHub App configured yet: run `cipool app create`")
+
+    def test_auth_login_runs_device_flow(self):
+        app = FakeApp()
+        self.gh = FakeGH(app)
+        code, out, _ = self.run_cli("auth", "login", "acct-one")
+        self.assertEqual(code, 0)
+        self.assertIn("Open https://github.example/login/device signed in as 'acct-one'", out)
+        self.assertIn("ABCD-1234", out)
+        self.assertIn("signed in as acct-one", out)
+        self.assertEqual(app.polled, [("ABCD-1234", "acct-one")])
+
+    def test_auth_login_refuses_an_organization(self):
+        app = FakeApp()
+        self.gh = FakeGH(app)
+        self.db().x("INSERT INTO owners(login, account_type) VALUES('example-org', 'organization')")
+        code, _, _ = self.run_cli("auth", "login", "Example-Org")
+        self.assertIn("is an organization: it does not sign in", code)
+        self.assertEqual(app.polled, [])
+
+    def test_status_shows_organization_type_and_billing_note(self):
+        self.db().x("""INSERT INTO owners(login, account_type, billing_note)
+                       VALUES('example-org', 'organization', 'organization billing unreadable (HTTP 403)')""")
+        _, out, _ = self.run_cli("status")
+        self.assertRegex(out, r"example-org\s+organization\s+\?")
+        self.assertIn("example-org: organization billing unreadable (HTTP 403)", out)
+
+    def test_auth_status_lists_token_kinds(self):
+        self.seed()
+        _, out, _ = self.run_cli("auth", "status")
+        lines = out.splitlines()
+        self.assertEqual([l.split()[0] for l in lines], ["acct-off", "acct-one", "acct-two"])
+        self.assertRegex(lines[1], r"repo token: app\s+billing token: pat")
+
+    def test_auth_check_reports_status_codes_without_tokens(self):
+        self.seed()
+        self.gh.billing_fail = {"acct-two": HTTPStatusError(403), "acct-off": RuntimeError("down")}
+        _, out, _ = self.run_cli("auth", "check")
+        self.assertRegex(out, r"acct-off\s+401\s+0\s+app\s+pat")
+        self.assertRegex(out, r"acct-one\s+200\s+200\s+app\s+pat")
+        self.assertRegex(out, r"acct-two\s+401\s+403\s+app\s+pat")
+        self.assertIn("No token value is ever printed", out)
+        now = time.gmtime()
+        self.assertIn(("acct-one", now.tm_year, now.tm_mon), self.gh.billing_calls)
+
+
+class AccessTests(CLITestCase):
+    PLAN = {"need": [{"owner": "acct-two", "repo": "acct-two/app", "private": True, "permission": "none"}],
+            "ok": [{"repo": "acct-one/app"}], "archived": [{}, {}], "errors": ["acct-three: 404"]}
+
+    def setUp(self):
+        super().setUp()
+        self.write_config('main_account = "acct-main"\n')
+
+    def test_access_requires_main_account(self):
+        self.write_config("")
+        code, _, _ = self.run_cli("access", "plan")
+        self.assertEqual(code, "set main_account in the cipool config before using access commands")
+
+    def test_access_plan_is_dry_run(self):
+        with mock.patch.object(cli.acc, "plan", return_value=self.PLAN) as plan:
+            code, out, _ = self.run_cli("access", "plan", "--owner", "acct-two")
+        self.assertEqual(code, 0)
+        e = self.engines[0]
+        plan.assert_called_once_with(e.gh, e.db, "acct-main", {"acct-two"})
+        self.assertIn("needs an invite: 1   already write access: 1   archived (skipped): 2", out)
+        self.assertRegex(out, r"acct-two\s+acct-two/app\s+True\s+none")
+        self.assertIn("  error: acct-three: 404", out)
+        self.assertIn("nothing changed", out)
+
+    def test_access_plan_without_owner_filter(self):
+        with mock.patch.object(cli.acc, "plan", return_value=self.PLAN) as plan:
+            self.run_cli("access", "plan")
+        self.assertIsNone(plan.call_args.args[3])
+
+    def test_access_apply_requires_yes(self):
+        with mock.patch.object(cli.acc, "plan", return_value=self.PLAN), mock.patch.object(cli.acc, "apply") as apply:
+            code, _, _ = self.run_cli("access", "apply")
+        self.assertEqual(code, "1 invites would be sent. Re-run with --yes to send them.")
+        apply.assert_not_called()
+
+    def test_access_apply_sends_invites(self):
+        with mock.patch.object(cli.acc, "plan", return_value=self.PLAN), \
+                mock.patch.object(cli.acc, "apply", return_value=[{"repo": "acct-two/app", "result": "invited", "invitation": 5}]) as apply:
+            code, out, _ = self.run_cli("access", "apply", "--yes")
+        self.assertEqual(code, 0)
+        apply.assert_called_once_with(self.engines[0].gh, self.PLAN, "acct-main")
+        self.assertRegex(out, r"acct-two/app\s+invited\s+5")
+        self.assertIn("uses acct-main's own gh login", out)
+
+    def test_access_accept(self):
+        with mock.patch.object(cli.acc, "accept", return_value=[{"repo": "acct-two/app", "result": "accepted"}]) as accept:
+            _, out, _ = self.run_cli("access", "accept")
+        accept.assert_called_once_with(self.engines[0].gh, self.engines[0].db, "acct-main")
+        self.assertRegex(out, r"acct-two/app\s+accepted")
+
+    def test_access_verify_reports_missing_and_errors(self):
+        v = {"ok": 3, "missing": ["acct-two/app"], "archived": 1, "errors": ["boom"]}
+        with mock.patch.object(cli.acc, "verify", return_value=v):
+            _, out, _ = self.run_cli("access", "verify")
+        self.assertIn("write access confirmed on 3 repos; missing: ['acct-two/app']; archived skipped: 1", out)
+        self.assertIn("  error: boom", out)
+
+    def test_access_verify_none_missing(self):
+        with mock.patch.object(cli.acc, "verify", return_value={"ok": 2, "missing": [], "archived": 0, "errors": []}):
+            _, out, _ = self.run_cli("access", "verify")
+        self.assertIn("missing: none", out)
+
+
+class WorkflowTests(CLITestCase):
+    TEXT = "jobs:\n  build:\n    runs-on: ubuntu-latest\n  mac:\n    runs-on: macos-14\n"
+
+    def wf(self, text=None):
+        path = os.path.join(self.tmp.name, "ci.yml")
+        with open(path, "w") as f:
+            f.write(self.TEXT if text is None else text)
+        return path
+
+    def read(self, path):
+        with open(path) as f:
+            return f.read()
+
+    def test_lint_classifies_lines(self):
+        _, out, _ = self.run_cli("workflow", "lint", self.wf())
+        self.assertRegex(out, r"3\s+hosted-linux\s+runs-on: ubuntu-latest")
+        self.assertRegex(out, r"5\s+other\s+runs-on: macos-14")
+        self.assertIn("routed = reads CI_RUNNER", out)
+
+    def test_patch_previews_without_writing(self):
+        path = self.wf()
+        _, out, _ = self.run_cli("workflow", "patch", path)
+        self.assertIn("--- a/ci.yml", out)
+        self.assertIn("-    runs-on: ubuntu-latest", out)
+        self.assertIn("CI_RUNNER", out)
+        self.assertIn("(preview only: add --write to modify the file)", out)
+        self.assertEqual(self.read(path), self.TEXT)
+
+    def test_patch_write_modifies_file(self):
+        path = self.wf()
+        _, out, _ = self.run_cli("workflow", "patch", path, "--write")
+        self.assertIn("updated lines [3]", out)
+        new = self.read(path)
+        self.assertIn("CI_RUNNER", new)
+        self.assertNotIn("runs-on: ubuntu-latest", new)
+        self.assertIn("runs-on: macos-14", new)
+
+    def test_patch_nothing_to_change(self):
+        path = self.wf("jobs:\n  mac:\n    runs-on: macos-14\n")
+        _, out, _ = self.run_cli("workflow", "patch", path, "--write")
+        self.assertEqual(out.strip(), "nothing to change")
+
+
+class MaintainTests(CLITestCase):
+    ROWS = [{"machine": "worker-a", "disk": "40% used", "docker": "3 images", "actions": ["pulled image", "pruned 2GB"]}]
+
+    def test_maintain_report_only(self):
+        with mock.patch.object(cli.maint, "maintain", return_value=self.ROWS) as m:
+            _, out, _ = self.run_cli("maintain", "--machine", "worker-a")
+        e = self.engines[0]
+        m.assert_called_once_with(e.db, e.cfg, e.run, False, "worker-a")
+        self.assertIn("worker-a\n  disk:   40% used\n  docker: 3 images\n  - pulled image\n  - pruned 2GB", out)
+        self.assertIn("(report only: add --apply", out)
+
+    def test_maintain_apply(self):
+        with mock.patch.object(cli.maint, "maintain", return_value=[]) as m:
+            _, out, _ = self.run_cli("maintain", "--apply")
+        self.assertEqual(m.call_args.args[3:], (True, None))
+        self.assertNotIn("report only", out)
+
+
+class FleetHubTests(CLITestCase):
+    def test_preview_counts_without_sending(self):
+        with mock.patch.object(cli.observations, "publish", return_value=([None, None], 1)) as pub:
+            code, out, _ = self.run_cli("fleethub")
+        self.assertEqual(code, 0)
+        self.assertIsNone(pub.call_args.kwargs["key"])
+        self.assertEqual(pub.call_args.args[3], 45)
+        self.assertEqual(out.strip(), "preview: 2 fresh observations, 1 skipped")
+
+    def test_preview_requires_valid_url(self):
+        code, out, _ = self.run_cli("fleethub")
+        self.assertRegex(code, "FleetHub URL must use HTTPS")
+        self.assertEqual(out, "")
+
+    def test_preview_with_real_publish_skips_stale_machine(self):
+        self.seed()
+        self.write_config(HUB)
+        _, out, _ = self.run_cli("fleethub")
+        self.assertEqual(out.strip(), "preview: 0 fresh observations, 1 skipped")
+
+    def test_apply_uses_env_key_and_succeeds(self):
+        with mock.patch.dict(os.environ, {"FLEETHUB_OBSERVATION_KEY": "synthetic-key"}), \
+                mock.patch.object(cli.observations, "publish", return_value=([200, 201], 0)) as pub:
+            code, out, _ = self.run_cli("fleethub", "--apply")
+        self.assertEqual(code, 0)
+        self.assertEqual(pub.call_args.kwargs["key"], "synthetic-key")
+        self.assertEqual(out.strip(), "FleetHub: HTTP 200, HTTP 201. Skipped: 0.")
+
+    def test_apply_failure_exits_nonzero(self):
+        with mock.patch.object(cli.observations, "publish", return_value=([500, 0], 2)):
+            code, out, _ = self.run_cli("fleethub", "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("FleetHub: HTTP 500, connection failed. Skipped: 2.", out)
+
+    def test_apply_nothing_sent(self):
+        with mock.patch.object(cli.observations, "publish", return_value=([], 0)):
+            code, out, _ = self.run_cli("fleethub", "--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("FleetHub: none sent. Skipped: 0.", out)
+
+    def test_apply_without_key_exits_with_message(self):
+        env = {k: v for k, v in os.environ.items() if k != "FLEETHUB_OBSERVATION_KEY"}
+        self.seed()
+        self.write_config(HUB)
+        with mock.patch.dict(os.environ, env, clear=True):
+            code, _, _ = self.run_cli("fleethub", "--apply")
+        self.assertEqual(code, "configure a valid FleetHub observation credential")
+
+
+class ServeTests(CLITestCase):
+    def _serve(self, *args, srv_effect=KeyboardInterrupt):
+        srv = mock.Mock()
+        srv.serve_forever.side_effect = srv_effect
+        before = signal.getsignal(signal.SIGTERM)
+        seen = {}
+
+        def start():
+            seen["handler"] = signal.getsignal(signal.SIGTERM)
+        with mock.patch.object(cli, "serve", return_value=srv) as serve, mock.patch.object(cli, "Service") as svc:
+            svc.return_value.start.side_effect = start
+            svc.return_value.stop.return_value = []
+            result = self.run_cli("serve", *args)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+        return result, serve, svc, srv, seen
+
+    def test_serve_dry_run_on_loopback(self):
+        (code, out, _), serve, svc, srv, seen = self._serve("--port", "9001")
+        self.assertEqual(code, 0)
+        serve.assert_called_once_with(self.engines[0], "127.0.0.1", 9001)
+        svc.assert_called_once_with(self.engines[0])
+        svc.return_value.stop.assert_called_once_with()
+        srv.server_close.assert_called_once_with()
+        self.assertIn("cipool dry-run · dashboard http://127.0.0.1:9001", out)
+        self.assertFalse(self.db().is_live())
+        with self.assertRaises(KeyboardInterrupt):
+            seen["handler"](signal.SIGTERM, None)
+
+    def test_serve_reports_loops_cut_off_by_the_grace_period(self):
+        srv = mock.Mock()
+        srv.serve_forever.side_effect = KeyboardInterrupt
+        with mock.patch.object(cli, "serve", return_value=srv), mock.patch.object(cli, "Service") as svc:
+            svc.return_value.stop.return_value = ["router"]
+            code, _, err = self.run_cli("serve")
+        self.assertEqual(code, 0)
+        self.assertIn("cipool: stopped before router finished; its unsent writes were not sent", err)
+        srv.server_close.assert_called_once_with()
+
+    def test_second_stop_signal_ends_the_drain_and_still_cleans_up(self):
+        srv = mock.Mock()
+        srv.serve_forever.side_effect = KeyboardInterrupt
+        before = signal.getsignal(signal.SIGTERM)
+        with mock.patch.object(cli, "serve", return_value=srv), mock.patch.object(cli, "Service") as svc:
+            svc.return_value.stop.side_effect = KeyboardInterrupt
+            code, _, err = self.run_cli("serve")
+        self.assertEqual(code, 0)
+        self.assertIn("stop signal repeated; exiting without waiting", err)
+        srv.server_close.assert_called_once_with()
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+
+    def test_serve_live_requires_verified_runner(self):
+        with mock.patch.object(cli, "serve") as serve:
+            with self.assertRaises(ValueError):
+                self.run_cli("serve", "--live")
+        serve.assert_not_called()
+        self.assertFalse(self.db().is_live())
+
+    def test_serve_saved_live_mode_requires_verified_runner(self):
+        self.db().put("apply", "1")
+        with mock.patch.object(cli, "serve") as serve:
+            with self.assertRaises(ValueError):
+                self.run_cli("serve")
+        serve.assert_not_called()
+
+    def test_serve_live_enables_mode(self):
+        self.write_config(GOOD_RUNNER)
+        (code, out, _), *_ = self._serve("--live", "--bind", "127.0.0.2")
+        self.assertEqual(code, 0)
+        self.assertTrue(self.db().is_live())
+        self.assertIn("cipool LIVE · dashboard http://127.0.0.2:8787", out)
+
+    def test_serve_rejects_non_loopback_bind(self):
+        with mock.patch.object(cli, "serve") as serve:
+            code, _, _ = self.run_cli("serve", "--bind", "0.0.0.0")
+        self.assertEqual(code, "dashboard requires an IPv4 loopback address")
+        serve.assert_not_called()
+
+    def test_serve_cleans_up_on_unexpected_error(self):
+        srv = mock.Mock()
+        srv.serve_forever.side_effect = RuntimeError("socket died")
+        before = signal.getsignal(signal.SIGTERM)
+        with mock.patch.object(cli, "serve", return_value=srv), mock.patch.object(cli, "Service") as svc:
+            svc.return_value.stop.return_value = []
+            with self.assertRaisesRegex(RuntimeError, "socket died"):
+                self.run_cli("serve")
+        svc.return_value.stop.assert_called_once_with()
+        srv.server_close.assert_called_once_with()
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+
+
+class EntryPointTests(CLITestCase):
+    def test_subcommand_is_required(self):
+        code, _, err = self.run_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("the following arguments are required: cmd", err)
+
+    def test_main_uses_real_engine_with_config_file(self):
+        self.write_config('main_account = "acct-main"\nloop_interval_s = 20\n')
+        seen = {}
+        real = cli.Engine
+
+        def capture(db, cfg):
+            seen["cfg"] = cfg
+            return real(db, gh=self.gh, cfg=cfg)
+        with mock.patch.object(cli, "Engine", side_effect=capture), contextlib.redirect_stdout(io.StringIO()):
+            cli.main(["--db", self.db_path, "--config", self.cfg_path, "mode", "dry"])
+        self.assertEqual((seen["cfg"]["main_account"], seen["cfg"]["loop_interval_s"]), ("acct-main", 20))
+
+    def test_package_main_invokes_cli_main(self):
+        with mock.patch.object(cli, "main") as m:
+            sys.modules.pop("cipool.__main__", None)
+            runpy.run_module("cipool", run_name="__main__")
+        m.assert_called_once_with()
+
+    def test_cli_module_runs_as_script(self):
+        argv = ["cipool", "--db", self.db_path, "--config", self.cfg_path, "mode", "dry"]
+        self.db().put("apply", "1")
+        env = {"HOME": self.tmp.name, "CIPOOL_HOME": self.tmp.name}
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, env), \
+                contextlib.redirect_stdout(out), mock.patch("cipool.engine.make_tokens", return_value=FakeTokens()):
+            sys.modules.pop("cipool.cli.__main__", None)
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                runpy.run_module("cipool.cli", run_name="__main__")
+        self.assertEqual(out.getvalue().strip(), "ok")
+        self.assertFalse(self.db().is_live())
+
+
+if __name__ == "__main__":
+    unittest.main()
