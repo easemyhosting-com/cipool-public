@@ -92,11 +92,22 @@ class HygieneTests(unittest.TestCase):
         binary = bytes(range(256)) * 4 + b"\x00\x89PNG\x01\x02"
         self.assertEqual(check_hygiene.scan_text("image.png", binary, []), [])
 
-    def test_github_web_merge_committer_is_not_personal_data(self):
+    def test_github_role_addresses_are_not_personal_data(self):
         at = "@"  # assembled so the repository scan does not see literal addresses
         merge = f"dev <12345+dev{at}users.noreply.github.com>\nGitHub <noreply{at}github.com>\nMerge pull request"
+        dependabot = (
+            f"dependabot[bot] <49699333+dependabot[bot]{at}users.noreply.github.com>\n"
+            f"GitHub <noreply{at}github.com>\n"
+            f"Bump demo from 1.0.0 to 1.0.1\n\n"
+            f"Signed-off-by: dependabot[bot] <support{at}github.com>"
+        )
         self.assertEqual(check_hygiene.scan_metadata("c:commit", merge, []), [])
-        for address in (f"someone{at}github.com", f"noreply{at}github.com.attacker.example.org"):
+        self.assertEqual(check_hygiene.scan_metadata("c:commit", dependabot, []), [])
+        for address in (
+            f"someone{at}github.com",
+            f"noreply{at}github.com.attacker.example.org",
+            f"support{at}github.com.attacker.example.org",
+        ):
             self.assertEqual([f.rule for f in check_hygiene.scan_metadata("c:commit", address, [])], ["pii.email"])
 
     def test_metadata_does_not_honor_inline_allow_marker(self):
