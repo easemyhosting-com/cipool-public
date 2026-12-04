@@ -47,8 +47,9 @@ SAFE_EMAIL_DOMAINS = {
     "localhost",
     "users.noreply.github.com",
 }
-# GitHub commits web merges as "GitHub <noreply@github.com>"; it identifies no person.
-SAFE_EMAILS = {"noreply@github.com"}
+# GitHub commits web merges as "GitHub <noreply@github.com>" and Dependabot signs
+# off as "support@github.com"; both are role addresses that identify no person.
+SAFE_EMAILS = {"noreply@github.com", "support@github.com"}
 
 
 @dataclass(frozen=True)
