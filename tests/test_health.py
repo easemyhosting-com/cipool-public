@@ -260,7 +260,9 @@ class AutoUnblock(unittest.TestCase):
         self.assertEqual(db.q("SELECT * FROM alerts"), [])
 
     def test_default_reports_once_without_mutating_runner_or_worker_state(self):
-        e, db, gh, sh = self.setup(None)
+        e, db, gh, sh = self.setup(None, live=True)
+        notified = []
+        e.notify = lambda *args: notified.append(args)
         self.assertEqual(e.health_settings()["auto_unblock"], {"value": "report", "source": "default"})
         runners_before = db.q("SELECT * FROM runners ORDER BY name")
         e.health_pass()
@@ -268,6 +270,7 @@ class AutoUnblock(unittest.TestCase):
         alerts = db.q("SELECT kind, key FROM alerts WHERE resolved_at IS NULL")
         self.assertEqual([(a["kind"], a["key"]) for a in alerts], [("stuck-runner", "cipool-stuck")])
         self.assertEqual((db.q("SELECT * FROM machines ORDER BY name"), sh.containers), self.before)
+        self.assertEqual(notified, [])
         self.assertEqual(db.q("SELECT * FROM runners ORDER BY name"), runners_before)
         self.assertEqual((self.docker_rm(sh), gh.deleted), ([], []))
         self.assertEqual(db.q("SELECT * FROM decisions"), [])
@@ -281,6 +284,14 @@ class AutoUnblock(unittest.TestCase):
         self.assertEqual((db.q("SELECT * FROM machines ORDER BY name"), sh.containers), self.before)
         self.assertEqual((self.docker_rm(sh), gh.deleted), ([], []))
         self.assertEqual(db.q("SELECT * FROM decisions"), [])
+
+    def test_explicit_live_report_delivers_one_configured_notification(self):
+        e, _, _, _ = self.setup("report", live=True)
+        notified = []
+        e.notify = lambda *args: notified.append(args)
+        e.health_pass()
+        e.health_pass()
+        self.assertEqual([alert[:2] for alert in notified], [("stuck-runner", "cipool-stuck")])
 
     def test_reap_removes_only_the_stuck_container_and_records_it(self):
         e, db, gh, sh = self.setup("reap", live=True)

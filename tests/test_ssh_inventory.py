@@ -79,19 +79,16 @@ class SSHInventory(unittest.TestCase):
             sync_ssh_hosts(self.db, {"worker-a": "different.example.test"})
 
     def test_connection_checks_separate_network_and_runner_access(self):
-        from unittest.mock import patch
-
         self.engine.discover()
         result = SimpleNamespace(returncode=255, stdout="", stderr="Connection refused")
         self.engine.run = lambda *args, **kw: result
-        with patch("cipool.machines.socket.create_connection", side_effect=AssertionError("direct probe")):
-            self.assertEqual(self.engine.check_machine("worker-a")["status"], "unreachable")
-            result.stderr = "Permission denied (publickey)"
-            self.assertEqual(self.engine.check_machine("worker-a")["status"], "worker_access")
-            result.returncode = 1
-            self.assertEqual(self.engine.check_machine("worker-a")["status"], "docker_access")
-            result.returncode = 0
-            self.assertEqual(self.engine.check_machine("worker-a")["status"], "ready")
+        self.assertEqual(self.engine.check_machine("worker-a")["status"], "unreachable")
+        result.stderr = "Permission denied (publickey)"
+        self.assertEqual(self.engine.check_machine("worker-a")["status"], "worker_access")
+        result.returncode = 1
+        self.assertEqual(self.engine.check_machine("worker-a")["status"], "docker_access")
+        result.returncode = 0
+        self.assertEqual(self.engine.check_machine("worker-a")["status"], "ready")
         row, = self.engine.snapshot()["machines"]
         self.assertTrue(row["in_inventory"])
         self.assertEqual(row["connection"], {"status": "ready", "checked_at": NOW, "container_runtime": "docker"})

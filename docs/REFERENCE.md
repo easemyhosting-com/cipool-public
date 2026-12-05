@@ -180,7 +180,7 @@ worker has had no successful heartbeat for `stale_heartbeat_s` (reason `worker s
 | `heartbeat_retention_h` | 24 | 1-168 | Hours of heartbeat history kept |
 | `stale_heartbeat_s` | 300 | 30-86400 | Seconds without a successful heartbeat before a worker is silent |
 | `stuck_runner_s` | 21600 | 600-432000 | Seconds a runner may run with no completed job (6 h is GitHub's hosted job limit) |
-| `auto_unblock` | `report` | `off`, `report`, `reap` | `off` records only; `report` raises an alert per stuck runner; `reap` removes stuck runners and drains silent workers |
+| `auto_unblock` | `report` | `off`, `report`, `reap` | `off` records only; `report` raises a local alert per stuck runner. An explicit setting preserves configured live notifications; `reap` removes stuck runners and drains silent workers |
 
 A per-worker override (`cipool settings set KEY VALUE --machine NAME`) beats the settings table
 (`cipool settings set KEY VALUE`), which beats `[health]` in `config.toml`, which beats the defaults. Unknown keys
