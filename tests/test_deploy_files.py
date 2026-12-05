@@ -115,11 +115,14 @@ class ComposeHealth(unittest.TestCase):
 
 class Hardening(unittest.TestCase):
     def test_container_ssh_config(self):
-        options = dict(line.split(None, 1) for line in read("container-ssh.conf").splitlines()[1:] if line.strip())
+        config = read("container-ssh.conf")
+        options = dict(line.split(None, 1) for line in config.splitlines()[1:] if line.strip())
         self.assertEqual(options["StrictHostKeyChecking"], "yes")
         self.assertEqual(options["UpdateHostKeys"], "no")
         self.assertEqual(options["ForwardAgent"], "no")
         self.assertEqual(options["IdentitiesOnly"], "yes")
+        self.assertEqual(options["Include"], "/run/cipool/ssh/config")
+        self.assertLess(config.index("PermitLocalCommand no"), config.index("Include /run/cipool/ssh/config"))
 
     def test_image_sets_ssh_config_mode_independent_of_build_host(self):
         # A group-writable copy (umask 002 on the build host) makes OpenSSH refuse every connection.

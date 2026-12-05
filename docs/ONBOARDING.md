@@ -204,11 +204,20 @@ Guides: [Linux worker](guides/linux-worker.md), [macOS worker](guides/macos-work
      ssh-keygen -lf "$worker_scan"
    ```
 
+   These commands use port 22 and the literal hostname. For an OpenSSH alias or a custom port, resolve
+   `hostname`, `port` and `hostkeyalias` with `ssh -G ALIAS` in the controller environment, then scan the resolved
+   hostname with `ssh-keyscan -p PORT`. If `hostkeyalias` is set, rewrite the scan's first field to the literal
+   alias, without the port. For a non-default port with no alias, use `[HOSTNAME]:PORT`. See the detailed
+   [Linux worker host-key steps](guides/linux-worker.md#steps) for an example. For Compose, keep the configuration
+   in the persistent `ssh/config` file in the private directory; for the published image, add `config` to the
+   persistent SSH volume; for Kubernetes, add it to the `cipool-ssh` Secret. Compare the fingerprint with the
+   one printed by bootstrap before pinning the saved scan.
+
    Compare the saved fingerprint with the one printed on the worker. Only if it matches, append that same
    file to `ssh/known_hosts` in the private directory from step 1. For the default Compose setup, use
    `cat "$worker_scan" >> ~/.config/cipool/docker/ssh/known_hosts` and seed again. Remove the temporary file with `rm "$worker_scan"`.
 4. Register the worker with login `cipool`, a class and a slot limit, then **Register and check**.
-   - Enable it when port 22, the SSH login and container runtime access all pass.
+   - Enable it when SSH reachability, login and container runtime access all pass.
    - For a discovered peer, open **Choose a Tailscale peer** in Get started or **Workers → Add worker**.
      Use **Refresh inventory** if needed. The list updates after the controller reports its inventory.
      Choose a peer and select **Configure** to open its Workers row. Under **Edit slots, class and allow-list**,

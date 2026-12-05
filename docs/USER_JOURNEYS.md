@@ -1,470 +1,362 @@
-# cipool: user journeys and use cases
+# CIPool user journeys
+
+**Current and planned journeys, 2026-12-05.** Baseline: public `main` at `487ee6f`. Epics (F01-F25) and child items are in [FEATURES.md](FEATURES.md), and the order of work is in [ROADMAP.md](ROADMAP.md).
+
+Use J-01 to J-03 and J-07 for first run, J-08 for the canary, and J-21/J-23 for exit and rollback. The remaining IDs are scenarios to test when their parent feature is scheduled.
 
 ## The problem
 
-Each GitHub account gets a plan-specific allowance of hosted CI minutes, shared by that account's private repos.
-Across multiple accounts and repositories, one account may run low while owned machines have idle capacity.
-GitHub has no job priority and no automatic fallback from hosted to self-hosted runners, and a job's
-`runs-on` is fixed the moment the job is queued. cipool fills those gaps:
-
-1. **Routing**: use hosted minutes first, switch an account to your own machines before the allowance runs out.
-2. **A shared pool**: your machines offer slots, and any enabled private repo can use any free slot.
-3. **Priority**: when slots are scarce, important repos go first.
-4. **Visibility and safety**: one dashboard and CLI, alerts when something is stuck, nothing public, easy to undo.
+GitHub charges eligible CI compute against the account’s included allowance. An operator may prefer to use that allowance first, then supply approved capacity for trusted private workflows. Track budget, future routing and already queued jobs separately.
 
 ## People
 
-| Who | What they care about |
+| Who | Responsibility |
 |---|---|
-| **Owner** | Runs the service, owns the GitHub App, decides what joins the pool and how important each repo is |
-| **Developer** | Pushes code and wants green checks quickly, without knowing where the job ran |
-| **Machine keeper** | Owns a machine in the pool (a server or a laptop) and wants to say how much of it CI may use |
-| **Account owner** | Owns a participating GitHub account; approves the App on it once |
-
-## Journeys
-
-Step-by-step versions of the setup journeys are in the [guides](guides/index.md).
-
-### 1. First-time setup (Owner)
-The step-by-step version, including Tailscale and GitHub details and troubleshooting, is [Onboarding](ONBOARDING.md).
-1. Start the controller: the [published image](REFERENCE.md#published-controller-image),
-   [Docker Compose](guides/controller-docker-compose.md), or `pip install .` and `cipool serve` from a checkout
-   with the dashboard built ([Reference](REFERENCE.md#run-it-as-a-host-service)). A new database starts in **dry run**.
-2. Open the dashboard and connect a GitHub account using the steps below.
-3. Under **Add a worker → Prepare the worker**, copy the Linux or macOS script and run it once on the worker with
-   sudo. It creates the dedicated `cipool` login with Docker access and the controller's restricted key, and prints
-   the host key fingerprints. On Linux it also enables lingering for `cipool` so controller logins do not churn
-   its user session. On a Linux host that runs other services, run it with `CIPOOL_ROOTLESS=1` so `cipool` gets
-   its own rootless Docker daemon instead of the root-equivalent `docker` group. Add the verified host key to the
-   controller's `known_hosts`. The default Linux script has been run on real hosts; rootless mode and the macOS
-   script have only been tested with fake commands or syntax-checked so far.
-4. Then enter the worker's SSH address, the `cipool` login, class, and slot limit, and select **Register and check**
-   to test SSH and Docker access before enabling it. To use discovery, connect the controller to Tailscale and
-   refresh inventory, then select a peer. `cipool status` and the Tailscale tile say whether Tailscale is not
-   installed, logged out or connected. Peers that were never enabled and have left the tailnet drop off after a week. Each worker's slots are shared across repositories and accounts.
-5. Review all workflows that request fleet labels. Enable each reviewed repository with `cipool repo OWNER/REPO --enable --verify-workflow`.
-6. Review routing and placement in dry run before configuring a verified, pinned runner image for live mode.
-
-Before considering setup accepted, verify one App installation, one selected private repository, and one selected
-worker while still in dry run. Confirm billing and repository access by HTTP status, authenticated SSH and Docker
-access to the worker, machine-wide slot limits across repositories, and drain behavior. Keep live mode and fleet
-expansion as separate approvals.
-
-*Solves:* getting started without hand-writing config; no surprise changes on day one.
-
-### 2. Connect the GitHub accounts (Owner)
-**With a GitHub App (recommended).**
-1. Before creating the App, open **View App permissions** in the dashboard. Review Metadata (read), Actions
-   (read), Actions variables (read/write), repository Administration (read/write), and organization Administration
-   (read), including each purpose and approval owner.
-2. Open **Get started** (or the GitHub App panel on Integrations). Enter the App owner and name, then approve creation while signed into the chosen account on GitHub.
-3. Enable **Device Flow** in the App settings. Then open the App installation link from each participating account
-   and select the private repositories to share. This has to happen in a browser signed in as that account; GitHub
-   offers no API for it. Return to CIPool and refresh inventory so the selected repositories appear in the
-   controller. By default (`auto_enable_private = false`), they remain disabled until the owner reviews and enables
-   them. Personal repositories can be auto-enabled when that option is set; organization repositories are never
-   auto-enabled.
-4. On Accounts, open **View billing permission** before selecting **Allow usage read** for each personal account.
-   Review the separate `Plan: read` user permission, enter the displayed code on GitHub while signed in as that
-   account, then refresh inventory. Organization billing instead uses Organization Administration (read), which
-   its owner approves at installation.
-5. `cipool auth check` shows status codes per account for repo access and billing. 200 means good.
-
-The Integrations App badge means its credentials are configured on this controller; it does not identify the GitHub
-account signed into the current browser. Check the named account rows for verified App access and repository access.
-The panel shows the App owner and opens its public installation page. A personal account can own the App; use the
-project's organization when you want the long-term project identity attached to the team.
-
-See the [GitHub App and billing guide](guides/github-app-and-billing.md), or the [GitHub App reference](GITHUB_APP.md) for terminal setup. You can also use each account's `gh` login or store a fine-grained token in
-`~/.config/cipool/tokens/OWNER`. cipool uses whichever it finds, and a token file overrides the App. Keep token
-files owner-only (`chmod 600`): cipool refuses one that other users can read, and that account then has no
-credential until the file is fixed.
-
-*Solves:* no hand-made tokens per account, short-lived tokens that rotate themselves, one place that defines permissions.
-
-### 3. Give the main account write access everywhere (Owner)
-1. `cipool access plan` lists repos where the configured main account lacks write access, archived repos separately. Changes nothing.
-2. You review it, then `cipool access apply --yes` sends invitations.
-3. `cipool access accept` accepts them as the main account. `cipool access verify` confirms.
-
-*Solves:* day-to-day work from one account, no account switching. Independent of routing.
-
-### 4. Make a repo routable (Owner or Developer)
-1. `cipool workflow lint .github/workflows/ci.yml` shows each matching `runs-on` line as routed, routable or left alone.
-2. `cipool workflow patch ci.yml` previews the one-line change; `--write` applies it.
-3. Merge it. With no `CI_RUNNER` variable set, the job still runs on its original hosted Ubuntu runner. Pull-request events stay hosted in the template.
-
-*Solves:* safe adoption. the helper edits plain Ubuntu lines and preserves the hosted version. Review the diff, including any matrix jobs.
-
-### 5. A normal day, plenty of minutes left (Developer)
-Push code, checks run on GitHub-hosted runners, as before. The router reads usage every 10 minutes and leaves
-`CI_RUNNER` unchanged. Nothing about the developer's day changes.
-
-### 6. The allowance runs low (Developer, Owner)
-1. The router sees remaining minutes fall below the reserve (default 200, or more if many jobs run at once).
-2. It writes `CI_RUNNER = ["self-hosted","fleet"]` on that account's repos, once.
-3. New runs queue for the pool. The dispatcher starts a runner container for the repo on a free slot.
-4. The job runs on your machine and the check goes green. The developer sees a slightly different runner name.
-5. A hysteresis margin stops it flipping back and forth while usage hovers near the line.
-
-*Solves:* never getting blocked by billing, never paying for extra minutes.
-
-### 7. New month (Owner)
-Usage resets on the 1st. The router sees plenty of remaining minutes and switches the variable back to hosted.
-No manual step.
-
-### 8. Busy pool (Developer)
-Three repos queue jobs and only two slots are free. Higher-priority repo requests provision runners first, then the oldest request within the same priority. GitHub selects the matching job that starts on an available runner. Others wait in GitHub's queue; nothing is cancelled or lost. The dashboard queue shows
-who is next and why anything is waiting.
-
-### 9. An urgent repo (Owner)
-Release day for one job: choose **Prioritize** in the queue or run `cipool prioritize JOB_ID` for a temporary bump
-in runner provisioning. Use **Undo priority** to restore normal ordering. To set a lasting repo priority, edit it in
-Accounts and repos or run `cipool repo OWNER/REPO --priority 9`. Changes take effect on the next dispatch cycle. Lower `--max-slots` on a noisy repo to stop it taking every slot.
-
-### 10. The laptop goes to sleep (Machine keeper)
-The laptop is marked *opportunistic*: it is used last, and only while Tailscale says it is online. When it sleeps,
-the dispatcher stops using it and jobs go to other machines. A failed start backs off automatically. Fewer slots on the laptop lower its hard cap. The dispatcher also considers current CPU load and available RAM.
-
-### 11. A machine breaks (Owner)
-A failed `docker` or SSH check backs the machine off, then raises a *machine-down* alert (dashboard, plus ntfy if
-configured). Jobs go elsewhere. If every machine is down while jobs are queued, an *all-machines-down* alert fires.
-If the account still has minutes, the router sends it back to hosted instead of stranding jobs.
-
-### 12. A fork pull request (Owner, security)
-Jobs from fork pull requests are never given a pool runner, and public repos cannot be enabled. Workflows must exclude fork and other untrusted events from pool labels. The dispatcher also rejects untrusted events. Private repos only is enforced in code, not by convention.
-
-### 13. A job was queued on the wrong target (Developer)
-If a job queued while the target was unusable, flip the variable (the router does this) and re-run only failed or
-cancelled jobs with `gh run rerun --failed`. Keep deploy and publish jobs idempotent or gated so a re-run cannot
-repeat side effects. Whether a re-run reads the new variable value is one of the items to confirm on live GitHub.
-
-### 14. Weekly upkeep (Machine keeper)
-`cipool maintain` reports disk use per machine. A weekly timer (`cipool-maintain.timer`) runs
-`cipool maintain --apply`: it pulls the configured digest and prunes stopped containers labeled for cipool. Running
-jobs are never touched, and because runners are one-job containers, the fleet moves to the new image on its own.
-
-### 15. Is the pool helping? (Owner)
-**Timings** under Recent activity and `cipool stats` show queue time and run time (median and 90th percentile) per repo,
-hosted versus pool. Use it to decide whether to add slots, change priorities, or whether a stricter scheduler is
-ever worth building (only if queue waits stay high for important repos).
-
-The preview's Overview shows estimated pool savings for this month. The numbers come from jobs visible to the
-ledger and depend on collection coverage.
-
-### 16. Something is stuck (Owner)
-A job queued longer than 15 minutes raises a *stuck-job* alert. The dashboard names the repo and job, and the
-queue row says what it is waiting for, for example "No free slot on a compatible machine" or "Waiting for fresh CPU and memory readings".
-
-### 17. Roll back (Owner)
-`cipool mode dry` blocks new live work. A GitHub or Docker operation already in flight may finish. To remove
-CIPool, stop the service, then delete `CI_RUNNER` per repository so workflows can fall back to hosted. Remove the
-containers with the `cipool=1` label and repeat the variable checks in [Roll back or drain a worker](guides/rollback-and-drain.md).
-
-### 18. The service host is down (Owner)
-Routing and the dashboard pause; `CI_RUNNER` keeps its last value; runners already registered finish their jobs.
-Because routing only writes a variable, nothing is left half-configured. Start the service elsewhere or flip the
-variable by hand. A planned stop drains first: no new write or launch starts, and running cycles get up to
-`stop_grace_s` (default 20 s) to finish ([stopping](DOCKER.md#stopping)).
-
-### 19. Inspect service health and request traces (Owner)
-Prometheus scrapes low-cardinality HTTP request counts and durations from the separate metrics listener. Grafana's
-CIPool dashboard shows request rate, latency, and server errors. The same listener exposes how long each router
-ledger sync takes against the write window, and how many accounts' syncs outlast it; the Activity screen shows a
-`ledger-sync-slow` alert naming each such account ([slow-scan limitation](REFERENCE.md#fleet-dashboard-and-capacity)). When an OTLP trace endpoint is configured, request
-spans are sent to the collector; route labels are normalized and request headers, query strings, and bodies are
-excluded. Keep the dashboard loopback-only and restrict metrics and trace traffic to their monitoring workloads.
-
-### 20. An account owner won't do the usage sign-in (Owner, Account owner)
-The account owner installs the App on their private repositories, which they have to do anyway, but doesn't want to
-sign in for usage. Set that account to estimate mode (**Estimate from job history instead** in the new dashboard's
-GitHub panel, or `usage_mode: "estimate"` through the owner API). The router estimates usage from finished jobs and
-scales it by valid calibration when available. Without calibration it adds a safety margin (25% by default).
-It skips the billing endpoint for that account.
-The dashboard labels the minutes "Estimated". The estimate uses accessible private repositories and includes
-at least the usage already recorded for the month, even after access to a repository is lost.
-Ask the owner to share the private repositories that run Actions. While a scan is incomplete, the router keeps the
-current target and the dashboard shows usage as unknown. When a completed scan is more than one router interval old,
-its recorded usage can justify switching to the pool, while switching to hosted requires a newer reading. That
-switch to the pool is written only if a pool machine is still online at write time.
-Later scans can reuse verified old history for known repositories. After a repository access change or UTC month
-rollover, the collector verifies the coverage again.
-
-*Solves:* pooling with accounts you don't own, without asking anyone to sign in for you.
-
-### 21. A usage token stops working (Owner)
-While exact usage is readable, cipool records how much of it the job ledger saw. If the token later expires or is
-revoked, routing continues on the ledger scaled by that share, as long as the ledger saw at least half of the real
-usage within the last 45 days. After 3 failures the *usage-unreadable* alert says "routing on calibrated estimate".
-The estimate needs a complete scan. A stale scan can move routing to the pool if its recorded minutes alone justify
-the move. Otherwise routing holds until a newer scan finishes. A change to repository access or the accounting
-settings requires a new calibration from exact billing. If a repository is deleted and recreated under the same
-name, cipool treats it as a new repository. It stays disabled until you review its workflows and enable it again,
-and the account needs a new calibration. cipool checks the repository's GitHub ID before writing `CI_RUNNER` or
-registering a runner, so the replacement is not touched even before discovery notices it. A billing reading lower than the usage the ledger already saw does not
-calibrate the fallback. If the usage ledger is turned off, estimate mode cannot cover the account, and the dashboard
-asks you to enable the ledger or use exact billing.
-
-*Solves:* no routing blind spot when a token lapses, and an honest signal about it.
-
-### 22. How much did the pool save? (Owner)
-Overview shows **CIPool this month**: minutes that ran on the pool and the hosted cost they avoided, priced at the
-standard Linux hosted rate. Per-account figures are in the snapshot. Collection continues for accessible private
-repositories after routing is disabled, so jobs already running can still contribute to the total.
-
-### 23. Keep a worker for one account (Owner, Machine keeper)
-A machine keeper lends a machine only for their own repositories. Under **Machine settings → Only run**, or with
-`cipool machine NAME --allow OWNER` (or `OWNER/REPO` for single repositories), the owner limits that worker.
-Jobs from other repositories never get a runner there; they use other workers or wait, and the queue says "No
-compatible machine allows this repository". Narrowing the list stops that worker's idle runners for repositories
-no longer allowed; a runner already running a job finishes it. An empty list allows every enabled repository.
-
-*Solves:* sharing a machine without sharing it with everyone. Verified with simulated GitHub and workers only.
-
-### 24. Open the dashboard from a phone or laptop on the tailnet (Owner)
-With the Docker Compose `remote` profile, the owner opens `https://cipool.example.ts.net` from any device on the
-tailnet and signs in with a listed Google account. Nobody outside the tailnet can reach it, and tailnet members
-who are not on the list stop at Google sign-in. Setup is in [remote access](DOCKER.md#remote-access).
-
-*Solves:* no SSH tunnel for a quick look. Blocking of unauthenticated requests was checked on a real deployment;
-a complete Google sign-in has not been verified yet.
-
-### 25. A worker goes silent or a runner is stuck (Owner, Machine keeper)
-A job has been running for hours, or a worker stopped answering. The owner runs `cipool health`: it lists each
-worker's last heartbeat, load, free RAM, failed probes in the last hour, and any stuck runners with the reason
-(`worker silent`, or running past `stuck_runner_s` with no completed job). For a stuck runner on a reachable
-worker, `cipool unblock RUNNER` removes that runner's container and deregisters it; the job fails on GitHub and can
-be re-run. Both the manual unblock and `reap` act only in live mode. In dry run they refuse, or record one "would
-reap" decision and raise the alert, and change nothing. For a silent worker, the owner drains it (`cipool machine worker-a --disable`) and checks the host by
-hand; restarting Docker or rebooting stays a manual step. To let cipool do this, the owner sets
-`cipool settings set auto_unblock report` (alerts only) or `reap` (acts and records a decision), globally or for one
-worker with `--machine worker-a`.
-
-*Solves:* a hung runner holding a slot for hours. Verified with simulated workers, GitHub and clock only; no real
-stuck container has been unblocked yet. Workers and Activity show heartbeat failures and stuck runners. Settings shows the active thresholds and their sources. Unblock and health-setting edits use the controller CLI.
-
-### 26. Add a worker on a host that runs other services (Owner, Machine keeper)
-The machine keeper's host also runs other containers. They install the `uidmap` and `docker-ce-rootless-extras`
-packages, give `cipool` a range in `/etc/subuid` and `/etc/subgid`, and run the bootstrap as
-`sudo CIPOOL_ROOTLESS=1 sh cipool-worker.sh`. If a prerequisite is missing, the script names it and changes
-nothing. Otherwise `cipool` gets its own rootless Docker daemon, is not in the `docker` group, and its Docker CLI
-points at that daemon, so the owner registers and checks the worker exactly as in journey 1. The machine keeper then confirms with `cipool machines` that the worker's `docker` column shows `rootless`. An existing worker
-is converted the same way after it has been drained; the script refuses while runner containers are still on the
-system daemon.
-
-*Solves:* sharing a host without handing CI jobs and the controller's key root-equivalent access. Verified with
-fake commands and files only; not yet run on a real host. Guide: [Add a Linux worker](guides/linux-worker.md).
-
-### 27. Which jobs should move to the pool? (Owner)
-Hosted minutes are going fast and the owner wants small jobs off them while heavy builds stay on GitHub.
-1. `cipool recommend --owner acme` lists each repository, workflow and job seen this month with its run count, p90
-   duration, runner kinds, a recommendation and the hosted minutes it would save. Pool candidates come first,
-   largest saving first. The same data is at `GET /api/v1/recommendations?owner=acme`.
-   Compare GitHub-hosted and self-hosted execution and queue p50/p90 before moving a job. Check the sample
-   counts and compare like-for-like job configurations. `cipool recommend` reports the same measured values.
-2. For `pool` rows (standard Linux, p90 at most 15 minutes by default) the owner gives that job the `CI_RUNNER`
-   contract or pool labels in the workflow. `keep_hosted` rows say why: Windows, macOS, Arm, a larger runner, or too
-   heavy. `insufficient_data` needs more runs first.
-3. Next month, `cipool recommend` shows the moved jobs as `already_pool`, and journey 22 shows what they saved.
-
-CIPool does not edit the workflow or change routing for this. Jobs recorded before this version have no workflow
-name; the next ledger scan fills in this month's, and older ones appear only as "unattributed minutes".
-
-*Solves:* knowing which jobs are worth moving before touching a workflow. Verified with simulated job history only;
-not yet run against a real account's history. A dashboard view is planned.
-
-### 28. Pool an organization's repositories (Owner, Organization owner)
-A team's private repositories live in an organization, and nobody there should have to sign in for usage.
-1. An organization owner opens the App's installation link, picks the organization, selects the private
-   repositories, and approves the permissions, including Organization Administration (read).
-2. The next discovery records the account as an organization (`cipool status` and `cipool app status` show the type).
-   Its repositories appear disabled; enable and verify each one as in journey 4.
-3. The owner sets the organization's allowance to match its plan (`cipool owner example-org --allowance 3000`). It
-   starts at `organization_allowance_minutes` because CIPool cannot read the plan.
-4. The router reads the organization's usage with the installation token and switches `CI_RUNNER` as for any account.
-   The dashboard and `cipool auth login` never ask the organization to sign in.
-
-If the App predates the permission, billing reads return 403. `cipool status` prints a note asking an organization
-owner to accept the permission, the setup checklist shows usage access as pending, and routing writes for that
-organization hold until the next successful read.
-
-*Solves:* pooling organization repositories with one approval and no personal sign-in. Verified with simulated
-GitHub responses only; never run against a real organization.
-
-### 29. Add a Kubernetes namespace as a worker (Owner)
-The owner wants the K3s cluster's spare capacity in the pool, sharing the same queue and priorities. They review
-and apply `deploy/kubernetes-worker` (a dedicated namespace with Pod Security `restricted`, a pod quota and a Role
-limited to pods and pods/attach), write an owner-only kubeconfig for its ServiceAccount with a short-lived token,
-and add a `[kubernetes_workers.cluster-a]` table with the kubeconfig path, namespace, slots and class. After a
-restart the worker appears switched off. **Check connection** reports `ready` once `kubectl auth can-i` allows
-both pod creation and attach. They enable it, still in dry run, and see jobs planned onto it. In live mode each job
-becomes one pod that receives its JIT config on stdin and is deleted after it finishes.
-
-*Solves:* using cluster capacity without a separate ARC scale set or Docker on the nodes. Verified with a fake
-`kubectl` and on a throwaway local cluster with a stand-in runner image; never run a real job. See the
-[Kubernetes namespace guide](guides/kubernetes-namespace-worker.md).
-
-## Dashboard journeys
-
-These journeys describe the rebuilt dashboard ([roadmap](ROADMAP.md), [dashboard architecture](UI_ARCHITECTURE.md)).
-It is the default at `/` once `web/` is built, and all of P1–P11 are built there, including App creation. The classic
-dashboard and `/classic` were removed once the Playwright end-to-end tests (`cd web && npm run test:e2e`) covered
-every action it had. Those tests drive P1–P11 in Chromium through the real controller handler, with simulated GitHub
-and machines; App creation and the usage sign-in are followed only up to the preview controller's refusal, since it
-has no App. All ten screens rendered with read-only state from the deployed dry-run controller through the local preview. Creating an App from the refreshed UI still needs a real GitHub check. Each entry notes what changes compared with the classic dashboard.
-
-The new dashboard has a sidebar with Overview, Queue, Workers, Repositories, Accounts, Activity, Recommendations, and a Setup group
-(Get started, Integrations, Settings). A dry-run badge stays visible in the sidebar on every screen.
-
-### P1. First run with Get started (Owner)
-1. Open **Get started** from the sidebar, which shows progress such as 3/6 until setup is done. It is a six-step checklist: connect GitHub, authorize
-   billing, choose repositories, add a worker, review workflows and routing, go live on one canary repository.
-2. Connect GitHub requires repository access through a GitHub App installation. A fallback token alone does not complete that step.
-3. Each finished step collapses to one line with a summary and a **Manage** link. Only the active step is expanded.
-4. A side panel lists the dry-run acceptance checks: repository and billing access work for each account, the worker connection check passes, container workers on shared hosts run rootless, and the dispatch preview respects worker slot limits and skips drained workers. "Dispatch preview respects worker slot limits" and "Dispatch preview skips drained workers" are always manual checks. "Container workers on shared hosts run rootless" is manual unless every enabled worker reports rootless Docker. Running-job completion during drain is checked during the approved live canary.
-   The panel also lists the matching CLI commands.
-5. The last step stays locked until a verified runner image is configured and the owner approves live mode.
-
-*Changes from today:* setup moves out of collapsed panels into one ordered checklist with explicit acceptance checks.
-
-### P2. Bring in another account owner (Owner, Account owner)
-0. If no App exists yet, the owner creates it from Get started step 1 or the GitHub App panel: owner, App name,
-   and whether an organization owns it. **Create on GitHub** posts the manifest to GitHub; after confirming there,
-   GitHub returns to Get started, which then shows the Device Flow reminder and the install link.
-1. On **Integrations**, the owner selects **Invite account owner** and copies the App installation link.
-2. The account owner opens the link while signed in to their own GitHub account and selects the private
-   repositories to share. A collaborator can't do this for them.
-3. **Get started** marks App installation complete separately from personal usage access. Its active billing step
-   says to open **GitHub App and billing setup**, then find the account that needs access in the Integrations panel.
-   Before starting, open **View billing permission** beside that account's **Allow usage read** button. This separate
-   GitHub user sign-in requests `Plan: read` for monthly Actions usage; it cannot change billing, plans or payment.
-   The account owner starts the device flow, enters the displayed code at GitHub's device page while signed in as
-   that account, and approves the request there.
-4. The GitHub App panel shows each account's repository access and billing sign-in as passing or needing action, and
-   offers the next action for each account (allow usage read, or copy the install link). No action is offered until
-   the App exists.
-
-*Changes from today:* per-account status and the next action appear together in one panel, and App creation no
-longer needs the classic dashboard.
-
-### P3. Add a worker with a read-only check (Owner, Machine keeper)
-1. In step 4 of Get started, or with **Add worker** on **Workers**, enter the SSH address and login. Then choose the
-   class (always on, or opportunistic and used last) and the slot limit. When the controller is on a tailnet,
-   open **Choose a Tailscale peer** and refresh inventory if needed. The picker lists disabled discovered
-   peers with online status and last-seen information. **Configure** opens the existing Workers row. Save
-   its login and slot limit, then use the row’s **Check connection** and separate **Enable worker** actions.
-2. Before registering, **Prepare the worker** shows the bootstrap script for Linux or macOS with the controller's
-   public key filled in. The owner runs it on the worker; the controller never runs it.
-3. **Register and check** saves the worker (disabled) and runs a read-only check: port 22 reachable, SSH login, and
-   Docker access. The check installs nothing. Host keys are verified by the controller's SSH configuration,
-   and CPU and memory readings start once the worker is enabled.
-4. **Enable worker** stays disabled until every check passes. A failed check says which step failed and how to fix
-   it, and **Check again** reruns it. If you close the form before enabling, return to the worker row and run **Check connection**. The row offers **Enable worker** after a successful check. **Resume** is for a worker that was enabled before.
-
-*Changes from today:* the checks run in a fixed order and show results inline, and enabling waits for all of them.
-
-### P4. Check connector health (Owner)
-**Integrations** groups connectors by job. GitHub covers the App, billing access and the token fallback. Compute
-covers SSH workers, Tailscale and the runner image. Alerts and observability covers ntfy, Prometheus and OTLP
-tracing. FleetHub and the planned Kubernetes ARC view are listed separately as optional. Each connector shows one
-status: connected, needs action, not connected, optional, or planned. Selecting one opens what it does, how to set
-it up, and the matching CLI command. **Refresh inventory** reruns discovery.
-Credentials stay in `~/.config/cipool` with owner-only permissions, and the dashboard shows status, never secrets.
-
-### P5. Drain a worker from the Workers screen (Machine keeper)
-On **Workers**, choose **Drain** on a worker. New runner launches on that worker pause, and its running jobs finish.
-The row shows Draining until no tracked runners remain. **Resume** puts it back in the pool. Behavior matches
-[Drain a worker](guides/rollback-and-drain.md#drain-a-worker). Each row also shows the worker's state, slots in use,
-class, OS and architecture, container runtime and its mode (rootful, rootless or unknown), and its backend
-(local, over SSH, or Kubernetes with its namespace; a Kubernetes worker shows that headroom is not measured and that
-its slots come from `config.toml`), its allow-list, latest
-heartbeat, failed probes, connection result and any stuck runner with the `cipool unblock` command to clear it.
-**Edit slots, class and allow-list** saves only the fields that changed; the controller refuses fewer slots than
-active runners. In dry run, each confirmation says the change is recorded but starts no runners.
-
-*Changes from today:* worker health and Docker mode appear next to the controls.
-
-### P6. Move a job up the queue (Owner)
-**Queue** lists pool jobs waiting for a runner in dispatch order (prioritized, then repository priority, then
-oldest), each with its wait time and why it is waiting, taken from the latest dispatch plan. **Prioritize** moves a
-fresh, eligible job to the front for up to an hour; **Undo priority** restores it. Running pool jobs show the worker
-they run on, and hosted jobs are listed separately. Search filters by repository, workflow or job name.
-
-*Changes from today:* running jobs show their worker.
-
-### P7. Enable a repository and set its caps (Owner)
-**Repositories** groups repositories by account and says whether each account is personal or an organization.
-After reviewing the workflows for pool use, record that review with **Verify workflow**.
-Each repository shows whether it is enabled, private, archived and workflow-verified, where `CI_RUNNER` routes it,
-and its priority, max slots, expected job minutes and concurrent jobs. **Enable** and **Disable** switch it.
-The controller blocks enablement for public or archived repositories and for repositories whose GitHub access was revoked. Restore access in the App installation and refresh inventory before enabling a revoked repository. A repository whose
-workflows aren't verified shows the `cipool repo OWNER/REPO --verify-workflow` command, because verification stays
-a deliberate step after review. **Edit priority and caps** saves the changed values.
-
-*Changes from today:* expected job minutes and concurrent jobs, which raise the account's reserve, can be edited in
-the dashboard; before, only the `/api/repo` endpoint accepted them.
-
-### P8. Tune an account's allowance and reserve (Owner)
-**Accounts** lists each account with its type (personal or organization), whether repository access works, how
-usage is read (signed in, estimated, read by the App, or failing with the controller's note), used, allowance and
-remaining minutes on a bar, the reserve in effect (raised when repository load needs more), hysteresis and where its
-repositories route now. **Edit allowance, reserve and hysteresis** saves only the changed values; **Disable
-account** stops routing its repositories. A personal account offers **Allow usage read** (device flow, as in P2).
-An organization says it never signs in and that its owner must accept Organization Administration (read).
-
-### P9. See what happened (Owner)
-**Activity** shows open alerts with **Resolve** (resolved ones fold below), applied routing decisions, recorded
-router previews and **Preview routing**. The controller runs the preview in the background and Activity
-shows its status and the proposed target for each repository. You can return to Activity to see the same
-preview while the controller is running. Previewing refreshes usage and leaves GitHub variables alone. It also shows each worker's latest heartbeat, failed probes and stuck runners (with the
-`cipool unblock` command), the controller loops, the latest finished jobs and 7-day timings per repository.
-
-### P10. Go live, or back to dry run (Owner)
-**Settings** shows the mode. While the runner configuration is invalid, **Go live** is not offered and the reason
-is shown. Otherwise **Go live…** asks for confirmation that names what changes; the controller checks the runner
-configuration again. Keyboard focus moves to **Cancel** when the confirmation opens. Escape or **Cancel** closes it
-and returns focus to **Go live…**. **Switch to dry run** needs no confirmation. Settings also lists the health settings with
-where each value comes from (worker override, saved setting, config.toml or default) and the `cipool settings`
-command to change them, plus placement, pool labels and the usage ledger.
-
-*Changes from today:* the go-live confirmation explains the effect and links to the dry-run acceptance checks.
-
-### P11. See which jobs should move to the pool (Owner)
-**Recommendations** shows journey 27 in the dashboard. For each account it lists, this month to date (or the last 30
-days), the jobs to move to the pool with the hosted minutes and dollars each would save, the jobs to keep hosted and
-why (Windows, macOS, Arm, a larger runner, or a p90 over the threshold), the jobs already on the pool, and the jobs
-with too few runs. Each row says what to change: for a pool candidate, make that job's `runs-on` read `CI_RUNNER`
-(`cipool workflow patch <file>` shows the change). The screen is read-only and labelled as advice; CIPool never edits
-workflows or routing because of it.
-
-*Changes from today:* the advice from `cipool recommend` is available without a terminal.
-
-## Use cases at a glance
-
-| Situation | What cipool does |
+| **Operator** | Runs the controller, owns the App, approves credentials, workers and repositories, decides on going live, owns recovery |
+| **Account or organization owner** | Approves the App installation and repository scope. A personal owner approves the billing read separately |
+| **Repository maintainer** | Reviews workflow routing and trust, checks results in GitHub, decides whether a job can safely be re-run |
+| **Worker maintainer** | Owns a machine in the pool. Verifies host identity, runtime, isolation and limits. Drains and retires it |
+| **Outside operator, contributor** | Self-hosts CIPool for their own accounts, or fixes and extends it with synthetic evidence |
+
+## How to read a journey
+
+- **Today:**
+  - *Works* means verified on real services.
+  - *Simulated* means checked with simulated GitHub or workers only.
+  - *Partial* means some steps exist.
+  - *Broken* means a confirmed defect breaks the journey.
+  - *Planned* means not built.
+- **Complete when** is the evidence that closes the journey. That evidence must come from real services unless the journey says otherwise.
+
+---
+
+## A. Set up in dry run
+
+### J-01 · Install CIPool and reach a verified dry run (Operator)
+1. Start the controller from the verified image or Compose on loopback. Persistent state is private.
+2. Get started shows health, mode and the next missing prerequisite.
+3. Create the App. Each permission is explained, and you choose public or private depending on whether other accounts will install it.
+4. Install on selected private repositories. Authorize the billing read, or choose estimate mode.
+5. Add one worker (J-03). Run the routing preview and check the available readiness evidence.
+
+**Today:** *Partial.* Installation, repository access and billing are verified on real GitHub. Fresh App creation through the public HTTPS callback remains unverified. The manifest defaults to public visibility. A single readiness report is planned.
+**Complete when:** a fresh operator reaches a healthy dry run through the documented path. Cancelled, denied and timed-out steps each give a next action, and the operator can return after a restart. Desktop, phone and keyboard all work.
+**Epics:** F01, F02, F03, F06
+
+### J-02 · Bring in another account (Operator, Account owner)
+The account owner installs the App on chosen private repositories and authorizes the billing read, or the operator sets estimate mode. App configuration, installation, repository access and billing show as separate states. Pending and denied consent are distinguished from verified consent.
+**Today:** *Works* for personal accounts.
+**Complete when:** a second account authorizes its own installation without exposing unrelated repositories or machines.
+**Epics:** F01, F12, F19
+
+### J-03 · Add a Linux worker (Operator, Worker maintainer)
+1. Pick a tailnet peer, or an SSH host on any port or alias.
+2. Prepare the dedicated login and verify the selected rootless runtime and network policy for this host. A managed bootstrap is a follow-up option.
+3. Confirm the host fingerprint through a trusted channel, then pin it.
+4. The connection check and egress probe pass. Set slots and scope, and enable as a separate step.
+
+**Today:** *Partial.* The bootstrap and checks run on real hosts. Rootless is opt-in. No network, firewall or probe is installed. The connection check uses the configured OpenSSH connection, including aliases and custom ports in simulated checks. Real host and proxy verification remains open.
+**Complete when:** the dashboard tells apart an offline peer, a DNS or port problem, a changed host key, a failed login, a runtime failure, and a worker that is connected but not live-ready. The first rootless Linux profile is live-ready only with verified effective limits and a passing isolation check.
+**Epics:** F04, F06, F08, F10, F12
+
+### J-04 · Add a free Oracle Always Free instance (Operator)
+Follow the Oracle guide (arm64 shape, Tailscale). Bootstrap as in J-03. The capability report shows arm64, memory and disk. Jobs that assume x64 or `ubuntu-latest` tools are flagged, and the parity image is offered. The guide explains Oracle's idle-reclaim rule.
+**Today:** *Planned.* Architecture labels work. Recommendations always mark arm64 as "keep hosted".
+**Complete when:** an arm64 worker runs a real approved job, and a reclaimed instance is detected and explained (J-19).
+**Epics:** F18, F02
+
+### J-05 · Add a laptop or home machine (Worker maintainer)
+Bootstrap it as an *opportunistic* worker with few slots. Set its schedule: nights, only when idle, on AC power, below a temperature. When it sleeps, it is skipped. A machine behind NAT with no tailnet enrolls through an outbound agent (later).
+**Today:** *Partial.* The opportunistic class and online state work. Schedules and the agent are planned.
+**Complete when:** a worker outside its window takes no new jobs and finishes the one it is running.
+**Epics:** F18, F21
+
+### J-06 · Use a Kubernetes namespace as a worker (Operator)
+Apply the dedicated namespace, launcher Role, admission policy and egress. Verify the selected image and any image admission rule separately. Run the connection check. Confirm a real approved job uses the intended namespace, image and limits.
+**Today:** *Simulated,* plus real ARM64 jobs on two K3s clusters. The policy was checked on a throwaway cluster only.
+**Complete when:** the profile admits only the intended runner pods, denies the rest, and cleans up. A missing or inconclusive policy check keeps the worker out of live use.
+**Epics:** F09
+
+### J-07 · Make a repository routable (Operator, Repository maintainer)
+1. `cipool workflow lint` shows each `runs-on` line and flags dangerous patterns. Planned advisory checks report deploy, OIDC, release and agent patterns. The maintainer verifies which workflows can match runner labels in GitHub.
+2. Review the suggested one-line diff and apply it in GitHub. Pull-request events stay hosted.
+3. Enable the repository with its priority and caps. A workflow change triggers a new trust decision (J-25).
+
+**Today:** *Partial.* Lint and patch cover routing lines only, so a deploy job can be routed if it is patched.
+**Complete when:** a private fixture has a verified routing contract tied to its workflow revision, and blocked repositories show the reason.
+**Epics:** F11
+
+### J-08 · Decide on and run a canary (Operator)
+1. Use the readiness results on an isolated repository fixture. Check the approved workflow scope and revision for every matching job. Unknown or changed scope and hosted-only matches block new provisioning. GitHub controls assignment to runners that already exist.
+2. Record owner approval for one repository and one non-deployment workflow. Show the actor when an authenticated identity is available.
+3. Run the job. Watch registration, assignment, limits and cleanup. Drain mid-job and confirm the job finishes.
+4. Roll back (J-23).
+
+**Today:** *Partial.* UI, API, CLI and live startup enforce runner config. Full operational readiness and approved scope are pending. Prior K3s job evidence does not cover this rootless Linux canary.
+**Complete when:** every item on the roadmap's canary checklist is recorded.
+**Epics:** F06, F07, F08, F10, F11, F13, F14
+
+### J-09 · Pool an organization's repositories (Operator, Organization owner)
+An org admin installs the App. Billing is read with the installation token, with no personal sign-in.
+**Today:** *Simulated only.*
+**Complete when:** a real organization's permissions, billing response and repository access are verified, and the runner-group behavior is recorded.
+**Epics:** F19
+
+---
+
+## B. A normal month
+
+### J-10 · A normal day with minutes left (Repository maintainer)
+Jobs run hosted, and CIPool only watches.
+**Today:** *Simulated.*
+**Complete when:** a fresh qualifying hosted job starts and the dashboard explains the observed route.
+**Epics:** F15
+
+### J-11 · The allowance is about to run out (Operator)
+1. Review observed usage coverage and the reserve. A forecast is a follow-up if it improves planning.
+2. At the reserve, eligibility and known usage determine future routing. Reconcile eligible compute in dollars by SKU and billing period.
+3. With usage unknown, routing holds its current target.
+
+**Today:** *Simulated,* on a minute estimate, with no forecast.
+**Complete when:** the operator can explain which future jobs go where, and the ledger matches GitHub billing on the documented sample.
+**Epics:** F13, F15
+
+### J-12 · A new month (Operator)
+Routing returns to hosted at rollover, and the ledger restarts.
+**Today:** *Simulated.*
+**Complete when:** the previous month’s usage cannot trigger a new-month write and new observations drive the next decision.
+**Epics:** F15
+
+### J-13 · A busy pool or an urgent repository (Operator)
+The queue shows each job's wait reason. Raise a repository's priority or give it a temporary boost, and see when the boost expires. Fair placement stops one account starving the others.
+**Today:** *Simulated.* Fairness beyond priority and age is planned.
+**Complete when:** two approved accounts share the pool under contention, as the roadmap's Phase 2 requires.
+**Epics:** F18
+
+### J-14 · Which jobs should move to the pool? (Operator)
+Recommendations rank jobs by p90 minutes and use real worker capability. Waste findings suggest `concurrency`, path filters and fewer duplicate triggers. The maintainer applies changes through J-07.
+**Today:** *Simulated.* Waste findings are planned.
+**Complete when:** a maintainer can see the estimate and sample size and decide whether to apply the suggested workflow change.
+**Epics:** F15, F18
+
+### J-15 · Did pooling help? (Operator)
+See queue and run time on matched hosted and pool samples, and a monthly savings figure that states its assumptions: power, a possible self-hosted fee, and operator time.
+**Today:** *Partial.*
+**Complete when:** usage totals reconcile on the sample, and every claim states the sample size, rates and uncertainty.
+**Epics:** F15
+
+---
+
+## C. When things go wrong
+
+### J-16 · A worker keeps failing to start runners (Operator)
+A launch fails: a bad pull, a name clash, a full disk. CIPool sees the exit within one tick, backs the worker off, and raises one alert with a redacted error. Jobs go elsewhere.
+**Today:** *Broken.* A delayed client exit can be lost after the initial 0.2-second wait. Re-registration cadence and repeated launch-failure alerts need end-to-end tests. FIX-12 currently covers local stuck-runner alerts.
+**Complete when:** a delayed failure is detected, retries are bounded, and one alert appears per failure streak.
+**Epics:** F07
+
+### J-17 · Something is stuck (Operator)
+Report a long-waiting job with its wait reason. Track runner deadlines separately. Apply a backend limit only for the verified profile and show any unresolved stop.
+**Today:** *Partial.* Stuck runners raise one deduplicated local alert by default without automatic recovery. Simulated health passes verify that behavior. Default stuck-runner alerts are not sent to ntfy. The Docker deadline remains open, as do real-service alert-delivery checks.
+**Complete when:** a deadline holds on every backend and every stuck runner produces an alert.
+**Epics:** F07, F08
+
+### J-18 · Every worker is down (Operator)
+Within minutes, routed repositories with allowance left go back to hosted. With no allowance left, CIPool follows the repository's chosen policy (stay queued, pay for hosted, or ask) and escalates.
+**Today:** *Partial.* With known remaining allowance, the default 600-second router cycle can choose hosted. With exhausted allowance, the current path can leave the route on the pool and raise an alert. Unknown usage holds the route.
+**Complete when:** killing every worker in a simulation flips routing within the window, and an exhausted allowance follows the chosen policy.
+**Epics:** F13
+
+### J-19 · A worker goes silent (Worker maintainer, Operator)
+A laptop sleeps, a network drops, or Oracle reclaims an instance. The operator sees heartbeat age and how to drain. Automatic drain depends on the configured remediation policy. A job that was running shows as *possibly lost*, using GitHub's last state, and is left for an explicit re-run decision.
+**Today:** *Simulated* (heartbeat history, classification, unblock).
+**Complete when:** healthy work continues, unknown work stays visible, and the lost worker recovers or clears within measured bounds.
+**Epics:** F07, F13, F18
+
+### J-20 · The controller is down (Operator)
+The watchdog exits on a stuck loop so the configured supervisor can restart the controller. If the controller stays down, follow the offline runbook to set routed repositories back to hosted by hand. An external watchdog comes later, only if downtime evidence warrants it. On return, compare routing by read-back and respect ownership and operator override.
+**Today:** *Partial.* The variable keeps its last value, and the steps are only in the rollback guide.
+**Complete when:** the runbook restores hosted routing with the controller off, and the returning controller doesn't overwrite it.
+**Epics:** F13, F16
+
+### J-21 · A repository leaves the pool (Operator)
+Choose “disable and restore hosted” to stop new provisioning and request recovery in one action. In live mode CIPool restores and reads back the variable when the same private repo is writable through the approved App and the observed value matches a recorded CIPool write. Dry mode reports the next step without writing. Public, archived, transferred or inaccessible repos and ownership conflicts show blocked recovery and owner steps. Review already queued jobs separately.
+**Today:** *Gap confirmed.* Leaving the normal routing set can leave a stale variable. Manual hosted recovery exists.
+**Complete when:** an authorized restore is read back, and each blocked or ambiguous case preserves external ownership and tells the operator what to do next.
+**Epics:** F13
+
+### J-22 · A job was queued on the wrong target (Repository maintainer)
+Inspect scheduler state after routing changes. Verify how a fresh run reads the target. Handle an existing queued or failed job as a separate operator decision based on idempotency and protection rules.
+**Today:** *Manual.* Whether a re-run reads the new variable is unverified.
+**Complete when:** the operator confirms the new job’s target and records whether older queued work was left, cancelled or retried.
+**Epics:** F25
+
+### J-23 · Roll back, or leave CIPool (Operator)
+1. Switch to dry run.
+2. Restore the variable manually in GitHub and read back the result. The disable-and-restore action in J-21 can automate an authorized recovery while live. Dry mode issues no routing writes.
+3. Follow the full [rollback procedure](guides/rollback-and-drain.md#roll-back-a-repository), including stopping the controller, checking again after a router interval, and repeating the hosted restore if a late write reappears. Only then observe a **new** job running hosted. Rehearse forced timing in simulation first.
+4. Decide what to do with jobs already queued.
+5. Uninstall removes the login, containers, network and rules.
+
+**Today:** *Partial and manual.* The late-write timing is unmeasured.
+**Complete when:** a new run uses hosted, the variable stays as intended, and old jobs are accounted for.
+**Epics:** F13, F16
+
+---
+
+## D. Security operations
+
+### J-24 · A fork pull request arrives (Operator)
+CIPool excludes fork and untrusted demand from provisioning and disallows public repository admission. The maintainer ensures untrusted workflows cannot match the labels of an already available runner in GitHub.
+**Today:** *Simulated,* with a regression matrix.
+**Complete when:** the fixture denies provisioning for untrusted demand and the canary’s GitHub-side workflow scope is verified.
+**Epics:** F11
+
+### J-25 · A workflow file changes (Operator)
+Discovery sees the change, re-lints it, and alerts on new risk or an unexpected author. Routing for that repository can pause until it is approved again.
+**Today:** *Planned.*
+**Complete when:** a revision change makes stale approval visible and follows the repo’s configured policy.
+**Epics:** F11
+
+### J-26 · A runner CIPool didn't create appears (Operator)
+Discovery reports self-hosted runners on enabled repositories that CIPool didn't register. An unfamiliar runner matching eligible labels can receive a pool job. The operator removes it explicitly. CIPool never deletes it automatically.
+**Today:** *Planned.* Worker container names and Kubernetes pods already have some local audit coverage.
+**Complete when:** a manually registered runner is reported within one cycle, and an incomplete inventory is never shown as clean.
+**Epics:** F17
+
+### J-27 · Suspected compromise (Operator)
+1. Enter dry mode, quarantine affected capacity and restore hosted routing within confirmed authority. The operator decides what happens to active jobs, then checks cleanup and records unresolved repairs.
+2. Follow the printed rotation checklist: App key, SSH, Tailscale node, then tokens.
+3. Read the audit log.
+
+**Today:** *Planned.* The steps exist only as separate commands.
+**Complete when:** a rehearsal on a test account confirms revocation, hosted routing and the fate of active runners, and reports any partial failure.
+**Epics:** F16, F12, F14
+
+### J-28 · Rotate credentials (Operator)
+Add a new App key, verify it, and remove the old one with no downtime. Rotate the SSH key by re-running the bootstrap, and later move to short-lived certificates. `cipool secrets list` shows each credential's age and last use.
+**Today:** *Partial.* SSH rotation works. App key rotation is manual.
+**Complete when:** a rehearsed rotation confirms the replacement works and the previous credential no longer does.
+**Epics:** F12, F21
+
+### J-29 · Give the main account access to other accounts' repositories (Operator)
+This is optional and separate from setup. The plan lists only enabled private repositories and the exact role, needs deliberate selection before granting write access, and records an audit entry.
+**Today:** *Overbroad.* The confirmed plan can grant push on public or unadmitted owned repos. Archived entries are excluded. Use narrower selection or retire this option.
+**Complete when:** preview and apply show the same approved repo and role or stop on scope drift. Archived, public and unapproved repos receive no grant.
+**Epics:** F05
+
+<a id="20-an-account-owner-wont-do-the-usage-sign-in-owner-account-owner"></a>
+
+### J-30 · A usage token stops working, or an owner won't sign in (Operator)
+Routing holds on a calibrated estimate, or estimate mode is used. The UI separates calibrated, incomplete, stale and unavailable estimates. If the selected App credential fails, live controller operations surface the failure and keep the approved identity boundary.
+**Today:** *Simulated.* The silent `gh` fallback exists.
+**Complete when:** missing or revoked consent shows the data and credential states independently and no silent identity change occurs.
+**Epics:** F12, F15
+
+---
+
+## E. Upkeep
+
+### J-31 · Weekly upkeep and disk (Worker maintainer)
+A timer pulls the pinned image and prunes labeled stopped containers, old runner images and build cache, never touching active jobs. A worker low on disk takes no jobs and alerts.
+**Today:** *Partial.* Images and cache pile up, and there is no disk gate.
+**Complete when:** cleanup preserves live jobs and unrelated artifacts, while documented disk pressure keeps new work out.
+**Epics:** F08
+
+### J-32 · GitHub releases a new runner version (Operator)
+CI opens a rebuild PR. The controller warns before the pinned runner falls behind GitHub's window, and readiness fails outside the applicable documented support window.
+**Today:** *Partial.* A weekly release check exists. The source pin matched the latest upstream release queried at review time.
+**Complete when:** the operator can verify the digest’s actual runner version and applicability of the support window.
+**Epics:** F02
+
+### J-33 · Upgrade or move the controller (Operator)
+An upgrade takes a consistent backup, migrates, and rolls back on failure. To move hosts, restore into a clean controller in dry run, re-seed credentials from their protected source, run `doctor`, then opt workers and repositories back in.
+**Today:** *Partial.* One disposable Compose migration has been done.
+**Complete when:** a disposable restore keeps intended policy without replaying stale changes.
+**Epics:** F16, F03
+
+### J-34 · Check the fleet remotely (Operator)
+Open the dashboard from a phone through Tailscale Serve and the sign-in proxy. Data shows its age and the next action. A refresh keeps edits in progress.
+**Today:** *Partial.* Unauthenticated requests are rejected in a real deployment, but a full sign-in is unverified.
+**Complete when:** authentication is required, refresh preserves edits and errors show the next action on desktop and phone.
+**Epics:** F14, F01
+
+### J-35 · Inspect health and traces (Operator)
+`/healthz`, Prometheus, OTLP, and shipped Grafana dashboards and alert rules, with no private data sent to outside telemetry.
+**Today:** *Simulated.* No dashboards are shipped.
+**Complete when:** the operator can identify a failed loop or stale signal using redacted local diagnostics.
+**Epics:** F15
+
+### J-36 · Keep a worker for one account (Operator, Worker maintainer)
+A per-worker allow-list restricts placement. The routing health check counts only workers each repository may use.
+**Today:** *Partial.* Placement honors allow-lists, but the router's health check ignores them.
+**Complete when:** a repository without an eligible healthy worker sees that reason even when another worker is online.
+**Epics:** F13, F18
+
+### J-37 · Retire a worker, repository or installation (Operator)
+Drain the worker or stop new placements. Return repositories to hosted (J-21). Verify cleanup of busy jobs and runners. Revoke the login or installation if nothing else needs it. Follow the data-removal steps.
+**Today:** *Partial.*
+**Complete when:** new jobs run hosted, the retired resource cannot be admitted again, and everything else keeps working.
+**Epics:** F12, F13, F16, F17
+
+---
+
+## F. Community
+
+### J-38 · An outside operator evaluates and adopts CIPool
+Read the support limits, try `cipool demo`, verify the release artifact, and follow J-01 with your own App and key. Record time and where setup stalled. With consent, report minutes moved, queue time and setup effort.
+**Today:** *Planned.* The five-minute path was checked on a local image only.
+**Complete when:** another operator reproduces the documented flow and the published artifact matches its build identity.
+**Epics:** F19, F02, F01
+
+### J-39 · A contributor fixes a bug or adds a backend
+Run the full suite without credentials or root, implement `WorkerBackend`, run the applicable tests and follow the current contribution policy. Security issues go through private disclosure.
+**Today:** *Partial.* The interface exists. There is no contract suite yet.
+**Complete when:** the contributor can run relevant offline tests and use the disclosure route without including live credentials.
+**Epics:** F02, F19
+
+---
+
+## G. Later (only when the epic's condition holds)
+
+### J-40 · Optional integrations (Operator)
+FleetHub leases a free instance as a worker with a short-lived identity, or Fluffle submits a review task with only a credential reference. CIPool shows where each observation came from and how old it is. A disconnection never silently changes routing.
+**Complete when:** disabling the integration leaves the standalone controller’s routing and recovery usable.
+**Epics:** F22, F24
+
+---
+
+## Mapping from the previous journey IDs
+
+| `docs/USER_JOURNEYS.md` | Here |
 |---|---|
-| Allowance healthy | Hosted runners, no change |
-| Allowance near reserve or unreadable | Pool (unreadable keeps the last good choice, alerts after 3 failures) |
-| Month rolls over | Back to hosted automatically |
-| Pool machines offline but minutes remain | Hosted, so jobs are not stranded |
-| Pool offline and allowance exhausted | Pool anyway (queued beats blocked) plus an alert |
-| More jobs than slots | Priority, then oldest first; the rest wait in GitHub's queue |
-| One repo hogging the pool | `max-slots` cap |
-| Laptop asleep | Skipped; used last when awake |
-| Fork PR or public repo | Never reaches a pool runner |
-| Worker limited to some accounts or repositories | Other repositories' jobs use other workers or wait |
-| Token file readable by other users | Refused; that account has no credential until it is `chmod 600` |
-| New machine joins the tailnet | Appears switched off until you give it slots |
-| Kubernetes namespace declared in config | Appears switched off; slots come from config; one pod per job once enabled |
-| Account has no usable token | Shown as "token not usable"; other accounts keep working |
-| Owner won't sign in for usage | Estimate mode: usage scaled by calibration or increased by a safety margin, labelled "Estimated" |
-| Organization account | Usage read with the installation token; no sign-in. Until the organization accepts Administration (read), a note shows and routing writes hold |
-| Usage token expires | Routing continues when a usable scan and valid calibration cover enough usage. Otherwise it holds the current target. |
-| Owner wants small jobs off hosted minutes | `cipool recommend` lists pool candidates and the minutes they would save; the owner edits the workflow |
-| Runner never got a job | Reaped after idle timeout, registration removed |
+| 1, P1 | J-01 |
+| 2, P2 | J-02 |
+| 3 | J-29 |
+| 4, P7 | J-07 |
+| 5 | J-10 |
+| 6, P8 | J-11 |
+| 7 | J-12 |
+| 8, 9, P6 | J-13 |
+| 10 | J-05, J-19 |
+| 11 | J-18 |
+| 12 | J-24 |
+| 13 | J-22 |
+| 14 | J-31 |
+| 15, 22 | J-15 |
+| 16, 25 | J-17, J-19 |
+| 17, P10 | J-08, J-23 |
+| 18 | J-20 |
+| 19 | J-35 |
+| 20, 21 | J-30 |
+| 23 | J-36 |
+| 24 | J-34 |
+| 26, P3 | J-03 |
+| 27, P11 | J-14 |
+| 28 | J-09 |
+| 29 | J-06 |
+| P4 | J-01 (`doctor`) |
+| P5 | J-08, J-19 |
+| P9 | J-27 (audit), J-15 |
 
-### Restore hosted routing before leaving the pool
-
-If an enabled workflow uses `CI_RUNNER` and the Repositories page shows **Pool**, pause routing writes as
-described in [rollback and drain](guides/rollback-and-drain.md), then restore its hosted target in GitHub. Finish or cancel queued pool jobs before disabling the repository or revoking workflow verification.
-Start a new run to verify the hosted target.
+Phase 0 addresses the partial readiness gate (J-08), delayed launch failures (J-16), offboarding recovery (J-21), and overbroad collaborator scope (J-29).

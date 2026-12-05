@@ -127,10 +127,11 @@ class ExecutorPaths(unittest.TestCase):
         self.assertEqual(self.ssh(rec, host="bad host;rm").check_connection(), "unreachable")
         self.assertEqual(self.ssh(rec, host=None).check_connection(), "unreachable")
         self.assertEqual(rec.calls, [])
-        ok_sock = mock.MagicMock()
-        with mock.patch.object(machines.socket, "create_connection", return_value=ok_sock) as conn:
+        with mock.patch.object(machines.socket, "create_connection") as conn:
             self.assertEqual(self.ssh(Recorder(res(255))).check_connection(), "worker_access")
-            conn.assert_called_with(("w.example.test", 22), timeout=2)
+            conn.assert_not_called()
+            self.assertEqual(self.ssh(Recorder(res(255, err="No route to host"))).check_connection(),
+                             "unreachable")
             self.assertEqual(self.ssh(Recorder(OSError())).check_connection(), "worker_access")
             self.assertEqual(self.ssh(Recorder(res(1))).check_connection(), "docker_access")
             self.assertEqual(self.ssh(Recorder(res(0))).check_connection(), "ready")
@@ -138,8 +139,6 @@ class ExecutorPaths(unittest.TestCase):
             rec = Recorder()
             self.assertEqual(self.ssh(rec, ssh_user="-oProxy=x").check_connection(), "worker_access")
             self.assertEqual(rec.calls, [])
-        with mock.patch.object(machines.socket, "create_connection", side_effect=OSError):
-            self.assertEqual(self.ssh(Recorder(res(0))).check_connection(), "unreachable")
 
     def test_ssh_command_shape_and_user(self):
         cmd = self.ssh(Recorder(), ssh_user="ci")._command("echo hi")

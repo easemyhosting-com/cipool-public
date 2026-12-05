@@ -23,10 +23,55 @@ class DefaultHome(unittest.TestCase):
 
     def test_no_path_uses_default_home(self):
         with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.dict(os.environ, {"CIPOOL_HOME": os.path.join(tmp, "nested")}):
-                d = DB()
+            home = os.path.join(tmp, "nested")
+            old_umask = os.umask(0o022)
+            try:
+                with mock.patch.dict(os.environ, {"CIPOOL_HOME": home}):
+                    d = DB()
+            finally:
+                os.umask(old_umask)
+            self.assertEqual(os.stat(home).st_mode & 0o777, 0o700)
+            self.assertEqual(os.stat(d.path).st_mode & 0o777, 0o600)
             self.assertEqual(d.path, os.path.realpath(os.path.join(tmp, "nested", "cipool.db")))
             self.assertTrue(os.path.exists(d.path))
+
+    def test_new_database_and_wal_sidecars_are_private_under_normal_umask(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "cipool.db")
+            old_umask = os.umask(0o022)
+            try:
+                DB(path)
+                connection = sqlite3.connect(path)
+                connection.execute("CREATE TABLE private_state(value TEXT)")
+                connection.execute("INSERT INTO private_state VALUES('state')")
+                connection.commit()
+                try:
+                    for suffix in ("", "-wal", "-shm"):
+                        self.assertEqual(os.stat(path + suffix).st_mode & 0o777, 0o600, suffix)
+                finally:
+                    connection.close()
+            finally:
+                os.umask(old_umask)
+
+    def test_existing_state_directory_stays_accessible_to_its_configured_group(self):
+        with tempfile.TemporaryDirectory() as home:
+            os.chmod(home, 0o770)
+            with mock.patch.dict(os.environ, {"CIPOOL_HOME": home}):
+                db = DB()
+            with db.operation("dispatch") as acquired:
+                self.assertTrue(acquired)
+            self.assertEqual(os.stat(home).st_mode & 0o777, 0o770)
+            self.assertEqual(os.stat(db.path).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(f"{db.path}.dispatch.lock").st_mode & 0o777, 0o600)
+
+    def test_existing_database_permissions_are_not_changed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "existing.db")
+            with sqlite3.connect(path) as connection:
+                connection.execute("CREATE TABLE existing(value TEXT)")
+            os.chmod(path, 0o640)
+            DB(path)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o640)
 
 
 class FileBacked(unittest.TestCase):

@@ -10,7 +10,8 @@ DEFAULTS = {
     "heartbeat_retention_h": 24,
     "stale_heartbeat_s": 300,
     "stuck_runner_s": 21600,  # GitHub's job limit on hosted runners
-    "auto_unblock": "off",
+    # Report stuck runners by default; destructive reaping remains an explicit opt-in.
+    "auto_unblock": "report",
 }
 RANGES = {
     "heartbeat_retention_h": (1, 168),

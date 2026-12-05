@@ -393,6 +393,9 @@ class WorkerBackend:
         raise NotImplementedError
 
 
+SSH_UNREACHABLE_DETAIL = "SSH connection to worker failed"
+
+
 def _ssh_failure_detail(stderr):
     """Return a fixed diagnosis without exposing SSH command output."""
     stderr = (stderr or "").lower()
@@ -402,8 +405,9 @@ def _ssh_failure_detail(stderr):
         return "SSH host key is missing or changed (check known_hosts)"
     if "permission denied" in stderr:
         return "SSH authentication failed (check worker login and key)"
-    if any(message in stderr for message in ("could not resolve hostname", "timed out", "connection refused")):
-        return "SSH connection to worker failed"
+    if any(message in stderr for message in ("could not resolve hostname", "timed out", "connection refused",
+                                             "no route to host", "network is unreachable")):
+        return SSH_UNREACHABLE_DETAIL
     return ""
 
 
@@ -460,18 +464,15 @@ class Executor(WorkerBackend):
             host = self.m["host"]
             if not isinstance(host, str) or not SSH_HOST_RE.fullmatch(host):
                 return "unreachable"
-            try:
-                with socket.create_connection((host, 22), timeout=2):
-                    pass
-            except OSError:
-                return "unreachable"
         try:
-            code, _ = self._probe(timeout=5)
+            code, detail = self._probe(timeout=5)
         except TimeoutError:
             return "timed_out"
         except (OSError, ValueError):
             return "worker_access" if self.m["kind"] != "local" else "docker_access"
         if code == 255 and self.m["kind"] != "local":
+            if detail == SSH_UNREACHABLE_DETAIL:
+                return "unreachable"
             return "worker_access"
         return "ready" if code == 0 else "docker_access"
 
@@ -546,6 +547,8 @@ class SSHExecutor(Executor):
         target = f"{user}@{host}" if user else host
         cmd = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
                "-o", "StrictHostKeyChecking=yes",
+               "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
+               "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no",
                "-o", "ControlMaster=auto", "-o", "ControlPersist=60",
                "-o", "ControlPath=~/.ssh/cipool-%C"]
         key = os.environ.get("CIPOOL_SSH_IDENTITY")

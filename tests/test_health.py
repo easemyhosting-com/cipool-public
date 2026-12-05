@@ -114,7 +114,7 @@ class Heartbeats(unittest.TestCase):
         self.assertFalse(m["silent"])
         self.assertEqual([x["name"] for x in m["stuck_runners"]], ["cipool-old"])
         self.assertEqual([x["name"] for x in state["stuck_runners"]], ["cipool-old"])
-        self.assertEqual(state["health_settings"]["auto_unblock"], {"value": "off", "source": "default"})
+        self.assertEqual(state["health_settings"]["auto_unblock"], {"value": "report", "source": "default"})
         for kept in ("machines", "queue", "alerts", "decisions", "health", "plan"):
             self.assertIn(kept, state)
 
@@ -250,7 +250,7 @@ class AutoUnblock(unittest.TestCase):
         return [c for c in sh.cmds if "docker rm" in " ".join(c)]
 
     def test_off_changes_nothing(self):
-        e, db, gh, sh = self.setup(None)
+        e, db, gh, sh = self.setup("off")
         report = e.health_pass()
         self.assertEqual([x["name"] for x in report["stuck_runners"]], ["cipool-stuck"])
         self.assertEqual((db.q("SELECT * FROM machines ORDER BY name"), sh.containers), self.before)
@@ -258,6 +258,22 @@ class AutoUnblock(unittest.TestCase):
         self.assertEqual(gh.deleted, [])
         self.assertEqual(db.q("SELECT * FROM decisions"), [])
         self.assertEqual(db.q("SELECT * FROM alerts"), [])
+
+    def test_default_reports_once_without_mutating_runner_or_worker_state(self):
+        e, db, gh, sh = self.setup(None, live=True)
+        notified = []
+        e.notify = lambda *args: notified.append(args)
+        self.assertEqual(e.health_settings()["auto_unblock"], {"value": "report", "source": "default"})
+        runners_before = db.q("SELECT * FROM runners ORDER BY name")
+        e.health_pass()
+        e.health_pass()
+        alerts = db.q("SELECT kind, key FROM alerts WHERE resolved_at IS NULL")
+        self.assertEqual([(a["kind"], a["key"]) for a in alerts], [("stuck-runner", "cipool-stuck")])
+        self.assertEqual((db.q("SELECT * FROM machines ORDER BY name"), sh.containers), self.before)
+        self.assertEqual(notified, [])
+        self.assertEqual(db.q("SELECT * FROM runners ORDER BY name"), runners_before)
+        self.assertEqual((self.docker_rm(sh), gh.deleted), ([], []))
+        self.assertEqual(db.q("SELECT * FROM decisions"), [])
 
     def test_report_raises_an_alert_and_changes_nothing(self):
         e, db, gh, sh = self.setup("report")
@@ -268,6 +284,26 @@ class AutoUnblock(unittest.TestCase):
         self.assertEqual((db.q("SELECT * FROM machines ORDER BY name"), sh.containers), self.before)
         self.assertEqual((self.docker_rm(sh), gh.deleted), ([], []))
         self.assertEqual(db.q("SELECT * FROM decisions"), [])
+
+    def test_explicit_live_report_delivers_one_configured_notification(self):
+        e, _, _, _ = self.setup("report", live=True)
+        notified = []
+        e.notify = lambda *args: notified.append(args)
+        e.health_pass()
+        e.health_pass()
+        self.assertEqual([alert[:2] for alert in notified], [("stuck-runner", "cipool-stuck")])
+
+    def test_explicit_live_report_notifies_for_an_existing_default_alert_once(self):
+        e, db, _, _ = self.setup(None, live=True)
+        notified = []
+        e.notify = lambda *args: notified.append(args)
+        e.health_pass()
+        self.assertEqual(notified, [])
+        e.set_health_setting("auto_unblock", "report")
+        e.health_pass()
+        e.health_pass()
+        self.assertEqual([alert[:2] for alert in notified], [("stuck-runner", "cipool-stuck")])
+        self.assertEqual(len(db.q("SELECT id FROM alerts WHERE resolved_at IS NULL")), 1)
 
     def test_reap_removes_only_the_stuck_container_and_records_it(self):
         e, db, gh, sh = self.setup("reap", live=True)
@@ -402,7 +438,7 @@ class HealthCLI(CLITestCase):
         self.assertRegex(out, r"stuck_runner_s +3600 +worker")
         self.run_cli("settings", "unset", "auto_unblock")
         _, out, _ = self.run_cli("settings", "get", "auto_unblock")
-        self.assertRegex(out, r"auto_unblock +off +default")
+        self.assertRegex(out, r"auto_unblock +report +default")
 
     def test_health_table(self):
         db = self.seed()
@@ -412,7 +448,7 @@ class HealthCLI(CLITestCase):
         self.assertEqual(code, 0)
         self.assertIn("worker-a", out)
         self.assertIn("1024", out)
-        self.assertIn("auto_unblock: off (from default)", out)
+        self.assertIn("auto_unblock: report (from default)", out)
 
 
 if __name__ == "__main__":

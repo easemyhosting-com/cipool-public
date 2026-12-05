@@ -1,15 +1,13 @@
 """Serve an offline dashboard fixture from a disposable SQLite file."""
 import argparse
-import contextlib
 import signal
 import sys
 import tempfile
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 from test_cipool import add_machine, add_repo, make_engine, queue_job
-from cipool import capacity, kubernetes, machines, usage
+from cipool import capacity, kubernetes, usage
 from cipool.db import DB
 from cipool.router import HOSTED, fleet_value
 from cipool.server import serve
@@ -145,8 +143,6 @@ def main():
             for login in ("alice", "bob"):
                 fixture.db.x("INSERT INTO owners(login,token_ok) VALUES(?,1)", (login,))
             seed(fixture, github, args.scenario == "scale")
-        # Stay offline: the connection check's port-22 probe always succeeds instead of opening a socket.
-        machines.socket = SimpleNamespace(create_connection=lambda *a, **k: contextlib.nullcontext())
         # Preserve the fixture if Discover is used from the preview.
         fixture.discover = lambda: None
         fixture.connect_tailscale = lambda: {

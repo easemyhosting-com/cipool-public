@@ -26,7 +26,7 @@ reserve_memory_mib = 512
 # heartbeat_retention_h = 24     # 1-168
 # stale_heartbeat_s = 300        # 30-86400; no successful heartbeat for this long = worker silent
 # stuck_runner_s = 21600         # 600-432000; running this long with no completed job = stuck
-# auto_unblock = "off"           # off | report (alert) | reap (remove stuck runners, drain silent workers)
+# auto_unblock = "report"        # off | report (alert) | reap (remove stuck runners, drain silent workers)
 
 [runner]
 # Live mode requires a verified digest and an entrypoint that reads JIT from stdin.

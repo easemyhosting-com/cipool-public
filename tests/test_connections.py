@@ -82,6 +82,32 @@ class SSHProbeDetails(unittest.TestCase):
                 self.assertIn(expected, detail)
                 self.assertNotIn("private-data.example.invalid", detail)
 
+    def test_ssh_command_honors_alias_and_disables_client_forwarding(self):
+        machine = {"kind": "manual", "host": "worker-alias", "ssh_user": "cipool"}
+        command = machines.SSHExecutor(machine, {}, FakeRun(res()))._command("true")
+        self.assertIn("cipool@worker-alias", command)
+        for option in ("BatchMode=yes", "StrictHostKeyChecking=yes", "ForwardAgent=no",
+                       "ForwardX11=no", "ClearAllForwardings=yes", "PermitLocalCommand=no"):
+            self.assertIn(option, command)
+        self.assertNotIn("-p", command)
+
+    def test_connection_check_uses_ssh_for_configured_alias_or_proxy(self):
+        machine = {"kind": "manual", "host": "worker-alias", "ssh_user": "cipool"}
+        fake = FakeRun(res(0, "27|x86_64|rootless"))
+        with mock.patch.object(machines.socket, "create_connection", side_effect=AssertionError("direct TCP probe")):
+            status = machines.SSHExecutor(machine, {}, fake).check_connection()
+        self.assertEqual(status, "ready")
+        self.assertEqual(fake.calls[0][-2], "cipool@worker-alias")
+
+    def test_connection_status_keeps_network_and_auth_failures_distinct(self):
+        machine = {"kind": "static-ssh", "host": "worker.example.invalid", "ssh_user": "cipool"}
+        for stderr, expected in (("ssh: connect to host worker port 2200: Connection refused", "unreachable"),
+                                 ("Permission denied (publickey)", "worker_access"),
+                                 ("Host key verification failed", "worker_access")):
+            with self.subTest(stderr=stderr):
+                executor = machines.SSHExecutor(machine, {}, FakeRun(res(255, err=stderr)))
+                self.assertEqual(executor.check_connection(), expected)
+
 
 
 class TailscaleState(unittest.TestCase):
