@@ -120,6 +120,10 @@ docker exec cipool cipool router --repo OWNER/REPO
 labels: each reads "Would start a runner on" followed by the worker name, or the reason it waits. The queue stays
 empty until a workflow asks for the pool. Dry run does not write repository variables or start runners, but the enable command does record local state.
 
+For the first rootless Linux Docker canary, review scoped setup and runtime evidence with
+`cipool readiness --repo OWNER/REPO --worker WORKER`. Probe flags, exit status and the remaining evidence
+checks are in the [CLI reference](docs/REFERENCE.md#readiness-report).
+
 For a long-running controller with Tailscale and remote access, use the
 [Docker Compose guide](docs/guides/controller-docker-compose.md). For every step in detail, follow
 [Onboarding](docs/ONBOARDING.md).

@@ -72,6 +72,7 @@ Everything in the dashboard is also in the CLI:
 | `repo OWNER/REPO --enable --priority 0-9 --max-slots N --verify-workflow\|--revoke-workflow` | Repos in the pool (9 is served first) |
 | `owner NAME --allowance N --reserve N --hysteresis N` | Billing per account (dashboard API also accepts `usage_mode`: `auto` or `estimate`) |
 | `router [--apply] [--owner X] [--repo Y]` | Preview routing, or reconcile a full repo name with `--apply` while in live mode |
+| `readiness --repo OWNER/REPO --worker NAME` | Report evidence for one rootless Linux Docker worker and repository |
 | `queue` | Show jobs, their IDs, priority, and assigned runner when known |
 | `prioritize JOB_ID [--undo]` | Move a queued pool request up the provisioning order for up to an hour |
 | `mode live\|dry` | Global safety switch |
@@ -91,6 +92,36 @@ Everything in the dashboard is also in the CLI:
 
 Use `cipool machine NAME --container-engine docker|podman` to select the CLI on a disabled container worker after
 its active runners have left. See [worker runtime selection](DOCKER.md#choose-a-worker-runtime).
+
+## Readiness report
+
+Run this from the controller, using its database, App credentials and SSH configuration.
+
+```sh
+cipool readiness --repo OWNER/REPO --worker WORKER --probe-worker --probe-github
+```
+
+With both probe flags omitted, the command reads controller state, checks the local App files and `gh`
+credential store, and queries the local Tailscale daemon if applicable. It opens SQLite read-only.
+A discovery record is stale after three discovery intervals. Recent discovery is historical evidence.
+Use `--probe-github` to verify the current App installation, granted repository and applicable organization
+permissions, and access to the selected private, unarchived repository. It requests a temporary metadata-only
+token for that repository. Check personal billing consent separately. A local `gh` credential is optional and
+its presence does not verify GitHub access. App-backed repository calls fail closed when the App is unavailable.
+
+`--probe-worker` opens a fresh strict SSH connection for SSH workers, using the controller's aliases and ports.
+Verify the host fingerprint out of band before pinning it. The command checks Linux and the Docker daemon's
+rootless mode, available space on the Docker data filesystem, and the cached digest and runner-version label.
+Use `--min-free-gib N` to set the disk threshold for this report. The default is 5 GiB.
+Tailscale-discovered workers require a version reported by the connected controller daemon.
+Check runner and Tailscale versions against their applicable support and advisory information.
+
+The report includes each check's scope, source and observation time when available. Required failed, stale or
+unknown evidence makes it exit 1. Complete passing evidence exits 0. Use `--json` for automation. The isolation
+probe (ISO-03) and fresh registry-pull evidence are still unavailable to the report, so the current report remains
+incomplete even when the available checks pass. Run the [canary checklist](ROADMAP.md#phase-1--one-owner-approved-live-canary)
+for effective isolation, pull and runtime validation. The report makes no routing, mode, permission or admission changes
+and leaves the canary approval process in place.
 
 ## How it works
 

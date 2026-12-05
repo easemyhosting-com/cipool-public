@@ -1,0 +1,330 @@
+"""Report current evidence for one repository and one rootless Linux Docker worker."""
+import json
+import math
+from pathlib import Path
+import re
+import shlex
+import sqlite3
+import sys
+import time
+from contextlib import closing
+
+from .appauth import AppAuth, GITHUB_LOGIN, app_manifest
+from .db import default_home
+from .github import GHError, TokenProvider
+from .machines import (BACKENDS, LocalExecutor, SSHExecutor, _run, _ssh_failure_detail, executor_for,
+                       tailscale_cmd, tailscale_configured, validate_runner_config)
+
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+REPO_NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}")
+PROBE_ERRORS = (OSError, TimeoutError, ValueError)
+GITHUB_ERRORS = (*PROBE_ERRORS, GHError, RuntimeError, KeyError, TypeError, AttributeError)
+REPO_PERMISSIONS = ("metadata", "actions", "actions_variables", "administration")
+
+
+def repository(value):
+    owner, _, name = value.partition("/")
+    if not GITHUB_LOGIN.fullmatch(owner) or not REPO_NAME.fullmatch(name) or name in (".", ".."):
+        raise ValueError("Choose a repository as OWNER/REPO.")
+    return value
+
+
+def read_scope(path, repo, worker):
+    """Read one snapshot without initializing or migrating controller state."""
+    path = Path(path or Path(default_home()) / "cipool.db").resolve()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        stored_repo = conn.execute("SELECT * FROM repos WHERE full_name=? COLLATE NOCASE", (repo,)).fetchone()
+        machine = conn.execute("SELECT * FROM machines WHERE name=?", (worker,)).fetchone()
+        return dict(stored_repo or ()), dict(machine or ())
+
+
+def result(check, scope, status, source, reason, checked_at=None, *, required=True):
+    return dict(check=check, scope=scope, status=status, source=source, reason=reason,
+                checked_at=checked_at, required=required)
+
+
+def command(run, argv, **kwargs):
+    """Suppress raw command output in failure reports, which may contain private inventory."""
+    try:
+        return run(argv, **kwargs)
+    except PROBE_ERRORS:
+        return None
+
+
+def stdout(response):
+    return (response.stdout or "").strip() if response is not None and response.returncode == 0 else ""
+
+
+def recorded_repo(repo, now, interval):
+    checked = repo.get("last_seen")
+    if type(checked) not in (int, float) or not math.isfinite(checked):
+        return "No discovery timestamp. Confirm App access with --probe-github.", None
+    if not 0 <= now - checked <= interval:
+        return "The discovery record is stale or future-dated. Confirm App access with --probe-github.", checked
+    if not repo.get("accessible"):
+        return "Discovery previously saw this repository but now marks it inaccessible. Check App repository selection.", checked
+    return "Recent discovery saw this repository. Use --probe-github to verify the current App can read it.", checked
+
+
+def github_checks(repo_name, stored, now, interval, app, tokens, probe):
+    owner = repo_name.split("/")[0]
+    try:
+        configured = app.configured()
+    except GITHUB_ERRORS:
+        configured = False
+    yield result("app_config", "controller", "configured" if configured else "fail", "local App files",
+                 "App ID and private key are configured." if configured else
+                 "Configure the App and check ownership and permissions on its credentials.", required=False)
+    fallback = bool(tokens._gh(owner))
+    yield result("gh_fallback", owner, "configured" if fallback else "unknown", "local gh credential store",
+                 "A local gh credential exists. Check its identity and grants before using it for account operations."
+                 if fallback else "No local gh credential was found. Sign in if an account operation requires gh.",
+                 now, required=False)
+
+    if not configured or not probe:
+        reason = ("Use --probe-github to check the scoped App installation." if configured else
+                  "Configure the App before checking its installation.")
+        yield result("app_installation", repo_name, "unknown" if configured else "fail", "local App files", reason)
+        reason, checked = recorded_repo(stored, now, interval)
+        yield result("repository_access", repo_name, "unknown", "controller discovery history", reason, checked)
+        yield result("required_permissions", repo_name, "unknown", "App installation grants",
+                     "Use --probe-github to inspect the installation's current grants.")
+        return
+
+    try:
+        status, installation = app.repository_installation(repo_name)
+    except GITHUB_ERRORS:
+        status, installation = 0, {}
+    installation_id = installation.get("id") if isinstance(installation, dict) else None
+    installed = status == 200 and type(installation_id) is int and installation_id > 0
+    verified = installed and "suspended_at" in installation and installation["suspended_at"] is None
+    denied = status == 404 or (installed and bool(installation.get("suspended_at")))
+    installation_status = "pass" if verified else "fail" if denied else "unknown"
+    yield result("app_installation", repo_name, installation_status, "GitHub App installation lookup",
+                 "The configured App has an active installation for this repository." if verified else
+                 "Check the App credentials, repository selection and installation suspension in GitHub.", now)
+
+    repo_status = "unknown"
+    repo_reason = "Verify the App installation before checking repository access."
+    if verified:
+        try:
+            status, repo = app.read_installation_repository(installation_id, repo_name)
+        except GITHUB_ERRORS:
+            status, repo = 0, {}
+        if status == 200 and isinstance(repo, dict) and str(repo.get("full_name")).casefold() == repo_name.casefold():
+            private = repo.get("private") is True and repo.get("archived") is False
+            repo_status = "pass" if private else "fail"
+            repo_reason = ("The App read the selected private, unarchived repository." if private else
+                           "Select a private, unarchived repository for the canary.")
+        else:
+            repo_status = "fail" if status in (401, 403, 404) else "unknown"
+            repo_reason = "Check that the App can read the selected repository, then rerun --probe-github."
+    yield result("repository_access", repo_name, repo_status, "GitHub repository API with App installation token",
+                 repo_reason, now)
+
+    grants = installation.get("permissions") if verified else None
+    account = installation.get("account") if verified else None
+    account_type = account.get("type") if isinstance(account, dict) else None
+    if not isinstance(grants, dict) or account_type not in ("Organization", "User"):
+        yield result("required_permissions", repo_name, "unknown", "GitHub App installation grants",
+                     "Check that GitHub reports the installation grants and account type.", now)
+        return
+    required = REPO_PERMISSIONS + (("organization_administration",) if account_type == "Organization" else ())
+    manifest = app_manifest("cipool", "")["default_permissions"]
+    missing = [f"{permission} ({manifest[permission]})" for permission in required
+               if grants.get(permission) != manifest[permission]]
+    yield result("required_permissions", repo_name, "fail" if missing else "pass", "GitHub App installation grants",
+                 "Review missing or mismatched grants: " + ", ".join(missing) if missing else
+                 "The installation grants match the required repository and applicable organization permissions.", now)
+
+
+def worker_run(run, argv, **kwargs):
+    if argv[0] == "ssh":
+        # OpenSSH uses the first value for each option. Force a new, strictly checked session.
+        argv = ["ssh", "-o", "ControlPath=none", "-o", "ControlMaster=no", "-o", "ControlPersist=no",
+                "-o", "UpdateHostKeys=no", "-o", "VerifyHostKeyDNS=no", *argv[1:]]
+    return run(argv, **kwargs)
+
+
+def worker_executor(machine, cfg, run):
+    kind = machine.get("kind")
+    if BACKENDS.get(kind) not in (LocalExecutor, SSHExecutor):
+        return None
+    if kind == "static-ssh" and cfg.get("ssh_hosts", {}).get(machine["name"]) != machine["host"]:
+        return None
+    return executor_for(machine, cfg["runner"], lambda argv, **kw: worker_run(run, argv, **kw))
+
+
+DOCKER_STORE = '''if [ -n "${DOCKER_CONTEXT:-}" ] || [ -z "${DOCKER_HOST:-}" ]; then
+    endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}') || exit 1
+else
+    endpoint=$DOCKER_HOST
+fi
+case "$endpoint" in unix:///*) ;; *) exit 1 ;; esac
+store=$(docker info --format '{{.DockerRootDir}}') || exit 1
+case "$store" in /*) ;; *) exit 1 ;; esac
+LC_ALL=C df -Pk "$store"'''
+
+
+def disk_check(executor, worker, now, min_free_gib):
+    try:
+        response = executor._wrap(DOCKER_STORE, timeout=15)
+        # POSIX df -P writes one row per filesystem. Read available KiB ahead of Use% and the mount path.
+        line = stdout(response).splitlines()[-1]
+        free_kib = int(re.search(r"\s([0-9]+)\s+[0-9]+%\s+", line)[1])
+    except (*PROBE_ERRORS, IndexError, TypeError):
+        return result("disk", worker, "unknown", "Docker data-root filesystem",
+                      "Check that Docker uses a local Unix socket and that the worker login can read df for its data root.", now)
+    sufficient = free_kib >= min_free_gib * 1024**2
+    return result("disk", worker, "pass" if sufficient else "fail", "Docker data-root filesystem",
+                  f"{free_kib / 1024**2:.2f} GiB free. Required: {min_free_gib} GiB." +
+                  ("" if sufficient else " Free space on the Docker data filesystem and rerun the probe."), now)
+
+
+def worker_checks(worker, machine, executor, runner, image_ok, probe, min_free_gib, clock):
+    ssh = isinstance(executor, SSHExecutor)
+    eligible = connected = False
+    if executor is None:
+        reason = "Select a registered container worker in the current inventory. The profile requires rootless Linux Docker."
+    elif not probe:
+        reason = "Use --probe-worker to inspect the selected worker with its configured connection."
+    else:
+        response = command(executor._wrap, "true", timeout=12) if ssh else None
+        if ssh:
+            connected = response is not None and response.returncode == 0
+            failure = _ssh_failure_detail(response.stderr) if response is not None else ""
+            failed_key = "host key" in failure
+            yield result("ssh_host_key", worker, "pass" if connected else "fail" if failed_key else "unknown",
+                         "fresh OpenSSH connection with strict host-key checking",
+                         "OpenSSH accepted the pinned host key and authenticated." if connected else
+                         "Verify the fingerprint out of band, then check known_hosts, SSH connectivity and the login.", clock())
+        else:
+            connected = True
+        if connected:
+            os_name = stdout(command(executor._wrap, "uname -s", timeout=12))
+            try:
+                ok, detail = executor.ping()
+            except PROBE_ERRORS:
+                ok, detail = False, ""
+            match = re.fullmatch(r"[^|]+\|[^|]+\|(rootless)?", detail) if ok else None
+            local_linux_docker = os_name == "Linux" and executor.runtime == "docker"
+            eligible = local_linux_docker and match is not None
+            rootless = bool(eligible and match[1] == "rootless")
+            status = "pass" if rootless else "fail" if match and os_name else "unknown"
+            yield result("worker_rootless", worker, status, "worker OS and container engine info",
+                         "The Linux Docker engine reports rootless mode." if rootless else
+                         "Verify the worker login reaches a rootless Docker daemon on Linux.", clock())
+        reason = "Verify the worker connection and Linux Docker backend before checking its runtime."
+
+    if not connected:
+        yield result("worker_rootless", worker, "unknown", "worker inventory", reason)
+    if not (ssh and probe):
+        local = machine.get("kind") == "local"
+        yield result("ssh_host_key", worker, "not_applicable" if local else "unknown", "worker inventory",
+                     "This worker uses a local connection." if local else reason, required=not local)
+
+    if eligible:
+        yield disk_check(executor, worker, clock(), min_free_gib)
+    else:
+        yield result("disk", worker, "unknown", "Docker data-root filesystem", reason)
+    yield from image_checks(worker, executor if eligible else None, runner, image_ok, clock)
+    egress_config = "A runner network is configured." if runner.get("network") else "No runner network is configured."
+    yield result("egress", worker, "unknown", "runner configuration and container isolation probe (ISO-03)",
+                 f"{egress_config} The isolation probe has no result. Verify the runner network blocks host, LAN, "
+                 "tailnet, metadata and sibling traffic, including IPv6, and permits required public services.")
+
+
+def image_checks(worker, executor, runner, image_ok, clock):
+    if executor is None or not image_ok:
+        yield result("image_cached", worker, "unknown", "worker image store",
+                     "Configure a pinned runner image and verify the Linux Docker connection.")
+        label, checked = "", None
+    else:
+        template = "{{index .Config.Labels \"io.cipool.runner-version\"}}"
+        argv = f"image inspect --format {shlex.quote(template)} -- {shlex.quote(runner['image'])}"
+        response = command(executor.container_command, argv, timeout=15)
+        checked = clock()
+        present = response is not None and response.returncode == 0
+        missing = response is not None and "no such image" in (response.stderr or "").lower()
+        yield result("image_cached", worker, "pass" if present else "fail" if missing else "unknown",
+                     "Docker image inspect for the configured digest",
+                     "The configured digest is present in the worker cache." if present else
+                     "Check the worker's image store and verify the exact digest on this worker.", checked)
+        label = stdout(response)
+    version = VERSION.fullmatch(label)
+    yield result("image_version", worker, "pass" if version else "unknown", "cached image runner-version label",
+                 f"The cached digest declares runner version {label}. Check the GitHub support window separately."
+                 if version else "Inspect a verified runner build with the runner-version label.", checked)
+    yield result("image_pull", worker, "unknown", "registry pull evidence",
+                 "Verify a registry pull of the exact digest on this worker separately. Cache presence only verifies local availability.")
+
+
+def tailscale_check(required, run, now):
+    if not required and not tailscale_configured():
+        return result("tailscale_version", "controller", "not_applicable", "Tailscale configuration",
+                      "This worker does not use Tailscale inventory and Tailscale is unconfigured.", required=False)
+    response = command(run, tailscale_cmd("status", "--json"), timeout=5)
+    try:
+        status = json.loads(stdout(response))
+    except ValueError:
+        status = None
+    if not isinstance(status, dict):
+        status = {}
+    version = re.fullmatch(r"(\d+\.\d+\.\d+)(?:[-+][A-Za-z0-9.+-]+)?", str(status.get("Version")))
+    connected = status.get("BackendState") == "Running"
+    return result("tailscale_version", "controller", "pass" if version and connected else "unknown",
+                  "local Tailscale daemon status",
+                  f"The connected Tailscale daemon reports version {version[1]}." if version and connected else
+                  "Check the configured Tailscale socket and confirm the daemon is connected and reports a version.",
+                  now, required=required)
+
+
+def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, probe_github=False,
+           min_free_gib=5, run=_run, clock=time.time, app=None, tokens=None):
+    now = clock()
+    app = AppAuth() if app is None else app
+    tokens = TokenProvider() if tokens is None else tokens
+    runner = cfg["runner"]
+    try:
+        validate_runner_config(runner)
+    except ValueError as error:
+        image = result("runner_config", "controller", "fail", "runner configuration", str(error))
+    else:
+        image = result("runner_config", "controller", "configured", "runner configuration",
+                       "The runner has a digest pin, non-root user and the CIPool entrypoint.", required=False)
+    checks = [image, *github_checks(repo_name, stored_repo, now, cfg["discovery_interval_s"] * 3, app, tokens, probe_github)]
+    executor = worker_executor(machine, cfg, run)
+    checks.extend(worker_checks(worker, machine, executor, runner, image["status"] == "configured", probe_worker,
+                                min_free_gib, clock))
+    checks.append(tailscale_check(machine.get("kind") == "ssh", run, clock()))
+    return {"profile": "rootless-linux-docker", "repository": repo_name, "worker": worker, "checked_at": now,
+            "ready": all(row["status"] == "pass" for row in checks if row["required"]), "checks": checks}
+
+
+def cli(a, load_config):
+    try:
+        repo = repository(a.repo)
+        if a.min_free_gib <= 0:
+            raise ValueError("--min-free-gib must be positive.")
+        stored_repo, machine = read_scope(a.db, repo, a.worker)
+        outcome = report(load_config(a.config), repo, a.worker, stored_repo, machine,
+                                  probe_worker=a.probe_worker, probe_github=a.probe_github,
+                                  min_free_gib=a.min_free_gib)
+    except sqlite3.Error:
+        sys.exit("Readiness requires a readable controller database with the current schema.")
+    except ValueError as error:
+        sys.exit(str(error))
+    if a.json:
+        print(json.dumps(outcome, indent=2))
+    else:
+        status = "ready" if outcome["ready"] else "not ready"
+        print(f"{outcome['profile']} report for {repo} on {a.worker}: {status}")
+        for row in outcome["checks"]:
+            checked = row["checked_at"]
+            when = "" if checked is None else time.strftime(" · %Y-%m-%d %H:%M:%S UTC", time.gmtime(checked))
+            print(f"{row['check']} [{row['scope']}] {row['status']} ({row['source']}{when})")
+            print(f"  {row['reason']}")
+    if not outcome["ready"]:
+        sys.exit(1)
