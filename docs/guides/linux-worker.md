@@ -48,12 +48,14 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
    | Published image | `docker exec cipool sh -c 'ssh-keyscan -t ed25519 WORKER > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan'` | `docker exec cipool sh -c 'cat /tmp/worker.scan >> /run/cipool/ssh/known_hosts'` |
    | Kubernetes | Scan from a machine on the same network path | Update the `known_hosts` key of the `cipool-ssh` Secret, then restart the pod |
 
-   `ssh-keyscan` does not read OpenSSH configuration. When the configured SSH endpoint uses a `HostKeyAlias`,
-   store the verified scan under that alias so strict host-key checking looks up the same name. For example, if
-   the SSH config says `HostKeyAlias worker-ci`, scan the endpoint and rewrite only the known-hosts field:
+   `ssh-keyscan` does not read OpenSSH configuration. For an alias or non-default port, use `ssh -G WORKER_ALIAS`
+   in the controller environment to resolve the configured `hostname`, `port` and optional `hostkeyalias`. Scan
+   that hostname on that port, then format the first field to match strict host-key lookup: use the hostname when
+   there is no `HostKeyAlias`, or the alias when set. For a non-default port, prefix that lookup name as
+   `[NAME]:PORT`. For example, for hostname `worker.example.test`, port `2222` and `HostKeyAlias worker-ci`:
 
    ```sh
-   docker exec cipool sh -c 'ssh-keyscan -p 2222 -t ed25519 worker.example.test > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan && awk "{\$1=\"worker-ci\"; print}" /tmp/worker.scan > /tmp/worker.alias.scan && ssh-keygen -lf /tmp/worker.alias.scan'
+   docker exec cipool sh -c 'ssh-keyscan -p 2222 -t ed25519 worker.example.test > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan && awk "{\$1=\"[worker-ci]:2222\"; print}" /tmp/worker.scan > /tmp/worker.alias.scan && ssh-keygen -lf /tmp/worker.alias.scan'
    ```
 
    Compare the fingerprint with the one printed by bootstrap. If it matches, append `/tmp/worker.alias.scan` to

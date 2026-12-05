@@ -19,7 +19,7 @@
 2. Use the acceptance checks to reproduce the failure or establish the current behavior before changing it.
 3. Protect credentials from argv, container configuration, logs and SQLite. JIT enters on stdin. The current wrapper passes it to the listener through its process environment, with documented same-user and runner state exposure. Track that residual boundary explicitly.
 4. Preview changes to routing and worker admission where the operator needs to see the effect. Dry mode makes no automatic routing writes or launches.
-5. Never edit workflows, delete unknown runners, or replay jobs automatically. Propose, then let the operator act.
+5. Never edit workflows or delete unknown runners automatically. Job replay is off by default; RTE-03 may be considered only as an explicit opt-in exception for eligible non-deploy jobs after its acceptance checks pass. Propose other recovery actions, then let the operator act.
 6. Typed confirmation shows intent. It does not authenticate the caller. Re-authenticate where an identity exists.
 7. A check proves only what it checks. A connection check proves reachability, not trust. A build smoke test is not a verified published artifact.
 
@@ -211,7 +211,7 @@ One readiness check, shared by the UI, API and CLI, decides whether live mode is
 
 ### F16 · Backup, restore, rollback and incident drills
 *extend · P1 · Phase 2 · J-23, J-27, J-33*
-**Complete when:** a consistent SQLite backup restores on a clean host in dry run. A failed upgrade rolls back. An idempotent emergency stop returns everything to hosted and reports partial failure. Active jobs get an explicit keep-or-stop decision.
+**Complete when:** a consistent SQLite backup restores on a clean host in dry run. A failed upgrade rolls back. An idempotent emergency stop restores only repositories that meet the approved per-repository recovery checks; conflicting, inaccessible or otherwise ineligible repositories remain unchanged and are reported as blocked. Active jobs get an explicit keep-or-stop decision.
 
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|

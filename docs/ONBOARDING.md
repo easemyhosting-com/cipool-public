@@ -204,6 +204,13 @@ Guides: [Linux worker](guides/linux-worker.md), [macOS worker](guides/macos-work
      ssh-keygen -lf "$worker_scan"
    ```
 
+   These commands use port 22 and the literal hostname. For an OpenSSH alias or a custom port, resolve
+   `hostname`, `port` and `hostkeyalias` with `ssh -G ALIAS` in the controller environment, then scan the resolved
+   hostname with `ssh-keyscan -p PORT`. If `hostkeyalias` is set, rewrite the scan's first field to that alias;
+   for a non-default port, use `[ALIAS]:PORT` (or `[HOSTNAME]:PORT` without an alias). See the detailed
+   [Linux worker host-key steps](guides/linux-worker.md#steps) for an example. Compare the fingerprint with the
+   one printed by bootstrap before pinning the saved scan.
+
    Compare the saved fingerprint with the one printed on the worker. Only if it matches, append that same
    file to `ssh/known_hosts` in the private directory from step 1. For the default Compose setup, use
    `cat "$worker_scan" >> ~/.config/cipool/docker/ssh/known_hosts` and seed again. Remove the temporary file with `rm "$worker_scan"`.

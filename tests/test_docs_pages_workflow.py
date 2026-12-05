@@ -19,8 +19,13 @@ class DocsPagesWorkflowTests(unittest.TestCase):
         replay = next(line for line in features.splitlines() if line.startswith("| RTE-03 |"))
         self.assertIn("eligible non-deploy jobs", replay)
         self.assertIn("deploy-class jobs are always excluded", replay)
+        self.assertIn("RTE-03 may be considered only as an explicit opt-in exception", features)
+        self.assertIn("remain unchanged and are reported as blocked", features)
         self.assertIn("HostKeyAlias", worker_guide)
         self.assertIn("worker.alias.scan", worker_guide)
+        onboarding = (root / "docs/ONBOARDING.md").read_text()
+        self.assertIn("ssh-keyscan -p PORT", onboarding)
+        self.assertIn("[ALIAS]:PORT", onboarding)
 
 
 if __name__ == "__main__":
