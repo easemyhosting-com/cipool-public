@@ -304,8 +304,13 @@ non-root UID/GID, keep that payload out of process arguments, environment, files
 The upstream command-line JIT example does not meet this contract. Docker runs the image without host mounts,
 with dropped capabilities and no new privileges. Verify the image on an isolated test host before enabling live mode.
 
-For Kubernetes workers, `[runner] max_job_seconds` sets the pod's active deadline. It accepts 1 to 432000 seconds
-and defaults to five days, including startup time. Docker workers continue to use the job's workflow timeout.
+`[runner] max_job_seconds` bounds job runtime for Docker, Podman and Kubernetes workers. It accepts 1 to 432000
+seconds and defaults to five days. The clock starts from GitHub's recorded job start, so runner startup grace remains
+separate. The controller persists that deadline and, on expiry, removes the runner before deregistering it. If the
+worker or GitHub cannot confirm cleanup, the runner stays reserved and a deadline alert explains the recovery step.
+Controller shutdown drain remains separate: active jobs may finish during the configured drain grace. Docker and
+Podman enforcement is controller-driven, so cleanup cannot be confirmed while a worker is unreachable. Runtime
+behavior is covered by simulated tests; real Docker and Podman host behavior has not been verified.
 
 Opt-in runner hardening, off by default: `[runner] read_only_root = true` runs runners with a read-only root
 filesystem with size-capped scratch space (`tmpfs_size`) for the workspace, `/tmp`, logs and `HOME`: tmpfs mounts on

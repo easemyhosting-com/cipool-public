@@ -243,6 +243,53 @@ class SpawnAndReap(unittest.TestCase):
         self.e.reap(apply=True, can_apply=lambda: False)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
 
+    def test_expired_busy_runner_is_force_cleaned_at_persisted_deadline(self):
+        self.e.cfg["runner"]["max_job_seconds"] = 60
+        deadline = NOW + 60
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                      VALUES('r1','m1','alice/app','busy',?,?,?)""", (NOW - 10, NOW, deadline))
+        self.e.now = lambda: deadline
+        self.g.runners_["alice/app"] = [{"name": "r1", "id": 5, "busy": True, "status": "online"}]
+        self.sh.containers.add("r1")
+        self.e.reap(apply=True)
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "gone")
+        self.assertNotIn("r1", self.sh.containers)
+        self.assertIn("/repos/alice/app/actions/runners/5", self.g.deleted)
+
+    def test_expired_runner_on_unreachable_worker_is_explicitly_blocked(self):
+        add_machine(self.db, "offline", online=0)
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,deadline_at)
+                      VALUES('r1','offline','alice/app','busy',?,?)""", (NOW - 10, NOW - 1))
+        self.e.reap(apply=True)
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "stopping")
+        alert = self.db.one("SELECT detail FROM alerts WHERE kind='job-deadline' AND key='r1'")
+        self.assertIn("cleanup is unconfirmed", alert["detail"])
+
+    def test_persisted_deadline_survives_database_reopen(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "state.sqlite")
+            db = DB(path)
+            db.x("INSERT INTO machines(name,kind,host,enabled,slots,online) VALUES('m1','local','m1',1,1,1)")
+            db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                    VALUES('r1','m1','alice/app','busy',?,?,?)""", (NOW - 10, NOW, NOW + 60))
+            db = DB(path)
+            row = db.one("SELECT state,job_started_at,deadline_at FROM runners WHERE name='r1'")
+            self.assertEqual(row["state"], "busy")
+            self.assertEqual(row["deadline_at"], NOW + 60)
+            db.put("apply", "1")
+            restarted = Engine(db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW + 60)
+            restarted.reap(apply=True)
+            self.assertEqual(db.one("SELECT state FROM runners WHERE name='r1'")["state"], "gone")
+
+    def test_normal_drain_leaves_unexpired_job_running(self):
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                      VALUES('r1','m1','alice/app','busy',?,?,?)""", (NOW - 30, NOW - 10, NOW + 50))
+        self.e.now = lambda: NOW + 10
+        self.e.draining.set()
+        self.e.reap(apply=True)
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "busy")
+        self.assertEqual(self.sh.cmds, [])
+
     def test_reap_admits_no_cleanup_write_when_shutdown_starts_during_runner_lookup(self):
         self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','stopping',?)", (NOW,))
 

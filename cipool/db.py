@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS jobs(
   created_at REAL, started_at REAL, completed_at REAL, html_url TEXT, seen_at REAL, priority_until REAL);
 CREATE TABLE IF NOT EXISTS runners(
   name TEXT PRIMARY KEY, machine TEXT, repo TEXT, runner_id INTEGER, state TEXT,
-  spawned_at REAL, seen_at REAL, ended_at REAL, labels TEXT);
+  spawned_at REAL, seen_at REAL, ended_at REAL, labels TEXT, job_started_at REAL, deadline_at REAL);
 CREATE TABLE IF NOT EXISTS decisions(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, owner TEXT, repo TEXT, target TEXT, reason TEXT,
   allowance REAL, used REAL, reserve REAL, remaining REAL, applied INTEGER DEFAULT 0);
@@ -116,7 +116,7 @@ class DB:
                     "repos": {"workflow_verified": "INTEGER NOT NULL DEFAULT 0", "jobs_checked_at": "REAL",
                               "jobs_poll_started_at": "REAL", "accessible": "INTEGER NOT NULL DEFAULT 1",
                               "github_id": "INTEGER"},
-                    "runners": {"labels": "TEXT"},
+                    "runners": {"labels": "TEXT", "job_started_at": "REAL", "deadline_at": "REAL"},
                     # NULL marks a job recorded before these were collected; a later scan fills them in.
                     "usage_jobs": {"workflow": "TEXT", "job_name": "TEXT", "labels": "TEXT",
                                    "timing_runner": "TEXT", "run_seconds": "REAL", "queue_seconds": "REAL"},

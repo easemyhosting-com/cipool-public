@@ -419,7 +419,13 @@ image = "ghcr.io/OWNER/cipool-runner@sha256:DIGEST"
 entrypoint = "/usr/local/bin/cipool-runner"
 uid = 1001   # the image's `runner` user; must match, or the runner cannot write its home
 gid = 1001
+max_job_seconds = 432000 # default: five days; starts at GitHub's job start
 ```
+
+The controller persists the GitHub job start and deadline. On expiry it force-removes the runner before
+deregistering it. A worker outage leaves the slot reserved and raises a deadline alert with recovery steps. This
+controller-driven cleanup is separate from startup grace and controller shutdown drain; real Docker/Podman host
+behavior has not been verified.
 
 To check what you are pinning: `docker buildx imagetools inspect ghcr.io/OWNER/cipool-runner@sha256:DIGEST`
 (platforms, provenance, SBOM) and `gh attestation verify

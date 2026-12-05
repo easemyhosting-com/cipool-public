@@ -32,6 +32,7 @@ Keep the existing primary controller in dry run. Code, simulation and isolated-s
 | **FIX-09 · Private SQLite state** | Implemented for new state. | Local fixtures under umask 022 verify private state and sidecars. Existing storage requires operator review. |
 | **FIX-10 · SSH connection checks** | Implemented. | Simulated checks use SSH configuration for aliases and custom ports and enforce safe client options. Real host and proxy verification remains open. |
 | **FIX-12 · Stuck-runner alerts** | Implemented. | Simulated default health passes produce one deduplicated alert while leaving the runner and worker unchanged. |
+| **FIX-07 · Docker/Podman job deadline** | Implemented in controller recovery. | Fake-clock tests cover expiry, persisted deadlines, unreachable workers and drain. Real Docker/Podman host behavior remains unverified; a disconnected worker cannot confirm cleanup and remains blocked with an owner recovery alert. |
 
 These can be selected independently of the larger first-batch fixes. They do not require enabling live mode.
 

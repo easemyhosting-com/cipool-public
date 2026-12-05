@@ -157,7 +157,7 @@ A launch fails: a bad pull, a name clash, a full disk. CIPool sees the exit with
 
 ### J-17 · Something is stuck (Operator)
 Report a long-waiting job with its wait reason. Track runner deadlines separately. Apply a backend limit only for the verified profile and show any unresolved stop.
-**Today:** *Partial.* Stuck runners raise one deduplicated local alert by default without automatic recovery. Simulated health passes verify that behavior. Default stuck-runner alerts are not sent to ntfy. The Docker deadline remains open, as do real-service alert-delivery checks.
+**Today:** *Partial.* Stuck runners raise one deduplicated local alert by default without automatic recovery. Simulated health passes verify that behavior. The configured maximum runtime is persisted from GitHub's job start and expired Docker, Podman and Kubernetes runners are cleaned up by the controller. If a worker is unreachable or cleanup fails, the slot stays reserved and a deadline alert gives the recovery step. Shutdown drain remains separate and lets active work finish within its grace. Runtime behavior is simulated; real Docker/Podman host enforcement and alert delivery remain unverified.
 **Complete when:** a deadline holds on every backend and every stuck runner produces an alert.
 **Epics:** F07, F08
 

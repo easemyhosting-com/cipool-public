@@ -271,6 +271,15 @@ class Engine:
                   json.dumps([x.lower() for x in j.get("labels", [])]), j.get("status"), j.get("conclusion"),
                   j.get("runner_name"), fork, ts(j.get("created_at")), ts(j.get("started_at")),
                   ts(j.get("completed_at")), j.get("html_url"), self.now(), "event" in run))
+        if j.get("runner_name") and j.get("status") == "completed":
+            self.db.x("UPDATE runners SET job_started_at=NULL,deadline_at=NULL WHERE name=?", (j["runner_name"],))
+        elif j.get("runner_name") and j.get("started_at"):
+            started = ts(j["started_at"])
+            if started is not None:
+                deadline = started + self.cfg["runner"].get("max_job_seconds", 5 * 24 * 60 * 60)
+                self.db.x("""UPDATE runners SET job_started_at=COALESCE(job_started_at,?),
+                            deadline_at=COALESCE(deadline_at,?) WHERE name=?""",
+                          (started, deadline, j["runner_name"]))
 
     def collect(self):
         for r in self._repos():
@@ -643,26 +652,44 @@ class Engine:
             return
         queued_repos = {j["repo"] for j in self.demand()}
         rows = self.db.q("""SELECT r.*, m.allowed FROM runners r LEFT JOIN machines m ON m.name=r.machine
-                            WHERE r.state IN ('starting','idle','stopping')""")
+                            WHERE r.state IN ('starting','idle','busy','stopping')""")
         for r in rows:
             if can_apply is not None and not can_apply():
                 return
             age = self.now() - r["spawned_at"]
+            expired = r["deadline_at"] is not None and self.now() >= r["deadline_at"]
             never_seen = not r["seen_at"] and age > self.cfg["spawn_grace_s"] * 2
             idle_out = r["state"] == "idle" and age > self.cfg["idle_timeout_s"] and r["repo"] not in queued_repos
             # A worker's allow-list changed after this runner was placed: stop it before it takes a job.
             # A runner GitHub reports busy is kept below and finishes its job.
             revoked = (r["state"] in ("starting", "idle") and r["allowed"] is not None
                        and not machine_allows(r, r["repo"]))
-            if r["state"] != "stopping" and not (never_seen or idle_out or revoked):
+            if r["state"] != "stopping" and not (expired or never_seen or idle_out or revoked):
                 continue
             m = self.db.one("SELECT * FROM machines WHERE name=?", (r["machine"],))
             if not m or not m["online"]:
+                if expired:
+                    self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (r["name"],))
+                    self.db.raise_alert("job-deadline", r["name"],
+                                        "maximum job lifetime expired; worker is unreachable, so container cleanup is unconfirmed; restore worker access and retry cleanup",
+                                        self.notify)
                 continue
             try:
-                self._cleanup_runner(r, m, can_apply=can_apply, reconcile_runtime=r["state"] == "stopping")
+                cleaned = self._cleanup_runner(r, m, force=expired, can_apply=can_apply,
+                                               reconcile_runtime=r["state"] == "stopping")
+                if expired and cleaned:
+                    self.db.resolve_alert("job-deadline", r["name"])
+                elif expired:
+                    self.db.raise_alert("job-deadline", r["name"],
+                                        "maximum job lifetime expired; cleanup was not confirmed; keep the slot reserved and retry when worker and GitHub access are available",
+                                        self.notify)
             except (GHError, RuntimeError, ValueError, TimeoutError, OSError):
-                self.db.raise_alert("cleanup-failed", r["name"], "runner cleanup needs retry", self.notify)
+                if expired:
+                    self.db.raise_alert("job-deadline", r["name"],
+                                        "maximum job lifetime expired; cleanup could not be confirmed; restore worker and GitHub access, then retry cleanup",
+                                        self.notify)
+                else:
+                    self.db.raise_alert("cleanup-failed", r["name"], "runner cleanup needs retry", self.notify)
 
     def _record_delayed_launch_failures(self):
         """Record asynchronous client failures on the tick thread with fixed, sanitized diagnostics."""
