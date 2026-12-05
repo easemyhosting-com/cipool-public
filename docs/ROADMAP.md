@@ -50,6 +50,16 @@ If any prerequisite is inconclusive, keep that profile in dry run. A fresh first
 
 Promote work when the canary or later operator evidence exposes demand. Prove two authorized repositories or accounts under contention before expanding. Validate dollar and SKU billing against actual data, management of offline capacity, backup and restore, and one outside operator’s installation before broader claims. Add targeted workflow change checks, disk admission, runner inventory, credential rotation and per-job routing in that order when they address a measured issue. Keep the controller independently operable. Name three follow-ups now: reliable alert delivery (FIX-11), exhausted-allowance policy (RTE-08), and forecast (USE-01) after current-SKU billing and coverage are trustworthy. Treat early exhaustion as operator-reported demand. Verify its frequency and cost in the billing samples.
 
+### Contributor tooling and release operations (after Phase 0)
+
+After the Phase 0 foundation delivery, handle contributor tooling and release operations in separate, focused PRs. These improvements must not change or require the end-user `pip install .` path, and they are not prerequisites for the Phase 1 canary.
+
+- **Repeatable development environment.** Adopt `uv` for locked developer and CI dependencies if a small pilot confirms that contributors can reproduce the test environment. Keep standard Python package installation supported for users and deployment.
+- **Lint and static types.** Add Ruff for linting and formatting, and Pyright for gradual static type checking. Configure a manageable starting scope, then tighten it without mass reformatting or broad type-check suppressions. Pydantic is for runtime input validation, not static type checking; introduce models only at boundaries where validation is useful.
+- **Documentation and release cadence.** Keep operator and contributor docs updated in the PR that changes the described behavior. Publish the current docs site after each merge to `main` and retain manual dispatch for recovery. Address security and critical fixes promptly; target a user-facing release about every 4–6 weeks only when a coherent release has passed its acceptance gates. Before release, update the changelog and notes; verify required checks, review, version/tag, artifact digest, provenance, SBOM, architecture and install smoke; confirm docs publication; and record simulated and real-service evidence separately. Keep docs unversioned until multiple supported versions justify versioned docs.
+
+The work is tracked as follow-up items in Linear. The public release checklist belongs in `docs/RELEASING.md`. Do not start these PRs until the current Phase 0 delivery is complete.
+
 ## Conditional work
 
 Keep the watchdog, worker-agent rewrite, signer integrations, VM execution, caches, cross-project control, HA, hosted tenancy and commercialization in the catalog. Each investment needs a concrete limitation and an acceptance path. Tailscale currency belongs in maintenance unless a published advisory or the chosen worker profile makes it urgent. An external watchdog needs real outage evidence, scoped write authority and clear ownership of the routing variable. Fork/public untrusted jobs, automatic deployment replay and public webhook ingress remain outside the approved plan.
