@@ -8,6 +8,13 @@ the owner's decisions on the questions for maintainers, are tracked in the
 Follow-up status
 ----------------
 
+The 2026-12-05 source review identified the following open risks. The [roadmap](../ROADMAP.md#security-and-reliability-findings) records the evidence and planned work.
+
+- Exiting repository scope can leave an old pool variable. The planned disable-and-restore action requires confirmed repository identity, the approved App credential, and a recorded CIPool write. Read-back can report a conflict but cannot prevent an already accepted GitHub write.
+- Credential resolution may select an operator `gh` login, including before the App for user-scoped operations. Collaborator planning can include public and unadmitted repositories. The approved credential and repository scope need explicit checks.
+- Runner configuration is validated on live entry. Shared readiness and owner-approved scope still need enforcement. GitHub may assign an already registered runner any matching job in its scope, so workflow lint alone does not enforce assignment.
+- Routing health is fleet-wide while placement checks repository allow-lists. Persisting unknown workloads can occupy capacity. Report blocked capacity without treating unknown workloads as available or assuming ownership for cleanup.
+
 The Kubernetes worker admission policy bounds active time and termination grace. The grace limit
 uses Kubernetes' 30-second default and is covered by manifest tests.
 Production worker policy rollout and negative admission checks remain to be verified.

@@ -11,7 +11,7 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
 
 ## Before you start
 
-- A Linux host with Docker installed and running, `sudo`, and an SSH server the controller can reach on port 22.
+- A Linux host with Docker installed and running, `sudo`, and an SSH server the controller can reach.
 - A running controller with its SSH key ([Compose](controller-docker-compose.md), the
   [published image](../REFERENCE.md#published-controller-image), or [Kubernetes](controller-kubernetes.md)).
 - On a host that runs other services, plan for rootless mode. It needs the `uidmap` and
@@ -48,9 +48,26 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
    | Published image | `docker exec cipool sh -c 'ssh-keyscan -t ed25519 WORKER > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan'` | `docker exec cipool sh -c 'cat /tmp/worker.scan >> /run/cipool/ssh/known_hosts'` |
    | Kubernetes | Scan from a machine on the same network path | Update the `known_hosts` key of the `cipool-ssh` Secret, then restart the pod |
 
+   `ssh-keyscan` does not read OpenSSH configuration. For an alias or non-default port, use `ssh -G WORKER_ALIAS`
+   in the controller environment to resolve the configured `hostname`, `port` and optional `hostkeyalias`. Scan
+   that hostname on that port, then format the first field to match strict host-key lookup: use the hostname when
+   there is no `HostKeyAlias`, or the literal alias when set. For a non-default port without `HostKeyAlias`,
+   prefix the hostname as `[HOSTNAME]:PORT`. For example, for hostname `worker.example.test`, port `2222` and
+   `HostKeyAlias worker-ci`:
+
+   ```sh
+   docker exec cipool sh -c 'ssh-keyscan -p 2222 -t ed25519 worker.example.test > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan && awk "{\$1=\"worker-ci\"; print}" /tmp/worker.scan > /tmp/worker.alias.scan && ssh-keygen -lf /tmp/worker.alias.scan'
+   ```
+
+   Compare the fingerprint with the one printed by bootstrap. If it matches, append `/tmp/worker.alias.scan` to
+   `/run/cipool/ssh/known_hosts` (or append its raw lines to the equivalent private file or Kubernetes Secret).
+   Without `HostKeyAlias`, retain the scan's original hostname field for port 22, or rewrite it as
+   `[worker.example.test]:2222` for this non-default port. For a worker reachable only through a
+   proxy, obtain its host key through an independently trusted path.
+
 4. **Register and check.** Enter the worker's SSH address, the login `cipool`, a class (always on, or
-   opportunistic and used last) and a slot limit, then select **Register and check**. It checks port 22, the SSH
-   login and Docker access, and installs nothing. **Enable worker** unlocks once all three pass. For a peer that
+   opportunistic and used last) and a slot limit, then select **Register and check**. It checks SSH
+   reachability, login and Docker access. **Enable worker** unlocks once all three pass. For a peer that
    discovery found on the tailnet, the CLI does the same, run inside the controller (`cip` on Compose,
    `kubectl -n cipool exec deployment/cipool -c cipool -- cipool` on Kubernetes):
 
@@ -64,10 +81,26 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
 
 ## Verify
 
-- **Register and check** shows port 22, SSH login and Docker access as passing.
+- **Register and check** shows SSH reachability, login and Docker access as passing.
 - `cipool machines` lists the worker as enabled with its slots. After its next probe, the `docker` column reads
   `rootful`, or `rootless` if you used rootless mode.
 - **Workers** shows a recent heartbeat, and `cipool health` shows no failed probes.
+
+For an SSH alias, custom port or proxy, configure OpenSSH where the controller runs. The worker check uses that
+configuration with strict host-key checking, just like the runner connection. With Docker Compose, save it as
+`ssh/config` in the private directory and seed it. With the published image, add `config` to the persistent SSH
+volume mounted at `/run/cipool/ssh`. Both container deployments load it from persistent storage, while
+`/home/cipool/.ssh` is a tmpfs for connection sockets. With Kubernetes, add it as the optional `config` key in the
+`cipool-ssh` Secret and restart the pod. A host service uses the `cipool` user's normal `~/.ssh/config`.
+
+Use standard OpenSSH host blocks. For example:
+
+```sshconfig
+Host worker-ci
+    HostName worker.example.test
+    Port 2222
+    HostKeyAlias worker-ci
+```
 
 ## Troubleshooting
 

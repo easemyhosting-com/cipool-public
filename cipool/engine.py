@@ -711,7 +711,8 @@ class Engine:
             "SELECT DISTINCT runner_name FROM jobs WHERE status='completed' AND runner_name IS NOT NULL")}
         machines, stuck = {}, []
         for m in self.db.q("SELECT * FROM machines ORDER BY name"):
-            settings = health.values(self.cfg, table, health.parse_override(m["health_override"]))
+            effective = health.effective(self.cfg, table, health.parse_override(m["health_override"]))
+            settings = {key: value for key, (value, _) in effective.items()}
             ok_at = last_ok.get(m["name"])
             if ok_at is None:
                 ok_at = m["probe_checked_at"]
@@ -727,7 +728,8 @@ class Engine:
                 if reasons:
                     stuck.append({"name": r["name"], "machine": m["name"], "repo": r["repo"], "state": r["state"],
                                   "spawned_at": r["spawned_at"], "reasons": reasons, "reason": "; ".join(reasons),
-                                  "auto_unblock": settings["auto_unblock"]})
+                                  "auto_unblock": settings["auto_unblock"],
+                                  "auto_unblock_source": effective["auto_unblock"][1]})
         return {"machines": machines, "stuck_runners": stuck}
 
     def health_pass(self):
@@ -741,9 +743,11 @@ class Engine:
             if mode == "off":
                 continue
             open_keys.add(item["name"])
+            # Default reporting stays local. Explicit health settings retain their notification behavior.
+            notifier = self.notify if item["auto_unblock_source"] != "default" and self.db.is_live() else None
             is_new = self.db.raise_alert("stuck-runner", item["name"],
                                          f"{item['name']} on {item['machine']} is stuck: {item['reason']}",
-                                         self.notify if self.db.is_live() else None)
+                                         notifier, defer_notification=True)
             if mode != "reap" or self.draining.is_set():
                 continue
             if health.WORKER_SILENT in item["reasons"]:

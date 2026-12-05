@@ -10,7 +10,7 @@ import { WorkerBootstrap } from "./WorkerBootstrap";
 type Phase = "idle" | "registering" | "checking" | "checked" | "enabling" | "enabled";
 
 const CHECK_ROWS: { id: string; label: string; failsOn: ConnectionResult[] }[] = [
-  { id: "reach", label: "Reachable on port 22", failsOn: ["unreachable"] },
+  { id: "reach", label: "Reachable over SSH", failsOn: ["unreachable"] },
   { id: "ssh", label: "SSH login", failsOn: ["worker_access"] },
   { id: "docker", label: "Container runtime access", failsOn: ["docker_access", "timed_out"] },
 ];

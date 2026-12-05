@@ -32,18 +32,25 @@ controller runs as one replica with SQLite on a persistent volume, and the dashb
    `kubectl apply -k deploy/kubernetes-tailscale`.
 
 2. **Give it the SSH key and verified host keys** for Docker workers, as the `cipool-ssh` Secret with the keys
-   `id_ed25519` and `known_hosts`. Token files, if you use them, go in the optional `cipool-tokens` Secret keyed by
+   `id_ed25519` and `known_hosts`; add an optional `config` key for persistent OpenSSH aliases, ports and proxy
+   settings. Token files, if you use them, go in the optional `cipool-tokens` Secret keyed by
    login. Both Secrets are optional mounts, so restart the pod after creating them:
 
    ```sh
    kubectl -n cipool create secret generic cipool-ssh \
-     --from-file=id_ed25519=PATH_TO_KEY --from-file=known_hosts=PATH_TO_KNOWN_HOSTS
+     --from-file=id_ed25519=PATH_TO_KEY --from-file=known_hosts=PATH_TO_KNOWN_HOSTS \
+     --dry-run=client -o yaml | kubectl apply -f -
    kubectl -n cipool rollout restart deployment/cipool
    ```
 
+   For custom aliases, ports or proxies, add `--from-file=config=PATH_TO_SSH_CONFIG` to the Secret command.
+   Omit it when you do not use custom SSH settings.
+
    Keep the Secret's `defaultMode: 0440` and `fsGroup` equal to `runAsGroup` (both 10001 in `workload.yaml`).
-   CIPool refuses token files that other users can read and accepts this root-owned, group-only shape only for its
-   own primary group ([details](../KUBERNETES.md#deploy-the-control-plane)). Workers can also be declared under
+   The `config` file is optional. CIPool's container SSH config reads it from the mounted Secret; the separate
+   `/home/cipool/.ssh` volume remains for connection sockets. CIPool refuses token files that other users can
+   read and accepts this root-owned, group-only shape only for its own primary group
+   ([details](../KUBERNETES.md#deploy-the-control-plane)). Workers can also be declared under
    `[ssh_hosts]` in a private ConfigMap overlay; the example is `deploy/kubernetes/config.example.toml`.
 
 3. **Open the dashboard** through a port-forward on loopback. Use local port 8787, because the dashboard checks

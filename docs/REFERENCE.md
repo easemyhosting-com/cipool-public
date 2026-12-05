@@ -49,8 +49,9 @@ docker run -d --name cipool --network host --read-only --tmpfs /tmp \
 
 The first command creates the controller's SSH key in a volume owned by the controller's user (uid 10001). The
 second mounts `/data` for the database and App credentials, and `/run/cipool/ssh` for the key and `known_hosts`
-(the image sets `CIPOOL_SSH_IDENTITY` to the key there). It also mounts a tmpfs at `/home/cipool/.ssh` for SSH
-connection sockets, as the Compose file does, because the root filesystem is read-only.
+(the image sets `CIPOOL_SSH_IDENTITY` to the key there; an optional `config` file there holds persistent
+OpenSSH aliases, ports and proxy settings). It also mounts a tmpfs at `/home/cipool/.ssh` for SSH connection
+sockets, as the Compose file does, because the root filesystem is read-only.
 
 `--network host` keeps the dashboard on loopback. It refuses other bind addresses, so `-p` publishing cannot reach
 it. The CLI works through `docker exec cipool cipool status`. The controller GHCR package is public by owner choice,
@@ -136,6 +137,11 @@ credential instead of falling back to another source; `cipool auth status` shows
 | Heartbeat history | `machine_heartbeats` table in the database, one row per worker per dispatch cycle |
 | Health settings | `settings` table (`cipool settings`), per-worker overrides in `machines.health_override` |
 
+CIPool creates a missing default state directory with mode 0700 and new SQLite databases and operation locks with
+mode 0600. SQLite uses the database permissions for new WAL and shared-memory files. For an existing install,
+review permissions on the database, SQLite sidecars and its containing directory as part of maintenance. Preserve
+access for the configured controller user when tightening permissions on existing storage.
+
 ## Which jobs belong on the pool
 
 `cipool recommend` (and `GET /api/v1/recommendations?owner=X&days=N`) groups the usage ledger by repository,
@@ -175,7 +181,7 @@ worker has had no successful heartbeat for `stale_heartbeat_s` (reason `worker s
 | `heartbeat_retention_h` | 24 | 1-168 | Hours of heartbeat history kept |
 | `stale_heartbeat_s` | 300 | 30-86400 | Seconds without a successful heartbeat before a worker is silent |
 | `stuck_runner_s` | 21600 | 600-432000 | Seconds a runner may run with no completed job (6 h is GitHub's hosted job limit) |
-| `auto_unblock` | `off` | `off`, `report`, `reap` | `off` records only; `report` raises an alert per stuck runner; `reap` removes stuck runners and drains silent workers |
+| `auto_unblock` | `report` | `off`, `report`, `reap` | `off` records only; `report` raises a local alert per stuck runner. An explicit setting preserves configured live notifications; `reap` removes stuck runners and drains silent workers |
 
 A per-worker override (`cipool settings set KEY VALUE --machine NAME`) beats the settings table
 (`cipool settings set KEY VALUE`), which beats `[health]` in `config.toml`, which beats the defaults. Unknown keys

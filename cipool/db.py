@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS decisions(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, owner TEXT, repo TEXT, target TEXT, reason TEXT,
   allowance REAL, used REAL, reserve REAL, remaining REAL, applied INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS alerts(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT, key TEXT, detail TEXT, resolved_at REAL);
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT, key TEXT, detail TEXT, resolved_at REAL,
+  notification_pending INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
 CREATE TABLE IF NOT EXISTS usage_jobs(
   job_id INTEGER PRIMARY KEY, run_id INTEGER, run_attempt INTEGER, owner TEXT, repo TEXT,
@@ -64,9 +65,32 @@ def default_home():
     return os.environ.get("CIPOOL_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share", "cipool")
 
 
+def _ensure_private_file(path):
+    """Create a new app-owned file with owner-only permissions; leave existing files alone."""
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return
+    else:
+        os.close(fd)
+
+
+def _ensure_default_home(path):
+    """Create the app's state directory privately without changing an existing directory or mount."""
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+
+
 class DB:
     def __init__(self, path=None):
-        self.path = path or os.path.join(default_home(), "cipool.db")
+        default_path = not path
+        home = default_home() if default_path else None
+        self.path = path or os.path.join(home, "cipool.db")
         self._lock = threading.RLock()
         self._operations = {name: threading.Lock() for name in ("dispatch", "router", "discovery")}
         self._mem = None
@@ -75,7 +99,11 @@ class DB:
             self._mem.row_factory = sqlite3.Row
         else:
             self.path = os.path.realpath(self.path)
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            if default_path:
+                _ensure_default_home(os.path.dirname(self.path))
+            else:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            _ensure_private_file(self.path)
         self.script(SCHEMA)
         self._migrate()
 
@@ -102,6 +130,7 @@ class DB:
                                  "container_runtime": "TEXT NOT NULL DEFAULT ''",
                                  "backend": "TEXT NOT NULL DEFAULT ''"},
                     "jobs": {"priority_until": "REAL"},
+                    "alerts": {"notification_pending": "INTEGER NOT NULL DEFAULT 0"},
                     "usage_calibration": {"repositories": "TEXT", "count_self_hosted": "INTEGER",
                                           "billing_preweighted": "INTEGER"},
                     "owners": {"usage_mode": "TEXT DEFAULT 'auto'", "usage_source": "TEXT DEFAULT ''",
@@ -175,7 +204,9 @@ class DB:
                 if acquired:
                     lock.release()
             return
-        with open(f"{self.path}.{name}.lock", "a", encoding="utf-8") as handle:
+        path = f"{self.path}.{name}.lock"
+        _ensure_private_file(path)
+        with open(path, "a", encoding="utf-8") as handle:
             flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
             try:
                 fcntl.flock(handle, flags)
@@ -242,20 +273,21 @@ class DB:
         return self.get("apply", "0") == "1"
 
     # alerts ---------------------------------------------------------------
-    def raise_alert(self, kind, key, detail, notifier=None):
-        """Open an alert once per (kind, key). Returns True if newly raised."""
-        inserted = self.x("""INSERT INTO alerts(ts,kind,key,detail)
-            SELECT ?,?,?,? WHERE NOT EXISTS (
+    def raise_alert(self, kind, key, detail, notifier=None, *, defer_notification=False):
+        """Open an alert once per key and optionally notify later. Return True for a new alert."""
+        inserted = self.x("""INSERT INTO alerts(ts,kind,key,detail,notification_pending)
+            SELECT ?,?,?,?,? WHERE NOT EXISTS (
                 SELECT 1 FROM alerts WHERE kind=? AND key=? AND resolved_at IS NULL)""",
-                          (time.time(), kind, key, detail, kind, key))
-        if not inserted:
-            return False
+                          (time.time(), kind, key, detail, int(defer_notification and notifier is None), kind, key))
         if notifier:
-            try:
-                notifier(kind, key, detail)
-            except Exception:
-                pass
-        return True
+            should_notify = inserted or self.x("""UPDATE alerts SET notification_pending=0
+                WHERE kind=? AND key=? AND resolved_at IS NULL AND notification_pending=1""", (kind, key))
+            if should_notify:
+                try:
+                    notifier(kind, key, detail)
+                except Exception:
+                    pass
+        return bool(inserted)
 
     def resolve_alert(self, kind, key):
         self.x("UPDATE alerts SET resolved_at=? WHERE kind=? AND key=? AND resolved_at IS NULL",

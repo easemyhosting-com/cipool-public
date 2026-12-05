@@ -125,7 +125,7 @@ read-only with the `cipool settings` command: there is no write endpoint for the
 the main account come from `config.toml`.
 
 Per-account checks are pass or fail. The controller stores whether an account's token works, not an HTTP status
-code. The worker check reuses `check-machine` and reports one of: ready, port 22 unreachable, SSH login failed,
+code. The worker check reuses `check-machine` and reports one of: ready, SSH unreachable, SSH login failed,
 Docker not usable, timed out. It doesn't show the host key fingerprint or take a CPU reading. Before registering, **Prepare the worker** fetches
 `GET /api/v1/worker-bootstrap?os=linux|macos` and shows the script with a copy button.
 

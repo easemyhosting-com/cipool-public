@@ -54,6 +54,7 @@ read them:
 config/config.toml      copy of deploy/kubernetes/config.example.toml
 ssh/id_ed25519          the controller's SSH key (ssh-keygen -t ed25519 -N '' -C cipool-controller)
 ssh/known_hosts         verified worker host keys
+ssh/config              optional persistent OpenSSH aliases, ports and proxy settings
 tokens/                 optional GitHub token files, named by login
 tailscale/ts_authkey    one-time Tailscale auth key
 oauth/                  only for remote access: google-client-secret, cookie-secret, allowed-emails
@@ -65,7 +66,10 @@ sets owner-only modes for you.
 
 The files are copied into the `private` volume instead of being bind-mounted. That sets the ownership the
 non-root controller needs, and it works on colima and Docker Desktop, whose VMs only see some host paths. Each
-container mounts only its own subdirectory, so the Tailscale sidecar never sees the SSH key. Run the seed again
+container mounts only its own subdirectory, so the Tailscale sidecar never sees the SSH key. The container's
+OpenSSH config includes the optional persistent `ssh/config`; the tmpfs at `/home/cipool/.ssh` is reserved for
+connection sockets. For host installs, put aliases and connection settings in the `cipool` user's normal
+`~/.ssh/config`. Run the seed again
 after you change a file, then restart `cipool` if you changed `config.toml`.
 
 ## Deploy

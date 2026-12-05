@@ -68,4 +68,6 @@ nav:
       - Dashboard: UI_ARCHITECTURE.md
       - FleetHub observations: FLEETHUB_OBSERVATION_REVIEW.md
       - Threat model: security/THREAT_MODEL.md
-  - Roadmap: ROADMAP.md
+  - Planning:
+      - Roadmap: ROADMAP.md
+      - Feature catalog: FEATURES.md

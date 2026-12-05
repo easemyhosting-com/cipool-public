@@ -4,6 +4,8 @@ CIPool helps individuals and small teams share their own compute across private 
 One controller tracks hosted Actions usage per GitHub account. For repositories and workflows you opt in,
 it can reserve hosted minutes by starting a fresh runner per job on Docker, Podman, or Kubernetes workers.
 
+**Documentation:** [CIPool docs](https://easemyhosting-com.github.io/cipool-public/)
+
 **Start in dry run.** Connect GitHub, authorize usage reads, check a worker, review the workflow, and preview routing
 from the dashboard. Dry run reads GitHub and saves local settings. GitHub routing writes and runner starts
 require live mode.
@@ -101,7 +103,9 @@ docker exec cipool sh -c 'cat /tmp/worker.scan >> /run/cipool/ssh/known_hosts'
 ```
 
 Then enter `WORKER`, the login `cipool` and a slot limit, select **Register and check**, and enable the worker
-once every check passes.
+once every check passes. For aliases, custom ports or proxies, add persistent OpenSSH configuration (`ssh/config`
+in the Compose private directory, `config` in the published image's SSH volume, or the `config` key in the
+Kubernetes `cipool-ssh` Secret) as described in the [Linux worker guide](docs/guides/linux-worker.md#verify).
 
 **7. See the dispatch preview.** Review the repository's workflows (see
 [Going live](docs/guides/going-live.md#make-a-repository-routable)), then enable it and preview routing:
@@ -143,7 +147,7 @@ Building a wheel before the dashboard export exists produces a CLI/API-only pack
 - Workers over SSH or on the controller host with [Docker, Colima, Docker Desktop, or Podman](docs/DOCKER.md#choose-a-worker-runtime), and opt-in Kubernetes namespace workers. The Docker bootstrap creates a dedicated `cipool` login, and Get started lets you select a discovered Tailscale peer.
 - One-job, non-root runner containers that receive their just-in-time config on stdin. Opt-in rootless Docker,
   read-only root filesystem and egress network.
-- Per-worker allow-lists, worker heartbeats, stuck-runner detection and alerts (dashboard, plus ntfy).
+- Per-worker allow-lists, worker heartbeats, stuck-runner detection and report-only alerts in the dashboard. Stuck-runner alerts are local by default. Explicitly configured health modes can send notifications through ntfy, which has simulated coverage.
 - Advice on which jobs suit the pool, with the hosted minutes they would save.
 - Historical queue and execution times for the same workflow job on GitHub-hosted and self-hosted runners.
 - A dashboard bound to loopback, and a CLI that covers the same actions.
@@ -189,7 +193,8 @@ components and trust boundaries, and [Reference](docs/REFERENCE.md#how-it-works)
 | [Docker Compose](docs/DOCKER.md), [Kubernetes](docs/KUBERNETES.md), [GitHub App](docs/GITHUB_APP.md) | Deployment and setup reference |
 | [Dashboard architecture](docs/UI_ARCHITECTURE.md) | How the dashboard is built |
 | [Threat model](docs/security/THREAT_MODEL.md) | Security analysis |
-| [Roadmap](docs/ROADMAP.md) | What is built, what is planned, what still needs real-world checks |
+| [Roadmap](docs/ROADMAP.md) | Phase priorities and real-service acceptance gates |
+| [Feature catalog](docs/FEATURES.md) | Scoped work items and their acceptance criteria |
 
 See [skills/](skills/) for CIPool dashboard, HTTP API and CLI operations and for attaching Playwright CLI to a signed-in browser.
 

@@ -70,7 +70,7 @@ set; organization repositories are never auto-enabled.
 3. Wait for "Billing authorized", then start the next account. One sign-in runs at a time.
 
 An account owner who will not sign in can use estimate mode instead: **Estimate from job history instead** in the
-GitHub panel. Routing then uses the job history plus a safety margin ([journey 20](../USER_JOURNEYS.md#20-an-account-owner-wont-do-the-usage-sign-in-owner-account-owner)).
+GitHub panel. Routing then uses the job history plus a safety margin ([usage fallback journey](../USER_JOURNEYS.md#20-an-account-owner-wont-do-the-usage-sign-in-owner-account-owner)).
 
 ## Authorize billing: organizations
 
