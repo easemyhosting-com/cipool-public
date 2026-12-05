@@ -50,9 +50,10 @@ class TokenProvider:
     """Resolves a token per owner and purpose.
 
     purpose "repo": variables, runs, runners, JIT registration (installation token preferred)
-    purpose "plan": a personal account's billing usage (needs its own user token: App user token preferred).
+    purpose "plan": a personal account's billing usage (needs its own user token: App user token preferred;
+                     gh remains an explicit user-scoped read fallback).
                     Organizations read billing with the "repo" credential instead (GH.org_billing_usage).
-    purpose "user": acting as the account itself, e.g. accepting collaborator invites
+    purpose "user": acting as the account itself, e.g. accepting collaborator invites (gh is allowed)
     A PAT in env/file always wins. `app` is an optional cipool.appauth.AppAuth.
     """
 
@@ -148,10 +149,16 @@ class TokenProvider:
             t = self._gh(owner)
             if t:
                 return "gh", t
-        if self.app and self.app.configured():
+        app_configured = bool(self.app and self.app.configured())
+        if app_configured:
             t = self.app.user_token(owner) if purpose in ("plan", "user") else self.app.installation_token(owner)
             if t:
                 return "app", t
+            # Account-scoped usage reads and invitation actions intentionally retain their
+            # gh identity path. All installation-scoped controller operations must stay
+            # within the configured App identity, including reads used for routing decisions.
+            if purpose == "repo":
+                return "app-unavailable", None
         t = self._gh(owner)
         if t:
             return "gh", t
@@ -235,17 +242,17 @@ class GH:
         self.backoff_until = {}  # rate-limit bucket -> epoch
 
     def _credential(self, owner, purpose):
-        """Return (token, rate-limit bucket), or (None, None) without a token."""
+        """Return (token, rate-limit bucket, source kind), including failure kind."""
         resolve = getattr(self.tokens, "resolve", None)
         kind, tok = resolve(owner, purpose) if resolve else (None, self.tokens.token(owner, purpose))
         if not tok:
-            return None, None
+            return None, None, kind
         if kind == "app":
             # App tokens are reissued (installation tokens hourly), but GitHub's limit belongs to the
             # installation or the signed-in user, so a fresh token must inherit the pause and headroom.
-            return tok, (owner.casefold(), "app-installation" if purpose == "repo" else "app-user")
+            return tok, (owner.casefold(), "app-installation" if purpose == "repo" else "app-user"), kind
         # One token (such as a PAT) can serve several purposes and shares one limit. Keep only a digest.
-        return tok, (owner, hashlib.sha256(tok.encode()).hexdigest()[:16])
+        return tok, (owner, hashlib.sha256(tok.encode()).hexdigest()[:16]), kind
 
     def bucket(self, owner, purpose="repo"):
         """The rate-limit bucket requests for this owner and purpose currently use, or None without a token."""
@@ -258,8 +265,10 @@ class GH:
         and just before the request goes out; when it returns False nothing is sent and WriteRefused is raised.
         """
         url = _api_url(API + path if path.startswith("/") and not path.startswith("//") else path)
-        tok, credential = self._credential(owner, purpose)
+        tok, credential, kind = self._credential(owner, purpose)
         if not tok:
+            if kind == "app-unavailable":
+                raise GHError(0, "GitHub App credential unavailable; verify the App installation and permissions")
             raise GHError(0, "credential unavailable")
         # Requests sent while limited risk banning the integration, so every caller of the credential waits.
         now = time.time()

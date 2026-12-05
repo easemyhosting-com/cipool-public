@@ -249,8 +249,8 @@ This is optional and separate from setup. The plan lists only enabled private re
 
 ### J-30 · A usage token stops working, or an owner won't sign in (Operator)
 Routing holds on a calibrated estimate, or estimate mode is used. The UI separates calibrated, incomplete, stale and unavailable estimates. If the selected App credential fails, live controller operations surface the failure and keep the approved identity boundary.
-**Today:** *Simulated.* The silent `gh` fallback exists.
-**Complete when:** missing or revoked consent shows the data and credential states independently and no silent identity change occurs.
+**Today:** *Simulated.* Installation-scoped requests fail closed with an App diagnostic when token resolution fails, including reads used for live decisions. User-scoped billing reads and invitation actions retain the documented `gh` credential path. Real App installation and permission behavior remains unverified.
+**Complete when:** missing or revoked consent shows the data and credential states independently and no silent identity change occurs in the supported real App installation.
 **Epics:** F12, F15
 
 ---

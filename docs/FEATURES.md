@@ -163,7 +163,7 @@ One readiness check, shared by the UI, API and CLI, decides whether live mode is
 
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
-| FIX-04 | Use explicitly chosen credential sources. App failure must not switch identity silently | P0 | M | BUG | Test missing installation/user token and revoked scope for routing reads and writes, JIT and recovery. Explicit legacy read or invitation workflow names its credential. Credentials and diagnostic bodies stay redacted |
+| FIX-04 | Use explicitly chosen credential sources. App failure must not switch identity silently | P0 | M | DONE (simulated) | Installation-scoped requests resolve credentials at request time and fail closed if App resolution fails; missing-token reads and writes, JIT and recovery are tested without network access. Explicit user-scoped billing reads and invitation actions retain the documented `gh` path. Real App installation and permission behavior remains unverified |
 | CRED-02 | App private key encrypted at rest (`systemd-creds` or age) | P1 | M | NEW | The key on disk is useless without the host secret |
 | CRED-03 | Zero-downtime App key rotation (up to 25 keys) | P1 | M | NEW | Rehearsed on a test App. Reminder when the key passes a set age |
 | CRED-05 | Tailscale kit: ACL template, tagged single-use ephemeral keys, `doctor` check | P1 | M | NEW | `doctor` fails when a worker can start connections to other tailnet nodes |

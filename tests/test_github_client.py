@@ -167,12 +167,28 @@ class Provider(EnvCase):
         self.assertEqual(TokenProvider(gh_no, FakeApp()).resolve("demo-owner", "user"), ("app", "app-user-tok"))
         self.assertEqual(TokenProvider(gh_ok, FakeApp()).resolve("demo-owner", "plan"), ("app", "app-user-tok"))
         self.assertEqual(TokenProvider(gh_ok, FakeApp()).resolve("demo-owner", "repo"), ("app", "app-inst-tok"))
-        # App present but returns nothing, or not configured: fall back to gh, then none
-        self.assertEqual(TokenProvider(gh_ok, FakeApp(inst=None)).resolve("demo-owner"), ("gh", "gh-tok"))
+        # Installation-scoped calls fail closed if the configured App cannot resolve a token.
+        self.assertEqual(TokenProvider(gh_ok, FakeApp(inst=None)).resolve("demo-owner"), ("app-unavailable", None))
+        # Explicit user-scoped read/invitation flows preserve their documented gh identity.
+        self.assertEqual(TokenProvider(gh_ok, FakeApp(user=None)).resolve("demo-owner", "plan"), ("gh", "gh-tok"))
+        self.assertEqual(TokenProvider(gh_ok, FakeApp(user=None)).resolve("demo-owner", "user"), ("gh", "gh-tok"))
         self.assertEqual(TokenProvider(gh_ok, FakeApp(configured=False)).resolve("demo-owner"), ("gh", "gh-tok"))
         self.assertEqual(TokenProvider(gh_no).resolve("demo-owner"), ("none", None))
         tp = TokenProvider(gh_ok)
         self.assertEqual((tp.token("demo-owner"), tp.kind("demo-owner")), ("gh-tok", "gh"))
+
+    def test_app_resolution_failure_blocks_request_time_gh_fallback(self):
+        commands, transport = [], Transport()
+        provider = TokenProvider(runner=lambda cmd: commands.append(cmd) or proc(0, "gh-token"),
+                                 app=FakeApp(inst=None))
+        with patch.dict(os.environ, {"CIPOOL_TOKEN_DIR": "/nonexistent-cipool-tokens"}):
+            gh = GH(provider, transport)
+            for path in ("/repos/demo/repo/actions/variables/CI_RUNNER", "/repos/demo/repo/actions/runners"):
+                with self.assertRaises(GHError) as error:
+                    gh.request("demo-owner", "GET", path)
+                self.assertIn("GitHub App credential unavailable", str(error.exception))
+            self.assertEqual(commands, [])
+            self.assertEqual(transport.calls, [])
 
 
 class UrllibTransport(unittest.TestCase):
