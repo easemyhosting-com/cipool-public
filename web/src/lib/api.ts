@@ -74,6 +74,7 @@ export interface MachineChanges {
 
 export interface RepoChanges {
   enabled?: boolean;
+  restore_hosted?: boolean;
   workflow_verified?: boolean;
   priority?: number;
   max_slots?: number;

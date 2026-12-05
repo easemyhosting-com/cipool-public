@@ -196,12 +196,14 @@ class Router:
 
     def _run(self, apply, owner_filter, repo_filter, can_apply, rotate=True):
         self._start_cycle()
+        self._recover_hosted(apply, owner_filter, repo_filter, can_apply)
         accounts = []
         if repo_filter:
             target_repo = self.db.one("SELECT owner FROM repos WHERE full_name=?", (repo_filter,))
             if not target_repo or (owner_filter and owner_filter != target_repo["owner"]):
                 return []
             owner_filter = target_repo["owner"]
+
         for o in self.db.q("SELECT * FROM owners ORDER BY login"):
             if owner_filter and o["login"] != owner_filter:
                 continue
@@ -217,6 +219,7 @@ class Router:
                 self._forget_slow_sync(set())
                 telemetry.SLOW_SYNC_ACCOUNTS.set(0)
             return []
+
         # Rotate the first account so earlier accounts cannot use up every cycle's write window or shared
         # ledger budget. Routing and ledger sync share one turn: both see the same accounts in the same cycle.
         first = self._turn % len(accounts)
@@ -284,6 +287,51 @@ class Router:
         telemetry.SLOW_SYNC_ACCOUNTS.set(len(self._slow_sync))
         telemetry.DEFERRED_WRITES.set(len(self._deferred))
         return [row for o, *_ in accounts for row in decisions.get(o["login"], [])]
+
+    def _recover_hosted(self, apply, owner_filter, repo_filter, can_apply):
+        """Retry only explicit, durable recovery intents backed by a successful CIPool write."""
+        pending = self.db.q("""SELECT m.*,r.private,r.archived,r.accessible,r.github_id AS current_id,
+                                     r.owner AS current_owner,r.full_name AS current_name
+                              FROM managed_variables m LEFT JOIN repos r ON r.full_name=m.repo
+                              WHERE m.recovery_pending=1""")
+        for item in pending:
+            if owner_filter and item["owner"] != owner_filter or repo_filter and item["repo"] != repo_filter:
+                continue
+            if not apply or not self.db.is_live():
+                continue
+            if (item["github_id"] is None or item["current_id"] != item["github_id"] or item["current_owner"] != item["owner"]
+                    or item["current_name"] != item["repo"] or item["private"] != 1
+                    or item["archived"] != 0 or item["accessible"] != 1):
+                status = "blocked: repository identity, visibility, archive state, or access changed"
+                self._recovery_status(item["repo"], status)
+                continue
+            if can_apply is not None and not can_apply():
+                continue
+            try:
+                if self.gh._kind(item["owner"]) != "app":
+                    self._recovery_status(item["repo"], 'blocked: approved GitHub App credential unavailable; manually set the existing CI_RUNNER value to the JSON string "ubuntu-latest" (including its quote characters), then refresh inventory')
+                    continue
+                self.gh.require_private_repo(item["owner"], item["repo"], item["github_id"])
+                current = self.gh.get_variable(item["owner"], item["repo"])
+                if current != item["value"]:
+                    self._recovery_status(item["repo"], 'blocked: CI_RUNNER changed; verify the exact repository, then manually set its existing value to the JSON string "ubuntu-latest" (including its quote characters) and refresh inventory')
+                    continue
+                if not self.gh.set_variable(item["owner"], item["repo"], HOSTED, create=False):
+                    continue
+                observed = self.gh.get_variable(item["owner"], item["repo"])
+                if observed != HOSTED:
+                    self._recovery_status(item["repo"], 'blocked: hosted restore read-back did not match; verify the exact repository, then manually set the existing CI_RUNNER value to the JSON string "ubuntu-latest" (including its quote characters)')
+                    continue
+                self.db.x("DELETE FROM managed_variables WHERE repo=?", (item["repo"],))
+                self.db.x("UPDATE repos SET ci_runner=? WHERE full_name=?", (observed, item["repo"]))
+                self.db.resolve_alert("hosted-recovery", item["repo"])
+            except Exception as error:
+                status = f'blocked: GitHub recovery unavailable ({getattr(error, "status", "access error")}); verify the exact repository, then manually set its existing CI_RUNNER value to the JSON string "ubuntu-latest" (including its quote characters)'
+                self._recovery_status(item["repo"], status)
+
+    def _recovery_status(self, repo, detail):
+        self.db.x("UPDATE managed_variables SET recovery_status=? WHERE repo=?", (detail, repo))
+        self.db.raise_alert("hosted-recovery", repo, detail, self.notify)
 
     def _forget_slow_sync(self, logins):
         """After a full cycle, drop accounts no longer routed and close slow-sync alerts that no longer apply."""
@@ -535,6 +583,11 @@ class Router:
                 return refused()
             if changed and not self.gh.set_variable(login, repo, value, allow=allowed):
                 return refused()
+            if changed:
+                self.db.x("""INSERT INTO managed_variables(repo,owner,github_id,value,updated_at)
+                              VALUES(?,?,?,?,?) ON CONFLICT(repo) DO UPDATE SET owner=excluded.owner,
+                              github_id=excluded.github_id,value=excluded.value,updated_at=excluded.updated_at""",
+                          (repo, login, github_id, value, self.now()))
             self.db.x("UPDATE repos SET ci_runner=? WHERE full_name=?", (value, repo))
             self.db.x("UPDATE owners SET last_target=? WHERE login=?", (target, login))
             self.db.resolve_alert("variable-write", repo)

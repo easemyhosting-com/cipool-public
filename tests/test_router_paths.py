@@ -80,6 +80,48 @@ class RouterPaths(unittest.TestCase):
         self.assertEqual([r["repo"] for r in rows], ["alice/a1"])
         self.assertEqual(self.g.vars, {"alice/a1": fleet_value()})
 
+    def test_hosted_recovery_requires_exact_managed_value_and_identity(self):
+        self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
+        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) VALUES(?,?,?,?,?,1)",
+                  ("alice/a1", "alice", 44, fleet_value(), NOW))
+        self.db.put("apply", 1)
+        state = {"value": fleet_value(), "writes": []}
+        self.r.gh._kind = lambda owner: "app"
+        self.r.gh.require_private_repo = lambda *args: None
+        self.r.gh.get_variable = lambda *args: state["value"]
+        def write(owner, repo, value, **kwargs):
+            state["writes"].append((value, kwargs))
+            state["value"] = value
+            return True
+        self.r.gh.set_variable = write
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertEqual(state["value"], HOSTED)
+        self.assertEqual(state["writes"], [(HOSTED, {"create": False})])
+        self.assertIsNone(self.db.one("SELECT * FROM managed_variables WHERE repo='alice/a1'"))
+
+    def test_hosted_recovery_conflict_identity_loss_and_dry_mode_do_not_write(self):
+        self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
+        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) VALUES(?,?,?,?,?,1)",
+                  ("alice/a1", "alice", 44, fleet_value(), NOW))
+        writes_seen = []
+        self.r.gh._kind = lambda owner: "app"
+        self.r.gh.require_private_repo = lambda *args: None
+        self.r.gh.get_variable = lambda *args: "externally-changed"
+        self.r.gh.set_variable = lambda *args, **kwargs: writes_seen.append(args) or True
+        self.db.put("apply", 1)
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertEqual(writes_seen, [])
+        self.assertIn("blocked", self.db.one("SELECT recovery_status FROM managed_variables")["recovery_status"])
+        self.r.gh.get_variable = lambda *args: fleet_value()
+        self.db.x("UPDATE repos SET github_id=45 WHERE full_name='alice/a1'")
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertEqual(writes_seen, [])
+        self.assertIn("identity", self.db.one("SELECT recovery_status FROM managed_variables")["recovery_status"])
+        self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
+        self.db.put("apply", 0)
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertEqual(writes_seen, [])
+
     def test_enabled_unverified_repo_reads_billing_without_routing(self):
         self.db.x("UPDATE repos SET workflow_verified=0 WHERE full_name='alice/a1'")
         self.g.usage["alice"] = {"usageItems": [item(quantity=350, repositoryName="a1")]}

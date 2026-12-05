@@ -82,8 +82,8 @@ function RepoRow({ repo, fleetLabels, action }: { repo: Repo; fleetLabels: strin
       ) : null}
       {target === "Pool" ? (
         <p className="text-[13px] text-slate">
-          To stop pooling future runs, pause routing writes and restore the hosted target in GitHub. Finish or
-          cancel queued pool jobs before revoking verification or disabling this repository.
+          Finish or cancel already queued pool jobs separately. Disable and restore hosted records a recovery request;
+          automatic recovery requires live mode and a matching CIPool managed write.
         </p>
       ) : null}
       <div className="flex flex-wrap items-center gap-3">
@@ -93,6 +93,14 @@ function RepoRow({ repo, fleetLabels, action }: { repo: Repo; fleetLabels: strin
             onClick={() => void action.run(`enable:${repo.full_name}`, `${repo.full_name} ${repo.enabled ? "disabled" : "enabled"}.`,
               () => api.setRepo(repo.full_name, { enabled: !repo.enabled }))}>
             {repo.enabled ? "Disable" : "Enable"}
+          </Button>
+        ) : null}
+        {repo.enabled === 1 ? (
+          <Button size="sm" variant="secondary" disabled={action.pending !== null}
+            aria-label={`Disable and restore hosted for ${repo.full_name}`}
+            onClick={() => void action.run(`restore:${repo.full_name}`, `${repo.full_name} disabled; hosted recovery requested.`,
+              () => api.setRepo(repo.full_name, { enabled: false, restore_hosted: true }))}>
+            Disable and restore hosted
           </Button>
         ) : null}
         {!blocker ? (

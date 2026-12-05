@@ -181,7 +181,7 @@ The watchdog exits on a stuck loop so the configured supervisor can restart the 
 
 ### J-21 · A repository leaves the pool (Operator)
 Choose “disable and restore hosted” to stop new provisioning and request recovery in one action. In live mode CIPool restores and reads back the variable when the same private repo is writable through the approved App and the observed value matches a recorded CIPool write. Dry mode reports the next step without writing. Public, archived, transferred or inaccessible repos and ownership conflicts show blocked recovery and owner steps. Review already queued jobs separately.
-**Today:** *Gap confirmed.* Leaving the normal routing set can leave a stale variable. Manual hosted recovery exists.
+**Today:** *Simulated.* Explicit recovery intent and ownership checks are implemented and covered with a fake GitHub client. Real disposable fixture verification of App permissions, restart/late-write timing, and read-back remains required. A blocked recovery alert directs the owner to verify the exact repository, set its existing `CI_RUNNER` to `ubuntu-latest` in GitHub, then refresh discovery.
 **Complete when:** an authorized restore is read back, and each blocked or ambiguous case preserves external ownership and tells the operator what to do next.
 **Epics:** F13
 

@@ -599,6 +599,11 @@ class Helpers(unittest.TestCase):
             self.gh((422, {})).set_variable("o", "o/r", "x")
         self.assertEqual(len(self.t.calls), 1)
 
+    def test_set_variable_can_refuse_creation_for_recovery(self):
+        gh = self.gh((404, {}))
+        self.assertFalse(gh.set_variable("o", "o/r", "hosted", create=False))
+        self.assertEqual(self.urls(), [("PATCH", "/repos/o/r/actions/variables/CI_RUNNER")])
+
     def _renewing(self, *responses, disable_on=1):
         """GH whose token resolution disables the repository on the `disable_on`-th resolve, as a slow App renewal could."""
         state = {"allowed": True, "resolves": 0}

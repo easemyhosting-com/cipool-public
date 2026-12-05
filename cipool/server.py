@@ -102,10 +102,15 @@ def apply_change(db, kind, d, *, dashboard_connection=None):
         return f"unknown {kind}"
 
     changes = {}
+    restore_hosted = d.get("restore_hosted", False) if kind == "repo" else False
+    if kind == "repo" and type(restore_hosted) is not bool:
+        return "restore_hosted must be true or false"
     for field, value in d.items():
         if field == key:
             continue
         rule = fields.get(field, bool if field == "enabled" else None)
+        if field == "restore_hosted":
+            continue
         if rule is bool:
             if type(value) is not bool:
                 return f"{field} must be true or false"
@@ -137,6 +142,13 @@ def apply_change(db, kind, d, *, dashboard_connection=None):
             (*changes.values(), identity),
         )
         return None if updated else "Restore GitHub access to this repository, then refresh inventory."
+
+    if kind == "repo" and restore_hosted:
+        db.x("UPDATE repos SET enabled=0,workflow_verified=0 WHERE full_name=?", (identity,))
+        db.x("""UPDATE managed_variables SET recovery_pending=1,recovery_status='pending'
+              WHERE repo=? AND owner=? AND github_id IS (SELECT github_id FROM repos WHERE full_name=?)""",
+             (identity, row["owner"], identity))
+        return None
 
     if kind == "machine" and "enabled" in changes and (changes["enabled"] or row["enabled"]):
         if dashboard_connection is not None and not (row["enabled"] or row["ever_enabled"]):

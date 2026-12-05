@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS repos(
   workflow_verified INTEGER NOT NULL DEFAULT 0,
   jobs_checked_at REAL, jobs_poll_started_at REAL,
   ci_runner TEXT DEFAULT '', last_seen REAL, accessible INTEGER NOT NULL DEFAULT 1, github_id INTEGER);
+CREATE TABLE IF NOT EXISTS managed_variables(
+  repo TEXT PRIMARY KEY, owner TEXT NOT NULL, github_id INTEGER, value TEXT NOT NULL,
+  updated_at REAL NOT NULL, recovery_pending INTEGER NOT NULL DEFAULT 0, recovery_status TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS machines(
   name TEXT PRIMARY KEY, kind TEXT DEFAULT 'ssh', host TEXT, ssh_user TEXT DEFAULT '', node_id TEXT,
   os TEXT DEFAULT '', arch TEXT DEFAULT '', enabled INTEGER DEFAULT 0, slots INTEGER DEFAULT 0,

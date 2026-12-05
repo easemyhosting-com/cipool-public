@@ -395,7 +395,7 @@ class GH:
                 return None
             raise
 
-    def set_variable(self, owner, repo, value, name="CI_RUNNER", allow=None):
+    def set_variable(self, owner, repo, value, name="CI_RUNNER", allow=None, *, create=True):
         """Write the variable. `allow` is rechecked before each request; returns False when it refuses one."""
         if allow is not None and not allow():
             return False
@@ -406,6 +406,8 @@ class GH:
             except GHError as e:
                 if e.status != 404:
                     raise
+                if not create:
+                    return False
                 # The PATCH can take a full request timeout; the repository may have been disabled meanwhile.
                 self.request(owner, "POST", f"/repos/{repo}/actions/variables", body, before_send=allow)
         except WriteRefused:

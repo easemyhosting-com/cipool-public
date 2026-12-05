@@ -556,6 +556,19 @@ class Dispatcher(unittest.TestCase):
 
 
 class Safety(unittest.TestCase):
+    def test_disable_and_restore_persists_intent_only_for_managed_write(self):
+        e, db, *_ = make_engine(); add_repo(db, "alice/a")
+        db.x("UPDATE repos SET github_id=7,ci_runner='pool' WHERE full_name='alice/a'")
+        self.assertIsNone(apply_change(db, "repo", {"full_name": "alice/a", "enabled": False,
+                                                       "restore_hosted": True}))
+        self.assertEqual(db.one("SELECT enabled,workflow_verified FROM repos"),
+                         {"enabled": 0, "workflow_verified": 0})
+        self.assertEqual(db.q("SELECT * FROM managed_variables"), [])
+        db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at) VALUES('alice/a','alice',7,'pool',1)")
+        apply_change(db, "repo", {"full_name": "alice/a", "restore_hosted": True})
+        recovery = db.one("SELECT recovery_pending,recovery_status FROM managed_variables")
+        self.assertEqual(recovery, {"recovery_pending": 1, "recovery_status": "pending"})
+
     def test_cannot_enable_public_repo(self):
         e, db, *_ = make_engine(); add_repo(db, "alice/pub", enabled=0, private=0)
         self.assertIn("public", apply_change(db, "repo", {"full_name": "alice/pub", "enabled": True}))

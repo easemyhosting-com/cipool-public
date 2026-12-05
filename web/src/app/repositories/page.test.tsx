@@ -42,6 +42,17 @@ describe("Repositories page", () => {
     expect(await screen.findByText(/alice\/api disabled\. Dry run/)).toBeInTheDocument();
   });
 
+  it("lets the operator explicitly disable and request hosted recovery", async () => {
+    render(<RepositoriesPage />);
+    await userEvent.click(await screen.findByRole("button", { name: "Disable and restore hosted for alice/api" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toMatchObject({
+      url: "/api/v1/repo",
+      body: { full_name: "alice/api", enabled: false, restore_hosted: true },
+      headers: { "X-CiPool": "1" },
+    });
+  });
+
   it("keeps public and archived repositories off the pool and explains unverified workflows", async () => {
     withState((d) => {
       d.repos = d.repos.map((r) =>
