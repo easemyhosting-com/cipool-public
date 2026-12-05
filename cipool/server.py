@@ -145,6 +145,14 @@ def apply_change(db, kind, d, *, dashboard_connection=None):
 
     if kind == "repo" and restore_hosted:
         db.x("UPDATE repos SET enabled=0,workflow_verified=0 WHERE full_name=?", (identity,))
+        managed_write = db.one("""SELECT 1 FROM managed_variables
+                                 WHERE repo=? AND owner=?
+                                   AND github_id IS (SELECT github_id FROM repos WHERE full_name=?)""",
+                               (identity, row["owner"], identity))
+        if not managed_write:
+            return ('Repository disabled, but CIPool has no recorded CI_RUNNER write to restore safely. '
+                    'Verify the repository in GitHub, set its existing CI_RUNNER value to the JSON string '
+                    '"ubuntu-latest" (including the quote characters), then refresh inventory.')
         db.x("""UPDATE managed_variables SET recovery_pending=1,recovery_status='pending'
               WHERE repo=? AND owner=? AND github_id IS (SELECT github_id FROM repos WHERE full_name=?)""",
              (identity, row["owner"], identity))

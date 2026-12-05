@@ -157,8 +157,8 @@ A launch fails: a bad pull, a name clash, a full disk. CIPool sees the exit with
 
 ### J-17 · Something is stuck (Operator)
 Report a long-waiting job with its wait reason. Track runner deadlines separately. Apply a backend limit only for the verified profile and show any unresolved stop.
-**Today:** *Partial.* Stuck runners raise one deduplicated local alert by default without automatic recovery. Simulated health passes verify that behavior. The configured maximum runtime is persisted from GitHub's job start and expired Docker, Podman and Kubernetes runners are cleaned up by the controller. If a worker is unreachable or cleanup fails, the slot stays reserved and a deadline alert gives the recovery step. Shutdown drain remains separate and lets active work finish within its grace. Runtime behavior is simulated; real Docker/Podman host enforcement and alert delivery remain unverified.
-**Complete when:** a deadline holds on every backend and every stuck runner produces an alert.
+**Today:** *Partial.* Stuck runners raise one deduplicated local alert by default without automatic recovery. Simulated health passes verify that behavior. The controller persists deadlines from GitHub’s recorded start and cleans up expired runners. Docker and Podman use that job-start deadline; Kubernetes also retains a pod-creation deadline that can include startup. If a worker is unreachable or cleanup fails, the slot stays reserved and a deadline alert gives the recovery step. Shutdown drain remains separate. Runtime behavior is simulated; real Docker/Podman host enforcement and alert delivery remain unverified.
+**Complete when:** each backend's documented deadline clock is enforced and every stuck runner produces an alert. Kubernetes's creation-relative pod cap remains distinct from the GitHub job-start deadline.
 **Epics:** F07, F08
 
 ### J-18 · Every worker is down (Operator)
@@ -181,7 +181,7 @@ The watchdog exits on a stuck loop so the configured supervisor can restart the 
 
 ### J-21 · A repository leaves the pool (Operator)
 Choose “disable and restore hosted” to stop new provisioning and request recovery in one action. In live mode CIPool restores and reads back the variable when the same private repo is writable through the approved App and the observed value matches a recorded CIPool write. Dry mode reports the next step without writing. Public, archived, transferred or inaccessible repos and ownership conflicts show blocked recovery and owner steps. Review already queued jobs separately.
-**Today:** *Simulated.* Explicit recovery intent and ownership checks are implemented and covered with a fake GitHub client. Real disposable fixture verification of App permissions, restart/late-write timing, and read-back remains required. A blocked recovery alert directs the owner to verify the exact repository, set its existing `CI_RUNNER` to `ubuntu-latest` in GitHub, then refresh discovery.
+**Today:** *Simulated.* Explicit recovery intent and ownership checks are implemented and covered with a fake GitHub client. Real disposable fixture verification of App permissions, restart/late-write timing, and read-back remains required. A blocked recovery alert directs the owner to verify the exact repository and set its existing `CI_RUNNER` to the JSON string `"ubuntu-latest"` (including the quote characters) in GitHub, then refresh discovery. If CIPool has no recorded write, the disable action shows these manual steps without claiming an automatic restore.
 **Complete when:** an authorized restore is read back, and each blocked or ambiguous case preserves external ownership and tells the operator what to do next.
 **Epics:** F13
 

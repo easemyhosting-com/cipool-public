@@ -304,13 +304,14 @@ non-root UID/GID, keep that payload out of process arguments, environment, files
 The upstream command-line JIT example does not meet this contract. Docker runs the image without host mounts,
 with dropped capabilities and no new privileges. Verify the image on an isolated test host before enabling live mode.
 
-`[runner] max_job_seconds` bounds job runtime for Docker, Podman and Kubernetes workers. It accepts 1 to 432000
-seconds and defaults to five days. The clock starts from GitHub's recorded job start, so runner startup grace remains
-separate. The controller persists that deadline and, on expiry, removes the runner before deregistering it. If the
+`[runner] max_job_seconds` accepts 1 to 432000 seconds and defaults to five days. Docker and Podman enforce it from
+GitHub's recorded job start, so runner startup grace and controller shutdown drain remain separate. The deadline is
+persisted across controller restarts. On expiry, the controller removes the runner before deregistering it; if the
 worker or GitHub cannot confirm cleanup, the runner stays reserved and a deadline alert explains the recovery step.
-Controller shutdown drain remains separate: active jobs may finish during the configured drain grace. Docker and
-Podman enforcement is controller-driven, so cleanup cannot be confirmed while a worker is unreachable. Runtime
-behavior is covered by simulated tests; real Docker and Podman host behavior has not been verified.
+Kubernetes retains its independent `activeDeadlineSeconds` from pod creation, so startup and idle time count against
+that backend's pod lifetime and a job can receive less than `max_job_seconds` of execution. Align that backend before
+claiming the same job-runtime limit. These paths are covered by simulated tests; real Docker and Podman host behavior
+has not been verified.
 
 Opt-in runner hardening, off by default: `[runner] read_only_root = true` runs runners with a read-only root
 filesystem with size-capped scratch space (`tmpfs_size`) for the workspace, `/tmp`, logs and `HOME`: tmpfs mounts on

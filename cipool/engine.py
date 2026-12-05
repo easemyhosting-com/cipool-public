@@ -543,7 +543,7 @@ class Engine:
                 covered.setdefault(r["repo"], []).append(r)
         # A failed or ambiguous launch remains reserved across workers until reap confirms its state.
         for r in self.db.q("""SELECT r.*, m.allowed FROM runners r JOIN machines m ON m.name=r.machine
-                              WHERE r.state='stopping'"""):
+                              WHERE r.state='stopping' AND r.job_started_at IS NULL AND r.deadline_at IS NULL"""):
             covered.setdefault(r["repo"], []).append(r)
         active_by_repo = {r["repo"]: r["c"] for r in self.db.q(
             "SELECT repo, COUNT(*) c FROM runners WHERE state!='gone' GROUP BY repo")}
@@ -719,28 +719,38 @@ class Engine:
         """
         repo = r["repo"]
         owner = repo.split("/")[0] if repo else None
-
+        executor = executor_for(m, self.cfg["runner"], self.run)
+        self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (r["name"],))
         def allowed():
             return not self.draining.is_set() and (can_apply is None or can_apply())
 
+        # An expired job must stop even when GitHub is unavailable. For unresolved launches, retain
+        # the runtime read before GitHub cleanup so an ambiguous attach is not deregistered blindly.
+        if force:
+            if not allowed():
+                return False
+            executor.stop(r["name"])
         registered = None
         if owner:
             registered = next((item for item in self.gh.runners(owner, repo) if item["name"] == r["name"]), None)
             if registered and registered.get("busy") and not force:
                 self.db.x("UPDATE runners SET state='busy', seen_at=? WHERE name=?", (self.now(), r["name"]))
                 return False
-        if reconcile_runtime:
-            # Do not act on a lost attach client until the worker runtime can confirm its state.
+        # For ordinary cleanup, confirm the runner is no longer busy before asking the
+        # worker runtime to reconcile an ambiguous launch. Shutdown may begin during lookup.
+        if not force and reconcile_runtime:
             if not allowed():
                 return False
-            executor_for(m, self.cfg["runner"], self.run).list()
-        self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (r["name"],))
-
-        executor = executor_for(m, self.cfg["runner"], self.run)
-        if force:
-            if not allowed():
-                return False
-            executor.stop(r["name"])
+            executor.list()
+            # Runtime reconciliation can take time. Re-read GitHub afterward so a job
+            # assigned during that read is kept instead of deregistered as idle.
+            if owner:
+                registered = next((item for item in self.gh.runners(owner, repo)
+                                   if item["name"] == r["name"]), None)
+                if registered and registered.get("busy"):
+                    self.db.x("UPDATE runners SET state='busy', seen_at=? WHERE name=?",
+                              (self.now(), r["name"]))
+                    return False
         if owner and (registered or r["runner_id"]):
             if not allowed():
                 return False

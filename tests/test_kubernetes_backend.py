@@ -106,7 +106,7 @@ class Manifest(unittest.TestCase):
         w = {**k8s.validate_worker("cluster-a", spec), "machine": "cluster-a"}
         return k8s.pod_overrides(POD, repo, w, CFG)
 
-    def test_custom_job_deadline(self):
+    def test_kubernetes_pod_deadline_is_creation_relative(self):
         worker = {**k8s.validate_worker("cluster-a", WORKER), "machine": "cluster-a"}
         config = {**CFG, "max_job_seconds": 7200}
         k8s.validate_runner_config(config)

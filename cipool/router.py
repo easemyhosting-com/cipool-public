@@ -290,33 +290,59 @@ class Router:
 
     def _recover_hosted(self, apply, owner_filter, repo_filter, can_apply):
         """Retry only explicit, durable recovery intents backed by a successful CIPool write."""
+        # Recovery shares the cycle's write window. Keep most of it available for ordinary routing,
+        # and never start a recovery write after the full deadline.
+        # Reserve the final fifth of the write window for ordinary routing. An individual
+        # recovery may use most of that window so successful reads can still reach their write.
+        recovery_deadline = self._write_deadline - self._write_window * 0.2
+
+        def may_recover():
+            return (apply and self.db.is_live() and self.now() < recovery_deadline
+                    and not self._deadline_passed() and (can_apply is None or can_apply()))
+
+        cursor = self.db.get("hosted_recovery_cursor", "")
         pending = self.db.q("""SELECT m.*,r.private,r.archived,r.accessible,r.github_id AS current_id,
                                      r.owner AS current_owner,r.full_name AS current_name
                               FROM managed_variables m LEFT JOIN repos r ON r.full_name=m.repo
-                              WHERE m.recovery_pending=1""")
+                              WHERE m.recovery_pending=1
+                              ORDER BY CASE WHEN m.repo > ? THEN 0 ELSE 1 END, m.repo""", (cursor,))
         for item in pending:
             if owner_filter and item["owner"] != owner_filter or repo_filter and item["repo"] != repo_filter:
                 continue
-            if not apply or not self.db.is_live():
-                continue
+            if not may_recover():
+                break
+            # Persist progress before network work. A slow or conflicting entry then cannot
+            # keep later repositories behind it on every cycle; the ordering wraps at the end.
+            self.db.put("hosted_recovery_cursor", item["repo"])
             if (item["github_id"] is None or item["current_id"] != item["github_id"] or item["current_owner"] != item["owner"]
                     or item["current_name"] != item["repo"] or item["private"] != 1
                     or item["archived"] != 0 or item["accessible"] != 1):
                 status = "blocked: repository identity, visibility, archive state, or access changed"
                 self._recovery_status(item["repo"], status)
                 continue
-            if can_apply is not None and not can_apply():
-                continue
             try:
                 if self.gh._kind(item["owner"]) != "app":
                     self._recovery_status(item["repo"], 'blocked: approved GitHub App credential unavailable; manually set the existing CI_RUNNER value to the JSON string "ubuntu-latest" (including its quote characters), then refresh inventory')
                     continue
+                if not may_recover():
+                    break
                 self.gh.require_private_repo(item["owner"], item["repo"], item["github_id"])
+                if not may_recover():
+                    break
                 current = self.gh.get_variable(item["owner"], item["repo"])
+                if current == HOSTED:
+                    self.db.x("DELETE FROM managed_variables WHERE repo=?", (item["repo"],))
+                    self.db.x("UPDATE repos SET ci_runner=? WHERE full_name=?", (current, item["repo"]))
+                    self.db.resolve_alert("hosted-recovery", item["repo"])
+                    continue
                 if current != item["value"]:
                     self._recovery_status(item["repo"], 'blocked: CI_RUNNER changed; verify the exact repository, then manually set its existing value to the JSON string "ubuntu-latest" (including its quote characters) and refresh inventory')
                     continue
-                if not self.gh.set_variable(item["owner"], item["repo"], HOSTED, create=False):
+                if not may_recover():
+                    break
+                if not self.gh.set_variable(item["owner"], item["repo"], HOSTED, allow=may_recover, create=False):
+                    continue
+                if not may_recover():
                     continue
                 observed = self.gh.get_variable(item["owner"], item["repo"])
                 if observed != HOSTED:

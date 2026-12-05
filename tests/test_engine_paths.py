@@ -256,6 +256,31 @@ class SpawnAndReap(unittest.TestCase):
         self.assertNotIn("r1", self.sh.containers)
         self.assertIn("/repos/alice/app/actions/runners/5", self.g.deleted)
 
+    def test_expired_runner_is_stopped_before_unavailable_github_lookup(self):
+        deadline = NOW + 60
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                      VALUES('r1','m1','alice/app','busy',?,?,?)""", (NOW - 10, NOW, deadline))
+        self.e.now = lambda: deadline
+        self.sh.containers.add("r1")
+
+        def unavailable(*args):
+            raise GHError(503, "unavailable")
+
+        self.e.gh.runners = unavailable
+        self.e.reap(apply=True)
+        self.assertNotIn("r1", self.sh.containers)
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "stopping")
+
+    def test_expired_offline_runner_does_not_cover_another_queued_job(self):
+        add_machine(self.db, "offline", online=0)
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                      VALUES('old','offline','alice/app','stopping',?,?,?)""", (NOW - 200, NOW - 100, NOW - 1))
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        plan = self.e.dispatch(apply=False)
+        self.assertEqual(plan[0]["action"], "spawn")
+        self.assertEqual(plan[0]["machine"], "m1")
+
     def test_expired_runner_on_unreachable_worker_is_explicitly_blocked(self):
         add_machine(self.db, "offline", online=0)
         self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,deadline_at)
@@ -302,6 +327,29 @@ class SpawnAndReap(unittest.TestCase):
         self.assertEqual(self.g.deleted, [])
         self.assertEqual(self.sh.cmds, [])
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+
+    def test_reap_rechecks_github_after_runtime_reconciliation(self):
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','stopping',?)", (NOW,))
+        original_run = self.e.run
+        runtime_seen = []
+
+        def run(command, **kwargs):
+            result = original_run(command, **kwargs)
+            if "docker ps" in " ".join(command):
+                runtime_seen.append(True)
+            return result
+
+        self.e.run = run
+
+        def runners(owner, repo):
+            busy = bool(runtime_seen)
+            return [{"name": "r1", "id": 5, "busy": busy}]
+
+        self.e.gh.runners = runners
+        self.e.reap(apply=True)
+        self.assertTrue(runtime_seen)
+        self.assertEqual(self.g.deleted, [])
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "busy")
 
     def test_reap_paths(self):
         rows = [("young", "m1", "starting", NOW - 10, None),
