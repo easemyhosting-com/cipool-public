@@ -747,7 +747,7 @@ class Engine:
             notifier = self.notify if item["auto_unblock_source"] != "default" and self.db.is_live() else None
             is_new = self.db.raise_alert("stuck-runner", item["name"],
                                          f"{item['name']} on {item['machine']} is stuck: {item['reason']}",
-                                         notifier)
+                                         notifier, defer_notification=True)
             if mode != "reap" or self.draining.is_set():
                 continue
             if health.WORKER_SILENT in item["reasons"]:

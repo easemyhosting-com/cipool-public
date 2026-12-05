@@ -293,6 +293,18 @@ class AutoUnblock(unittest.TestCase):
         e.health_pass()
         self.assertEqual([alert[:2] for alert in notified], [("stuck-runner", "cipool-stuck")])
 
+    def test_explicit_live_report_notifies_for_an_existing_default_alert_once(self):
+        e, db, _, _ = self.setup(None, live=True)
+        notified = []
+        e.notify = lambda *args: notified.append(args)
+        e.health_pass()
+        self.assertEqual(notified, [])
+        e.set_health_setting("auto_unblock", "report")
+        e.health_pass()
+        e.health_pass()
+        self.assertEqual([alert[:2] for alert in notified], [("stuck-runner", "cipool-stuck")])
+        self.assertEqual(len(db.q("SELECT id FROM alerts WHERE resolved_at IS NULL")), 1)
+
     def test_reap_removes_only_the_stuck_container_and_records_it(self):
         e, db, gh, sh = self.setup("reap", live=True)
         e.health_pass()

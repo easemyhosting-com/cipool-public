@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS decisions(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, owner TEXT, repo TEXT, target TEXT, reason TEXT,
   allowance REAL, used REAL, reserve REAL, remaining REAL, applied INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS alerts(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT, key TEXT, detail TEXT, resolved_at REAL);
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, kind TEXT, key TEXT, detail TEXT, resolved_at REAL,
+  notification_pending INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status);
 CREATE TABLE IF NOT EXISTS usage_jobs(
   job_id INTEGER PRIMARY KEY, run_id INTEGER, run_attempt INTEGER, owner TEXT, repo TEXT,
@@ -129,6 +130,7 @@ class DB:
                                  "container_runtime": "TEXT NOT NULL DEFAULT ''",
                                  "backend": "TEXT NOT NULL DEFAULT ''"},
                     "jobs": {"priority_until": "REAL"},
+                    "alerts": {"notification_pending": "INTEGER NOT NULL DEFAULT 0"},
                     "usage_calibration": {"repositories": "TEXT", "count_self_hosted": "INTEGER",
                                           "billing_preweighted": "INTEGER"},
                     "owners": {"usage_mode": "TEXT DEFAULT 'auto'", "usage_source": "TEXT DEFAULT ''",
@@ -271,20 +273,21 @@ class DB:
         return self.get("apply", "0") == "1"
 
     # alerts ---------------------------------------------------------------
-    def raise_alert(self, kind, key, detail, notifier=None):
-        """Open an alert once per (kind, key). Returns True if newly raised."""
-        inserted = self.x("""INSERT INTO alerts(ts,kind,key,detail)
-            SELECT ?,?,?,? WHERE NOT EXISTS (
+    def raise_alert(self, kind, key, detail, notifier=None, *, defer_notification=False):
+        """Open an alert once per key and optionally notify later. Return True for a new alert."""
+        inserted = self.x("""INSERT INTO alerts(ts,kind,key,detail,notification_pending)
+            SELECT ?,?,?,?,? WHERE NOT EXISTS (
                 SELECT 1 FROM alerts WHERE kind=? AND key=? AND resolved_at IS NULL)""",
-                          (time.time(), kind, key, detail, kind, key))
-        if not inserted:
-            return False
+                          (time.time(), kind, key, detail, int(defer_notification and notifier is None), kind, key))
         if notifier:
-            try:
-                notifier(kind, key, detail)
-            except Exception:
-                pass
-        return True
+            should_notify = inserted or self.x("""UPDATE alerts SET notification_pending=0
+                WHERE kind=? AND key=? AND resolved_at IS NULL AND notification_pending=1""", (kind, key))
+            if should_notify:
+                try:
+                    notifier(kind, key, detail)
+                except Exception:
+                    pass
+        return bool(inserted)
 
     def resolve_alert(self, kind, key):
         self.x("UPDATE alerts SET resolved_at=? WHERE kind=? AND key=? AND resolved_at IS NULL",
