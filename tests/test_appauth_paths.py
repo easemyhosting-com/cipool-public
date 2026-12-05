@@ -560,6 +560,11 @@ class OrganizationInstallations(Base):
 
 
 class ManifestFlow(Base):
+    def test_invalid_visibility_is_rejected_before_starting_the_callback_server(self):
+        with self.assertRaisesRegex(ValueError, "Choose private.*or public"):
+            run_manifest_flow("cipool", open_browser=False, http=HTTP(), directory=self.dir,
+                              visibility="unsupported")
+
     def run_flow(self, http, requests, **kw):
         port = free_port()
         out = {}

@@ -39,6 +39,8 @@ describe("GitHub App creation", () => {
     expect(create).toBeDisabled();
     await fill("example-org", " pool-app ");
     await userEvent.click(screen.getByLabelText("An organization owns the App"));
+    await userEvent.click(screen.getByLabelText(/Multiple account owners/));
+    await userEvent.click(screen.getByLabelText(/Single owner \(private\)/));
     await userEvent.click(create);
     await waitFor(() => expect(submitted).toHaveLength(1));
     expect(posts).toEqual([{ url: "/api/v1/github-app", body: { owner: "example-org", name: "pool-app", organization: true, visibility: "private" },
