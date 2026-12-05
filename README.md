@@ -4,6 +4,8 @@ CIPool helps individuals and small teams share their own compute across private 
 One controller tracks hosted Actions usage per GitHub account. For repositories and workflows you opt in,
 it can reserve hosted minutes by starting a fresh runner per job on Docker, Podman, or Kubernetes workers.
 
+**Documentation:** [CIPool docs](https://easemyhosting-com.github.io/cipool-public/)
+
 **Start in dry run.** Connect GitHub, authorize usage reads, check a worker, review the workflow, and preview routing
 from the dashboard. Dry run reads GitHub and saves local settings. GitHub routing writes and runner starts
 require live mode.
