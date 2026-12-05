@@ -55,7 +55,7 @@ The account owner installs the App on chosen private repositories and authorizes
 3. Confirm the host fingerprint through a trusted channel, then pin it.
 4. The connection check and egress probe pass. Set slots and scope, and enable as a separate step.
 
-**Today:** *Partial.* The bootstrap and checks run on real hosts. Rootless is opt-in. No network, firewall or probe is installed. The connection check uses the configured OpenSSH connection. Alias and failure handling have simulated coverage.
+**Today:** *Partial.* The bootstrap and checks run on real hosts. Rootless is opt-in. No network, firewall or probe is installed. The connection check uses the configured OpenSSH connection, including aliases and custom ports in simulated checks. Real host and proxy verification remains open.
 **Complete when:** the dashboard tells apart an offline peer, a DNS or port problem, a changed host key, a failed login, a runtime failure, and a worker that is connected but not live-ready. The first rootless Linux profile is live-ready only with verified effective limits and a passing isolation check.
 **Epics:** F04, F06, F08, F10, F12
 
@@ -151,13 +151,13 @@ See queue and run time on matched hosted and pool samples, and a monthly savings
 
 ### J-16 · A worker keeps failing to start runners (Operator)
 A launch fails: a bad pull, a name clash, a full disk. CIPool sees the exit within one tick, backs the worker off, and raises one alert with a redacted error. Jobs go elsewhere.
-**Today:** *Broken.* A delayed client exit can be lost after the initial 0.2-second wait. Re-registration cadence and repeated alerts need end-to-end tests.
+**Today:** *Broken.* A delayed client exit can be lost after the initial 0.2-second wait. Re-registration cadence and repeated launch-failure alerts need end-to-end tests. FIX-12 currently covers local stuck-runner alerts.
 **Complete when:** a delayed failure is detected, retries are bounded, and one alert appears per failure streak.
 **Epics:** F07
 
 ### J-17 · Something is stuck (Operator)
 Report a long-waiting job with its wait reason. Track runner deadlines separately. Apply a backend limit only for the verified profile and show any unresolved stop.
-**Today:** *Partial.* Stuck runners alert by default without automatic recovery. This is verified in simulated tests. The Docker deadline remains open.
+**Today:** *Partial.* Stuck runners raise one deduplicated local alert by default without automatic recovery. Simulated health passes verify that behavior. Default stuck-runner alerts are not sent to ntfy. The Docker deadline remains open, as do real-service alert-delivery checks.
 **Complete when:** a deadline holds on every backend and every stuck runner produces an alert.
 **Epics:** F07, F08
 

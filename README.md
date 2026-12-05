@@ -143,7 +143,7 @@ Building a wheel before the dashboard export exists produces a CLI/API-only pack
 - Workers over SSH or on the controller host with [Docker, Colima, Docker Desktop, or Podman](docs/DOCKER.md#choose-a-worker-runtime), and opt-in Kubernetes namespace workers. The Docker bootstrap creates a dedicated `cipool` login, and Get started lets you select a discovered Tailscale peer.
 - One-job, non-root runner containers that receive their just-in-time config on stdin. Opt-in rootless Docker,
   read-only root filesystem and egress network.
-- Per-worker allow-lists, worker heartbeats, stuck-runner detection and alerts (dashboard, plus ntfy).
+- Per-worker allow-lists, worker heartbeats, stuck-runner detection and report-only alerts in the dashboard. Stuck-runner alerts are local by default. Explicitly configured health modes can send notifications through ntfy, which has simulated coverage.
 - Advice on which jobs suit the pool, with the hosted minutes they would save.
 - Historical queue and execution times for the same workflow job on GitHub-hosted and self-hosted runners.
 - A dashboard bound to loopback, and a CLI that covers the same actions.

@@ -68,7 +68,7 @@ What operators pull is current, identified and checkable.
 
 ### F03 · Private state directory and SQLite files
 *fix · P1 · Phase 0 · J-01, J-33*
-**Complete when:** app-owned state is 0700 and files are 0600, including WAL, SHM and backups. A legacy 0755 directory gives a clear fix. Named volumes and PVCs keep their intended ownership.
+**Complete when:** app-owned state is 0700 and files are 0600, including WAL, SHM and backups. New default state is created privately; existing directories, databases and mounts are left unchanged and need operator permission review. Named volumes and PVCs keep their intended ownership.
 
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
@@ -76,7 +76,7 @@ What operators pull is current, identified and checkable.
 
 ### F04 · SSH endpoint and safe defaults
 *fix · P1 · Phase 0 · J-03*
-**Complete when:** the pre-check resolves the real endpoint (aliases, non-default ports), and automated SSH never forwards or prompts, whatever the user's `~/.ssh/config` says.
+**Complete when:** the pre-check resolves the real endpoint (aliases, non-default ports), and the controller disables SSH forwarding and interactive authentication for its worker connection. Alias and custom-port behavior is covered by simulated checks; real host and proxy verification remains open.
 
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
@@ -105,13 +105,13 @@ One readiness check, shared by the UI, API and CLI, decides whether live mode is
 
 ### F07 · Launch outcome and crash reconciliation
 *fix · P0 · Phase 0 · J-16, J-17*
-**Complete when:** launching, registered, unknown and failed are tracked states. A delayed launch failure shows within one tick. Retries back off with a cap, with one deduplicated alert per failure streak. Runtime and GitHub state are confirmed before a runner is destroyed or duplicated after a lost connection.
+**Complete when:** launching, registered, unknown and failed are tracked states. A delayed launch failure shows within one tick. Retries back off with a cap, with one deduplicated alert per failure streak. Runtime and GitHub state are confirmed before a runner is destroyed or duplicated after a lost connection. FIX-12 implements the default local, report-only stuck-runner alert; launch supervision and the other lifecycle behavior remain open.
 
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
 | FIX-01 | Capture delayed launch outcomes with fixed diagnostics and backoff. Ignore raw output by default | P0 | M | BUG | A delayed failed launch is visible within a tick. Ambiguous SSH or attach exit does not trigger deletion or duplicate registration before reconciliation |
 | FIX-03 | Separate unknown identity from occupied capacity. Reconcile known orphans and surface unknown ones | P0 | M | BUG | A known orphan releases its slot only after verified cleanup. Unknown workload occupancy is visible and remains reserved or quarantined until resolved |
-| FIX-12 | Default to report-only stuck-runner alerts | P0 | S | IMPLEMENTED | Simulated repeated health passes emit one alert and leave the worker and runner untouched. Explicit off and reap modes remain available. |
+| FIX-12 | Default to report-only stuck-runner alerts | P0 | S | IMPLEMENTED | Simulated repeated health passes emit one deduplicated local alert and leave the worker and runner untouched. Default alerts are not sent to ntfy; explicit health settings can retain configured notifications. Explicit off and reap modes remain available. |
 | CTL-05 | Extract planner or lifecycle components only where a specific change or failure case justifies it | P2 | L | CONDITIONAL | A concrete maintenance problem is demonstrated and behavior remains covered. Keep it out of the launch fix |
 
 ### F08 · Worker deadlines, resource caps and disk
