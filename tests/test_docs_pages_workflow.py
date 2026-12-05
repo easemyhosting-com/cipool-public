@@ -25,7 +25,9 @@ class DocsPagesWorkflowTests(unittest.TestCase):
         self.assertIn("worker.alias.scan", worker_guide)
         onboarding = (root / "docs/ONBOARDING.md").read_text()
         self.assertIn("ssh-keyscan -p PORT", onboarding)
-        self.assertIn("[ALIAS]:PORT", onboarding)
+        self.assertIn("literal\n   alias, without the port", onboarding)
+        self.assertIn("[HOSTNAME]:PORT", onboarding)
+        self.assertNotIn("[ALIAS]:PORT", onboarding)
 
 
 if __name__ == "__main__":
