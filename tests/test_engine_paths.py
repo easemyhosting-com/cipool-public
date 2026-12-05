@@ -524,7 +524,8 @@ class ServiceDrain(unittest.TestCase):
         add_repo(db, "alice/app")
         add_machine(db, "m1")
         report = {"machines": {}, "stuck_runners": [{"name": "r1", "machine": "m1", "repo": "alice/app",
-                                                    "reasons": ["x"], "reason": "x", "auto_unblock": "reap"}]}
+                                                    "reasons": ["x"], "reason": "x", "auto_unblock": "reap",
+                                                    "auto_unblock_source": "worker"}]}
         e.draining.set()
         with mock.patch.object(e, "health_report", return_value=report), \
                 mock.patch.object(e, "_unblock") as unblock:
