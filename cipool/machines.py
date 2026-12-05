@@ -321,7 +321,7 @@ def prune_stale_nodes(db, listed, now, stale_after_s):
     return pruned
 
 
-def attached_launch(run, args, input):
+def attached_launch(run, args, input, on_failure=None):
     """Run a launch command with `input` on its stdin and leave it attached while the runner works."""
     if run is not _run:
         result = run(args, input=input, timeout=30)
@@ -339,7 +339,15 @@ def attached_launch(run, args, input):
         try:
             code = process.wait(timeout=0.2)
         except subprocess.TimeoutExpired:
-            threading.Thread(target=process.wait, daemon=True).start()
+            def watch_exit():
+                try:
+                    exit_code = process.wait()
+                except Exception:
+                    exit_code = None
+                if exit_code != 0 and on_failure is not None:
+                    on_failure(exit_code)
+
+            threading.Thread(target=watch_exit, daemon=True).start()
             return
     except BaseException:
         process.terminate()
@@ -384,7 +392,7 @@ class WorkerBackend:
         """Names of the CIPool runners present on the worker. Raises RuntimeError if it cannot tell."""
         raise NotImplementedError
 
-    def start(self, name, repo, jit):
+    def start(self, name, repo, jit, on_failure=None):
         """Start one ephemeral runner called `name` for `repo`, passing `jit` over stdin only."""
         raise NotImplementedError
 
@@ -490,7 +498,7 @@ class Executor(WorkerBackend):
             raise RuntimeError("Container list failed")
         return {x for x in r.stdout.split() if x}
 
-    def start(self, name, repo, jit):
+    def start(self, name, repo, jit, on_failure=None):
         if not NAME_RE.match(name):
             raise ValueError("bad runner name")
         c = self.cfg
@@ -521,10 +529,10 @@ class Executor(WorkerBackend):
             parts += ["--network", c["network"]]
         parts += ["--entrypoint", c["entrypoint"], c["image"]]
         cmd = " ".join(shlex.quote(p) for p in parts)
-        self._launch(cmd, input=jit + "\n")
+        self._launch(cmd, input=jit + "\n", on_failure=on_failure)
 
-    def _launch(self, cmd, input):
-        attached_launch(self.run, self._command(cmd), input)
+    def _launch(self, cmd, input, on_failure=None):
+        attached_launch(self.run, self._command(cmd), input, on_failure=on_failure)
 
     def stop(self, name):
         if NAME_RE.match(name):

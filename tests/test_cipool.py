@@ -261,6 +261,44 @@ class Dispatcher(unittest.TestCase):
         self.e.collect(); plan = self.e.dispatch(apply=True)
         self.assertEqual(plan[0]["machine"], "home")
 
+    def test_delayed_launch_failure_is_queued_and_backed_off(self):
+        callbacks = []
+
+        class AttachedBackend:
+            def start(self, _name, _repo, _jit, on_failure=None):
+                callbacks.append(on_failure)
+
+        queue_job(self.g, "alice/lo", 1)
+        self.e.collect()
+        with patch("cipool.engine.executor_for", return_value=AttachedBackend()):
+            plan = self.e.dispatch(apply=True)
+        self.assertEqual(plan[0]["action"], "spawn")
+        self.assertEqual(len(callbacks), 1)
+        runner = self.db.one("SELECT name,state FROM runners")
+        self.assertEqual(runner["state"], "starting")
+
+        callbacks[0](127)
+        self.e._record_delayed_launch_failures()
+        failed_runner = self.db.one("SELECT state FROM runners WHERE name=?", (runner["name"],))
+        machine = self.db.one("SELECT fail_count,detail,backoff_until FROM machines WHERE name='home'")
+        alert = self.db.one("SELECT detail FROM alerts WHERE kind='spawn-failed' AND key='home'")
+        self.assertEqual(failed_runner["state"], "stopping")
+        self.assertEqual((machine["fail_count"], machine["detail"]), (1, "runner launch failed"))
+        self.assertEqual(machine["backoff_until"], NOW + 30)
+        self.assertEqual(alert["detail"], "home: runner launch failed")
+
+        add_machine(self.db, "backup", slots=2)
+        self.e.collect()
+        follow_up = self.e.dispatch(apply=True)
+        self.assertEqual(follow_up[0]["action"], "covered")
+        self.assertEqual(self.g.jit_n, 1, "do not register a duplicate until cleanup reconciles the failed launch")
+
+        commands_before_reap = len(self.sh.cmds)
+        self.e.reap(apply=True)
+        first_reap_command = " ".join(self.sh.cmds[commands_before_reap])
+        self.assertIn("docker ps", first_reap_command, "runtime state must be readable before GitHub deletion")
+        self.assertTrue(self.g.deleted)
+
     def test_machine_slots_are_shared_across_repositories(self):
         self.db.x("UPDATE machines SET slots=2")
         queue_job(self.g, "alice/hi", 1)

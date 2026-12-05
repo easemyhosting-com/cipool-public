@@ -220,7 +220,17 @@ class RealLaunch(unittest.TestCase):
     def test_still_running_is_reaped_in_background(self):
         p = self.launch(self.proc(subprocess.TimeoutExpired("x", 0.2)))
         p.terminate.assert_not_called()
-        self.thread.assert_called_once_with(target=p.wait, daemon=True)
+        self.thread.assert_called_once_with(target=mock.ANY, daemon=True)
+
+    def test_delayed_failure_is_reported_by_monitor(self):
+        p = self.proc([subprocess.TimeoutExpired("docker", 0.2), 127])
+        failed = []
+        with mock.patch.object(machines.subprocess, "Popen", return_value=p), \
+                mock.patch.object(machines.threading, "Thread") as thread:
+            thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+            machines.LocalExecutor({"kind": "local"}, CFG)._launch(
+                "docker run x", "JIT\n", on_failure=failed.append)
+        self.assertEqual(failed, [127])
 
     def test_write_error_terminates(self):
         p = self.proc([0])

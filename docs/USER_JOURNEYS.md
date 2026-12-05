@@ -1,6 +1,6 @@
 # CIPool user journeys
 
-**Current and planned journeys, 2026-12-05.** Baseline: public `main` at `487ee6f`. Epics (F01-F25) and child items are in [FEATURES.md](FEATURES.md), and the order of work is in [ROADMAP.md](ROADMAP.md).
+**Current and planned journeys, 2026-12-05.** Baseline: public `main` at `b2b2759`. Epics (F01-F25) and child items are in [FEATURES.md](FEATURES.md), and the order of work is in [ROADMAP.md](ROADMAP.md).
 
 Use J-01 to J-03 and J-07 for first run, J-08 for the canary, and J-21/J-23 for exit and rollback. The remaining IDs are scenarios to test when their parent feature is scheduled.
 
@@ -151,7 +151,7 @@ See queue and run time on matched hosted and pool samples, and a monthly savings
 
 ### J-16 · A worker keeps failing to start runners (Operator)
 A launch fails: a bad pull, a name clash, a full disk. CIPool sees the exit within one tick, backs the worker off, and raises one alert with a redacted error. Jobs go elsewhere.
-**Today:** *Broken.* A delayed client exit can be lost after the initial 0.2-second wait. Re-registration cadence and repeated launch-failure alerts need end-to-end tests. FIX-12 currently covers local stuck-runner alerts.
+**Today:** *Simulated.* A delayed attach-client failure is recorded within a controller tick with a fixed diagnostic and capped worker backoff. The failed runner reserves the repository from duplicate placement until cleanup can read worker runtime state and GitHub runner state. Synthetic tests cover this path; real worker and GitHub behavior remains unverified. FIX-12 covers local stuck-runner alerts.
 **Complete when:** a delayed failure is detected, retries are bounded, and one alert appears per failure streak.
 **Epics:** F07
 
