@@ -125,7 +125,7 @@ Reference: [GitHub App setup](GITHUB_APP.md). Guide: [GitHub App and billing](gu
      organization Administration read. Repository permissions apply only to repositories selected by this account
      owner. Personal billing's `Plan: read` is a separate user authorization, shown at the billing step below.
    - Repository Administration read and write is required. GitHub only lets an App create a repository's
-     just-in-time runners with it, and the collaborator-access feature uses it to invite your main account.
+     just-in-time runners with it. The optional collaborator invitation action also uses it.
      Without it, runner creation fails, jobs stay on GitHub-hosted runners, and nothing is pooled. Repository
      access and billing reads still work. `cip app install` prints the same explanation.
 3. `cip app status` lists one installation per account with `repository_selection: selected`, and its type.
@@ -276,6 +276,27 @@ create a dedicated Docker network on every worker, with firewall rules that let 
 on public addresses, and set `network` to its name. CIPool does not create either for you. Verify the effective
 policy with the [CLI egress probe](REFERENCE.md#worker-egress-probe). Run the canary with
 both on, because some jobs break under a read-only root ([Runner hardening](DOCKER.md#runner-hardening)).
+
+## Optional collaborator invitations
+
+Set the top-level `main_account` to the GitHub login that should receive invitations, then open **Repositories**
+and select **Choose repositories** under **Collaborator invitations**. You can complete setup and run CIPool
+without setting a main account.
+
+1. Choose a role for each repository you want to invite the main account to. The list comes from currently enabled,
+   accessible, private, unarchived repositories with a recorded GitHub ID and an enabled owner. Select **Read** or
+   **Write** for an organization repository. GitHub only supports **Write** for invitations to personal repositories.
+2. Select **Preview invitations** and review the recipient and each repository-role pair. CIPool checks current
+   access and pending invitations in GitHub. If the recipient already has access or a pending invitation, review
+   that repository in GitHub before trying again.
+3. Choose **Cancel** to discard the preview, or **Send invitations** to approve the displayed batch. CIPool rechecks
+   the entire batch before sending any invitation. The dashboard preview is single-use and expires after five
+   minutes. If scope has changed, start a fresh selection.
+4. Review each result. Sign in to GitHub as the recipient and check each repository and role before accepting.
+   If a result is unconfirmed, check pending invitations and access in GitHub before retrying.
+
+This action sends real GitHub invitations after confirmation even when routing is in dry run. The CLI has the
+same selection and confirmation steps. See [the command reference](REFERENCE.md#collaborator-invitations).
 
 ## Troubleshooting
 

@@ -5,6 +5,7 @@ from . import access as acc, live, maint, observations, readiness
 from .appauth import AppAuth, run_manifest_flow
 from .db import DB
 from .engine import Engine, Service, load_config
+from .github import GHError
 from .server import apply_change, resolve_bind, serve
 from .machines import validate_runner_config
 
@@ -313,29 +314,37 @@ def cmd_auth(e, a):
         print("\n(status codes only; 200 is good. No token value is ever printed.)")
 
 
-# --- Phase 0 access -----------------------------------------------------------
+# --- optional collaborator invitations -----------------------------------------
 def cmd_access(e, a):
     main = e.cfg["main_account"]
-    if not main:
-        sys.exit("set main_account in the cipool config before using access commands")
-    if a.action == "plan":
-        p = acc.plan(e.gh, e.db, main, a.owner and {a.owner})
-        print(f"main account: {main}\nneeds an invite: {len(p['need'])}   already write access: {len(p['ok'])}   archived (skipped): {len(p['archived'])}")
-        _table(p["need"], ["owner", "repo", "private", "permission"])
-        for x in p["errors"]: print("  error:", x)
-        print("\n(dry run: nothing changed. After you approve, run `cipool access apply --yes`.)")
-    elif a.action == "apply":
-        p = acc.plan(e.gh, e.db, main, a.owner and {a.owner})
-        if not a.yes:
-            sys.exit(f"{len(p['need'])} invites would be sent. Re-run with --yes to send them.")
-        _table(acc.apply(e.gh, p, main), ["repo", "result", "invitation"])
-        print(f"\nNow run `cipool access accept` (uses {main}'s own gh login).")
-    elif a.action == "accept":
-        _table(acc.accept(e.gh, e.db, main), ["repo", "result"])
-    elif a.action == "verify":
-        v = acc.verify(e.gh, e.db, main)
-        print(f"write access confirmed on {v['ok']} repos; missing: {v['missing'] or 'none'}; archived skipped: {v['archived']}")
-        for x in v["errors"]: print("  error:", x)
+    try:
+        if a.action == "list":
+            candidates = acc.candidates(e.db, main)
+            print(f"Eligible repositories for {candidates['recipient']}:")
+            _table(candidates["repositories"], ["repo"])
+            return
+        grants = []
+        for grant in a.grant:
+            repo, _, role = grant.partition("=")
+            grants.append({"repo": repo, "role": role})
+        approved = acc.preview(e.gh, e.db, main, grants)
+        print(f"Proposed invitations for {approved.recipient}:")
+        _table(approved.display()["grants"], ["repo", "role"])
+        if a.action == "plan":
+            return
+        try:
+            confirmed = input("Type INVITE to send these invitations: ").strip() == "INVITE"
+        except (EOFError, KeyboardInterrupt):
+            confirmed = False
+        if not confirmed:
+            print("Canceled. No invitations sent.")
+            return
+        results = acc.apply(e.gh, e.db, e.cfg["main_account"], approved)
+        _table(results, ["repo", "role", "outcome", "invitation", "detail"])
+        if any(result["outcome"] != "invited" for result in results):
+            sys.exit("Some invitations were not confirmed. Review the results and GitHub before retrying.")
+    except (ValueError, GHError) as error:
+        sys.exit(str(error))
 
 
 # --- workflow contract, maintenance, stats --------------------------------------
@@ -574,8 +583,11 @@ def main(argv=None):
     ap.add_argument("--port", type=int, default=8788); ap.add_argument("--no-browser", action="store_true"); ap.set_defaults(fn=cmd_app)
     au = sub.add_parser("auth", help="per-account sign-in and token checks"); au.add_argument("action", choices=["login", "status", "check"])
     au.add_argument("owner", nargs="?"); au.set_defaults(fn=cmd_auth)
-    ac = sub.add_parser("access", help="make the main account a write collaborator (plan is a dry run)")
-    ac.add_argument("action", choices=["plan", "apply", "accept", "verify"]); ac.add_argument("--owner"); ac.add_argument("--yes", action="store_true"); ac.set_defaults(fn=cmd_access)
+    ac = sub.add_parser("access", help="optional GitHub collaborator invitations")
+    ac.add_argument("action", choices=["list", "plan", "apply"])
+    ac.add_argument("--grant", action="append", default=[], metavar="OWNER/REPO=ROLE",
+                    help="select a repository and its read or write role (repeatable)")
+    ac.set_defaults(fn=cmd_access)
     wf = sub.add_parser("workflow", help="lint or patch a workflow file for CI_RUNNER routing"); wf.add_argument("action", choices=["lint", "patch"])
     wf.add_argument("path"); wf.add_argument("--write", action="store_true"); wf.set_defaults(fn=cmd_workflow)
     mt = sub.add_parser("maintain", help="disk report; --apply pulls the runner image and prunes"); mt.add_argument("--apply", action="store_true"); mt.add_argument("--machine"); mt.set_defaults(fn=cmd_maintain)

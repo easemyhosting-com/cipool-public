@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from test_cipool import add_machine, add_repo, make_engine, queue_job
+from test_access_paths import InvitationGitHub, RECIPIENT, WRITE
 from cipool import capacity, kubernetes, usage
 from cipool.db import DB
 from cipool.router import HOSTED, fleet_value
@@ -145,6 +146,11 @@ def main():
             for login in ("alice", "bob"):
                 fixture.db.x("INSERT INTO owners(login,token_ok) VALUES(?,1)", (login,))
             seed(fixture, github, args.scenario == "scale")
+            if args.scenario == "fleet":
+                invitations = InvitationGitHub(fixture.db, fallback=github)
+                invitations.write_responses[WRITE["repo"]] = (422, {})
+                fixture.gh.transport = invitations
+                fixture.cfg["main_account"] = RECIPIENT
         # Preserve the fixture if Discover is used from the preview.
         fixture.discover = lambda: None
         fixture.connect_tailscale = lambda: {

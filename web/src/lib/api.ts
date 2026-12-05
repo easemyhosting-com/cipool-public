@@ -1,5 +1,8 @@
 import type { z } from "zod";
 import {
+  InvitationCandidatesSchema, InvitationPreviewSchema, InvitationResultsSchema, type InvitationSelection,
+} from "./collaborator-invitations";
+import {
   AppStartSchema,
   BillingStartSchema,
   CheckMachineSchema,
@@ -31,6 +34,7 @@ const TIMEOUT_MS = 8000;
 const WORKER_CHECK_TIMEOUT_MS = 35000;
 const BOOTSTRAP_TIMEOUT_MS = 15000;
 const LIVE_CHECK_TIMEOUT_MS = 180000;
+const INVITATIONS_TIMEOUT_MS = 120_000;
 
 export function liveReadinessError(error: unknown) {
   if (
@@ -129,6 +133,13 @@ export const api = {
   enableMachine: ({ name, slots }: { name: string; slots: number }) => post("machine", { name, enabled: true, slots }, OkSchema),
   /** One validated change to a worker; the controller applies all fields or none. */
   setMachine: (name: string, changes: MachineChanges) => post("machine", { name, ...changes }, OkSchema),
+  invitationCandidates: () => request("/api/v1/collaborator-invitations", InvitationCandidatesSchema),
+  previewInvitations: (grants: InvitationSelection[]) =>
+    post("collaborator-invitations", { grants }, InvitationPreviewSchema, INVITATIONS_TIMEOUT_MS),
+  applyInvitations: (preview: string) =>
+    post("collaborator-invitations", { action: "apply", preview }, InvitationResultsSchema, INVITATIONS_TIMEOUT_MS),
+  cancelInvitations: (preview: string) =>
+    post("collaborator-invitations", { action: "cancel", preview }, OkSchema),
   setRepo: (fullName: string, changes: RepoChanges) => post("repo", { full_name: fullName, ...changes }, RepoSaveSchema),
   /** Read-only on GitHub: verifies the repository ID and CI_RUNNER, then clears a blocked hosted recovery without re-admitting. */
   confirmHosted: (fullName: string, githubId: number | null) =>

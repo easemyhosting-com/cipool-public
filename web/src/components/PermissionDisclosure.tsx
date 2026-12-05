@@ -6,7 +6,7 @@ const appPermissions = [
   ["Metadata", "Read", "GitHub requires this for every App."],
   ["Actions", "Read", "List workflow runs, jobs and runner status."],
   ["Actions variables", "Read and write", "Read and update the repository's CI_RUNNER routing variable."],
-  ["Administration", "Read and write", "Create just-in-time repository runners and invite the configured main account as a collaborator."],
+  ["Administration", "Read and write", "Create just-in-time repository runners and send optional collaborator invitations after approval."],
   ["Administration", "Read", "Read organization billing usage. GitHub grants broader organization-settings read access; CIPool uses the billing endpoint only."],
 ] as const;
 

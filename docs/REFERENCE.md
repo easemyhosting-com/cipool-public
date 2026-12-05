@@ -79,7 +79,7 @@ Everything in the dashboard is also in the CLI:
 | `mode live\|dry` | Global safety switch |
 | `app create\|install\|status` | GitHub App (see [GitHub App setup](GITHUB_APP.md)) |
 | `auth login OWNER\|status\|check` | Billing sign-in for personal accounts, token checks (status codes only) |
-| `access plan\|apply --yes\|accept\|verify` | Make the main account a write collaborator |
+| `access list\|plan\|apply [--grant OWNER/REPO=ROLE ...]` | Preview and confirm optional collaborator invitations |
 | `workflow lint\|patch FILE [--write]` | Add the `CI_RUNNER` contract to workflows |
 | `maintain [--apply]` | Disk report; pull runner image and prune |
 | `stats [--days N]` | Queue and run times, hosted vs pool |
@@ -93,6 +93,27 @@ Everything in the dashboard is also in the CLI:
 
 Use `cipool machine NAME --container-engine docker|podman` to select the CLI on a disabled container worker after
 its active runners have left. See [worker runtime selection](DOCKER.md#choose-a-worker-runtime).
+
+### Collaborator invitations
+
+Set `main_account` in CIPool configuration. `cipool access list` shows eligible repository names.
+Use `--grant OWNER/REPO=ROLE` once per repository, up to ten in a batch. For example:
+
+```sh
+cipool access plan --grant example-org/project=read
+cipool access apply --grant example-org/project=read
+```
+
+`apply` displays the checked preview and waits for you to type `INVITE`. Cancel or close the prompt to abandon it.
+The CLI reports outcomes per repository and exits with an error if any invitation remains unconfirmed or failed.
+Accept individual invitations in GitHub. See [Onboarding](ONBOARDING.md#optional-collaborator-invitations) for
+eligible repositories and roles.
+
+The dashboard reads candidates with `GET /api/v1/collaborator-invitations`. A POST to the same endpoint with
+`grants` (each with `repo`, `github_id`, and `role`) returns the exact preview and a five-minute token.
+POST `{action, preview}`, where `action` is `apply` or `cancel`, to consume the token. Apply returns a result
+for each selected repository, and a scope conflict before any invitation is sent returns HTTP 409. POSTs use the
+standard dashboard origin and `X-CiPool` checks.
 
 ## Readiness report
 

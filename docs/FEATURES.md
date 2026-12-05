@@ -85,11 +85,11 @@ What operators pull is current, identified and checkable.
 
 ### F05 · Collaborator permission scope
 *fix · P0 · Phase 0 · J-29*
-**Complete when:** collaboration is optional and separate from setup. It shows exact repositories and roles, needs deliberate selection before granting write, reports partial results, and is audited without secrets.
+**Complete when:** collaboration is optional and separate from setup. The operator selects the exact repositories and roles before approval and sees each invitation outcome. GitHub shows pending invitations and current access. Controller-wide mutation auditing is tracked in F14.
 
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
-| FIX-05 | Narrow or retire bulk collaborator access. For any retained flow, select admitted private repos and show explicit roles | P0 | M | BUG | A public or never-admitted repo is excluded, scope is rechecked before invite, cancellation changes nothing, and accepted invitations match approval |
+| FIX-05 | Preview and confirm explicit roles on selected admitted private repositories | P0 | M | IMPLEMENTED | Simulated CLI, API and dashboard checks cover exclusion, scope recheck, cancellation and per-repository results. Send and accept invitations on a disposable GitHub fixture to verify the real roles and App permissions. |
 
 ### F06 · Admission and readiness profile
 *fix/extend · P0 · Phase 0-1 · J-01, J-08*

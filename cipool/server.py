@@ -6,7 +6,8 @@ from urllib.parse import parse_qs, urlsplit
 from .appauth import DashboardOnboarding
 from .machines import parse_allow_list, parse_extra_labels, valid_ssh_user
 from .router import FENCED, MANUAL_RESTORE, _atomic, record_manual_recovery
-from . import live, setup_status, telemetry
+from . import access, live, setup_status, telemetry
+from .github import GHError
 
 WEB_DIST = os.path.join(os.path.dirname(__file__), "web_dist")
 LEGACY_WEB_PREFIX = "/next"                # where the dashboard lived before it became the default
@@ -287,6 +288,7 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None):
 
 def make_handler(engine, web_root=WEB_DIST):
     discovery = threading.Lock()
+    collaborator_previews = access.PendingPreviews()
     app = getattr(engine.gh.tokens, "app", None)
     onboarding = DashboardOnboarding(app) if app else None
     public_url = os.environ.get("CIPOOL_DASHBOARD_URL", "").rstrip("/")
@@ -378,6 +380,12 @@ def make_handler(engine, web_root=WEB_DIST):
                     "billing_setup": state["auth"]["billing_setup"]}))
             elif url.path == "/api/v1/onboarding":
                 self._send(200, json.dumps(setup_status.onboarding(self._state(), engine.cfg)))
+            elif url.path == "/api/v1/collaborator-invitations":
+                try:
+                    result = access.candidates(engine.db, engine.cfg.get("main_account"))
+                except ValueError as error:
+                    return self._send(400, json.dumps({"error": str(error)}))
+                self._send(200, json.dumps(result))
             elif url.path == "/api/v1/router-preview":
                 self._send(200, json.dumps(engine.routing_preview.status()))
             elif url.path == "/api/v1/recommendations":
@@ -438,6 +446,33 @@ def make_handler(engine, web_root=WEB_DIST):
                 return self._send(503, '{"error":"controller is stopping"}')
             return self._send(409, '{"error":"A routing preview is already running."}')
 
+        def _collaborator_invitation(self, data):
+            main = engine.cfg.get("main_account")
+            try:
+                if set(data) == {"grants"}:
+                    grants = data["grants"]
+                    if not isinstance(grants, list) or any(
+                            not isinstance(grant, dict) or "github_id" not in grant for grant in grants):
+                        raise ValueError("Select repositories with their GitHub identities and roles.")
+                    approved = access.preview(engine.gh, engine.db, main, grants)
+                    result = approved.display() | {"preview": collaborator_previews.store(approved)}
+                elif (set(data) == {"preview", "action"} and isinstance(data["preview"], str)
+                      and data["action"] in ("apply", "cancel")):
+                    if data["action"] == "cancel":
+                        collaborator_previews.take(data["preview"])
+                        result = {"ok": True}
+                    else:
+                        approved = collaborator_previews.take(data["preview"])
+                        result = {"results": access.apply(engine.gh, engine.db, main, approved,
+                                                          stopping=engine.draining.is_set)}
+                else:
+                    raise ValueError("Preview selected grants or apply or cancel a saved preview.")
+            except access.ScopeChanged as error:
+                return self._send(409, json.dumps({"error": str(error)}))
+            except (ValueError, GHError) as error:
+                return self._send(400 if isinstance(error, ValueError) else 502, json.dumps({"error": str(error)}))
+            return self._send(200, json.dumps(result))
+
         def do_POST(self):
             telemetry.observe(self, "POST", self._do_POST)
 
@@ -457,6 +492,8 @@ def make_handler(engine, web_root=WEB_DIST):
                     raise ValueError
             except (ValueError, TimeoutError):
                 return self._send(400, '{"error":"expected a JSON object"}')
+            if self.path == "/api/v1/collaborator-invitations":
+                return self._collaborator_invitation(d)
             routes = {"repo", "machine", "owner", "mode", "discover", "router", "alert-resolve", "priority",
                       "check-machine", "add-worker", "github-app", "github-billing", "tailscale-connect",
                       "repo-confirm-hosted"}

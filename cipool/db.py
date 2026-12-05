@@ -104,7 +104,8 @@ class DB:
         home = default_home() if default_path else None
         self.path = path or os.path.join(home, "cipool.db")
         self._lock = threading.RLock()
-        self._operations = {name: threading.Lock() for name in ("dispatch", "router", "discovery", "mode")}
+        self._operations = {name: threading.Lock() for name in ("dispatch", "router", "discovery", "mode",
+                                                                  "collaborator-invitations")}
         self.live_guard = None
         self._mem = None
         if self.path == ":memory:":

@@ -88,15 +88,16 @@ Below the desktop breakpoint the sidebar becomes a top bar with horizontally scr
 
 ## API contract (v1)
 
-Implemented endpoints. All status values are derived in `cipool/setup_status.py` from the snapshot, config and
-environment, with no network, SSH or Docker calls:
+Implemented endpoints. Integration and onboarding status values come from the snapshot, config and environment.
 
 | Method and path | Returns or does |
 |---|---|
 | `GET /api/v1/state` | Same data as `/api/state`, including the configured live confirmation phrase and latest refusal report if available |
 | `GET /api/v1/integrations` | One entry per connector (id, group, status, one-line summary, next action), plus a `github` block: App slug, install link, and each account's repository access, billing sign-in and next action |
 | `GET /api/v1/onboarding` | Six steps with state (`done`, `active`, `todo`, `locked`) and the dry-run acceptance checks |
-| `POST /api/v1/<action>` | Same actions and validation as `POST /api/<action>`. The new UI uses every one: `machine` (enable, slots, class, allow-list, login), `repo` (enable, priority, max slots, expected minutes, concurrent jobs), `owner` (enable, allowance, reserve, hysteresis, usage mode), `priority`, `discover`, `add-worker`, `check-machine`, `alert-resolve`, `router` (dry-run router pass: reads usage, writes nothing), `mode` (requires typed approval and passing scoped readiness before going live, and returns the report on HTTP 409), `github-app` and `github-billing`. No new endpoints or aliases were needed |
+| `POST /api/v1/<action>` | Same actions and validation as `POST /api/<action>`. The new UI uses every one: `machine` (enable, slots, class, allow-list, login), `repo` (enable, priority, max slots, expected minutes, concurrent jobs), `owner` (enable, allowance, reserve, hysteresis, usage mode), `priority`, `discover`, `add-worker`, `check-machine`, `alert-resolve`, `router` (dry-run router pass: reads usage, writes nothing), `mode` (requires typed approval and passing scoped readiness before going live, and returns the report on HTTP 409), `github-app` and `github-billing`. |
+| `GET /api/v1/collaborator-invitations` | The configured recipient and locally eligible repositories with recorded GitHub IDs and available roles |
+| `POST /api/v1/collaborator-invitations` | Verify a selection in GitHub and return its single-use preview token, or apply or cancel that preview. Apply rechecks scope before sending and reports each result. |
 | `GET /api/v1/recommendations?days=N` | Read-only advice from the usage ledger (`cipool/recommend.py`), shown on the Recommendations screen |
 | `GET /github/app/callback` | Finishes App creation, then redirects to `/get-started/` on the current origin (a plain-text confirmation when the dashboard isn't built). Dashboard creation behind a proxy builds the callback from `CIPOOL_DASHBOARD_URL`; the terminal flow uses its loopback callback server. |
 | `GET /` without a build | 503, plain text: build `web/` or use the published image |
@@ -118,8 +119,9 @@ whose pods the cluster places), OS and architecture, `docker_mode` and `containe
 allow-list, runners, latest heartbeat, failed probes in the last hour and stuck runners; each repository's flags,
 `CI_RUNNER`, priority, `max_slots`, `expected_job_minutes` and `concurrent_jobs`; each account's `account_type`.
 `check-machine` returns `{"connection": {"status", "checked_at", "container_runtime"}}`. The runtime is empty until the check identifies it.
-Write confirmations in dry run say that the controller records the change but starts no runners and changes nothing
-on GitHub. Stuck runners show the `cipool unblock` command: there is no unblock endpoint. Health settings
+Routing confirmations in dry run say that the controller records the change without starting runners or
+writing routing variables. The separate, optional collaborator preview on Repositories explains that confirming
+an invitation sends it to GitHub even in dry run. Stuck runners show the `cipool unblock` command: there is no unblock endpoint. Health settings
 (`health_settings` in the snapshot, with each value's source, and each worker's `health_override`) are shown
 read-only with the `cipool settings` command: there is no write endpoint for them, and placement, pool labels and
 the main account come from `config.toml`.

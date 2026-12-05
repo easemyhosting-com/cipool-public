@@ -1,0 +1,145 @@
+"use client";
+import { useState } from "react";
+import { Button } from "@/components/Button";
+import { INPUT } from "@/components/Operations";
+import { Banner } from "@/components/PageHeader";
+import { api, ApiError } from "@/lib/api";
+import {
+  CollaboratorRoleSchema, type CollaboratorRole, type InvitationCandidates, type InvitationPreview, type InvitationResults,
+} from "@/lib/collaborator-invitations";
+
+type Step =
+  | { kind: "closed" }
+  | { kind: "select"; candidates: InvitationCandidates }
+  | { kind: "review"; approved: InvitationPreview }
+  | { kind: "results"; report: InvitationResults };
+
+const ROLE_LABEL = { read: "Read", write: "Write" };
+const OUTCOME_LABEL = { invited: "Invited", failed: "Failed", unconfirmed: "Unconfirmed", skipped: "Skipped" };
+
+export function CollaboratorInvitations() {
+  const [step, setStep] = useState<Step>({ kind: "closed" });
+  const [roles, setRoles] = useState<Record<string, CollaboratorRole>>({});
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  async function run(work: () => Promise<void>, applying = false) {
+    setBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      await work();
+    } catch (caught) {
+      if (caught instanceof ApiError && (!applying || [400, 409, 503].includes(caught.status))) {
+        setError(caught.message);
+      } else {
+        setError(applying
+          ? "CIPool could not confirm the result. Check pending invitations and access in GitHub before retrying."
+          : "Could not complete the request. Try again.");
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function open() {
+    setRoles({});
+    void run(async () => setStep({ kind: "select", candidates: await api.invitationCandidates() }));
+  }
+
+  let content;
+  if (step.kind === "select") {
+    const { candidates } = step;
+    const count = Object.keys(roles).length;
+    content = (
+      <>
+        <p>Choose a role for each repository that should invite <strong>{candidates.recipient}</strong>.</p>
+        {candidates.repositories.length ? (
+          <div className="grid max-h-72 gap-2 overflow-y-auto">
+            {candidates.repositories.map(({ repo, roles: availableRoles }) => (
+              <label className="grid items-center gap-1 sm:grid-cols-[1fr_10rem]" key={repo}>
+                <span className="break-all">{repo}</span>
+                <select className={INPUT} value={roles[repo] ?? ""} disabled={busy} onChange={(event) => {
+                  const role = CollaboratorRoleSchema.safeParse(event.target.value);
+                  setRoles((previous) => {
+                    const next = { ...previous };
+                    if (role.success) next[repo] = role.data;
+                    else delete next[repo];
+                    return next;
+                  });
+                }}>
+                  <option value="">Skip</option>
+                  {availableRoles.map((role) => <option key={role} value={role}>{ROLE_LABEL[role]}</option>)}
+                </select>
+              </label>
+            ))}
+          </div>
+        ) : <p>No admitted private repositories are available for invitations.</p>}
+        {count > candidates.max_grants ? <p>Select up to {candidates.max_grants} repositories per batch.</p> : null}
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" disabled={busy || count === 0 || count > candidates.max_grants} onClick={() => void run(async () => {
+            const grants = candidates.repositories.flatMap(({ repo, github_id }) => roles[repo] ? [{ repo, github_id, role: roles[repo] }] : []);
+            setStep({ kind: "review", approved: await api.previewInvitations(grants) });
+          })}>Preview invitations</Button>
+          <Button size="sm" disabled={busy} onClick={() => {
+            setStep({ kind: "closed" });
+            setError("");
+          }}>Cancel</Button>
+        </div>
+      </>
+    );
+  } else if (step.kind === "review") {
+    const { approved } = step;
+    content = (
+      <>
+        <p>Review invitations for <strong>{approved.recipient}</strong>. Sending creates GitHub invitations even in dry run.</p>
+        <ul className="grid gap-1 break-all">
+          {approved.grants.map(({ repo, role }) => <li key={repo}>{repo} · {ROLE_LABEL[role]}</li>)}
+        </ul>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="primary" disabled={busy} onClick={() => void run(async () => {
+            setStep({ kind: "closed" });
+            setStep({ kind: "results", report: await api.applyInvitations(approved.preview) });
+          }, true)}>Send invitations</Button>
+          <Button size="sm" disabled={busy} onClick={() => void run(async () => {
+            setStep({ kind: "closed" });
+            await api.cancelInvitations(approved.preview);
+            setNotice("Canceled. No invitations sent.");
+          })}>Cancel</Button>
+        </div>
+      </>
+    );
+  } else if (step.kind === "results") {
+    content = (
+      <>
+        <ul aria-label="Invitation results" className="grid gap-1 break-all">
+          {step.report.results.map((result) => (
+            <li key={result.repo}>
+              {result.repo} · {ROLE_LABEL[result.role]} · {OUTCOME_LABEL[result.outcome]}
+              {result.outcome === "invited" ? ` (#${result.invitation})` : ` · ${result.detail}`}
+            </li>
+          ))}
+        </ul>
+        <Button size="sm" disabled={busy} onClick={open}>Start another invitation batch</Button>
+      </>
+    );
+  } else {
+    content = <Button size="sm" disabled={busy} onClick={open}>Choose repositories</Button>;
+  }
+
+  return (
+    <section aria-labelledby="collaborator-invitations" className="grid gap-3 rounded-lg border border-line p-4 text-sm">
+      <div className="grid gap-1">
+        <h2 id="collaborator-invitations" className="text-base font-semibold">Collaborator invitations</h2>
+        <p className="text-slate">Optional GitHub access for the configured main account. Invitations are accepted in GitHub.</p>
+      </div>
+      <div className="grid justify-items-start gap-3">
+        {content}
+        {busy ? <p role="status">Working…</p> : null}
+        {notice ? <p role="status">{notice}</p> : null}
+      </div>
+      {error ? <Banner tone="error">{error}</Banner> : null}
+    </section>
+  );
+}

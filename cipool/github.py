@@ -53,7 +53,7 @@ class TokenProvider:
     purpose "plan": a personal account's billing usage (needs its own user token: App user token preferred;
                      gh remains an explicit user-scoped read fallback).
                     Organizations read billing with the "repo" credential instead (GH.org_billing_usage).
-    purpose "user": acting as the account itself, e.g. accepting collaborator invites (gh is allowed)
+    purpose "user": acting as the account itself (gh is allowed)
     A PAT in env/file always wins. `app` is an optional cipool.appauth.AppAuth.
     """
 
@@ -158,7 +158,7 @@ class TokenProvider:
             t = self.app.user_token(owner) if purpose in ("plan", "user") else self.app.installation_token(owner)
             if t:
                 return "app", t
-            # Account-scoped usage reads and invitation actions intentionally retain their
+            # Account-scoped reads and actions intentionally retain their
             # gh identity path. All installation-scoped controller operations must stay
             # within the configured App identity, including reads used for routing decisions.
             if purpose == "repo":
@@ -396,6 +396,7 @@ class GH:
             raise GHError(0, "repository is not confirmed private and active")
         if github_id is not None and data.get("id") != github_id:
             raise GHError(0, "repository was replaced under the same name")
+        return data
 
     def billing_usage(self, owner, year, month):
         _, d = self.request(owner, "GET", f"/users/{owner}/settings/billing/usage?year={year}&month={month}", purpose="plan")
@@ -455,25 +456,36 @@ class GH:
             raise GHError(0, "unexpected runner registration response")
         return d.get("encoded_jit_config"), d["runner"]["id"]
 
-    # --- collaborator access (Phase 0) ---------------------------------------
+    # --- optional collaborator invitations ---------------------------------
+    def collaborator_recipient_id(self, owner, user):
+        _, data = self.request(owner, "GET", f"/users/{user}")
+        if (not isinstance(data, dict) or data.get("type") != "User"
+                or str(data.get("login", "")).lower() != user.lower()
+                or type(data.get("id")) is not int or data["id"] <= 0):
+            raise GHError(0, "GitHub did not confirm the recipient's user identity")
+        return data["id"]
+
     def collaborator_permission(self, owner, repo, user):
         try:
-            _, d = self.request(owner, "GET", f"/repos/{repo}/collaborators/{user}/permission")
-            return d.get("permission", "none"), bool((d.get("user") or {}).get("permissions", {}).get("push"))
-        except GHError as e:
-            if e.status == 404:
+            _, data = self.request(owner, "GET", f"/repos/{repo}/collaborators/{user}/permission")
+        except GHError as error:
+            if error.status == 404:
                 return "none", False
             raise
+        if not isinstance(data, dict) or not isinstance(data.get("permission"), str):
+            raise GHError(0, "GitHub did not confirm the collaborator permission")
+        user_data = data.get("user") or {}
+        permissions = user_data.get("permissions", {}) if isinstance(user_data, dict) else None
+        if not isinstance(permissions, dict):
+            raise GHError(0, "GitHub did not confirm the collaborator permission")
+        return data["permission"], bool(permissions.get("push"))
 
-    def invite_collaborator(self, owner, repo, user, permission="push"):
-        s, d = self.request(owner, "PUT", f"/repos/{repo}/collaborators/{user}", {"permission": permission})
-        return s, (d or {}).get("id")
+    def repo_invitations(self, owner, repo):
+        return self.paged(owner, f"/repos/{repo}/invitations")
 
-    def my_invitations(self, user):
-        return self.paged(user, "/user/repository_invitations", purpose="user")
-
-    def accept_invitation(self, user, inv_id):
-        self.request(user, "PATCH", f"/user/repository_invitations/{inv_id}", purpose="user")
+    def invite_collaborator(self, owner, repo, user, permission, *, allow=None):
+        body = {"permission": permission} if permission is not None else None
+        return self.request(owner, "PUT", f"/repos/{repo}/collaborators/{user}", body, before_send=allow)
 
     def delete_runner(self, owner, repo, runner_id):
         try:

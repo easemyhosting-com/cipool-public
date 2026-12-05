@@ -121,6 +121,7 @@ def safe_route(path):
         "/api/check-machine", "/api/add-worker", "/api/github-app", "/api/github-billing",
         "/api/worker-bootstrap", "/api/recommendations", "/api/tailscale-connect",
         "/github/app/callback", "/api/v1/integrations", "/api/v1/onboarding", "/api/v1/router-preview",
+        "/api/v1/collaborator-invitations",
     }
     if path_only in allowed:
         return path_only

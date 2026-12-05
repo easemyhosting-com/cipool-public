@@ -1,74 +1,224 @@
-"""Phase 0 access: make the main account a write collaborator on every other owner's repos.
+"""Preview and send optional collaborator invitations for explicitly selected repositories."""
+import re
+import secrets
+import threading
+import time
+from dataclasses import dataclass
 
-Flow (spec 6.1): plan (dry run) -> owner approves -> apply (invite) -> accept (as main account) -> verify.
-Each owner's own credential is used per call; `gh auth switch` is never used. Archived repos are reported
-separately and never changed.
-"""
-from .github import GHError
+from .github import GHError, WriteRefused
+
+ROLES = {"read": "pull", "write": "push"}
+MAX_GRANTS = 10
+PREVIEW_TTL = 300
+MAX_PREVIEWS = 64
+LOGIN = r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}"
+REPO = re.compile(LOGIN + r"/(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,100}")
 
 
-def _owner_repos(gh, owner):
-    return gh.list_repos(owner)
+class ScopeChanged(ValueError):
+    """An approved invitation batch could no longer be sent as previewed."""
 
 
-def plan(gh, db, main, owners=None):
-    """Return {"need": [...], "ok": [...], "archived": [...], "errors": [...]} without changing anything."""
-    out = {"need": [], "ok": [], "archived": [], "errors": []}
-    for o in db.q("SELECT login FROM owners WHERE enabled=1 ORDER BY login"):
-        login = o["login"]
-        if login.lower() == main.lower() or (owners and login not in owners):
-            continue
-        try:
-            repos = _owner_repos(gh, login)
-        except GHError as e:
-            out["errors"].append({"owner": login, "error": str(e)})
-            continue
-        for r in repos:
-            if r["owner"]["login"].lower() != login.lower():
-                continue
-            row = {"owner": login, "repo": r["full_name"], "private": r["private"]}
-            if r.get("archived"):
-                out["archived"].append(row)
-                continue
+@dataclass(frozen=True)
+class Grant:
+    repo: str
+    role: str
+    github_id: int
+    owner: str
+    owner_id: int
+    owner_type: str
+
+
+@dataclass(frozen=True)
+class Preview:
+    recipient: str
+    recipient_id: int
+    grants: tuple[Grant, ...]
+
+    def display(self):
+        return {
+            "recipient": self.recipient,
+            "grants": [{"repo": grant.repo, "role": grant.role} for grant in self.grants],
+        }
+
+
+def _recipient(main):
+    if not isinstance(main, str) or not re.fullmatch(LOGIN, main):
+        raise ValueError("Configure a valid main_account before inviting collaborators.")
+    return main.lower()
+
+
+def _eligible(db, recipient):
+    return db.q("""SELECT r.full_name, r.owner, r.github_id, o.account_type FROM repos r
+                   JOIN owners o ON o.login=r.owner
+                   WHERE r.enabled=1 AND r.private=1 AND r.archived=0 AND r.accessible=1
+                     AND o.enabled=1 AND typeof(r.github_id)='integer' AND r.github_id>0
+                     AND lower(o.login)<>? ORDER BY r.full_name""", (recipient,))
+
+
+def candidates(db, main):
+    recipient = _recipient(main)
+    return {"recipient": recipient, "max_grants": MAX_GRANTS, "repositories": [
+        {"repo": row["full_name"], "github_id": row["github_id"],
+         "roles": list(ROLES) if row["account_type"] == "organization" else ["write"]}
+        for row in _eligible(db, recipient)
+        if REPO.fullmatch(row["full_name"]) and row["full_name"].split("/")[0].lower() == row["owner"].lower()
+    ]}
+
+
+def _object_id(value):
+    if isinstance(value, dict) and type(value.get("id")) is int and value["id"] > 0:
+        return value["id"]
+    return None
+
+
+def _identity(gh, repo, owner, github_id, recipient):
+    details = gh.require_private_repo(owner, repo, github_id)
+    if details.get("visibility", "private") != "private":
+        raise ValueError(f"{repo} is not private.")
+    if _object_id(details) != github_id:
+        raise ValueError(f"GitHub did not confirm the recorded repository identity for {repo}.")
+    repo_owner = details.get("owner")
+    owner_id = _object_id(repo_owner)
+    if owner_id is None or str(repo_owner.get("login", "")).lower() != owner.lower():
+        raise ValueError(f"{repo} no longer belongs to the selected account.")
+    owner_type = repo_owner.get("type")
+    if owner_type not in ("User", "Organization"):
+        raise ValueError(f"GitHub did not confirm the owner type of {repo}.")
+    return owner_id, owner_type, gh.collaborator_recipient_id(owner, recipient)
+
+
+def _check_no_access(gh, grant, recipient, recipient_id):
+    permission, can_push = gh.collaborator_permission(grant.owner, grant.repo, recipient)
+    if permission != "none" or can_push:
+        raise ValueError(f"{recipient} already has access to {grant.repo}.")
+    if any(inv.get("expired") is not True and _object_id(inv.get("invitee")) in (None, recipient_id)
+           for inv in gh.repo_invitations(grant.owner, grant.repo)):
+        raise ValueError(f"{grant.repo} has a pending invitation for {recipient} or an unknown recipient.")
+
+
+def preview(gh, db, main, selection):
+    recipient = _recipient(main)
+    if not isinstance(selection, list) or not 1 <= len(selection) <= MAX_GRANTS:
+        raise ValueError(f"Select 1 to {MAX_GRANTS} repositories with explicit roles.")
+    eligible = {row["full_name"]: row for row in _eligible(db, recipient)}
+    selected = {}
+    for item in selection:
+        if not isinstance(item, dict) or set(item) not in ({"repo", "role"}, {"repo", "role", "github_id"}):
+            raise ValueError("Each selection must contain a repository and a role.")
+        repo, role = item["repo"], item["role"]
+        if not isinstance(repo, str) or not REPO.fullmatch(repo) or not isinstance(role, str) or role not in ROLES:
+            raise ValueError("Choose an owner/repository and either the read or write role.")
+        if repo.lower() in selected:
+            raise ValueError(f"Select a single role for {repo}.")
+        row = eligible.get(repo)
+        if row is None or ("github_id" in item and
+                           (type(item["github_id"]) is not int or item["github_id"] != row["github_id"])):
+            raise ValueError(f"{repo} is no longer an eligible admitted repository.")
+        selected[repo.lower()] = row, role
+
+    grants = []
+    recipient_id = None
+    for row, role in selected.values():
+        owner_id, owner_type, observed_recipient_id = _identity(
+            gh, row["full_name"], row["owner"], row["github_id"], recipient,
+        )
+        if role == "read" and owner_type != "Organization":
+            raise ValueError(f"GitHub only supports the write collaborator role for personal repository {row['full_name']}.")
+        if recipient_id is not None and recipient_id != observed_recipient_id:
+            raise ValueError("GitHub returned conflicting recipient identities.")
+        recipient_id = observed_recipient_id
+        grant = Grant(row["full_name"], role, row["github_id"], row["owner"], owner_id, owner_type)
+        _check_no_access(gh, grant, recipient, recipient_id)
+        grants.append(grant)
+    return Preview(recipient, recipient_id, tuple(grants))
+
+
+def apply(gh, db, main, approved, *, stopping=lambda: False):
+    with db.operation("collaborator-invitations", blocking=False) as acquired:
+        if not acquired:
+            raise ScopeChanged("Another invitation batch is in progress. Review a new preview.")
+        return _apply(gh, db, main, approved, stopping)
+
+
+def _apply(gh, db, main, approved, stopping):
+    selection = [{"repo": grant.repo, "role": grant.role, "github_id": grant.github_id}
+                 for grant in approved.grants]
+    try:
+        current = preview(gh, db, main, selection)
+    except (ValueError, GHError) as error:
+        raise ScopeChanged(f"Invitation scope could not be confirmed. No invitations sent. {error}") from error
+    if current != approved:
+        raise ScopeChanged("Invitation scope changed. No invitations sent. Review a new preview.")
+
+    def allowed():
+        if stopping():
+            return False
+        current = {row["full_name"]: (row["owner"], row["github_id"]) for row in _eligible(db, approved.recipient)}
+        return all(current.get(grant.repo) == (grant.owner, grant.github_id) for grant in approved.grants)
+
+    if not allowed():
+        raise ScopeChanged("Invitation scope changed or the controller is stopping. No invitations sent.")
+    results = []
+    blocked = None
+    for grant in approved.grants:
+        result = {"repo": grant.repo, "role": grant.role}
+        if blocked is None:
             try:
-                perm, push = gh.collaborator_permission(login, r["full_name"], main)
-            except GHError as e:
-                out["errors"].append({"owner": login, "repo": r["full_name"], "error": str(e)})
-                continue
-            row["permission"] = perm
-            (out["ok"] if push else out["need"]).append(row)
-    return out
+                # The full batch passed preflight. Recheck this grant before its own request too.
+                identity = _identity(gh, grant.repo, grant.owner, grant.github_id, approved.recipient)
+                if identity != (grant.owner_id, grant.owner_type, approved.recipient_id):
+                    raise ValueError("GitHub repository owner or recipient identity changed.")
+                _check_no_access(gh, grant, approved.recipient, approved.recipient_id)
+            except (GHError, ValueError) as error:
+                blocked = f"Invitation scope could not be confirmed. {error}"
+        if blocked is None:
+            try:
+                permission = ROLES[grant.role] if grant.owner_type == "Organization" else None
+                status, invite = gh.invite_collaborator(grant.owner, grant.repo, approved.recipient,
+                                                        permission, allow=allowed)
+            except WriteRefused:
+                blocked = "Scope changed or the controller is stopping."
+            except GHError as error:
+                outcome = "failed" if 400 <= error.status < 500 else "unconfirmed"
+                result.update(outcome=outcome, detail=str(error))
+            else:
+                invitation_id = _object_id(invite)
+                if (status == 201 and invitation_id is not None
+                        and _object_id(invite.get("repository")) == grant.github_id
+                        and _object_id(invite.get("invitee")) == approved.recipient_id
+                        and invite.get("permissions") == grant.role):
+                    result.update(outcome="invited", invitation=invitation_id)
+                else:
+                    result.update(outcome="unconfirmed", detail="GitHub did not confirm the approved invitation.")
+        if blocked is not None:
+            if not results:
+                raise ScopeChanged(f"No invitations sent. {blocked}")
+            result.update(outcome="skipped", detail=blocked)
+        results.append(result)
+    return results
 
 
-def apply(gh, p, main):
-    """Invite `main` with push permission on every repo in plan()['need']. Returns result rows."""
-    res = []
-    for r in p["need"]:
-        try:
-            status, inv = gh.invite_collaborator(r["owner"], r["repo"], main, "push")
-            res.append({"repo": r["repo"], "result": "already had access" if status == 204 else "invited", "invitation": inv})
-        except GHError as e:
-            res.append({"repo": r["repo"], "result": f"failed: {e}"})
-    return res
+class PendingPreviews:
+    """Single-use dashboard previews scoped to this controller process."""
 
+    def __init__(self):
+        self._pending = {}
+        self._lock = threading.Lock()
 
-def accept(gh, db, main):
-    """As the main account, accept pending invitations from managed owners only."""
-    managed = {o["login"].lower() for o in db.q("SELECT login FROM owners")}
-    res = []
-    for inv in gh.my_invitations(main):
-        owner = inv["repository"]["owner"]["login"]
-        if owner.lower() not in managed:
-            res.append({"repo": inv["repository"]["full_name"], "result": "skipped (not a managed owner)"})
-            continue
-        try:
-            gh.accept_invitation(main, inv["id"])
-            res.append({"repo": inv["repository"]["full_name"], "result": "accepted"})
-        except GHError as e:
-            res.append({"repo": inv["repository"]["full_name"], "result": f"failed: {e}"})
-    return res
+    def store(self, approved):
+        with self._lock:
+            now = time.monotonic()
+            self._pending = {key: value for key, value in self._pending.items() if value[0] > now}
+            if len(self._pending) >= MAX_PREVIEWS:
+                raise ScopeChanged("Too many outstanding previews. Cancel a preview or wait for it to expire.")
+            key = secrets.token_urlsafe(32)
+            self._pending[key] = (now + PREVIEW_TTL, approved)
+            return key
 
-
-def verify(gh, db, main):
-    p = plan(gh, db, main)
-    return {"ok": len(p["ok"]), "missing": [r["repo"] for r in p["need"]], "archived": len(p["archived"]), "errors": p["errors"]}
+    def take(self, key):
+        with self._lock:
+            entry = self._pending.pop(key, None)
+        if entry is None or entry[0] <= time.monotonic():
+            raise ScopeChanged("Preview expired, was canceled, or was already used. Review a new preview.")
+        return entry[1]

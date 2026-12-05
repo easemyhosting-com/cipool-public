@@ -252,16 +252,21 @@ Add a new App key, verify it, and remove the old one with no downtime. Rotate th
 **Epics:** F12, F21
 
 ### J-29 · Give the main account access to other accounts' repositories (Operator)
-This is optional and separate from setup. The plan lists only enabled private repositories and the exact role, needs deliberate selection before granting write access, and records an audit entry.
-**Today:** *Overbroad.* The confirmed plan can grant push on public or unadmitted owned repos. Archived entries are excluded. Use narrower selection or retire this option.
-**Complete when:** preview and apply show the same approved repo and role or stop on scope drift. Archived, public and unapproved repos receive no grant.
+The operator opens **Collaborator invitations** on Repositories or uses the CLI. After choosing admitted private
+repositories and roles, the operator reviews the exact recipient, repositories and roles before confirming or
+canceling. The recipient reviews and accepts invitations in GitHub.
+**Today:** *Simulated.* The controller refuses a stale scope before sending and reports each invitation result.
+The dashboard and CLI are independent of setup. GitHub shows pending invitations and current access. A controller-wide mutation
+audit trail remains tracked under F14.
+**Complete when:** a disposable GitHub fixture confirms that the invited repository and role match approval.
+Public, archived, foreign, identity-changed and unadmitted repositories must be excluded.
 **Epics:** F05
 
 <a id="20-an-account-owner-wont-do-the-usage-sign-in-owner-account-owner"></a>
 
 ### J-30 · A usage token stops working, or an owner won't sign in (Operator)
 Routing holds on a calibrated estimate, or estimate mode is used. The UI separates calibrated, incomplete, stale and unavailable estimates. If the selected App credential fails, live controller operations surface the failure and keep the approved identity boundary.
-**Today:** *Simulated.* Installation-scoped requests fail closed with an App diagnostic when token resolution fails, including reads used for live decisions. User-scoped billing reads and invitation actions retain the documented `gh` credential path. Real App installation and permission behavior remains unverified.
+**Today:** *Simulated.* Installation-scoped requests fail closed with an App diagnostic when token resolution fails, including reads used for live decisions. User-scoped billing reads retain the documented `gh` credential path. Real App installation and permission behavior remains unverified.
 **Complete when:** missing or revoked consent shows the data and credential states independently and no silent identity change occurs in the supported real App installation.
 **Epics:** F12, F15
 
@@ -371,4 +376,4 @@ FleetHub leases a free instance as a worker with a short-lived identity, or Fluf
 | P5 | J-08, J-19 |
 | P9 | J-27 (audit), J-15 |
 
-Phase 0 addresses the partial readiness gate (J-08), delayed launch failures (J-16), offboarding recovery (J-21), and overbroad collaborator scope (J-29).
+Phase 0 addresses the partial readiness gate (J-08), delayed launch failures (J-16), offboarding recovery (J-21), and verified collaborator scope on a disposable GitHub fixture (J-29).
