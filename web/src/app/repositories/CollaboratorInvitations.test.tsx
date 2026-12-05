@@ -1,0 +1,133 @@
+import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fakeController, stateFixture } from "@/test/controller";
+import { CollaboratorInvitations } from "./CollaboratorInvitations";
+import RepositoriesPage from "./page";
+
+const path = "/api/v1/collaborator-invitations";
+const organization = { repo: "alice/api", github_id: 101, roles: ["read", "write"] };
+const personal = { repo: "bob/worker", github_id: 102, roles: ["write"] };
+const candidates = { recipient: "main-user", max_grants: 10, repositories: [organization, personal] };
+const preview = {
+  recipient: "main-user",
+  grants: [{ repo: "alice/api", role: "read" }, { repo: "bob/worker", role: "write" }],
+  preview: "preview-token",
+};
+let controller: ReturnType<typeof fakeController>;
+
+beforeEach(() => {
+  controller = fakeController();
+  controller.routes[path] = { body: candidates };
+});
+afterEach(() => vi.unstubAllGlobals());
+
+const button = (name: string) => screen.getByRole("button", { name });
+const choose = () => userEvent.click(button("Choose repositories"));
+const selectRole = (repo: string, role: string) => userEvent.selectOptions(screen.getByRole("combobox", { name: repo }), role);
+
+async function review() {
+  await choose();
+  await selectRole("alice/api", "read");
+  await selectRole("bob/worker", "write");
+  controller.routes[path] = { body: preview };
+  await userEvent.click(button("Preview invitations"));
+  await screen.findByText("alice/api · Read");
+}
+
+describe("optional collaborator invitations", () => {
+  it("appears on the repository page only when the recipient is configured", async () => {
+    const first = render(<RepositoriesPage />);
+    await screen.findByRole("heading", { name: "alice" });
+    expect(screen.queryByRole("region", { name: "Collaborator invitations" })).not.toBeInTheDocument();
+    first.unmount();
+
+    controller.routes["/api/v1/state"] = { body: { ...stateFixture(), main_account: "main-user" } };
+    render(<RepositoriesPage />);
+    expect(await screen.findByRole("region", { name: "Collaborator invitations" })).toBeInTheDocument();
+    expect(controller.posts).toEqual([]);
+  });
+
+  it("shows an empty candidate list and no write controls", async () => {
+    controller.routes[path] = { body: { ...candidates, repositories: [] } };
+    render(<CollaboratorInvitations />);
+    await choose();
+    expect(await screen.findByText("No admitted private repositories are available for invitations.")).toBeVisible();
+    expect(button("Preview invitations")).toBeDisabled();
+    await userEvent.click(button("Cancel"));
+    expect(controller.posts).toEqual([]);
+  });
+
+  it("requires a deliberate role, enforces the batch limit, and can unselect", async () => {
+    controller.routes[path] = { body: { ...candidates, max_grants: 1 } };
+    render(<CollaboratorInvitations />);
+    await choose();
+    expect(button("Preview invitations")).toBeDisabled();
+    await selectRole("alice/api", "read");
+    expect(button("Preview invitations")).toBeEnabled();
+    await selectRole("bob/worker", "write");
+    expect(button("Preview invitations")).toBeDisabled();
+    expect(screen.getByText("Select up to 1 repositories per batch.")).toBeVisible();
+    await selectRole("bob/worker", "");
+    controller.routes[path] = { body: { ...preview, grants: preview.grants.slice(0, 1) } };
+    await userEvent.click(button("Preview invitations"));
+    expect(await screen.findByText("alice/api · Read")).toBeVisible();
+    expect(screen.queryByText("bob/worker · Write")).not.toBeInTheDocument();
+    expect(controller.posts.map((post) => post.body)).toEqual([{ grants: [{ repo: "alice/api", github_id: 101, role: "read" }] }]);
+  });
+
+  it("cancels a preview without sending the apply request", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    expect(screen.getByText("bob/worker · Write")).toBeVisible();
+    controller.routes[path] = { body: { ok: true } };
+    await userEvent.click(button("Cancel"));
+    expect(await screen.findByText("Canceled. No invitations sent.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
+    expect(controller.posts).toMatchObject([
+      { url: path, body: { grants: [{ repo: "alice/api", github_id: 101, role: "read" }, { repo: "bob/worker", github_id: 102, role: "write" }] } },
+      { url: path, body: { action: "cancel", preview: "preview-token" }, headers: { "X-CiPool": "1" } },
+    ]);
+  });
+
+  it("applies only the preview token and reports each result", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    controller.routes[path] = { body: { results: [
+      { repo: "alice/api", role: "read", outcome: "invited", invitation: 1 },
+      { repo: "bob/worker", role: "write", outcome: "failed", detail: "HTTP 422" },
+    ] } };
+    await userEvent.click(button("Send invitations"));
+    expect(await screen.findByRole("list", { name: "Invitation results" })).toHaveTextContent("alice/api · Read · Invited (#1)");
+    expect(screen.getByText("bob/worker · Write · Failed · HTTP 422")).toBeVisible();
+    expect(controller.posts[1]?.body).toEqual({ action: "apply", preview: "preview-token" });
+    controller.routes[path] = { body: candidates };
+    await userEvent.click(button("Start another invitation batch"));
+    expect(button("Preview invitations")).toBeDisabled();
+  });
+
+  it("displays a scope conflict and discards the spent preview", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    controller.routes[path] = { body: { error: "Scope changed. No invitations sent." }, status: 409 };
+    await userEvent.click(button("Send invitations"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Scope changed. No invitations sent.");
+    expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
+  });
+
+  it("reports a timed-out or unrecognized apply result as unconfirmed", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    controller.routes[path] = { body: { ok: true } };
+    await userEvent.click(button("Send invitations"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Check pending invitations and access in GitHub before retrying.");
+  });
+
+  it("reports an unavailable candidate request", async () => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockRejectedValue(new TypeError("network unavailable")));
+    render(<CollaboratorInvitations />);
+    await choose();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not complete the request.");
+    expect(controller.posts).toEqual([]);
+  });
+});

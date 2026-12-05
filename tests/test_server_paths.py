@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from test_access_paths import InvitationGitHub, READ, RECIPIENT, WRITE
 from test_cipool import add_machine, add_repo, make_engine
 from cipool import server
 from cipool.server import WEB_CSP, apply_change, make_handler, resolve_bind, resolve_web_file, serve
@@ -582,6 +583,81 @@ class Writes(Base):
                     break
                 threading.Event().wait(0.01)
             self.assertEqual(status, 202)
+
+
+class CollaboratorInvitations(Base):
+    path = "/api/v1/collaborator-invitations"
+
+    def setUp(self):
+        super().setUp()
+        self.e.cfg["main_account"] = RECIPIENT
+        self.github = InvitationGitHub(self.db)
+        self.e.gh.transport = self.github
+
+    def preview(self, *grants):
+        code, approved = self.post(self.path, {"grants": list(grants)})
+        self.assertEqual(code, 200, approved)
+        self.assertEqual(self.github.writes, [])
+        return approved
+
+    def test_candidates_and_validation_keep_setup_independent(self):
+        add_repo(self.db, "alice/new", enabled=0)
+        self.db.x("UPDATE repos SET github_id=789 WHERE full_name='alice/new'")
+        status, body = self.get(self.path)
+        self.assertEqual(status, 200)
+        self.assertEqual([repo["repo"] for repo in body["repositories"]], [READ["repo"], WRITE["repo"]])
+        for data in ({}, {"grants": None}, {"grants": [{"repo": READ["repo"], "role": "read"}]},
+                     {"grants": [READ | {"repo": "alice/new", "github_id": 789}]},
+                     {"preview": 42, "action": "apply"}, {"preview": "some-preview", "action": "wrong"}):
+            with self.subTest(data=data):
+                self.assertEqual(self.post(self.path, data)[0], 400)
+        self.e.cfg["main_account"] = ""
+        self.assertEqual(self.get(self.path)[0], 400)
+        self.assertEqual(self.get("/api/v1/onboarding")[0], 200)
+
+    def test_origin_guard_cancel_and_replay(self):
+        approved = self.preview(READ)
+        for headers in ({}, JSON | {"Origin": "https://untrusted.example"}):
+            code, _ = self.post(self.path, {"preview": approved["preview"], "action": "apply"}, headers)
+            self.assertEqual(code, 403)
+        body = {"preview": approved["preview"], "action": "cancel"}
+        self.assertEqual(self.post(self.path, body), (200, {"ok": True}))
+        self.assertEqual(self.post(self.path, body | {"action": "apply"})[0], 409)
+        self.assertEqual(self.github.writes, [])
+
+    def test_applies_server_preview_once_and_reports_partial_failure(self):
+        approved = self.preview(READ, WRITE)
+        self.assertEqual(approved["grants"], [{"repo": READ["repo"], "role": "read"},
+                                               {"repo": WRITE["repo"], "role": "write"}])
+        body = {"preview": approved["preview"], "action": "apply"}
+        self.assertEqual(self.post(self.path, body | {"grants": [WRITE]})[0], 400)
+        self.github.write_responses[WRITE["repo"]] = (422, {})
+        code, response = self.post(self.path, body)
+        self.assertEqual(code, 200)
+        self.assertEqual(response["results"], [
+            {"repo": READ["repo"], "role": "read", "outcome": "invited", "invitation": 1},
+            {"repo": WRITE["repo"], "role": "write", "outcome": "failed", "detail": "HTTP 422"},
+        ])
+        self.assertEqual(self.post(self.path, body)[0], 409)
+        self.assertEqual(self.github.writes, [(READ["repo"], {"permission": "pull"}), (WRITE["repo"], None)])
+        self.assertFalse(self.db.is_live())
+
+    def test_scope_drift_refuses_entire_batch_and_consumes_preview(self):
+        approved = self.preview(READ, WRITE)
+        self.github.repos[WRITE["repo"]]["id"] = 999
+        body = {"preview": approved["preview"], "action": "apply"}
+        code, response = self.post(self.path, body)
+        self.assertEqual(code, 409)
+        self.assertIn("No invitations sent", response["error"])
+        self.assertEqual(self.post(self.path, body)[0], 409)
+        self.assertEqual(self.github.writes, [])
+
+    def test_github_read_failure_cannot_create_preview(self):
+        self.github.permission_failures[READ["repo"]] = 403
+        code, response = self.post(self.path, {"grants": [READ]})
+        self.assertEqual(code, 502)
+        self.assertEqual(response, {"error": "HTTP 403"})
+        self.assertEqual(self.github.writes, [])
 
 
 class Onboarding(Base):

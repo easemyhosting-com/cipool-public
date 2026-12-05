@@ -505,66 +505,78 @@ class AppAuthTests(CLITestCase):
 
 
 class AccessTests(CLITestCase):
-    PLAN = {"need": [{"owner": "acct-two", "repo": "acct-two/app", "private": True, "permission": "none"}],
-            "ok": [{"repo": "acct-one/app"}], "archived": [{}, {}], "errors": ["acct-three: 404"]}
-
     def setUp(self):
         super().setUp()
         self.write_config('main_account = "acct-main"\n')
+        self.grant = ["--grant", "acct-two/app=write"]
+        self.preview = cli.acc.Preview("acct-main", 30, (
+            cli.acc.Grant("acct-two/app", "write", 5, "acct-two", 10, "User"),
+        ))
 
     def test_access_requires_main_account(self):
         self.write_config("")
-        code, _, _ = self.run_cli("access", "plan")
-        self.assertEqual(code, "set main_account in the cipool config before using access commands")
+        code, _, _ = self.run_cli("access", "list")
+        self.assertIn("main_account", code)
 
-    def test_access_plan_is_dry_run(self):
-        with mock.patch.object(cli.acc, "plan", return_value=self.PLAN) as plan:
-            code, out, _ = self.run_cli("access", "plan", "--owner", "acct-two")
+    def test_access_lists_candidates(self):
+        with mock.patch.object(cli.acc, "candidates", return_value={
+            "recipient": "acct-main", "repositories": [{"repo": "acct-two/app"}],
+        }):
+            code, out, _ = self.run_cli("access", "list")
+        self.assertEqual(code, 0)
+        self.assertIn("acct-two/app", out)
+
+    def test_access_plan_is_read_only(self):
+        with mock.patch.object(cli.acc, "preview", return_value=self.preview) as preview, \
+                mock.patch.object(cli.acc, "apply") as apply:
+            code, out, _ = self.run_cli("access", "plan", *self.grant)
         self.assertEqual(code, 0)
         e = self.engines[0]
-        plan.assert_called_once_with(e.gh, e.db, "acct-main", {"acct-two"})
-        self.assertIn("needs an invite: 1   already write access: 1   archived (skipped): 2", out)
-        self.assertRegex(out, r"acct-two\s+acct-two/app\s+True\s+none")
-        self.assertIn("  error: acct-three: 404", out)
-        self.assertIn("nothing changed", out)
-
-    def test_access_plan_without_owner_filter(self):
-        with mock.patch.object(cli.acc, "plan", return_value=self.PLAN) as plan:
-            self.run_cli("access", "plan")
-        self.assertIsNone(plan.call_args.args[3])
-
-    def test_access_apply_requires_yes(self):
-        with mock.patch.object(cli.acc, "plan", return_value=self.PLAN), mock.patch.object(cli.acc, "apply") as apply:
-            code, _, _ = self.run_cli("access", "apply")
-        self.assertEqual(code, "1 invites would be sent. Re-run with --yes to send them.")
+        preview.assert_called_once_with(e.gh, e.db, "acct-main", [{"repo": "acct-two/app", "role": "write"}])
+        self.assertRegex(out, r"acct-two/app\s+write")
         apply.assert_not_called()
 
-    def test_access_apply_sends_invites(self):
-        with mock.patch.object(cli.acc, "plan", return_value=self.PLAN), \
-                mock.patch.object(cli.acc, "apply", return_value=[{"repo": "acct-two/app", "result": "invited", "invitation": 5}]) as apply:
-            code, out, _ = self.run_cli("access", "apply", "--yes")
+    def test_access_apply_requires_confirmation_after_showing_plan(self):
+        for confirmation in ("", "no", EOFError(), KeyboardInterrupt()):
+            with self.subTest(confirmation=confirmation), mock.patch.object(cli.acc, "preview", return_value=self.preview), \
+                    mock.patch.object(cli.acc, "apply") as apply, mock.patch("builtins.input") as ui:
+                if isinstance(confirmation, BaseException):
+                    ui.side_effect = confirmation
+                else:
+                    ui.return_value = confirmation
+                code, out, _ = self.run_cli("access", "apply", *self.grant)
+                self.assertEqual(code, 0)
+                self.assertRegex(out, r"acct-two/app\s+write")
+                self.assertIn("No invitations sent", out)
+                apply.assert_not_called()
+
+    def test_access_apply_passes_the_displayed_preview(self):
+        results = [{"repo": "acct-two/app", "role": "write", "outcome": "invited", "invitation": 5}]
+        with mock.patch.object(cli.acc, "preview", return_value=self.preview), \
+                mock.patch.object(cli.acc, "apply", return_value=results) as apply, \
+                mock.patch("builtins.input", return_value="INVITE"):
+            code, out, _ = self.run_cli("access", "apply", *self.grant)
         self.assertEqual(code, 0)
-        apply.assert_called_once_with(self.engines[0].gh, self.PLAN, "acct-main")
-        self.assertRegex(out, r"acct-two/app\s+invited\s+5")
-        self.assertIn("uses acct-main's own gh login", out)
+        e = self.engines[0]
+        apply.assert_called_once_with(e.gh, e.db, "acct-main", self.preview)
+        self.assertRegex(out, r"acct-two/app\s+write\s+invited\s+5")
 
-    def test_access_accept(self):
-        with mock.patch.object(cli.acc, "accept", return_value=[{"repo": "acct-two/app", "result": "accepted"}]) as accept:
-            _, out, _ = self.run_cli("access", "accept")
-        accept.assert_called_once_with(self.engines[0].gh, self.engines[0].db, "acct-main")
-        self.assertRegex(out, r"acct-two/app\s+accepted")
+    def test_access_apply_reports_partial_failure_and_scope_drift(self):
+        with mock.patch.object(cli.acc, "preview", return_value=self.preview), \
+                mock.patch.object(cli.acc, "apply") as apply, mock.patch("builtins.input", return_value="INVITE"):
+            apply.return_value = [{"repo": "acct-two/app", "role": "write", "outcome": "failed", "detail": "HTTP 403"}]
+            code, out, _ = self.run_cli("access", "apply", *self.grant)
+            self.assertIn("Some invitations were not confirmed", code)
+            self.assertIn("HTTP 403", out)
+            apply.side_effect = cli.acc.ScopeChanged("No invitations sent.")
+            code, _, _ = self.run_cli("access", "apply", *self.grant)
+            self.assertEqual(code, "No invitations sent.")
 
-    def test_access_verify_reports_missing_and_errors(self):
-        v = {"ok": 3, "missing": ["acct-two/app"], "archived": 1, "errors": ["boom"]}
-        with mock.patch.object(cli.acc, "verify", return_value=v):
-            _, out, _ = self.run_cli("access", "verify")
-        self.assertIn("write access confirmed on 3 repos; missing: ['acct-two/app']; archived skipped: 1", out)
-        self.assertIn("  error: boom", out)
-
-    def test_access_verify_none_missing(self):
-        with mock.patch.object(cli.acc, "verify", return_value={"ok": 2, "missing": [], "archived": 0, "errors": []}):
-            _, out, _ = self.run_cli("access", "verify")
-        self.assertIn("missing: none", out)
+    def test_old_bulk_commands_are_rejected(self):
+        for args in (("apply", "--yes"), ("accept",), ("verify",)):
+            with self.subTest(args=args):
+                code, _, _ = self.run_cli("access", *args)
+                self.assertEqual(code, 2)
 
 
 class WorkflowTests(CLITestCase):

@@ -153,7 +153,7 @@ Building a wheel before the dashboard export exists produces a CLI/API-only pack
 - Per-worker allow-lists, worker heartbeats, stuck-runner detection and report-only alerts in the dashboard. Stuck-runner alerts are local by default. Explicitly configured health modes can send notifications through ntfy, which has simulated coverage.
 - Advice on which jobs suit the pool, with the hosted minutes they would save.
 - Historical queue and execution times for the same workflow job on GitHub-hosted and self-hosted runners.
-- A dashboard bound to loopback, and a CLI that covers the same actions.
+- A dashboard bound to loopback, and a CLI that covers the same actions. Optional [collaborator invitations](docs/ONBOARDING.md#optional-collaborator-invitations) use a reviewed selection of admitted private repositories and roles.
 - Deploy as a systemd service, with Docker Compose and a Tailscale sidecar, or on Kubernetes and K3s.
 - For a tagged tailnet, give the controller its own tag and tag worker VMs at enrollment. The controller reaches
   Docker workers over SSH and Kubernetes workers through the cluster API. Kubernetes job pods use ordinary

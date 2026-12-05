@@ -721,26 +721,24 @@ class Helpers(unittest.TestCase):
         gh = self.gh((200, {"permission": "write", "user": {"permissions": {"push": True}}}))
         self.assertEqual(gh.collaborator_permission("o", "o/r", "main-user"), ("write", True))
         self.assertEqual(self.urls(), [("GET", "/repos/o/r/collaborators/main-user/permission")])
-        self.assertEqual(self.gh((200, {"user": None})).collaborator_permission("o", "o/r", "u"), ("none", False))
+        self.assertEqual(self.gh((200, {"permission": "none", "user": None})).collaborator_permission("o", "o/r", "u"), ("none", False))
         self.assertEqual(self.gh((404, {})).collaborator_permission("o", "o/r", "u"), ("none", False))
         with self.assertRaises(GHError):
             self.gh((403, {})).collaborator_permission("o", "o/r", "u")
 
     def test_invite_collaborator(self):
         gh = self.gh((201, {"id": 77}))
-        self.assertEqual(gh.invite_collaborator("o", "o/r", "u"), (201, 77))
+        self.assertEqual(gh.invite_collaborator("o", "o/r", "u", "push"), (201, {"id": 77}))
         self.assertEqual(self.urls(), [("PUT", "/repos/o/r/collaborators/u")])
         self.assertEqual(self.t.calls[0].body, {"permission": "push"})
-        self.assertEqual(self.gh((204, None)).invite_collaborator("o", "o/r", "u", "pull"), (204, None))
-        self.assertEqual(self.t.calls[0].body, {"permission": "pull"})
+        self.assertEqual(self.gh((204, None)).invite_collaborator("o", "o/r", "u", None), (204, None))
+        self.assertIsNone(self.t.calls[0].body)
 
-    def test_invitations_use_user_purpose(self):
-        gh = self.gh((200, [{"id": 1}]), (204, None))
-        self.assertEqual(gh.my_invitations("main-user"), [{"id": 1}])
-        gh.accept_invitation("main-user", 1)
-        self.assertEqual(self.urls(), [("GET", "/user/repository_invitations?per_page=100"),
-                                       ("PATCH", "/user/repository_invitations/1")])
-        self.assertEqual(gh.tokens.asked, [("main-user", "user"), ("main-user", "user")])
+    def test_bad_collaborator_permission_payload(self):
+        for value in ([], {"permission": False}, {"permission": "none", "user": [1]},
+                      {"permission": "none", "user": {"permissions": []}}):
+            with self.subTest(value=value), self.assertRaises(GHError):
+                self.gh((200, value)).collaborator_permission("o", "o/r", "u")
 
     def test_delete_runner(self):
         self.gh((204, None)).delete_runner("o", "o/r", 3)

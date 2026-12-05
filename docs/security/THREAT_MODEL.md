@@ -11,7 +11,12 @@ Follow-up status
 The 2026-12-05 source review identified the following open risks. The [roadmap](../ROADMAP.md#security-and-reliability-findings) records the evidence and planned work.
 
 - Exiting repository scope can leave an old pool variable. The explicit disable-and-restore action persists intent and requires the unchanged accessible private repository identity, live mode, the approved App credential, and a recorded successful CIPool write whose exact value still matches. It patches an existing variable only and verifies read-back. GitHub has no conditional update, so an external writer can still race between preflight and PATCH; blocked recovery alerts provide manual steps. Simulated GitHub tests do not establish real App permissions or timing; disposable fixture verification remains required.
-- Credential resolution may select an operator `gh` login, including before the App for user-scoped operations. Collaborator planning can include public and unadmitted repositories. The approved credential and repository scope need explicit checks.
+- Collaborator invitations require a separate preview and approval for a configured user. The CLI and dashboard
+  check recorded admission and current GitHub repository, owner and recipient identity. The server consumes an
+  in-memory preview once and revalidates the whole batch before sending. CIPool rechecks each grant again before
+  writing. GitHub has no documented conditional invitation write, so a concurrent change can still race the
+  last check. GitHub carries out acceptance. App credential and role behavior on real repositories needs fixture
+  verification.
 - Live entry requires every check for the single configured repository and rootless Linux Docker worker and explicit owner-approved confirmation. Startup rechecks saved approval and fresh evidence before dispatch and routing can write. An unavailable or unknown required check keeps startup dry. The gate currently lacks fresh registry pull evidence and has simulated coverage. GitHub may assign an already registered runner any matching job in its scope, so workflow lint alone does not enforce assignment.
 - Routing health is fleet-wide while placement checks repository allow-lists. Persisting unknown workloads can occupy capacity. Report blocked capacity without treating unknown workloads as available or assuming ownership for cleanup.
 
@@ -313,7 +318,7 @@ Component map
 | Billing router | `cipool/router.py` | \[config\] router loop in Service | Decides hosted vs fleet and writes the CI\_RUNNER variable | Timer loop; dashboard 'router' route is a dry run only |
 | CLI | `cipool/cli.py, cipool/__main__.py` | \[config\] /usr/local/bin/cipool | Operator commands that write the same SQLite file | Local OS user |
 | GitHub App auth and manifest flow | `cipool/appauth.py, cipool/server.py, docs/GITHUB_APP.md, deploy/github-app-manifest.json` | \[inferred\] optional, used when an App is configured | App JWT via openssl; dashboard callback uses configured `CIPOOL_DASHBOARD_URL` behind an authenticating proxy; terminal creation uses a loopback callback; both validate state | Browser through the authenticated dashboard or the operator's local CLI browser |
-| Collaborator access | `cipool/access.py` | \[inferred\] CLI only | Invite and accept the main account as write collaborator | Local operator |
+| Collaborator access | `cipool/access.py` | Optional authenticated dashboard or CLI action | Invite the configured user with the approved role to an admitted private repository | Trusted operator and repository-scoped GitHub credential |
 | DB, maintenance, observations, telemetry | `cipool/db.py, cipool/maint.py, cipool/observations.py, cipool/telemetry.py` | \[config\] telemetry bound via CIPOOL\_METRICS\_\* in workload.yaml; maintain via deploy/cipool-maintain.timer | SQLite state; image pull and prune; FleetHub memory reports; Prometheus and OTLP | Local, loopback metrics port, outbound |
 | Deployment packaging | `Dockerfile, deploy/**, .github/workflows/verify.yml` | \[config\] systemd unit and K8s manifest | Non-root hardened control plane image and pod | Operator |
 | Runner image | `runner/Dockerfile, runner/cipool-runner, .github/workflows/runner-image.yml` | \[config\] published to GHCR by CI, pinned by digest in `[runner]` | Official actions-runner image plus the stdin bootstrap; other images need owner approval | Executes workflow code |

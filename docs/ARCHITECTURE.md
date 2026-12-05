@@ -19,7 +19,7 @@ flowchart LR
   end
   subgraph gh [GitHub]
     app[cipool GitHub App<br/>one App, installed per account]
-    api[REST API: runs, jobs,<br/>billing usage, variables]
+    api[REST API: runs, jobs,<br/>billing, variables, invitations]
     actions[Actions job assignment]
   end
   subgraph tailnet [Tailnet, optional]
@@ -48,6 +48,7 @@ flowchart LR
   gate -- "Check saved approval at startup" --> loops
   gate -- "Scope and approval state" --> db
   gate -. "Repository and installation checks" .-> api
+  dash -- "Optional invitation after approval and scope recheck" --> api
   loops -- "Job status, usage and timing samples" --> db
   loops -- "App installation token: runs, jobs, CI_RUNNER, JIT" --> api
   loops -- "App user token (Plan: read): personal billing" --> api
@@ -95,7 +96,10 @@ flowchart LR
 - **GitHub.** One App, created by the main account and installed by each participating account on selected
   private repositories.
   - *Installation tokens* read runs and jobs, write `CI_RUNNER` and mint just-in-time runner configs. Minting
-    needs repository Administration write.
+    needs repository Administration write. The optional collaborator flow uses the repository credential and
+    checks the recorded admission and live GitHub repo, owner and recipient IDs. The dashboard keeps the exact
+    preview in process memory for up to five minutes. Apply consumes it and rechecks the batch before sending.
+    The recipient reviews and accepts individual invitations in GitHub.
   - *App user tokens* come from each personal account's Device Flow sign-in, limited to `Plan: read`, and read
     billing usage.
   - Organizations never sign in. Their installation token also reads the organization's billing usage, which needs
