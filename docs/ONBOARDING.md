@@ -206,8 +206,8 @@ Guides: [Linux worker](guides/linux-worker.md), [macOS worker](guides/macos-work
 
    These commands use port 22 and the literal hostname. For an OpenSSH alias or a custom port, resolve
    `hostname`, `port` and `hostkeyalias` with `ssh -G ALIAS` in the controller environment, then scan the resolved
-   hostname with `ssh-keyscan -p PORT`. If `hostkeyalias` is set, rewrite the scan's first field to that alias;
-   for a non-default port, use `[ALIAS]:PORT` (or `[HOSTNAME]:PORT` without an alias). See the detailed
+   hostname with `ssh-keyscan -p PORT`. If `hostkeyalias` is set, rewrite the scan's first field to the literal
+   alias, without the port. For a non-default port with no alias, use `[HOSTNAME]:PORT`. See the detailed
    [Linux worker host-key steps](guides/linux-worker.md#steps) for an example. Compare the fingerprint with the
    one printed by bootstrap before pinning the saved scan.
 

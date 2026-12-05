@@ -194,7 +194,7 @@ Inspect scheduler state after routing changes. Verify how a fresh run reads the 
 ### J-23 · Roll back, or leave CIPool (Operator)
 1. Switch to dry run.
 2. Restore the variable manually in GitHub and read back the result. The disable-and-restore action in J-21 can automate an authorized recovery while live. Dry mode issues no routing writes.
-3. Check for late writes and observe a **new** job running hosted. Rehearse forced timing in simulation first.
+3. Follow the full [rollback procedure](guides/rollback-and-drain.md#roll-back-a-repository), including stopping the controller, checking again after a router interval, and repeating the hosted restore if a late write reappears. Only then observe a **new** job running hosted. Rehearse forced timing in simulation first.
 4. Decide what to do with jobs already queued.
 5. Uninstall removes the login, containers, network and rules.
 

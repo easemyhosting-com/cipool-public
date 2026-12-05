@@ -51,16 +51,18 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
    `ssh-keyscan` does not read OpenSSH configuration. For an alias or non-default port, use `ssh -G WORKER_ALIAS`
    in the controller environment to resolve the configured `hostname`, `port` and optional `hostkeyalias`. Scan
    that hostname on that port, then format the first field to match strict host-key lookup: use the hostname when
-   there is no `HostKeyAlias`, or the alias when set. For a non-default port, prefix that lookup name as
-   `[NAME]:PORT`. For example, for hostname `worker.example.test`, port `2222` and `HostKeyAlias worker-ci`:
+   there is no `HostKeyAlias`, or the literal alias when set. For a non-default port without `HostKeyAlias`,
+   prefix the hostname as `[HOSTNAME]:PORT`. For example, for hostname `worker.example.test`, port `2222` and
+   `HostKeyAlias worker-ci`:
 
    ```sh
-   docker exec cipool sh -c 'ssh-keyscan -p 2222 -t ed25519 worker.example.test > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan && awk "{\$1=\"[worker-ci]:2222\"; print}" /tmp/worker.scan > /tmp/worker.alias.scan && ssh-keygen -lf /tmp/worker.alias.scan'
+   docker exec cipool sh -c 'ssh-keyscan -p 2222 -t ed25519 worker.example.test > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan && awk "{\$1=\"worker-ci\"; print}" /tmp/worker.scan > /tmp/worker.alias.scan && ssh-keygen -lf /tmp/worker.alias.scan'
    ```
 
    Compare the fingerprint with the one printed by bootstrap. If it matches, append `/tmp/worker.alias.scan` to
    `/run/cipool/ssh/known_hosts` (or append its raw lines to the equivalent private file or Kubernetes Secret).
-   Without `HostKeyAlias`, retain the scan's original hostname field. For a worker reachable only through a
+   Without `HostKeyAlias`, retain the scan's original hostname field for port 22, or rewrite it as
+   `[worker.example.test]:2222` for this non-default port. For a worker reachable only through a
    proxy, obtain its host key through an independently trusted path.
 
 4. **Register and check.** Enter the worker's SSH address, the login `cipool`, a class (always on, or
