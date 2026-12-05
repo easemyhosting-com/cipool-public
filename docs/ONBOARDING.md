@@ -263,8 +263,9 @@ a rollback drill. See [Going live](guides/going-live.md), [rollback and drain](g
 the [roadmap](ROADMAP.md). On a shared host, confirm the container runtime operates in rootless mode.
 See [worker runtime setup](DOCKER.md#choose-a-worker-runtime) for Podman and Docker context selection.
 The rootless runtime check in Get started is advisory.
-For the first rootless Linux Docker worker, use the [CLI readiness report](REFERENCE.md#readiness-report)
-to review the available evidence for the canary repository and worker.
+For the first rootless Linux Docker worker, run `cipool readiness --repo OWNER/REPO --worker WORKER --probe-worker`.
+Require a pass for `worker_rootless`. The [CLI readiness report](REFERENCE.md#readiness-report) checks the
+daemon reached by the worker login and reports the selected engine separately.
 The runner image is cipool's own, published by the runner-image
 workflow: pin its digest under `[runner]` with `uid = 1001` and `gid = 1001`, and give each worker's `cipool` login a
 GHCR pull login unless the package is public ([Runner image](DOCKER.md#runner-image)). Workflows that rely on tools
