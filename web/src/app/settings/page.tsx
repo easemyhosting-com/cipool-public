@@ -47,7 +47,6 @@ function Mode({ data, action }: { data: FleetState; action: Action }) {
   }
 
   async function goLive() {
-    if (typed !== phrase) return;
     setFailed(null);
     const changed = await action.run("mode", "Live mode on. Routing and runner launches start on the next tick.", async () => {
       try {

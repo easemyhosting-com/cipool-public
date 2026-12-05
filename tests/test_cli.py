@@ -166,6 +166,11 @@ class HelperTests(unittest.TestCase):
 
 
 class ReadCommandTests(CLITestCase):
+    def test_readiness_requires_explicit_repository_and_worker_scope(self):
+        code, _, errors = self.run_cli("readiness")
+        self.assertEqual(code, "Set --repo and --worker, or use --configured.")
+        self.assertEqual(errors, "")
+
     def test_status_summarises_enabled_owners_machines_queue_and_open_alerts(self):
         self.seed()
         code, out, _ = self.run_cli("status")

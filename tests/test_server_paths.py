@@ -737,6 +737,8 @@ class ApplyChange(unittest.TestCase):
         self.assertEqual(apply_change(db, "repo", {"full_name": "alice/old", "enabled": True}),
                          "archived repos cannot be enabled")
         self.assertEqual(apply_change(db, "mode", {"live": 1}), "live must be true or false")
+        self.assertEqual(apply_change(db, "mode", {"live": True}),
+                         "Live mode requires scoped readiness and explicit confirmation.")
 
     def test_noop_and_updates(self):
         before = self.db.one("SELECT * FROM repos WHERE full_name='alice/api'")

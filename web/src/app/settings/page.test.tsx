@@ -32,6 +32,17 @@ describe("Settings page", () => {
     expect(within(mode).queryByRole("button", { name: /Go live/ })).not.toBeInTheDocument();
   });
 
+  it("asks the operator to configure a scoped readiness profile", async () => {
+    withState((d) => {
+      d.live_blocker = "";
+      d.live_confirmation = "";
+    });
+    render(<SettingsPage />);
+    const mode = await section("Controller mode");
+    expect(mode).toHaveTextContent("Set [readiness] in config.toml to one approved repository and worker");
+    expect(within(mode).queryByRole("button", { name: /Go live/ })).not.toBeInTheDocument();
+  });
+
   it("asks for confirmation before going live and sends POST /api/v1/mode", async () => {
     withState((d) => {
       d.live_blocker = "";
@@ -76,6 +87,26 @@ describe("Settings page", () => {
     expect(checks).toHaveTextContent("image_pull (worker-a, unknown). Verify the digest.");
     expect(checks).toHaveTextContent("worker_rootless (worker-a, fail). Select the rootless context.");
     expect(checks).not.toHaveTextContent("repository_access");
+  });
+
+  it("shows readiness failures without naming scope when scope is unavailable", async () => {
+    withState((d) => {
+      d.live_blocker = "";
+      d.live_confirmation = PHRASE;
+    });
+    routes["/api/v1/mode"] = { status: 409, body: {
+      error: "Live mode refused.",
+      readiness: { repository: null, worker: null, checks: [
+        { check: "image_pull", scope: "worker", status: "unknown", reason: "Verify the digest.", required: true },
+      ] },
+    } };
+    render(<SettingsPage />);
+    await userEvent.click(await screen.findByRole("button", { name: "Go live…" }));
+    await userEvent.type(screen.getByLabelText(/Type GO LIVE/), PHRASE);
+    await userEvent.click(screen.getByRole("button", { name: "Yes, go live" }));
+    expect(await screen.findByText("Readiness checks")).toBeInTheDocument();
+    expect(screen.getByRole("list", { name: "Failed or unknown readiness checks" }))
+      .toHaveTextContent("image_pull (worker, unknown). Verify the digest.");
   });
 
   it("switches a live controller back to dry run without a prompt", async () => {
