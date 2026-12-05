@@ -103,7 +103,9 @@ docker exec cipool sh -c 'cat /tmp/worker.scan >> /run/cipool/ssh/known_hosts'
 ```
 
 Then enter `WORKER`, the login `cipool` and a slot limit, select **Register and check**, and enable the worker
-once every check passes.
+once every check passes. For aliases, custom ports or proxies, add persistent OpenSSH configuration (`ssh/config`
+in the Compose private directory, `config` in the published image's SSH volume, or the `config` key in the
+Kubernetes `cipool-ssh` Secret) as described in the [Linux worker guide](docs/guides/linux-worker.md#verify).
 
 **7. See the dispatch preview.** Review the repository's workflows (see
 [Going live](docs/guides/going-live.md#make-a-repository-routable)), then enable it and preview routing:

@@ -87,7 +87,20 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
 - **Workers** shows a recent heartbeat, and `cipool health` shows no failed probes.
 
 For an SSH alias, custom port or proxy, configure OpenSSH where the controller runs. The worker check uses that
-configuration with strict host-key checking, just like the runner connection.
+configuration with strict host-key checking, just like the runner connection. With Docker Compose, save it as
+`ssh/config` in the private directory and seed it. With the published image, add `config` to the persistent SSH
+volume mounted at `/run/cipool/ssh`. Both container deployments load it from persistent storage, while
+`/home/cipool/.ssh` is a tmpfs for connection sockets. With Kubernetes, add it as the optional `config` key in the
+`cipool-ssh` Secret and restart the pod. A host service uses the `cipool` user's normal `~/.ssh/config`.
+
+Use standard OpenSSH host blocks. For example:
+
+```sshconfig
+Host worker-ci
+    HostName worker.example.test
+    Port 2222
+    HostKeyAlias worker-ci
+```
 
 ## Troubleshooting
 

@@ -208,7 +208,9 @@ Guides: [Linux worker](guides/linux-worker.md), [macOS worker](guides/macos-work
    `hostname`, `port` and `hostkeyalias` with `ssh -G ALIAS` in the controller environment, then scan the resolved
    hostname with `ssh-keyscan -p PORT`. If `hostkeyalias` is set, rewrite the scan's first field to the literal
    alias, without the port. For a non-default port with no alias, use `[HOSTNAME]:PORT`. See the detailed
-   [Linux worker host-key steps](guides/linux-worker.md#steps) for an example. Compare the fingerprint with the
+   [Linux worker host-key steps](guides/linux-worker.md#steps) for an example. For Compose, keep the configuration
+   in the persistent `ssh/config` file in the private directory; for the published image, add `config` to the
+   persistent SSH volume; for Kubernetes, add it to the `cipool-ssh` Secret. Compare the fingerprint with the
    one printed by bootstrap before pinning the saved scan.
 
    Compare the saved fingerprint with the one printed on the worker. Only if it matches, append that same

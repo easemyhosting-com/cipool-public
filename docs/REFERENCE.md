@@ -49,8 +49,9 @@ docker run -d --name cipool --network host --read-only --tmpfs /tmp \
 
 The first command creates the controller's SSH key in a volume owned by the controller's user (uid 10001). The
 second mounts `/data` for the database and App credentials, and `/run/cipool/ssh` for the key and `known_hosts`
-(the image sets `CIPOOL_SSH_IDENTITY` to the key there). It also mounts a tmpfs at `/home/cipool/.ssh` for SSH
-connection sockets, as the Compose file does, because the root filesystem is read-only.
+(the image sets `CIPOOL_SSH_IDENTITY` to the key there; an optional `config` file there holds persistent
+OpenSSH aliases, ports and proxy settings). It also mounts a tmpfs at `/home/cipool/.ssh` for SSH connection
+sockets, as the Compose file does, because the root filesystem is read-only.
 
 `--network host` keeps the dashboard on loopback. It refuses other bind addresses, so `-p` publishing cannot reach
 it. The CLI works through `docker exec cipool cipool status`. The controller GHCR package is public by owner choice,
