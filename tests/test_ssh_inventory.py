@@ -82,11 +82,11 @@ class SSHInventory(unittest.TestCase):
         from unittest.mock import patch
 
         self.engine.discover()
-        result = SimpleNamespace(returncode=255, stdout="", stderr="internal diagnostic")
+        result = SimpleNamespace(returncode=255, stdout="", stderr="Connection refused")
         self.engine.run = lambda *args, **kw: result
-        with patch("cipool.machines.socket.create_connection", side_effect=OSError):
+        with patch("cipool.machines.socket.create_connection", side_effect=AssertionError("direct probe")):
             self.assertEqual(self.engine.check_machine("worker-a")["status"], "unreachable")
-        with patch("cipool.machines.socket.create_connection"):
+            result.stderr = "Permission denied (publickey)"
             self.assertEqual(self.engine.check_machine("worker-a")["status"], "worker_access")
             result.returncode = 1
             self.assertEqual(self.engine.check_machine("worker-a")["status"], "docker_access")

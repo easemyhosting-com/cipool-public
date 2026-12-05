@@ -189,7 +189,8 @@ components and trust boundaries, and [Reference](docs/REFERENCE.md#how-it-works)
 | [Docker Compose](docs/DOCKER.md), [Kubernetes](docs/KUBERNETES.md), [GitHub App](docs/GITHUB_APP.md) | Deployment and setup reference |
 | [Dashboard architecture](docs/UI_ARCHITECTURE.md) | How the dashboard is built |
 | [Threat model](docs/security/THREAT_MODEL.md) | Security analysis |
-| [Roadmap](docs/ROADMAP.md) | What is built, what is planned, what still needs real-world checks |
+| [Roadmap](docs/ROADMAP.md) | Phase priorities and real-service acceptance gates |
+| [Feature catalog](docs/FEATURES.md) | Scoped work items and their acceptance criteria |
 
 See [skills/](skills/) for CIPool dashboard, HTTP API and CLI operations and for attaching Playwright CLI to a signed-in browser.
 

@@ -64,9 +64,32 @@ def default_home():
     return os.environ.get("CIPOOL_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share", "cipool")
 
 
+def _ensure_private_file(path):
+    """Create a new app-owned file with owner-only permissions; leave existing files alone."""
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return
+    else:
+        os.close(fd)
+
+
+def _ensure_default_home(path):
+    """Create the app's state directory privately without changing an existing directory or mount."""
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+
+
 class DB:
     def __init__(self, path=None):
-        self.path = path or os.path.join(default_home(), "cipool.db")
+        default_path = not path
+        home = default_home() if default_path else None
+        self.path = path or os.path.join(home, "cipool.db")
         self._lock = threading.RLock()
         self._operations = {name: threading.Lock() for name in ("dispatch", "router", "discovery")}
         self._mem = None
@@ -75,7 +98,11 @@ class DB:
             self._mem.row_factory = sqlite3.Row
         else:
             self.path = os.path.realpath(self.path)
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            if default_path:
+                _ensure_default_home(os.path.dirname(self.path))
+            else:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            _ensure_private_file(self.path)
         self.script(SCHEMA)
         self._migrate()
 
@@ -175,7 +202,9 @@ class DB:
                 if acquired:
                     lock.release()
             return
-        with open(f"{self.path}.{name}.lock", "a", encoding="utf-8") as handle:
+        path = f"{self.path}.{name}.lock"
+        _ensure_private_file(path)
+        with open(path, "a", encoding="utf-8") as handle:
             flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
             try:
                 fcntl.flock(handle, flags)

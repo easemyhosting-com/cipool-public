@@ -1,0 +1,342 @@
+# CIPool features
+
+**Planning catalog, 2026-12-05.** Baseline: public `main` at `487ee6f`. Order of work: [ROADMAP.md](ROADMAP.md). Why each feature matters: [USER_JOURNEYS.md](USER_JOURNEYS.md).
+
+- **Epics.** Use F01–F25 as stable outcome IDs.
+- **Child items.** Child IDs preserve the review backlog. Size and acceptance are provisional. Open issues only for agreed work in the current phase.
+
+## How to read it
+
+- **Epic line:** kind · priority · phase · journeys. Kind is *fix* (a confirmed defect), *extend* (a working baseline exists), *verify* (prove the supported path on real services) or *explore* (needs evidence before any building).
+- **Child priority.** P0: the canary requires the capability or an explicit scoped acceptance check covering the risk. P1: dependable daily use, and before inviting other operators. P2: after the core is solid. P3: only if the project grows.
+- **Size.** S: up to a day. M: 2-4 days. L: 1-2 weeks. Sizes include tests, docs and the real-world check.
+- **Status.** BUG: defect confirmed in code, with main findings in the [roadmap](ROADMAP.md#security-and-reliability-findings). NEW, PARTIAL and VERIFY distinguish absent, incomplete and acceptance-only work. IMPLEMENTED means the current code contains the change and the listed evidence records its test scope. MAINT is routine maintenance. CONDITIONAL needs a demonstrated reason before it is scheduled.
+- **Done states.** *Prepared* means merged with tests and docs. *Operator-verified* means the required journey ran on real services, recorded separately from simulation.
+
+## Rules for whoever builds these
+
+1. Read `AGENTS.md`, `docs/ARCHITECTURE.md` and `docs/security/THREAT_MODEL.md` first. Update them in the same PR when components, trust boundaries or integrations change.
+2. Use the acceptance checks to reproduce the failure or establish the current behavior before changing it.
+3. Protect credentials from argv, container configuration, logs and SQLite. JIT enters on stdin. The current wrapper passes it to the listener through its process environment, with documented same-user and runner state exposure. Track that residual boundary explicitly.
+4. Preview changes to routing and worker admission where the operator needs to see the effect. Dry mode makes no automatic routing writes or launches.
+5. Never edit workflows, delete unknown runners, or replay jobs automatically. Propose, then let the operator act.
+6. Typed confirmation shows intent. It does not authenticate the caller. Re-authenticate where an identity exists.
+7. A check proves only what it checks. A connection check proves reachability, not trust. A build smoke test is not a verified published artifact.
+
+## Already built (do not rebuild)
+
+- **Controller and routing:** one Python controller with SQLite and polling. An operator-owned GitHub App with installation tokens and per-account billing sign-in. JIT runners with the config passed on stdin. Repository-level `CI_RUNNER` routing with reserve, hysteresis and month rollover. A usage ledger and recommendations.
+- **Workers:** Docker and Podman, local or over SSH, and Kubernetes namespace workers. A worker bootstrap with a dedicated `cipool` login and opt-in rootless mode. Tailscale discovery.
+- **Dashboard:** loopback-only, with Host/Origin/header checks and an optional oauth2-proxy.
+- **Admission and dispatch:** private-only admission, with visibility and GitHub ID rechecked at discovery, before each spawn and before each variable write. Exclusion of fork and untrusted events. Atomic slot reservation. Worker allow-lists, priority, boost and drain.
+- **Hardening:** a digest-pinned, non-root runner image. A Kubernetes admission policy that blocks token, Secret and ServiceAccount use. Opt-in read-only root and egress NetworkPolicy. An in-process watchdog for hung loops. The `cipool workflow lint/patch` routing helper.
+- **Project:** CI with every action SHA-pinned, CodeQL, dependency review and Dependabot.
+
+---
+
+## Phase 0 and 1 epics (first release and the canary)
+
+### F01 · First-run dashboard
+*verify/extend · P0 · Phase 0 in parallel · J-01, J-02*
+A fresh operator gets from nothing to a verified dry run, and every failure says what to do next.
+**Complete when:** a fresh controller completes App creation through the public HTTPS callback, the protected save, installation, repository access, a separate billing status, one worker check and a dry-run preview on real GitHub. It also recovers from cancelled or denied consent and timed-out checks, on desktop, phone and keyboard.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| DX-01 | First-run walkthrough on real services | P0 | M | VERIFY | Each step is recorded as real-service evidence, separately from simulation |
+| CRED-06 | Explain App visibility and select it deliberately. Current manifests create a public App by default | P1 | S | PARTIAL | Single-owner and cross-account setup show the appropriate visibility and selected repository consent |
+| DX-03 | Newcomer docs: hardware compatibility table, "worker goes offline" FAQ, recovery page | P1 | S | NEW | The pages exist and are linked from the README |
+| DX-07 | `cipool demo` on fixtures with no GitHub account | P2 | S | PARTIAL | The dashboard runs on fixtures only |
+
+### F02 · Release artifacts, version currency and test fixtures
+*verify/extend · P0 · Phase 0 · J-32, J-38, J-39*
+What operators pull is current, identified and checkable.
+**Complete when:** published controller and runner digests are verified independently (architecture, signer, workflow identity, SBOM). The operator can identify the published runner version and see applicable end-of-life evidence before use. Contributors can run the whole suite without credentials or root.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| SUP-01 | Check the pinned runner and published digest against GitHub’s registration and job-execution support windows | P0 | M | PARTIAL | Use the applicable upstream end-of-life schedule. The weekly update check reports stale or unknown support separately. Current source pin matches latest queried upstream |
+| SUP-02 | Update the three Tailscale pins when the maintained release and backend profiles are verified | P2 | S | MAINT | Verify digest, reconnect and peer compatibility. Check both endpoints before claiming hybrid negotiation |
+| FIX-13 | Runner-image tests work under euid 0 without weakening the production root refusal; fix the stale `server.py` docstring | P2 | S | BUG | The suite passes as root and as non-root |
+| SUP-03 | Verify provenance of the exact selected digest before the canary. Automate verification when this workflow is proven | P0 | M | PARTIAL | Confirm expected signer/workflow identity, digest and architecture. Reject mismatches in the supported verification path |
+| SUP-04 | Image vulnerability scan in CI | P1 | S | NEW | A seeded high finding fails the build |
+| SUP-05 | Signed controller releases with SBOM and verification steps | P1 | M | PARTIAL | A tagged release verifies with the documented command |
+| HW-03 | Optional fuller "parity" runner image for workflows that expect `ubuntu-latest` tools | P1 | L | NEW | Common setup actions pass on x64 and arm64. Rebuilt through SUP-01 |
+| CTL-06 | Backend contract test suite plus fake GitHub and worker fixtures | P1 | M | NEW | A new backend proves itself with no credentials |
+| SUP-06 | Keep actions SHA-pinned; add Scorecard | P2 | S | PARTIAL | Scorecard runs in CI. A pin check fails on a tag ref |
+| CTL-07 | Replay sanitized recorded GitHub responses in CI | P2 | M | NEW | Billing, jobs, JIT and variables are covered |
+
+### F03 · Private state directory and SQLite files
+*fix · P1 · Phase 0 · J-01, J-33*
+**Complete when:** app-owned state is 0700 and files are 0600, including WAL, SHM and backups. A legacy 0755 directory gives a clear fix. Named volumes and PVCs keep their intended ownership.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| FIX-09 | Create app-owned state privately on fresh installs | P1 | S | IMPLEMENTED | Local fixtures under umask 022 verify directory, database and sidecar permissions. Existing storage permissions require operator review. |
+
+### F04 · SSH endpoint and safe defaults
+*fix · P1 · Phase 0 · J-03*
+**Complete when:** the pre-check resolves the real endpoint (aliases, non-default ports), and automated SSH never forwards or prompts, whatever the user's `~/.ssh/config` says.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| FIX-10 | Use the actual SSH command for preflight with safe client options | P1 | S | IMPLEMENTED | Simulated checks cover aliases, connection and authentication errors, and client options. Real host and proxy verification remains open. |
+| PQ-01 | `doctor` reports negotiated SSH key exchange; optional pin of post-quantum hybrids | P2 | S | NEW | A classical-only peer shows a warning |
+
+### F05 · Collaborator permission scope
+*fix · P0 · Phase 0 · J-29*
+**Complete when:** collaboration is optional and separate from setup. It shows exact repositories and roles, needs deliberate selection before granting write, reports partial results, and is audited without secrets.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| FIX-05 | Narrow or retire bulk collaborator access. For any retained flow, select admitted private repos and show explicit roles | P0 | M | BUG | A public or never-admitted repo is excluded, scope is rechecked before invite, cancellation changes nothing, and accepted invitations match approval |
+
+### F06 · Admission and readiness profile
+*fix/extend · P0 · Phase 0-1 · J-01, J-08*
+One readiness check, shared by the UI, API and CLI, decides whether live mode is allowed.
+**Complete when:** live mode is refused on the server unless image, runtime, isolation, workflow, credential, billing and reachability checks pass. Each result shows separately with how to fix it. The first container canary requires verified rootless Linux and the approved profile. Keep exceptions out of this acceptance path.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| FIX-06 | Extend existing runner-config validation into one scoped readiness and live-intent decision | P0 | M | PARTIAL | API, CLI, startup with a live flag and saved live mode check readiness. Dry mode and explicit manual rollback remain accessible |
+| CTL-02 | Reuse existing checks in a readiness report, callable by the CLI | P0 | M | NEW | It covers App and repository access, rootless mode, the egress probe, disk, image version and pull, host keys, permissions, Tailscale version and the `gh` fallback |
+| ISO-03 | Egress and isolation probe from a throwaway container | P0 | S | NEW | It reports tailnet, LAN, metadata and sibling reachability. Anything reachable fails readiness |
+| ISO-04 | Verify rootless admission for the initial Linux profile | P0 | S+check | PARTIAL | A rootful or unknown worker fails that canary profile. Other profiles need separate acceptance |
+
+### F07 · Launch outcome and crash reconciliation
+*fix · P0 · Phase 0 · J-16, J-17*
+**Complete when:** launching, registered, unknown and failed are tracked states. A delayed launch failure shows within one tick. Retries back off with a cap, with one deduplicated alert per failure streak. Runtime and GitHub state are confirmed before a runner is destroyed or duplicated after a lost connection.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| FIX-01 | Capture delayed launch outcomes with fixed diagnostics and backoff. Ignore raw output by default | P0 | M | BUG | A delayed failed launch is visible within a tick. Ambiguous SSH or attach exit does not trigger deletion or duplicate registration before reconciliation |
+| FIX-03 | Separate unknown identity from occupied capacity. Reconcile known orphans and surface unknown ones | P0 | M | BUG | A known orphan releases its slot only after verified cleanup. Unknown workload occupancy is visible and remains reserved or quarantined until resolved |
+| FIX-12 | Default to report-only stuck-runner alerts | P0 | S | IMPLEMENTED | Simulated repeated health passes emit one alert and leave the worker and runner untouched. Explicit off and reap modes remain available. |
+| CTL-05 | Extract planner or lifecycle components only where a specific change or failure case justifies it | P2 | L | CONDITIONAL | A concrete maintenance problem is demonstrated and behavior remains covered. Keep it out of the launch fix |
+
+### F08 · Worker deadlines, resource caps and disk
+*fix/extend · P0 · Phase 0-1 · J-17, J-31*
+**Complete when:** the configured maximum job lifetime holds on every backend. Effective CPU, memory, PID, swap and scratch limits are shown separately from configured ones, and a worker that can't show them is refused. Low disk pauses placement, and cleanup never touches active jobs or unrelated images.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| FIX-07 | Enforce max_job_seconds on Docker and Podman, including restarts and timed-out cleanup | P0 | M | BUG | Test fake-clock deadline, persisted running state, unreachable runtime and normal drain. A worker-side limit or explicit blocked recovery preserves the bound and explains the result |
+| FIX-08a | Verify effective aggregate scratch and memory constraints. Each current read-only mount already has a cap | P0 | M | PARTIAL | Under the chosen runtime and memory settings, inspection and a benign load verify the intended cap. Unsupported combinations fail readiness clearly |
+| FIX-08b | Default memory and CPU per slot from host capacity; swap equal to memory; `nofile`/`nproc` ulimits | P0 | M | BUG | Limits are non-zero with no config. Per-worker override works |
+| ISO-05 | Free-space admission gate; bounded GC of old runner images and build cache | P1 | M | PARTIAL | A full-disk simulation pauses and recovers. Active jobs are untouched |
+
+### F09 · Verified Kubernetes namespace profile
+*verify/extend · P1 · Phase 2 · J-06*
+**Complete when:** on an isolated cluster, the admission policy is bound and enforced, allowed and denied pod specs behave as designed, and a real approved job runs, attaches and is cleaned up.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| ISO-06 | Admission requires the approved registry and a digest | P1 | S | NEW | A pod with an unpinned or foreign image is rejected |
+
+### F10 · Container network and job isolation
+*extend · P0 · Phase 1 · J-03, J-08*
+**Complete when:** on the first supported profile (one disposable rootless Linux worker), jobs cannot reach each other, the host, the LAN, the tailnet or the metadata address, including over IPv6. GitHub, DNS and package registries still work. The remaining shared-kernel and same-user risks are written down.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| ISO-01 | The bootstrap creates a managed runner network with inter-container traffic off | P0 | M | NEW | Two concurrent containers cannot connect. Uninstall removes the network |
+| ISO-02 | Default-deny egress to RFC1918, 100.64/10, 169.254/16, the host and IPv6 equivalents; rootless-aware; rollback | P0 | L | PARTIAL | The probe (ISO-03) passes. Uninstall removes the rules |
+| ISO-07 | Read-only root by default, after an image release with the symlinks | P2 | S | PARTIAL | A real checkout, setup and cache workflow passes |
+| ISO-08 | Per-job network | P2 | M | NEW | No leftover networks after 50 jobs |
+| ISO-10 | Optional egress allow-list proxy, audit mode then enforce | P2 | L | NEW | Audit mode logs requests. Enforce mode blocks an unlisted domain |
+| ISO-15 | Spike: runner credential files and environment readable by job steps under the same UID | P3 | M | SPIKE | An ADR either shows a working separation or accepts the risk |
+
+### F11 · Workflow policy and attestation
+*extend · P0 · Phase 0-1 · J-07, J-25*
+**Complete when:** routing approval is tied to a workflow revision and rechecked when it changes. Dangerous patterns and hosted-only job classes are reported (later blocked). Verify every workflow that can match the canary labels. GitHub assigns from eligible matching jobs independently of the job that triggered provisioning.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| RTE-07 | Use repository-level scope and revision attestation as a canary provisioning gate. Report high-risk workflow patterns separately | P0 | M | NEW | Known hosted-only label matches, changed scope and unresolved analysis prevent new canary provisioning. Verify an isolated GitHub fixture. Advisory lint does not govern already registered runners |
+| TRU-01 | Report-only workflow security lint for high-risk patterns, pinned actions and permission scope | P0 | M | PARTIAL | Supported fixtures report findings. The operator reviews the actual canary revision and matching jobs. Any later lint enforcement needs its own contract |
+| TRU-03 | Recheck approved workflow scope and revision and invalidate stale approval | P0 for canary scope, P1 for generalized scanning | M | NEW | A scope change blocks new provisioning until reviewed. Existing runners and already queued jobs have separate drain and incident steps |
+| TRU-04 | Report tag-pinned actions in routed jobs; honor GitHub's dependency lockfile | P1 | M | NEW | A moved tag shows as drift |
+
+### F12 · Credentials and restricted worker access
+*fix/extend · P0 then P1 · Phase 0-2 · J-27, J-28, J-30*
+**Complete when:** no broad credential is used silently. For the canary, show which approved source supplies each credential and how to revoke it. Inventory age and key rotation are further work. The selected worker scope limits credential blast radius. A forced-command agent is conditional on a measured access problem.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| FIX-04 | Use explicitly chosen credential sources. App failure must not switch identity silently | P0 | M | BUG | Test missing installation/user token and revoked scope for routing reads and writes, JIT and recovery. Explicit legacy read or invitation workflow names its credential. Credentials and diagnostic bodies stay redacted |
+| CRED-02 | App private key encrypted at rest (`systemd-creds` or age) | P1 | M | NEW | The key on disk is useless without the host secret |
+| CRED-03 | Zero-downtime App key rotation (up to 25 keys) | P1 | M | NEW | Rehearsed on a test App. Reminder when the key passes a set age |
+| CRED-05 | Tailscale kit: ACL template, tagged single-use ephemeral keys, `doctor` check | P1 | M | NEW | `doctor` fails when a worker can start connections to other tailnet nodes |
+| CRED-01 | Evaluate a restricted worker command boundary if rotation and per-worker credentials leave unacceptable scope | P2 | L | CONDITIONAL | Approved worker operations work and unrelated shell/runtime operations are denied |
+| CRED-10 | `cipool secrets list`: location, age, scope and last use, without values | P2 | M | NEW | It covers the App key, SSH, Tailscale, tokens and kubeconfigs |
+| CRED-11 | Redaction in logs, API and exports | P2 | S | NEW | Seeded fake tokens never appear |
+
+### F13 · Hosted fallback and recovery status
+*fix/extend · P0 · Phase 0-1 · J-11, J-18, J-20, J-21, J-23*
+**Complete when:** requested routing, the variable GitHub actually holds, eligible capacity and already-queued jobs are separate visible states. For the explicit disable-and-restore action, verified live authority and recorded write ownership allow the controller to restore and read back hosted routing without a second operator action. Loss of access, archive, visibility or identity change and external overrides surface as unresolved with manual recovery steps. Any later same-owner public cleanup is separate recovery, with public workloads still outside pool admission. The health gate uses capacity *this repository may use*. Reconciliation handles late writes within verified scope, and the operator can restore hosted routing with the controller off.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| FIX-02 | Implement explicit disable-and-restore for an unchanged private repo in live mode. Track actual managed writes separately from observed cache values | P0 | M | BUG | Stop placements and persist pending recovery. With the approved App and exact managed value, repair and read back. Test restart, late write, preexisting identical value without ownership, changed value, identity/scope loss and dry mode. An absent or conflicting variable is left alone |
+| RTE-02 | Distinguish eligible healthy capacity for this repo from total pool health and temporary saturation | P0 | M | PARTIAL | A healthy worker reserved for another repo does not make this repo eligible. Test allowed hosts, draining, stale probes, transient saturation, unknown usage and exhausted allowance independently |
+| RTE-01 | Bound recovery and retry within recorded intent and write authority | P0 | M | PARTIAL | PATCH an existing managed variable only. Do not create it on 404. Recheck and record read-back or blocked/conflict state. A concurrent GitHub write can still race. Dry mode issues no automatic routing writes |
+| RTE-05 | Show routing policy, observed variable and pool capacity as separate states | P1 | S | NEW | "Fallback active" never implies that queued jobs moved |
+| FIX-11 | Alerts are delivered: async, retried, no repository names unless allowed; more channels later | P1 | S | BUG | ntfy failures retry and never block dispatch |
+| RTE-08 | Expose an explicit exhausted-allowance choice when pool capacity is unavailable | P1 | M | NEW | Show queue state, paid hosted cost and escalation. Default requires operator approval to incur cost. No existing jobs are automatically replayed |
+| RTE-04 | External heartbeat watchdog with a variables-only credential | P2 | L | NEW | **Conditional:** start only if real downtime evidence warrants it and writer ownership is designed |
+
+### F14 · Mutation audit and admin hardening
+*extend · P0 · Phase 1 · J-08, J-27*
+**Complete when:** every significant change records actor, source, target, time and outcome, redacted and exportable. Loopback, proxy identity, Origin checks, session expiry and security headers are verified. Dangerous actions need re-authentication where identity exists.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| CTL-01 | Record scoped live approval and essential mutation outcomes for the canary. Extend structured audit coverage later | P0 then P1 | M | NEW | The canary evidence or audit record proves scope and result. Later coverage includes admin actions and records actor identity only when authenticated |
+| CTL-03 | Re-authenticate (proxy identity) for go-live, adding a worker, invites and panic; typed text as an intent check | P1 | S | NEW | A stale session is refused, and the event is audited |
+| CTL-09 | Structured JSON logs with redaction | P2 | S | NEW | Logs carry request IDs, and redaction is tested |
+
+### F15 · Usage accuracy and impact evidence
+*verify/extend · P1 · Phase 2 · J-11, J-14, J-15*
+**Complete when:** ledger and GitHub billing match for a documented sample (at least 30 exact minutes, reruns, SKUs and month edges). Forecasts and savings state their coverage and assumptions. Queue and runtime are measured on matched workloads.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| USE-01 | Forecast: "the allowance runs out on day X" | P1 | S | NEW | Shown in the dashboard and alerts, with a threshold |
+| USE-02 | Calculate eligible GitHub compute in USD by current SKU, period and account allowance. Keep an explicit legacy minutes mode | P1 | M | PARTIAL | Reconcile documented mixed-SKU fixtures and real billing samples with uncertainty. Rates and plan credits are configurable or source-versioned |
+| USE-03 | Waste findings: missing `concurrency`, docs-only full CI, duplicate triggers, reruns | P1 | M | NEW | Each finding suggests a workflow change |
+| USE-04 | Honest monthly savings, including power and a possible self-hosted fee | P2 | S | PARTIAL | The assumptions are listed on the page |
+| USE-05 | Configurable self-hosted per-minute fee (GitHub postponed $0.002, not cancelled) | P2 | S | NEW | Savings and routing use it |
+| USE-06 | Email, Telegram or Slack, plus a weekly digest | P2 | M | NEW | The digest covers savings and incidents |
+| USE-08 | Grafana dashboards and alert rules in `deploy/` | P2 | S | NEW | Rendered in CI |
+
+### F16 · Backup, restore, rollback and incident drills
+*extend · P1 · Phase 2 · J-23, J-27, J-33*
+**Complete when:** a consistent SQLite backup restores on a clean host in dry run. A failed upgrade rolls back. An idempotent emergency stop returns everything to hosted and reports partial failure. Active jobs get an explicit keep-or-stop decision.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| CTL-04 | Pre-upgrade backup, migrations with rollback, scripted restore drill; keys excluded | P1 | M | NEW | Restore on a fresh host reproduces state |
+| CRED-04 | Rehearse incident recovery with approved per-repo restoration, drain/quarantine and credential revocation | P1 | M | NEW | Manual drill reports blocked repairs and accounts for active work. Consider command automation only after the drill |
+
+---
+
+## Phase 2 epics (dependable owner-operated pool)
+
+### F17 · Runner inventory and trust posture
+*extend · P0 (report) then P2 · J-26*
+**Complete when:** runners CIPool created, unknown registrations and legacy runners are reconciled and shown without adopting or deleting them by default. An incomplete inventory is never shown as clean.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| TRU-02 | Report registered runners whose identity CIPool cannot confirm. Show when runner inventory is inaccessible or partial | P1 | S | NEW | Report a test registration with matching labels. The operator owns removal and the report does not assume a particular job assignment |
+| TRU-05 | Report push access and default `GITHUB_TOKEN` write for each routed repository | P2 | S | NEW | Unexpected writers are flagged |
+| ISO-13 | Runtime version advisories in `doctor` (runc, containerd, kernel) | P2 | S | NEW | A seeded old version warns |
+| TRU-08 | Warn about unprotected production environments in routed repositories | P3 | S | NEW | The warning names the setting |
+
+### F18 · Per-job routing and capacity facts
+*extend · P1 · Phase 2 · J-04, J-05, J-13, J-14*
+**Complete when:** a job class opts in explicitly, with hosted as the default. A split workflow routes correctly. Placement uses fresh architecture, runtime and disk facts. No account starves under contention.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| HW-01 | Timestamped capability report: arch, cores, memory, free disk, benchmark score, runtime, rootless | P1 | M | PARTIAL | Stale reports are refused. Recommendations use worker architecture |
+| HW-02 | Oracle Always Free guide: arm64, image gaps, idle-reclaim rule (CPU p95, network and A1 memory below 20% for 7 days), detecting a reclaimed worker; no artificial load | P1 | S | NEW | The guide is published and linked |
+| RTE-06 | Per-job routing contract by labels or class | P1 | L | NEW | Two jobs in one workflow route differently, and unlabeled jobs stay hosted |
+| HW-04 | Schedules and home-machine guards (idle, AC power, temperature) where data exists | P2 | M | NEW | Outside its window a worker takes no new jobs |
+| HW-05 | Benchmark-scaled stuck and timeout thresholds | P2 | S | NEW | A slow, healthy job is not reaped |
+| HW-06 | Fair placement under contention, keeping priority, age and scopes | P2 | M | NEW | No account starves, and a maximum queue age holds |
+
+### F19 · Organizations, deployment parity and outside operators
+*verify/extend · P1 · Phase 2 · J-09, J-38, J-39*
+**Complete when:** organization App permissions, billing and repository access are verified on a real organization. Supported deployments upgrade and restore. At least one outside operator completes setup with consent.
+
+| ID | Task | P | Size | Status | Accept |
+|---|---|---|---|---|---|
+| DX-04 | Pilot with 3-5 outside operators: minutes moved, queue time, success rate, effort | P1 | M | NEW | Results are recorded with consent |
+| BIZ-01 | Evaluate whether contribution sign-off is needed before changing contribution policy | P2 | S | CONDITIONAL | Document the contribution policy decision separately from the outside-operator pilot |
+| FIX-14 | Runner group selection, only if org-level runners are added (repository JIT uses group 1 correctly) | P3 | S | BUG | Recorded as verified or unverified on an org |
+
+---
+
+## Phase 3+ epics (start only when the condition holds)
+
+### F20 · Stronger isolation backend
+*explore · P2 · Start when:* a measured workload needs a kernel boundary or socket-free image builds.
+
+| ID | Task | P | Size | Accept |
+|---|---|---|---|---|
+| ISO-09 | Incus VM per job, measured on one host first (boot time, memory) | P2 | L | The JIT config goes over stdin via `incus exec`, and overhead is documented |
+| ISO-11 | Socket-free image builds (rootless BuildKit or Podman) | P2 | L | A sample build succeeds with no `docker.sock` |
+| ISO-14 | gVisor runtime option | P3 | M | The parity suite passes under `runsc` |
+
+### F21 · Worker identity and signing
+*explore · P2 · Start when:* key rotation, host replacement or blast radius justifies one next step. Compare the forced command (CRED-01) first.
+
+| ID | Task | P | Size | Accept |
+|---|---|---|---|---|
+| CRED-07 | Tailscale SSH with tag ACLs, or OpenSSH certificates that live minutes | P2 | L | An expired certificate is rejected |
+| HW-08 | Outbound-only worker agent for machines behind NAT | P2 | L | A NAT'd worker enrolls with a short-lived token |
+| CRED-08 | Pluggable JWT signer (command, TPM, KMS such as OCI Vault); RS256 is fixed by GitHub | P2 | L | No key file on the controller, and GitHub accepts the JWT |
+| CRED-09 | Split Apps: billing-only, and runner-minting on routed repositories only | P2 | L | Billing works without Administration permission |
+| PQ-03 | Crypto inventory page | P3 | S | Every algorithm in use and who controls it |
+
+### F22 · FleetHub and Fluffle integration
+*explore · P3 · Start when:* a read-only, redacted contract passes fixtures and has a clear operator use. Never pass one app's long-lived credentials to another.
+
+| ID | Task | P | Size | Accept |
+|---|---|---|---|---|
+| ECO-01 | FleetHub capacity lease: inventory, lease, short-lived enrollment, release. CIPool keeps scheduling | P3 | L | No cloud credential reaches CIPool or a job |
+| ECO-02 | Generic task envelope with a Fluffle review adapter | P3 | XL | A review runs with a credential reference only |
+
+### F23 · Caches and artifacts
+*explore · P2 · Start when:* matched samples show material repeated-work savings beyond native Actions caching.
+
+| ID | Task | P | Size | Accept |
+|---|---|---|---|---|
+| HW-07 | Package proxy and registry pull-through, keyed by repository, trust class and architecture | P2 | L | Untrusted jobs cannot write caches that trusted jobs read |
+
+### F24 · Read-only automation and team controls
+*explore · P3 · Start when:* a concrete integration needs scoped read access, or a real team needs roles.
+
+| ID | Task | P | Size | Accept |
+|---|---|---|---|---|
+| CTL-08 | Hashed, expiring, read-only API token | P2 | M | It cannot mutate anything |
+| ECO-04 | Read-only MCP server ("why is this job waiting") | P3 | M | Writes are impossible |
+| CTL-11 | Viewer role for family accounts | P3 | M | A viewer sees only their own repositories |
+| CTL-12 | Postgres and HA, only for a hosted product | P3 | L | No double-dispatch |
+
+### F25 · Recovery automation beyond reconciliation
+*explore · P2 · Start when:* operator evidence shows a frequent, safely reversible case. Show the state and propose a manual action first.
+
+| ID | Task | P | Size | Accept |
+|---|---|---|---|---|
+| RTE-03 | Opt-in: cancel a job stranded on pool labels and re-run it once on hosted; never for deploy classes | P2 | L | Exactly one re-run, idempotency warning documented |
+| RTE-09 | Re-run only when the worker died, never on test failure | P3 | M | The classifier is tested |
+
+---
+
+## Non-code items
+
+| ID | Item | When |
+|---|---|---|
+| BIZ-02 | Keep Apache-2.0. Record the decision and trademark notice in `BRAND.md` | Phase 2 |
+| BIZ-03 | Launch: one-line pitch, demo, measured savings, security page | After the Phase 1 canary and F19's pilot |
+| BIZ-04 | Monetization gate: no paid work before 10 conversations with teams spending $500 or more a month | Phase 3+ |
+
+## Rejected or deferred
+
+| Proposal | Decision | Reason |
+|---|---|---|
+| Webhook receiver, stateless scheduler, gRPC rewrite | Reject | A public webhook is a stated non-goal, and polling fits one operator |
+| Transparent mid-job checkpointing | Reject | Actions jobs cannot resume, and side effects make it unsafe |
+| Kafka, Redis, consensus, Postgres now | Reject | One controller and SQLite fit the product |
+| BSL or AGPL relicensing | Reject | Apache-2.0 is published, and every review favours it |
+| Automatic deletion of unknown runners | Reject | Report, then the operator acts (F17) |
+| Unscoped `docker system prune -a` | Reject | Bounded, label-scoped GC only (ISO-05) |
+| CPU-only miner detection | Drop | Too many false positives. Deadlines and limits cover runaway jobs |
+| Honeytokens | Drop | Low value at this scale |
+| Global update cooldowns | Drop | Report pin drift instead (TRU-04) |
+| Shared secret store across CIPool, FleetHub and Fluffle | Drop | Use credential references, never shared raw credentials |
+| Keep-alive load to dodge Oracle's reclaim | Reject | It games the provider's policy. Document the rule instead (HW-02) |
+| ML-DSA signing of caches and agents now | Defer | No CIPool-owned signature format exists yet |
+| Gitea and Forgejo, GitLab, macOS workers, cloud burst, Helm and Ansible packages, `run-local` | Defer | Revisit after F19's pilot shows demand |

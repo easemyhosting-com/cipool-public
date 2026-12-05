@@ -208,7 +208,7 @@ Guides: [Linux worker](guides/linux-worker.md), [macOS worker](guides/macos-work
    file to `ssh/known_hosts` in the private directory from step 1. For the default Compose setup, use
    `cat "$worker_scan" >> ~/.config/cipool/docker/ssh/known_hosts` and seed again. Remove the temporary file with `rm "$worker_scan"`.
 4. Register the worker with login `cipool`, a class and a slot limit, then **Register and check**.
-   - Enable it when port 22, the SSH login and container runtime access all pass.
+   - Enable it when SSH reachability, login and container runtime access all pass.
    - For a discovered peer, open **Choose a Tailscale peer** in Get started or **Workers → Add worker**.
      Use **Refresh inventory** if needed. The list updates after the controller reports its inventory.
      Choose a peer and select **Configure** to open its Workers row. Under **Edit slots, class and allow-list**,

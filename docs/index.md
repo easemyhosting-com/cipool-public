@@ -12,7 +12,7 @@ any repository.
 - Commands, configuration and known limitations: [Reference](REFERENCE.md).
 - Deploying the controller: [Docker Compose](DOCKER.md) or [Kubernetes](KUBERNETES.md).
 - How it works and what it trusts: [Architecture](ARCHITECTURE.md) and the [threat model](security/THREAT_MODEL.md).
-- What is built and what is planned: [Roadmap](ROADMAP.md).
+- Pick work from the [roadmap](ROADMAP.md) and find acceptance criteria in the [feature catalog](FEATURES.md).
 
 The project README, with the five-minute dry run, lives at the root of the repository. Commands, configuration
 and limitations are in the [Reference](REFERENCE.md).

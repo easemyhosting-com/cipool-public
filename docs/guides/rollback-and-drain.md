@@ -6,7 +6,7 @@ a worker offline without breaking running jobs.
 > **Verified on.** Simulated only. Draining, resuming and switching to dry run are covered by the Python tests and
 > by the dashboard end-to-end tests against the simulated preview controller. Drain behavior with real jobs is
 > still open in the dry-run acceptance, and the rollback drill (stop pooling, delete `CI_RUNNER`, confirm a hosted
-> run) has never been run. See the [roadmap](../ROADMAP.md), items 2 and 4.
+> run) has never been run. See the [planned canary](../ROADMAP.md#phase-1-one-owner-approved-live-canary).
 
 ## Before you start
 

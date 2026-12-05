@@ -36,7 +36,7 @@ VM uses memory and disk all the time.
 
 ## Verify
 
-- **Register and check** passes port 22, SSH login and Docker access.
+- **Register and check** passes SSH reachability, login and Docker access.
 - `cipool machines` lists the worker with its slots and its OS.
 
 ## Troubleshooting

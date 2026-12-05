@@ -11,7 +11,7 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
 
 ## Before you start
 
-- A Linux host with Docker installed and running, `sudo`, and an SSH server the controller can reach on port 22.
+- A Linux host with Docker installed and running, `sudo`, and an SSH server the controller can reach.
 - A running controller with its SSH key ([Compose](controller-docker-compose.md), the
   [published image](../REFERENCE.md#published-controller-image), or [Kubernetes](controller-kubernetes.md)).
 - On a host that runs other services, plan for rootless mode. It needs the `uidmap` and
@@ -48,9 +48,20 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
    | Published image | `docker exec cipool sh -c 'ssh-keyscan -t ed25519 WORKER > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan'` | `docker exec cipool sh -c 'cat /tmp/worker.scan >> /run/cipool/ssh/known_hosts'` |
    | Kubernetes | Scan from a machine on the same network path | Update the `known_hosts` key of the `cipool-ssh` Secret, then restart the pod |
 
+   For a custom port, give `ssh-keyscan` the port and actual hostname. It does not resolve aliases from the
+   OpenSSH client config. For example, run these commands on the controller host or in its container:
+
+   ```sh
+   ssh-keyscan -p 2222 -t ed25519 worker.example.test > worker.scan
+   ssh-keygen -lf worker.scan
+   ```
+
+   Compare the fingerprint with the one printed by bootstrap before pinning the saved scan. For a worker
+   reachable only through a proxy, obtain its host key through an independently trusted path.
+
 4. **Register and check.** Enter the worker's SSH address, the login `cipool`, a class (always on, or
-   opportunistic and used last) and a slot limit, then select **Register and check**. It checks port 22, the SSH
-   login and Docker access, and installs nothing. **Enable worker** unlocks once all three pass. For a peer that
+   opportunistic and used last) and a slot limit, then select **Register and check**. It checks SSH
+   reachability, login and Docker access. **Enable worker** unlocks once all three pass. For a peer that
    discovery found on the tailnet, the CLI does the same, run inside the controller (`cip` on Compose,
    `kubectl -n cipool exec deployment/cipool -c cipool -- cipool` on Kubernetes):
 
@@ -64,10 +75,13 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
 
 ## Verify
 
-- **Register and check** shows port 22, SSH login and Docker access as passing.
+- **Register and check** shows SSH reachability, login and Docker access as passing.
 - `cipool machines` lists the worker as enabled with its slots. After its next probe, the `docker` column reads
   `rootful`, or `rootless` if you used rootless mode.
 - **Workers** shows a recent heartbeat, and `cipool health` shows no failed probes.
+
+For an SSH alias, custom port or proxy, configure OpenSSH where the controller runs. The worker check uses that
+configuration with strict host-key checking, just like the runner connection.
 
 ## Troubleshooting
 
