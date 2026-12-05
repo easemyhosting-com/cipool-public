@@ -35,7 +35,7 @@ GitHub charges eligible CI compute against the account’s included allowance. A
 ### J-01 · Install CIPool and reach a verified dry run (Operator)
 1. Start the controller from the verified image or Compose on loopback. Persistent state is private.
 2. Get started shows health, mode and the next missing prerequisite.
-3. Create the App. Each permission is explained, and you choose public or private depending on whether other accounts will install it.
+3. Create the App. Choose private for a single-owner App or public when other accounts need to install the shared App. Each permission is explained, and each account owner separately chooses repository scope during installation.
 4. Install on selected private repositories. Authorize the billing read, or choose estimate mode.
 5. Add one worker (J-03). Run the routing preview and check the available readiness evidence.
 
@@ -43,7 +43,7 @@ GitHub charges eligible CI compute against the account’s included allowance. A
 
 **Local browser check:** A fresh isolated dry-run controller was checked at 390 CSS px in a touch-enabled iPhone browser context. This was not a physical phone and did not exercise GitHub consent. There was no horizontal overflow. Touch activated the owner/name fields, organization checkbox, permission disclosure and Settings navigation. Keyboard activation reached the skip link, Settings and permission disclosure. The GitHub submission remained disabled. In this fixture, `cipool auth check` returned `(none)`; `cipool router` without `--apply` confirmed no `CI_RUNNER` write. Read-only state showed `live:false`, no repositories or workers, an empty queue and no runners. No routing write or runner launch occurred.
 
-The manifest defaults to public visibility. The CLI can report readiness evidence for one repository and rootless Linux Docker worker.
+Visibility is selected in the dashboard and CLI, with private as the default; repository scope remains a separate per-account consent. The CLI can report readiness evidence for one repository and rootless Linux Docker worker.
 **Complete when:** a fresh operator reaches a healthy dry run through the documented path. Cancelled, denied and timed-out steps each give a next action, and the operator can return after a restart. Desktop, phone and keyboard all work.
 **Epics:** F01, F02, F03, F06
 

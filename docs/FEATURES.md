@@ -44,7 +44,7 @@ A fresh operator gets from nothing to a verified dry run, and every failure says
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
 | DX-01 | First-run walkthrough on real services | P0 | M | VERIFY | Each step is recorded as real-service evidence, separately from simulation |
-| CRED-06 | Explain App visibility and select it deliberately. Current manifests create a public App by default | P1 | S | PARTIAL | Single-owner and cross-account setup show the appropriate visibility and selected repository consent |
+| CRED-06 | Explain App visibility and select it deliberately. Private is the safe default; public supports cross-account installation | P1 | S | DONE | Both visibility choices reach the manifest, and the UI explains that each account owner separately selects repository scope |
 | DX-03 | Newcomer docs: hardware compatibility table, "worker goes offline" FAQ, recovery page | P1 | S | NEW | The pages exist and are linked from the README |
 | DX-07 | `cipool demo` on fixtures with no GitHub account | P2 | S | PARTIAL | The dashboard runs on fixtures only |
 

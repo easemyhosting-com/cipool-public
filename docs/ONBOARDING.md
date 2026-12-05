@@ -101,7 +101,10 @@ Reference: [GitHub App setup](GITHUB_APP.md). Guide: [GitHub App and billing](gu
 1. In the dashboard, open **Get started**. Step 1, Connect GitHub, holds the App form. The GitHub App panel on
    **Integrations** has the same form.
 2. Enter the owner account and a globally unique App name (tick **An organization owns the App** for an
-   organization). Before continuing, open **View App permissions** to review the exact GitHub permissions,
+   organization). Choose **Single owner (private)** when only the App owner will install it, or **Multiple account
+   owners (public)** when other GitHub accounts need to install the shared App. Private is the default. Visibility
+   determines which accounts can install; each account owner separately selects the repositories during installation.
+   Before continuing, open **View App permissions** to review the exact GitHub permissions,
    levels, purpose, and which person approves each step. Then select **Create on GitHub**.
    You do not need an organization account: the App can belong to a personal account. For a project identity that
    belongs to the team over time, use an organization you control as the App owner. The dashboard shows the recorded

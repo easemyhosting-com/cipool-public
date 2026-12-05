@@ -398,6 +398,12 @@ class Onboarding(Base):
         out = DashboardOnboarding(self.app(configured=False)).start_app("demo-org", " name ", "r", organization=True)
         self.assertTrue(out["url"].startswith("https://github.com/organizations/demo-org/settings/apps/new?state="))
         self.assertEqual(out["manifest"]["name"], "name")
+        self.assertFalse(out["manifest"]["public"])
+        shared = DashboardOnboarding(self.app(configured=False)).start_app(
+            "demo-org", "name", "r", visibility="public")
+        self.assertTrue(shared["manifest"]["public"])
+        with self.assertRaisesRegex(ValueError, "Choose private"):
+            DashboardOnboarding(self.app(configured=False)).start_app("demo-org", "name", "r", visibility="wrong")
         with self.assertRaises(ValueError) as c:
             DashboardOnboarding(self.app()).start_app("app-owner", "n", "r")
         self.assertEqual(str(c.exception), "A GitHub App is already configured.")
@@ -547,6 +553,10 @@ class OrganizationInstallations(Base):
         path = os.path.join(os.path.dirname(__file__), "..", "deploy", "github-app-manifest.json")
         with open(path, encoding="utf-8") as file:
             self.assertEqual(json.load(file)["default_permissions"], permissions)
+
+    def test_manifest_visibility_is_private_by_default_and_public_when_selected(self):
+        self.assertFalse(appauth.app_manifest("cipool", "callback")["public"])
+        self.assertTrue(appauth.app_manifest("cipool", "callback", public=True)["public"])
 
 
 class ManifestFlow(Base):

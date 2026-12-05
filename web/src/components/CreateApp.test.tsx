@@ -41,7 +41,7 @@ describe("GitHub App creation", () => {
     await userEvent.click(screen.getByLabelText("An organization owns the App"));
     await userEvent.click(create);
     await waitFor(() => expect(submitted).toHaveLength(1));
-    expect(posts).toEqual([{ url: "/api/v1/github-app", body: { owner: "example-org", name: "pool-app", organization: true },
+    expect(posts).toEqual([{ url: "/api/v1/github-app", body: { owner: "example-org", name: "pool-app", organization: true, visibility: "private" },
       headers: expect.objectContaining({ "X-CiPool": "1" }) }]);
     const form = submitted[0]!;
     expect(form.method).toBe("post");
@@ -49,6 +49,18 @@ describe("GitHub App creation", () => {
     const field = form.querySelector<HTMLInputElement>('input[name="manifest"]')!;
     expect(field.type).toBe("hidden");
     expect(JSON.parse(field.value)).toEqual(MANIFEST);
+  });
+
+  it("lets the operator select cross-account visibility and explains installation scope", async () => {
+    routes["/api/v1/github-app"] = { body: { url: "https://github.com/settings/apps/new?state=s1", manifest: { ...MANIFEST, public: true } } };
+    render(<CreateAppForm />);
+    await fill("alice", "pool-app");
+    expect(screen.getByText(/Each account owner separately selects the repositories/)).toBeInTheDocument();
+    await userEvent.click(screen.getByLabelText(/Multiple account owners/));
+    await userEvent.click(screen.getByRole("button", { name: "Create on GitHub" }));
+    await waitFor(() => expect(submitted).toHaveLength(1));
+    expect(posts[0]?.body).toMatchObject({ visibility: "public" });
+    expect(JSON.parse(submitted[0]!.querySelector<HTMLInputElement>('input[name="manifest"]')!.value)).toMatchObject({ public: true });
   });
 
   it("rejects an invalid owner before calling the controller", async () => {
