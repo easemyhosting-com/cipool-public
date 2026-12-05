@@ -123,6 +123,7 @@ class Engine:
         self.last_plan = []
         self.plan_checked_at = None
         self.placement_budget = capacity.limits(self.cfg.get("placement", {}))
+        self.last_live_readiness = None
         self.live_blocker = None
         try:
             validate_runner_config(self.cfg["runner"])

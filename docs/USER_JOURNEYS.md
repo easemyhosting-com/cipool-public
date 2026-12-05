@@ -87,12 +87,12 @@ Apply the dedicated namespace, launcher Role, admission policy and egress. Verif
 **Epics:** F11
 
 ### J-08 · Decide on and run a canary (Operator)
-1. Run the [CLI readiness report](REFERENCE.md#readiness-report) on the isolated repository fixture and its rootless Linux Docker worker. Check the approved workflow scope and revision for every matching job. Unknown or changed scope and hosted-only matches block new provisioning. GitHub controls assignment to runners that already exist.
-2. Record owner approval for one repository and one non-deployment workflow. Show the actor when an authenticated identity is available.
+1. Configure the [live profile](REFERENCE.md#live-mode-and-startup) for the isolated repository, rootless Linux Docker worker and approved listening fixtures. Run `cipool readiness --configured`. Check the approved workflow scope and revision for every matching job. Unknown or changed scope and hosted-only matches block new provisioning. GitHub controls assignment to runners that already exist.
+2. Get owner approval for the canary. When all readiness checks pass, type the confirmation naming the repository and worker in Settings or the CLI.
 3. Run the job. Watch registration, assignment, limits and cleanup. Drain mid-job and confirm the job finishes.
 4. Roll back (J-23).
 
-**Today:** *Partial.* UI, API, CLI and live startup enforce runner config. The CLI report has simulated App and worker coverage, including a required check for effective rootless Docker mode. Real rootless Linux worker evidence, registry pull, egress and approved scope are pending.
+**Today:** *Simulated.* API, CLI and startup use the same decision. On restart the service stays dry if the saved approval is missing, the scope changed, or any required check fails or is unknown. Fresh registry pull evidence has no source yet, so the current profile stays dry. The App and worker checks still need real-service verification.
 **Complete when:** every item on the roadmap's canary checklist is recorded.
 **Epics:** F06, F07, F08, F10, F11, F13, F14
 
@@ -192,7 +192,7 @@ Inspect scheduler state after routing changes. Verify how a fresh run reads the 
 **Epics:** F25
 
 ### J-23 · Roll back, or leave CIPool (Operator)
-1. Switch to dry run.
+1. Switch to dry run in Settings or use `cipool mode dry`. Readiness failures do not prevent this action.
 2. Restore the variable manually in GitHub and read back the result. The disable-and-restore action in J-21 can automate an authorized recovery while live. Dry mode issues no routing writes.
 3. Follow the full [rollback procedure](guides/rollback-and-drain.md#roll-back-a-repository), including stopping the controller, checking again after a router interval, and repeating the hosted restore if a late write reappears. Only then observe a **new** job running hosted. Rehearse forced timing in simulation first.
 4. Decide what to do with jobs already queued.

@@ -104,7 +104,8 @@ class DB:
         home = default_home() if default_path else None
         self.path = path or os.path.join(home, "cipool.db")
         self._lock = threading.RLock()
-        self._operations = {name: threading.Lock() for name in ("dispatch", "router", "discovery")}
+        self._operations = {name: threading.Lock() for name in ("dispatch", "router", "discovery", "mode")}
+        self.live_guard = None
         self._mem = None
         if self.path == ":memory:":
             self._mem = sqlite3.connect(":memory:", check_same_thread=False)
@@ -286,7 +287,7 @@ class DB:
                (key, str(value)))
 
     def is_live(self):
-        return self.get("apply", "0") == "1"
+        return self.get("apply", "0") == "1" and (self.live_guard is None or self.live_guard())
 
     # alerts ---------------------------------------------------------------
     def raise_alert(self, kind, key, detail, notifier=None, *, defer_notification=False):

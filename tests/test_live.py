@@ -1,0 +1,207 @@
+"""Simulated live-admission decisions with disposable SQLite state."""
+import contextlib
+from io import StringIO
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from cipool import live, readiness
+from cipool.cli import main
+from cipool.db import DB
+from cipool.server import apply_change
+from test_cipool import add_machine, add_repo, make_engine
+from test_readiness import TARGET_ARGS
+
+REPO = "alice/api"
+WORKER = "box"
+PHRASE = f"GO LIVE {REPO} {WORKER}"
+PASS = readiness.result("image_pull", WORKER, "pass", "simulation", "Synthetic digest pull.")
+UNKNOWN = PASS | {"status": "unknown", "reason": "Verify the registry pull."}
+FAILED = readiness.result("worker_rootless", WORKER, "fail", "simulation", "Select a rootless daemon.")
+
+
+def rows(decision):
+    return {check["check"]: check["status"] for check in decision["checks"]}
+
+
+class LiveGateTests(unittest.TestCase):
+    def setUp(self):
+        self.e, self.db, _, _ = make_engine(live=False)
+        self.addCleanup(self.db._mem.close)
+        self.cfg = self.e.cfg
+        self.cfg["readiness"] = {"repository": REPO, "worker": WORKER, "egress_targets": TARGET_ARGS}
+        add_repo(self.db, REPO)
+        add_machine(self.db, WORKER)
+        self.db.live_guard = lambda: live.active(self.cfg, self.db)
+
+    def decide(self, evidence=PASS, provided=PHRASE):
+        with patch.object(readiness, "report", return_value={"checks": [evidence]}):
+            return live.enable(self.e, provided)
+
+    def test_configuration_and_confirmation(self):
+        for invalid in (None, [], {"repository": "owner/project", "worker": 123},
+                        {"repository": 0, "worker": WORKER}, {"repository": REPO, "worker": "a/b"},
+                        {"repository": "not-a-repo", "worker": WORKER}):
+            with self.subTest(invalid=invalid):
+                self.cfg["readiness"] = invalid
+                self.assertIsNone(live.confirmation(self.cfg))
+                self.assertEqual(rows(live.enable(self.e, PHRASE)), {"scope": "fail"})
+        self.cfg["readiness"] = {"repository": REPO, "worker": WORKER, "egress_targets": TARGET_ARGS}
+        with patch.object(readiness, "report", side_effect=AssertionError("requires intent before probing")):
+            for provided in (None, True, PHRASE.lower(), PHRASE + " ", "GO LIVE alice/other box"):
+                self.assertEqual(rows(live.enable(self.e, provided)), {"live_intent": "fail"})
+        self.assertFalse(self.db.is_live())
+
+    def test_required_unknown_and_failed_conditions_are_visible(self):
+        with patch.object(readiness, "report", return_value={"checks": [UNKNOWN, FAILED]}) as probe:
+            decision = live.enable(self.e, PHRASE)
+        self.assertFalse(decision["ready"])
+        self.assertEqual((decision["repository"], decision["worker"]), (REPO, WORKER))
+        self.assertEqual(decision["checks"][-2:], [UNKNOWN, FAILED])
+        self.assertFalse(self.db.is_live())
+        self.assertIsNone(self.db.get(live.INTENT))
+        self.assertEqual(probe.call_args.args[1:3], (REPO, WORKER))
+        self.assertTrue(probe.call_args.kwargs["probe_worker"])
+        self.assertTrue(probe.call_args.kwargs["probe_github"])
+        self.assertEqual(len(probe.call_args.kwargs["egress_targets"]), 5)
+
+    def test_approval_is_bound_to_config_and_inventory(self):
+        self.assertTrue(self.decide()["ready"])
+        self.assertTrue(self.db.is_live())
+        self.cfg["runner"]["network"] = "changed"
+        self.assertFalse(self.db.is_live())
+        del self.cfg["runner"]["network"]
+        self.assertTrue(self.db.is_live())
+        self.db.x("UPDATE machines SET host='different.example.invalid'")
+        self.assertFalse(self.db.is_live())
+
+    def test_scope_requires_opt_in_and_excludes_other_admissions(self):
+        add_repo(self.db, "bob/other")
+        add_machine(self.db, "other")
+        self.db.x("UPDATE repos SET workflow_verified=0 WHERE full_name=?", (REPO,))
+        self.db.x("UPDATE machines SET allowed='bob/other' WHERE name=?", (WORKER,))
+        self.cfg["auto_enable_private"] = True
+        verdict = rows(self.decide())
+        for check in ("repository_admission", "worker_admission", "exclusive_scope", "automatic_admission"):
+            self.assertEqual(verdict[check], "fail")
+        self.assertFalse(self.db.is_live())
+
+    def test_existing_scope_can_be_disabled_but_cannot_expand_in_live_mode(self):
+        add_repo(self.db, "bob/other", enabled=0)
+        self.assertTrue(self.decide()["ready"])
+        with self.db.operation("mode"):
+            self.assertIsNotNone(apply_change(self.db, "repo", {"full_name": "bob/other", "enabled": True}))
+            self.assertIsNotNone(apply_change(self.db, "machine", {"name": WORKER, "ssh_user": "other"}))
+            self.assertIsNone(apply_change(self.db, "repo", {"full_name": REPO, "enabled": False}))
+        self.assertTrue(self.db.is_live())
+
+    def test_missing_or_invalid_fixtures_block_without_an_egress_attempt(self):
+        for fixtures in (None, [], ["bad"], [True]):
+            self.cfg["readiness"]["egress_targets"] = fixtures
+            with self.subTest(fixtures=fixtures), patch.object(readiness, "report", return_value={"checks": [PASS]}) as probe:
+                self.assertEqual(rows(live.enable(self.e, PHRASE))["egress_config"], "fail")
+                self.assertIsNone(probe.call_args.kwargs["egress_targets"])
+        self.assertFalse(self.db.is_live())
+
+    def test_unavailable_report_exposes_next_action_and_does_not_mutate_mode(self):
+        with patch.object(readiness, "report", side_effect=RuntimeError("private error")):
+            decision = live.enable(self.e, PHRASE)
+        self.assertEqual(rows(decision)["readiness"], "unknown")
+        self.assertIn("cipool readiness --configured", decision["checks"][-1]["reason"])
+        self.assertNotIn("private error", json.dumps(decision))
+        self.assertFalse(self.db.is_live())
+        self.assertEqual(rows(live.report(self.cfg, Mock(side_effect=sqlite3.OperationalError))), {"readiness": "unknown"})
+        with patch.object(self.db, "q", side_effect=sqlite3.OperationalError):
+            self.assertFalse(live.active(self.cfg, self.db))
+            self.assertEqual(rows(self.decide()), {"readiness": "unknown"})
+
+    def test_missing_required_probe_report_is_unknown(self):
+        with patch.object(readiness, "report", return_value={"checks": []}):
+            decision = live.enable(self.e, PHRASE)
+        self.assertEqual(rows(decision)["readiness"], "unknown")
+        self.assertFalse(self.db.is_live())
+
+    def test_emergency_dry_wins_over_a_concurrent_live_check(self):
+        def probe(*args, **kwargs):
+            live.dry(self.db)
+            return {"checks": [PASS]}
+
+        with patch.object(readiness, "report", side_effect=probe):
+            decision = live.enable(self.e, PHRASE)
+        self.assertEqual(rows(decision)["scope_changed"], "unknown")
+        self.assertFalse(self.db.is_live())
+        self.assertTrue(self.db.get(live.INTENT).startswith("dry:"))
+
+    def test_scope_or_drain_change_aborts_before_persisting_mode(self):
+        for change in (
+            lambda: self.db.x("UPDATE machines SET host='new.example.invalid'"),
+            lambda: self.db.x("UPDATE repos SET workflow_verified=0"),
+            self.e.draining.set,
+        ):
+            self.db.x("UPDATE machines SET host='old.example.invalid'")
+            self.db.x("UPDATE repos SET workflow_verified=1")
+
+            def probe(*args, **kwargs):
+                change()
+                return {"checks": [PASS]}
+
+            with self.subTest(change=change), patch.object(readiness, "report", side_effect=probe):
+                decision = live.enable(self.e, PHRASE)
+            self.assertEqual(rows(decision)["scope_changed"], "unknown")
+            self.assertFalse(self.db.is_live())
+
+    def test_restart_rechecks_existing_approval_before_restoring_mode(self):
+        self.assertTrue(self.decide()["ready"])
+
+        def probe(*args, **kwargs):
+            self.assertEqual(self.db.get("apply"), "0")
+            return {"checks": [PASS]}
+
+        with patch.object(readiness, "report", side_effect=probe):
+            self.assertTrue(live.startup(self.e)["ready"])
+        self.assertTrue(self.db.is_live())
+
+    def test_restart_refuses_stale_scope_and_unavailable_readiness(self):
+        self.assertTrue(self.decide()["ready"])
+        self.cfg["runner"]["network"] = "changed"
+        with patch.object(readiness, "report", return_value={"checks": [PASS]}):
+            self.assertEqual(rows(live.startup(self.e))["live_intent"], "fail")
+        self.assertFalse(self.db.is_live())
+
+        self.assertTrue(self.decide()["ready"])
+        with patch.object(readiness, "report", side_effect=TimeoutError):
+            self.assertEqual(rows(live.startup(self.e))["readiness"], "unknown")
+        self.assertFalse(self.db.is_live())
+
+
+class ConfiguredReportTests(unittest.TestCase):
+    def test_configured_cli_is_read_only_and_uses_same_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.db"
+            config = Path(directory) / "config.toml"
+            db = DB(str(path))
+            add_repo(db, REPO)
+            db.x("INSERT INTO owners(login) VALUES(?)", (REPO.split("/")[0],))
+            add_machine(db, WORKER)
+            config.write_text(f'[readiness]\nrepository = "{REPO}"\nworker = "{WORKER}"\negress_targets = {json.dumps(TARGET_ARGS)}\n')
+            original = path.read_bytes()
+            argv = ["--db", str(path), "--config", str(config), "readiness", "--configured", "--json"]
+            with contextlib.redirect_stdout(StringIO()) as stream, patch.object(readiness, "report", return_value={"checks": [PASS]}):
+                main(argv)
+            result = json.loads(stream.getvalue())
+            self.assertTrue(result["ready"])
+            self.assertEqual((result["repository"], result["worker"]), (REPO, WORKER))
+            self.assertEqual(path.read_bytes(), original)
+            self.assertIsNone(db.get(live.INTENT))
+            self.assertFalse(db.is_live())
+            with self.assertRaisesRegex(SystemExit, "without probe overrides"):
+                main(argv + ["--probe-worker"])
+            path.unlink()
+            with contextlib.redirect_stdout(StringIO()) as stream, self.assertRaises(SystemExit) as ex:
+                main(argv)
+            self.assertEqual(ex.exception.code, 1)
+            self.assertEqual(rows(json.loads(stream.getvalue())), {"readiness": "unknown"})
+            self.assertFalse(path.exists())

@@ -277,6 +277,18 @@ export const AuthSchema = z.object({
   billing_setup: BillingSetupSchema.default({}),
 });
 
+export const LiveReadinessSchema = z.object({
+  repository: z.string().nullable(),
+  worker: z.string().nullable(),
+  checks: z.array(z.object({
+    check: z.string(),
+    scope: z.string(),
+    status: z.string(),
+    reason: z.string(),
+    required: z.boolean(),
+  })),
+});
+
 export const FleetStateSchema = z.object({
   now: z.number(),
   live: z.boolean(),
@@ -289,6 +301,8 @@ export const FleetStateSchema = z.object({
   freshness_s: z.number(),
   repos: z.array(RepoSchema).default([]),
   live_blocker: text,
+  live_confirmation: z.string().nullable().default(null),
+  live_readiness: LiveReadinessSchema.nullable().default(null),
   plan_checked_at: time,
   fleet_labels: z.array(z.string()).default([]),
   decisions: z.array(DecisionSchema).default([]),

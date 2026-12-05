@@ -1,7 +1,7 @@
 """cipool command line. Reads/writes the same SQLite file the service uses."""
-import argparse, json, os, signal, sys, time
+import argparse, json, os, signal, sqlite3, sys, time
 
-from . import access as acc, maint, observations, readiness
+from . import access as acc, live, maint, observations, readiness
 from .appauth import AppAuth, run_manifest_flow
 from .db import DB
 from .engine import Engine, Service, load_config
@@ -130,7 +130,8 @@ def cmd_decisions(e, a):
 
 def _change(e, kind, data):
     outcome = {}
-    err = apply_change(e.db, kind, data, outcome=outcome)
+    with e.db.operation("mode"):
+        err = apply_change(e.db, kind, data, outcome=outcome)
     if err:
         sys.exit("error: " + err)
     if outcome.get("disabled"):
@@ -183,9 +184,29 @@ def cmd_owner(e, a):
 
 
 def cmd_mode(e, a):
-    if a.value == "live":
-        validate_runner_config(e.cfg["runner"])
-    _change(e, "mode", {"live": a.value == "live"})
+    decision = live.enable(e, a.confirm_live)
+    if not decision["ready"]:
+        readiness.print_report(decision, file=sys.stderr)
+        sys.exit(1)
+    print("ok")
+
+
+def cmd_readiness(a):
+    if not a.configured:
+        if not a.repo or not a.worker:
+            sys.exit("Set --repo and --worker, or use --configured.")
+        readiness.cli(a, load_config)
+        return
+    if a.repo or a.worker or a.probe_worker or a.probe_github or a.probe_egress or a.egress_target or a.min_free_gib != 5:
+        sys.exit("--configured uses the configured scope, fixtures and default disk threshold without probe overrides.")
+    try:
+        with readiness.read_db(a.db) as query:
+            decision = live.report(load_config(a.config), query)
+    except (OSError, sqlite3.Error, ValueError):
+        decision = live.outcome(None, None, [live.unavailable()])
+    readiness.print_report(decision, as_json=a.json)
+    if not decision["ready"]:
+        sys.exit(1)
 
 
 def cmd_discover(e, a):
@@ -456,11 +477,7 @@ def cmd_settings(e, a):
 
 def cmd_serve(e, a):
     bind = resolve_bind(a.bind)
-    if a.live or e.db.is_live():
-        validate_runner_config(e.cfg["runner"])
     srv = serve(e, bind, a.port)
-    if a.live:
-        e.db.put("apply", "1")
     svc = Service(e)
 
     def terminate(_signum, _frame):
@@ -468,6 +485,11 @@ def cmd_serve(e, a):
 
     previous = signal.signal(signal.SIGTERM, terminate)
     try:
+        decision = live.startup(e, requested=a.live, force_dry=a.dry, provided=a.confirm_live)
+        if decision is not None and not decision["ready"]:
+            e.last_live_readiness = decision
+            print("cipool: live mode refused, continuing in dry run.", file=sys.stderr)
+            readiness.print_report(decision, file=sys.stderr)
         svc.start()
         print(f"cipool {'LIVE' if e.db.is_live() else 'dry-run'} · dashboard http://{bind}:{a.port}", flush=True)
         srv.serve_forever()
@@ -503,7 +525,10 @@ def main(argv=None):
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("serve", help="run the service (router, dispatcher, dashboard)")
     s.add_argument("--bind"); s.add_argument("--port", type=int, default=8787)
-    s.add_argument("--live", action="store_true", help="start in live mode (default: whatever was last saved, initially dry run)")
+    start_mode = s.add_mutually_exclusive_group()
+    start_mode.add_argument("--live", action="store_true", help="request live startup with --confirm-live")
+    start_mode.add_argument("--dry", action="store_true", help="discard saved live approval and start in dry run")
+    s.add_argument("--confirm-live", metavar="PHRASE", help="type GO LIVE OWNER/REPO WORKER with owner approval")
     s.set_defaults(fn=cmd_serve)
     for n, f, h in (("status", cmd_status, "summary"), ("queue", cmd_queue, "queued and running jobs"),
                     ("machines", cmd_machines, "pool machines"), ("repos", cmd_repos, "repositories"),
@@ -540,7 +565,10 @@ def main(argv=None):
     o = sub.add_parser("owner", help="billing owner settings"); o.add_argument("name")
     o.add_argument("--allowance", type=int); o.add_argument("--reserve", type=int); o.add_argument("--hysteresis", type=int)
     o.add_argument("--enable", action="store_true"); o.add_argument("--disable", action="store_true"); o.set_defaults(fn=cmd_owner)
-    md = sub.add_parser("mode", help="live or dry"); md.add_argument("value", choices=["live", "dry"]); md.set_defaults(fn=cmd_mode)
+    md = sub.add_parser("mode", help="live or dry")
+    md.add_argument("value", choices=["live", "dry"])
+    md.add_argument("--confirm-live", metavar="PHRASE", help="type GO LIVE OWNER/REPO WORKER with owner approval")
+    md.set_defaults(fn=cmd_mode)
     ap = sub.add_parser("app", help="GitHub App: create, install, status"); ap.add_argument("action", choices=["create", "install", "status"])
     ap.add_argument("--org", help="create the App under an organisation instead of your user"); ap.add_argument("--app-name", default="cipool")
     ap.add_argument("--port", type=int, default=8788); ap.add_argument("--no-browser", action="store_true"); ap.set_defaults(fn=cmd_app)
@@ -574,8 +602,9 @@ def main(argv=None):
     hub.add_argument("--apply", action="store_true")
     hub.set_defaults(fn=cmd_fleethub)
     rd = sub.add_parser("readiness", help="report evidence for one repository and rootless Linux Docker worker")
-    rd.add_argument("--repo", required=True, metavar="OWNER/REPO")
-    rd.add_argument("--worker", required=True, help="registered worker name")
+    rd.add_argument("--repo", metavar="OWNER/REPO")
+    rd.add_argument("--worker", help="registered worker name")
+    rd.add_argument("--configured", action="store_true", help="evaluate the configured live profile without changing mode")
     rd.add_argument("--probe-worker", action="store_true", help="run read-only checks on the selected worker")
     rd.add_argument("--probe-egress", action="store_true",
                     help="include worker checks and test network access from a throwaway runner container")
@@ -584,12 +613,18 @@ def main(argv=None):
     rd.add_argument("--probe-github", action="store_true", help="check the selected repository and App on GitHub")
     rd.add_argument("--min-free-gib", type=int, default=5, help="required free space in the Docker data root (default: 5)")
     rd.add_argument("--json", action="store_true", help="emit a machine-readable report")
-    rd.set_defaults(fn=readiness.cli)
+    rd.set_defaults(fn=cmd_readiness)
     a = p.parse_args(argv)
-    if a.fn is readiness.cli:
-        a.fn(a, load_config)
+    if a.fn is cmd_readiness:
+        a.fn(a)
         return
-    e = Engine(DB(a.db), cfg=load_config(a.config))
+    db = DB(a.db)
+    if a.cmd == "mode" and a.value == "dry":
+        live.dry(db)
+        print("ok")
+        return
+    e = Engine(db, cfg=load_config(a.config))
+    db.live_guard = lambda: live.active(e.cfg, db)
     a.fn(e, a)
 
 

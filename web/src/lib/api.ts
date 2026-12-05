@@ -5,6 +5,7 @@ import {
   CheckMachineSchema,
   FleetStateSchema,
   IntegrationsSchema,
+  LiveReadinessSchema,
   OkSchema,
   OnboardingSchema,
   RecommendationsSchema,
@@ -19,6 +20,7 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly body?: unknown,
   ) {
     super(message);
     this.name = "ApiError";
@@ -28,6 +30,14 @@ export class ApiError extends Error {
 const TIMEOUT_MS = 8000;
 const WORKER_CHECK_TIMEOUT_MS = 35000;
 const BOOTSTRAP_TIMEOUT_MS = 15000;
+const LIVE_CHECK_TIMEOUT_MS = 180000;
+
+export function liveReadinessError(error: unknown) {
+  if (!(error instanceof ApiError) || !error.body || typeof error.body !== "object" || !("readiness" in error.body)) {
+    return null;
+  }
+  return LiveReadinessSchema.safeParse(error.body.readiness).data ?? null;
+}
 
 function errorMessage(body: unknown, status: number): string {
   if (body && typeof body === "object" && "error" in body && typeof body.error === "string") return body.error;
@@ -42,7 +52,7 @@ async function request<S extends z.ZodType>(path: string, schema: S, init?: Requ
   } catch {
     body = null;
   }
-  if (!response.ok) throw new ApiError(errorMessage(body, response.status), response.status);
+  if (!response.ok) throw new ApiError(errorMessage(body, response.status), response.status, body);
   const parsed = schema.safeParse(body);
   if (!parsed.success) throw new ApiError("The controller sent a response this dashboard doesn't understand.", response.status);
   return parsed.data;
@@ -122,7 +132,8 @@ export const api = {
   /** Runs the router without applying anything; it reads usage from GitHub and writes no variables. */
   startRoutingPreview: () => post("router-preview", {}, OkSchema),
   routingPreviewStatus: () => request("/api/v1/router-preview", RoutingPreviewStatusSchema),
-  setMode: (live: boolean) => post("mode", { live }, OkSchema),
+  setDryMode: () => post("mode", { live: false }, OkSchema),
+  setLiveMode: (confirmation: string) => post("mode", { live: true, confirmation }, OkSchema, LIVE_CHECK_TIMEOUT_MS),
   prioritize: (id: number, prioritized: boolean) => post("priority", { id, prioritized }, OkSchema),
   setUsageMode: ({ login, mode }: { login: string; mode: "auto" | "estimate" }) =>
     post("owner", { login, usage_mode: mode }, OkSchema),

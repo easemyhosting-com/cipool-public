@@ -8,7 +8,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 from . import egress
 from .appauth import AppAuth, GITHUB_LOGIN, app_manifest
@@ -31,20 +31,31 @@ def repository(value):
     return value
 
 
-def read_scope(path, repo, worker):
+@contextmanager
+def read_db(path):
     """Read one snapshot without initializing or migrating controller state."""
     path = Path(path or Path(default_home()) / "cipool.db").resolve()
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("BEGIN")
-        stored_repo = conn.execute("SELECT * FROM repos WHERE full_name=? COLLATE NOCASE", (repo,)).fetchone()
-        machine = conn.execute("SELECT * FROM machines WHERE name=?", (worker,)).fetchone()
-        return dict(stored_repo or ()), dict(machine or ())
+        yield lambda sql, args=(): [dict(row) for row in conn.execute(sql, args)]
+
+
+def read_scope(path, repo, worker):
+    with read_db(path) as query:
+        stored_repo = query("SELECT * FROM repos WHERE full_name=? COLLATE NOCASE", (repo,))
+        machine = query("SELECT * FROM machines WHERE name=?", (worker,))
+        return next(iter(stored_repo), {}), next(iter(machine), {})
 
 
 def result(check, scope, status, source, reason, checked_at=None, *, required=True):
     return dict(check=check, scope=scope, status=status, source=source, reason=reason,
                 checked_at=checked_at, required=required)
+
+
+def passed(checks):
+    required = [row for row in checks if row["required"]]
+    return bool(required) and all(row["status"] == "pass" for row in required)
 
 
 def command(run, argv, **kwargs):
@@ -116,10 +127,16 @@ def github_checks(repo_name, stored, now, interval, app, tokens, probe):
         except GITHUB_ERRORS:
             status, repo = 0, {}
         if status == 200 and isinstance(repo, dict) and str(repo.get("full_name")).casefold() == repo_name.casefold():
-            private = repo.get("private") is True and repo.get("archived") is False
-            repo_status = "pass" if private else "fail"
-            repo_reason = ("The App read the selected private, unarchived repository." if private else
-                           "Select a private, unarchived repository for the canary.")
+            stored_id = stored.get("github_id")
+            if stored_id is not None and repo.get("id") != stored_id:
+                repo_status = "fail"
+                repo_reason = "The repository identity changed or could not be verified. Refresh discovery and review admission."
+            elif repo.get("private") is True and repo.get("archived") is False:
+                repo_status = "pass"
+                repo_reason = "The App read the selected private, unarchived repository."
+            else:
+                repo_status = "fail"
+                repo_reason = "Select a private, unarchived repository for the canary."
         else:
             repo_status = "fail" if status in (401, 403, 404) else "unknown"
             repo_reason = "Check that the App can read the selected repository, then rerun --probe-github."
@@ -330,7 +347,7 @@ def image_checks(worker, executor, runner, image_ok, clock, endpoint=None):
                  f"The cached digest declares runner version {label}. Check the GitHub support window separately."
                  if version else "Inspect a verified runner build with the runner-version label.", checked)
     yield result("image_pull", worker, "unknown", "registry pull evidence",
-                 "Verify a registry pull of the exact digest on this worker separately. Cache presence only verifies local availability.")
+                 "Verify a registry pull of the exact digest on this worker. CIPool has no source for this evidence yet.")
 
 
 def tailscale_check(required, run, now):
@@ -372,7 +389,7 @@ def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, 
                                 min_free_gib, clock, egress_targets))
     checks.append(tailscale_check(machine.get("kind") == "ssh", run, clock()))
     return {"profile": "rootless-linux-docker", "repository": repo_name, "worker": worker, "checked_at": now,
-            "ready": all(row["status"] == "pass" for row in checks if row["required"]), "checks": checks}
+            "ready": passed(checks), "checks": checks}
 
 
 def cli(a, load_config):
@@ -391,15 +408,21 @@ def cli(a, load_config):
         sys.exit("Readiness requires a readable controller database with the current schema.")
     except ValueError as error:
         sys.exit(str(error))
-    if a.json:
-        print(json.dumps(outcome, indent=2))
-    else:
-        status = "ready" if outcome["ready"] else "not ready"
-        print(f"{outcome['profile']} report for {repo} on {a.worker}: {status}")
-        for row in outcome["checks"]:
-            checked = row["checked_at"]
-            when = "" if checked is None else time.strftime(" · %Y-%m-%d %H:%M:%S UTC", time.gmtime(checked))
-            print(f"{row['check']} [{row['scope']}] {row['status']} ({row['source']}{when})")
-            print(f"  {row['reason']}")
+    print_report(outcome, as_json=a.json)
     if not outcome["ready"]:
         sys.exit(1)
+
+
+def print_report(outcome, *, as_json=False, file=None):
+    if as_json:
+        print(json.dumps(outcome, indent=2), file=file)
+        return
+    status = "ready" if outcome["ready"] else "not ready"
+    scope = (f" for {outcome['repository']} on {outcome['worker']}"
+             if outcome["repository"] and outcome["worker"] else "")
+    print(f"{outcome['profile']} report{scope}: {status}", file=file)
+    for row in outcome["checks"]:
+        checked = row["checked_at"]
+        when = "" if checked is None else time.strftime(" · %Y-%m-%d %H:%M:%S UTC", time.gmtime(checked))
+        print(f"{row['check']} [{row['scope']}] {row['status']} ({row['source']}{when})", file=file)
+        print(f"  {row['reason']}", file=file)

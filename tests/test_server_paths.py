@@ -225,15 +225,31 @@ class Writes(Base):
     def test_empty_body_is_empty_object(self):
         self.assertEqual(self.post("/api/mode", ""), (400, {"error": "live must be true or false"}))
 
-    def test_mode_live_validates_runner_config(self):
-        self.e.cfg["runner"]["image"] = "registry.example/unpinned:latest"
-        status, body = self.post("/api/mode", {"live": True})
-        self.assertEqual(status, 400)
-        self.assertTrue(body["error"])
+    def test_mode_live_requires_the_owner_confirmation_and_the_full_report(self):
+        self.e.cfg["readiness"] = {"repository": "alice/api", "worker": "box", "egress_targets": ["lan=192.0.2.11:443"]}
+        phrase = "GO LIVE alice/api box"
+        with patch("cipool.readiness.report") as report:
+            status, body = self.post("/api/mode", {"live": True})
+        self.assertEqual(status, 409)
+        self.assertIn(phrase, body["readiness"]["checks"][0]["reason"])
+        report.assert_not_called()
         self.assertEqual(self.db.get("apply"), "0")
-        self.e.cfg["runner"]["image"] = "registry.example/test@sha256:" + "0" * 64
-        self.assertEqual(self.post("/api/v1/mode", {"live": True}), (200, {"ok": True}))
-        self.assertEqual(str(self.db.get("apply")), "1")
+        probe = server.live.readiness.result
+        checks = [probe("image_pull", "box", "unknown", "fixture", "Verify the digest."),
+                  probe("worker_rootless", "box", "fail", "fixture", "Select the rootless context.")]
+        with patch("cipool.readiness.report", return_value={"checks": checks}):
+            status, body = self.post("/api/v1/mode", {"live": True, "confirmation": phrase})
+        self.assertEqual(status, 409)
+        self.assertEqual(body["readiness"]["checks"][-2:], checks)
+        self.assertEqual((body["readiness"]["repository"], body["readiness"]["worker"]), ("alice/api", "box"))
+        self.assertEqual(self.db.get("apply"), "0")
+        passed = {"checks": [row | {"status": "pass"} for row in checks]}
+        with patch("cipool.readiness.report", return_value=passed):
+            self.assertEqual(self.post("/api/v1/mode", {"live": True, "confirmation": phrase}), (200, {"ok": True}))
+        self.assertEqual(self.db.get("apply"), "1")
+        with patch("cipool.readiness.report", side_effect=AssertionError("dry mode does not probe")):
+            self.assertEqual(self.post("/api/v1/mode", {"live": False}), (200, {"ok": True}))
+        self.assertEqual(self.db.get("apply"), "0")
 
     def test_apply_change_type_error_becomes_invalid_value(self):
         with patch.object(server, "apply_change", side_effect=TypeError("boom")):

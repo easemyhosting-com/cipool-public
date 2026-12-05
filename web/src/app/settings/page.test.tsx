@@ -3,6 +3,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fakeController, stateFixture, type Post, type Route } from "@/test/controller";
 
+const PHRASE = "GO LIVE example/app worker-a";
+
 let routes: Record<string, Route>;
 let posts: Post[];
 beforeEach(() => ({ routes, posts } = fakeController()));
@@ -33,6 +35,7 @@ describe("Settings page", () => {
   it("asks for confirmation before going live and sends POST /api/v1/mode", async () => {
     withState((d) => {
       d.live_blocker = "";
+      d.live_confirmation = PHRASE;
     });
     render(<SettingsPage />);
     const mode = await section("Controller mode");
@@ -42,20 +45,37 @@ describe("Settings page", () => {
     await userEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
     expect(posts).toHaveLength(0);
     await userEvent.click(within(mode).getByRole("button", { name: "Go live…" }));
-    await userEvent.click(within(mode).getByRole("button", { name: "Yes, go live" }));
+    const launch = within(mode).getByRole("button", { name: "Yes, go live" });
+    expect(launch).toBeDisabled();
+    const control = within(mode).getByLabelText(/Type GO LIVE/);
+    await userEvent.type(control, PHRASE);
+    await userEvent.click(launch);
     await waitFor(() => expect(posts).toHaveLength(1));
-    expect(posts[0]).toMatchObject({ url: "/api/v1/mode", body: { live: true }, headers: { "X-CiPool": "1" } });
+    expect(posts[0]).toMatchObject({ url: "/api/v1/mode", body: { live: true, confirmation: PHRASE }, headers: { "X-CiPool": "1" } });
   });
 
   it("shows the controller's reason when going live is refused", async () => {
     withState((d) => {
       d.live_blocker = "";
+      d.live_confirmation = PHRASE;
     });
-    routes["/api/v1/mode"] = { status: 400, body: { error: "runner.entrypoint is required" } };
+    routes["/api/v1/mode"] = { status: 409, body: {
+      error: "Live mode refused. Review the readiness checks.",
+      readiness: { repository: "example/app", worker: "worker-a", checks: [
+        { check: "image_pull", scope: "worker-a", status: "unknown", reason: "Verify the digest.", required: true },
+        { check: "worker_rootless", scope: "worker-a", status: "fail", reason: "Select the rootless context.", required: true },
+        { check: "repository_access", scope: "example/app", status: "pass", reason: "Read OK.", required: true },
+      ] },
+    } };
     render(<SettingsPage />);
     await userEvent.click(await screen.findByRole("button", { name: "Go live…" }));
+    await userEvent.type(screen.getByLabelText(/Type GO LIVE/), PHRASE);
     await userEvent.click(screen.getByRole("button", { name: "Yes, go live" }));
-    expect(await screen.findByText("Not saved: runner.entrypoint is required")).toBeInTheDocument();
+    expect(await screen.findByText("Not saved: Live mode refused. Review the readiness checks.")).toBeInTheDocument();
+    const checks = screen.getByRole("list", { name: "Failed or unknown readiness checks" });
+    expect(checks).toHaveTextContent("image_pull (worker-a, unknown). Verify the digest.");
+    expect(checks).toHaveTextContent("worker_rootless (worker-a, fail). Select the rootless context.");
+    expect(checks).not.toHaveTextContent("repository_access");
   });
 
   it("switches a live controller back to dry run without a prompt", async () => {

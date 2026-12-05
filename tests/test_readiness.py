@@ -250,6 +250,14 @@ class ReadinessTests(unittest.TestCase):
                 if status == "fail":
                     self.assertIn("organization_administration (read)", row["reason"])
 
+    def test_live_repository_identity_cannot_change_under_an_admitted_name(self):
+        self.stored_repo["github_id"] = 12
+        private_repo = self.app.read_installation_repository.return_value[1]
+        for repository_id, expected in ((12, "pass"), (13, "fail"), (None, "fail")):
+            with self.subTest(repository_id=repository_id):
+                self.app.read_installation_repository.return_value = 200, private_repo | {"id": repository_id}
+                self.assertEqual(self.report()["repository_access"]["status"], expected)
+
     def test_ssh_host_key_failure_and_ambiguous_connection(self):
         for response, expected in ((process(err="Host key verification failed.", code=255), "fail"),
                                    (process(err="Permission denied (publickey).", code=255), "unknown"),
@@ -486,7 +494,8 @@ class ReadinessCLITests(unittest.TestCase):
             main(self.argv + ["--egress-target", TARGET_ARGS[0]])
         with self.assertRaisesRegex(SystemExit, "unicast IP address"):
             main(self.argv + ["--probe-egress", "--egress-target", "tailnet=bad"])
-        value = {"ready": False, "profile": "rootless-linux-docker", "checks": []}
+        value = {"ready": False, "profile": "rootless-linux-docker",
+                 "repository": REPO, "worker": WORKER, "checks": []}
         with (patch("cipool.readiness.report", return_value=value) as report,
               contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as error):
             main(self.argv + ["--probe-egress", "--egress-target", TARGET_ARGS[0]])
@@ -504,7 +513,8 @@ class ReadinessCLITests(unittest.TestCase):
         self.assertIn("UTC", stream.getvalue())
 
     def test_exit_success_for_complete_report(self):
-        value = {"ready": True, "profile": "rootless-linux-docker", "checks": []}
+        value = {"ready": True, "profile": "rootless-linux-docker",
+                 "repository": REPO, "worker": WORKER, "checks": []}
         with patch("cipool.readiness.report", return_value=value), contextlib.redirect_stdout(io.StringIO()) as stream:
             self.assertIsNone(main(self.argv))
         self.assertIn(": ready", stream.getvalue())

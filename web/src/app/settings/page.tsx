@@ -2,10 +2,10 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/Button";
-import { Fact, FeedbackLine, PAGE, useAction } from "@/components/Operations";
+import { Fact, FeedbackLine, INPUT, PAGE, useAction } from "@/components/Operations";
 import { Banner, PageHeader } from "@/components/PageHeader";
 import { StatusPill } from "@/components/StatusPill";
-import { api } from "@/lib/api";
+import { api, liveReadinessError } from "@/lib/api";
 import { healthOverrides } from "@/lib/operations";
 import type { FleetState } from "@/lib/types";
 import { usePoll } from "@/lib/usePoll";
@@ -22,11 +22,15 @@ const SOURCE: Record<string, string> = { worker: "Worker override", settings: "S
 
 function Mode({ data, action }: { data: FleetState; action: Action }) {
   const [confirming, setConfirming] = useState(false);
+  const [typed, setTyped] = useState("");
+  const [failed, setFailed] = useState<FleetState["live_readiness"]>(null);
   const launchButton = useRef<HTMLButtonElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
   const restoreFocus = useRef(false);
   const busy = action.pending !== null;
-  const showConfirmation = confirming && !data.live && !data.live_blocker;
+  const phrase = data.live_confirmation;
+  const showConfirmation = confirming && !data.live && !data.live_blocker && Boolean(phrase);
+  const readiness = failed ?? data.live_readiness;
   useEffect(() => {
     if (showConfirmation) {
       cancelButton.current?.focus();
@@ -39,6 +43,21 @@ function Mode({ data, action }: { data: FleetState; action: Action }) {
   function cancel() {
     restoreFocus.current = true;
     setConfirming(false);
+    setTyped("");
+  }
+
+  async function goLive() {
+    if (typed !== phrase) return;
+    setFailed(null);
+    const changed = await action.run("mode", "Live mode on. Routing and runner launches start on the next tick.", async () => {
+      try {
+        return await api.setLiveMode(typed);
+      } catch (error) {
+        setFailed(liveReadinessError(error));
+        throw error;
+      }
+    }, false);
+    if (changed) cancel();
   }
 
   if (data.live) {
@@ -49,7 +68,7 @@ function Mode({ data, action }: { data: FleetState; action: Action }) {
           Switching to dry run stops new writes and launches; running jobs finish.
         </p>
         <div>
-          <Button disabled={busy} onClick={() => void action.run("mode", "Switched to dry run. No new runners start and no variables change.", () => api.setMode(false), false)}>
+          <Button disabled={busy} onClick={() => void action.run("mode", "Switched to dry run. No new runners start and no variables change.", () => api.setDryMode(), false)}>
             Switch to dry run
           </Button>
         </div>
@@ -66,7 +85,12 @@ function Mode({ data, action }: { data: FleetState; action: Action }) {
           <span className="font-semibold">Live mode is blocked:</span> {data.live_blocker} Fix <code className="font-mono">[runner]</code> in
           config.toml, then restart the controller.
         </p>
-      ) : confirming ? (
+      ) : !phrase ? (
+        <p className="text-[13px] leading-5">
+          Set <code className="font-mono">[readiness]</code> in config.toml to one approved repository and worker,
+          then restart the controller. Run <code className="font-mono">cipool readiness --configured</code> for details.
+        </p>
+      ) : showConfirmation ? (
         <div role="group" aria-label="Confirm live mode" className="flex flex-col gap-3 rounded-xl border border-warn/40 bg-warn-wash p-4"
           onKeyDown={(event) => {
             if (event.key === "Escape" && !busy) {
@@ -79,9 +103,13 @@ function Mode({ data, action }: { data: FleetState; action: Action }) {
             workers. Go live only with the owner&apos;s approval, after the dry-run acceptance checks in{" "}
             <Link href="/get-started/" className="font-medium underline underline-offset-2">Get started</Link>, starting with one canary repository.
           </p>
+          <label className="flex flex-col gap-1 text-[13px]">
+            <span>Type <code className="font-mono">{phrase}</code> to confirm</span>
+            <input className={INPUT} value={typed} onChange={(event) => setTyped(event.target.value)}
+              disabled={busy} autoComplete="off" spellCheck={false} />
+          </label>
           <div className="flex flex-wrap gap-2">
-            <Button variant="primary" disabled={busy}
-              onClick={() => void action.run("mode", "Live mode on. Routing and runner launches start on the next tick.", () => api.setMode(true), false).then(() => setConfirming(false))}>
+            <Button variant="primary" disabled={busy || typed !== phrase} onClick={() => void goLive()}>
               {action.pending === "mode" ? "Switching…" : "Yes, go live"}
             </Button>
             <Button ref={cancelButton} disabled={busy} onClick={cancel}>Cancel</Button>
@@ -90,6 +118,19 @@ function Mode({ data, action }: { data: FleetState; action: Action }) {
       ) : (
         <div>
           <Button ref={launchButton} variant="primary" disabled={busy} onClick={() => setConfirming(true)}>Go live…</Button>
+        </div>
+      )}
+      {readiness && (
+        <div className="flex flex-col gap-2 text-[13px]">
+          <p className="font-semibold">Readiness checks{readiness.repository && readiness.worker
+            ? ` for ${readiness.repository} on ${readiness.worker}` : ""}</p>
+          <ul className="space-y-2" aria-label="Failed or unknown readiness checks">
+            {readiness.checks.filter((check) => check.status === "fail" || check.status === "unknown").map((check) => (
+              <li key={check.check}>
+                <span className="font-mono">{check.check}</span> ({check.scope}, {check.status}). {check.reason}
+              </li>
+            ))}
+          </ul>
         </div>
       )}
     </div>

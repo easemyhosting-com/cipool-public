@@ -4,13 +4,20 @@ import contextlib, io, json, os, runpy, signal, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from cipool import cli
+from cipool import cli, readiness
 from cipool.db import DB
 from cipool.engine import Engine
 
 DIGEST = "ghcr.io/example/runner@sha256:" + "a" * 64
 GOOD_RUNNER = f'[runner]\nimage = "{DIGEST}"\nentrypoint = "/usr/local/bin/cipool-runner"\nuid = 1000\ngid = 1000\n'
 
+
+LIVE_PHRASE = "GO LIVE acct-one/app worker-a"
+LIVE_CONFIG = GOOD_RUNNER + (
+    '\n[readiness]\nrepository = "acct-one/app"\nworker = "worker-a"\n'
+    'egress_targets = ["lan=192.0.2.11:443"]\n'
+)
+PASSING = {"checks": [readiness.result("synthetic", "controller", "pass", "simulation", "Verified.")]}
 
 HUB = '[fleethub]\nurl = "https://fleethub.example"\n[fleethub.machines]\nworker-a = "res_synthetic01"\n'
 
@@ -107,6 +114,21 @@ class CLITestCase(unittest.TestCase):
              (now, "R" * 100))
         return db
 
+    def seed_live_scope(self):
+        db = self.db()
+        db.x("INSERT INTO owners(login) VALUES('acct-one')")
+        db.x("""INSERT INTO repos(full_name,owner,private,enabled,workflow_verified)
+                VALUES('acct-one/app','acct-one',1,1,1)""")
+        db.x("INSERT INTO machines(name,kind,enabled,slots) VALUES('worker-a','local',1,1)")
+        self.write_config(LIVE_CONFIG)
+        return db
+
+    def approve_live(self):
+        self.seed_live_scope()
+        with mock.patch.object(readiness, "report", return_value=PASSING):
+            code, _, _ = self.run_cli("mode", "live", "--confirm-live", LIVE_PHRASE)
+        self.assertEqual(code, 0)
+
     def make_engine(self, db, cfg=None):
         self.assertEqual(db.path, os.path.realpath(self.db_path))
         e = Engine(db, gh=self.gh, cfg=cfg, run=mock.Mock(side_effect=AssertionError("no shell in tests")))
@@ -160,7 +182,7 @@ class ReadCommandTests(CLITestCase):
         self.assertNotIn("fixed already", out)
 
     def test_status_reports_live_mode(self):
-        self.db().put("apply", "1")
+        self.approve_live()
         _, out, _ = self.run_cli("status")
         self.assertIn("mode: LIVE", out)
         self.assertIn("queue: 0 queued, 0 running", out)
@@ -274,16 +296,28 @@ class ChangeCommandTests(CLITestCase):
         self.assertEqual((code, out.strip()), (0, "ok"))
         self.assertFalse(self.db().is_live())
 
-    def test_mode_live_requires_pinned_runner(self):
-        with self.assertRaisesRegex(ValueError, "pinned by SHA-256 digest"):
-            self.run_cli("mode", "live")
+    def test_mode_live_requires_confirmation_even_with_a_pinned_runner(self):
+        self.seed_live_scope()
+        with mock.patch.object(readiness, "report") as probe:
+            code, _, errors = self.run_cli("mode", "live")
+        self.assertEqual(code, 1)
+        self.assertIn(LIVE_PHRASE, errors)
         self.assertFalse(self.db().is_live())
+        probe.assert_not_called()
 
-    def test_mode_live_with_verified_runner(self):
-        self.write_config(GOOD_RUNNER)
-        code, out, _ = self.run_cli("mode", "live")
+    def test_mode_live_with_scoped_passing_evidence(self):
+        self.seed_live_scope()
+        with mock.patch.object(readiness, "report", return_value=PASSING):
+            code, out, _ = self.run_cli("mode", "live", "--confirm-live", LIVE_PHRASE)
         self.assertEqual((code, out.strip()), (0, "ok"))
         self.assertTrue(self.db().is_live())
+
+    def test_mode_dry_with_unreadable_config_shape(self):
+        self.db().put("apply", "1")
+        self.write_config("[runner\n")
+        code, _, _ = self.run_cli("mode", "dry")
+        self.assertEqual(code, 0)
+        self.assertFalse(self.db().is_live())
 
     def test_prioritize_and_undo(self):
         self.on_engine = lambda e: setattr(e, "prioritize", mock.Mock(return_value=None))
@@ -348,13 +382,12 @@ class RouterDiscoverTests(CLITestCase):
             self.run_cli("router", "--apply")
 
     def test_router_apply_when_live(self):
-        self.write_config(GOOD_RUNNER)
-        self.db().put("apply", "1")
+        self.approve_live()
         rows = [dict(self.ROWS[0], applied=True, remaining=33.3)]
         self._mock_router(rows)
         code, out, _ = self.run_cli("router", "--apply")
         self.assertEqual(code, 0)
-        self.assertTrue(self.engines[0].router.run.call_args.kwargs["apply"])
+        self.assertTrue(self.engines[-1].router.run.call_args.kwargs["apply"])
         self.assertRegex(out, r"pool\s+11\s+200\s+33\s+yes")
         self.assertNotIn("dry run", out)
 
@@ -689,26 +722,41 @@ class ServeTests(CLITestCase):
         srv.server_close.assert_called_once_with()
         self.assertEqual(signal.getsignal(signal.SIGTERM), before)
 
-    def test_serve_live_requires_verified_runner(self):
-        with mock.patch.object(cli, "serve") as serve:
-            with self.assertRaises(ValueError):
-                self.run_cli("serve", "--live")
-        serve.assert_not_called()
+    def test_serve_live_requires_confirmation(self):
+        self.seed_live_scope()
+        (code, out, errors), *_ = self._serve("--live")
+        self.assertEqual(code, 0)
         self.assertFalse(self.db().is_live())
+        self.assertIn(LIVE_PHRASE, errors)
+        self.assertIn("continuing in dry run", errors)
+        self.assertIn("cipool dry-run", out)
 
-    def test_serve_saved_live_mode_requires_verified_runner(self):
-        self.db().put("apply", "1")
-        with mock.patch.object(cli, "serve") as serve:
-            with self.assertRaises(ValueError):
-                self.run_cli("serve")
-        serve.assert_not_called()
+    def test_serve_saved_live_without_approval_falls_back_to_dry(self):
+        db = self.seed_live_scope()
+        db.put("apply", "1")
+        with mock.patch.object(readiness, "report", return_value=PASSING):
+            (code, out, errors), *_ = self._serve()
+        self.assertEqual(code, 0)
+        self.assertFalse(db.is_live())
+        self.assertIn("Saved approval is missing", errors)
+        self.assertIn("cipool dry-run", out)
 
-    def test_serve_live_enables_mode(self):
-        self.write_config(GOOD_RUNNER)
-        (code, out, _), *_ = self._serve("--live", "--bind", "127.0.0.2")
+    def test_serve_live_enables_mode_with_confirmation_and_readiness(self):
+        self.seed_live_scope()
+        with mock.patch.object(readiness, "report", return_value=PASSING):
+            (code, out, _), *_ = self._serve("--live", "--confirm-live", LIVE_PHRASE, "--bind", "127.0.0.2")
         self.assertEqual(code, 0)
         self.assertTrue(self.db().is_live())
         self.assertIn("cipool LIVE · dashboard http://127.0.0.2:8787", out)
+
+    def test_serve_dry_discards_saved_approval_without_probing(self):
+        self.approve_live()
+        with mock.patch.object(readiness, "report") as probe:
+            (code, out, _), *_ = self._serve("--dry")
+        probe.assert_not_called()
+        self.assertEqual(code, 0)
+        self.assertFalse(self.db().is_live())
+        self.assertIn("cipool dry-run", out)
 
     def test_serve_rejects_non_loopback_bind(self):
         with mock.patch.object(cli, "serve") as serve:
@@ -744,7 +792,7 @@ class EntryPointTests(CLITestCase):
             seen["cfg"] = cfg
             return real(db, gh=self.gh, cfg=cfg)
         with mock.patch.object(cli, "Engine", side_effect=capture), contextlib.redirect_stdout(io.StringIO()):
-            cli.main(["--db", self.db_path, "--config", self.cfg_path, "mode", "dry"])
+            cli.main(["--db", self.db_path, "--config", self.cfg_path, "status"])
         self.assertEqual((seen["cfg"]["main_account"], seen["cfg"]["loop_interval_s"]), ("acct-main", 20))
 
     def test_package_main_invokes_cli_main(self):
