@@ -48,16 +48,18 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
    | Published image | `docker exec cipool sh -c 'ssh-keyscan -t ed25519 WORKER > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan'` | `docker exec cipool sh -c 'cat /tmp/worker.scan >> /run/cipool/ssh/known_hosts'` |
    | Kubernetes | Scan from a machine on the same network path | Update the `known_hosts` key of the `cipool-ssh` Secret, then restart the pod |
 
-   For a custom port, add `-p 2222` to the applicable scan and replace `WORKER` with the actual hostname.
-   `ssh-keyscan` does not resolve aliases from OpenSSH client configuration. For the published image, run:
+   `ssh-keyscan` does not read OpenSSH configuration. When the configured SSH endpoint uses a `HostKeyAlias`,
+   store the verified scan under that alias so strict host-key checking looks up the same name. For example, if
+   the SSH config says `HostKeyAlias worker-ci`, scan the endpoint and rewrite only the known-hosts field:
 
    ```sh
-   docker exec cipool sh -c 'ssh-keyscan -p 2222 -t ed25519 worker.example.test > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan'
+   docker exec cipool sh -c 'ssh-keyscan -p 2222 -t ed25519 worker.example.test > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan && awk "{\$1=\"worker-ci\"; print}" /tmp/worker.scan > /tmp/worker.alias.scan && ssh-keygen -lf /tmp/worker.alias.scan'
    ```
 
-   Compare the fingerprint with the one printed by bootstrap. If it matches, use the published-image pin command
-   above to append that same `/tmp/worker.scan`. For a worker reachable only through a proxy, obtain its host key
-   through an independently trusted path.
+   Compare the fingerprint with the one printed by bootstrap. If it matches, append `/tmp/worker.alias.scan` to
+   `/run/cipool/ssh/known_hosts` (or append its raw lines to the equivalent private file or Kubernetes Secret).
+   Without `HostKeyAlias`, retain the scan's original hostname field. For a worker reachable only through a
+   proxy, obtain its host key through an independently trusted path.
 
 4. **Register and check.** Enter the worker's SSH address, the login `cipool`, a class (always on, or
    opportunistic and used last) and a slot limit, then select **Register and check**. It checks SSH

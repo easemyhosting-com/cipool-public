@@ -310,7 +310,7 @@ One readiness check, shared by the UI, API and CLI, decides whether live mode is
 
 | ID | Task | P | Size | Accept |
 |---|---|---|---|---|
-| RTE-03 | Opt-in: cancel a job stranded on pool labels and re-run it once on hosted; never for deploy classes | P2 | L | Exactly one re-run, idempotency warning documented |
+| RTE-03 | Opt-in: cancel a job stranded on pool labels and re-run it once on hosted for eligible non-deploy jobs; never replay deploy-class jobs | P2 | L | Exactly one re-run for explicitly eligible jobs, an idempotency warning is documented, and deploy-class jobs are always excluded |
 | RTE-09 | Re-run only when the worker died, never on test failure | P3 | M | The classifier is tested |
 
 ---
