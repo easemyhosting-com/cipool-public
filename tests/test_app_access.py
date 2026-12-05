@@ -346,10 +346,10 @@ class TokenPriority(unittest.TestCase):
         # A root process gets no group exception: it must own the file outright.
         self.assertIn("another user", token_file_problem(st(0o440, uid=1000, gid=0), euid=0, egid=0))
 
-    def test_falls_back_to_gh_then_none(self):
+    def test_app_failure_fails_closed_then_none_without_app(self):
         class NoApp(self.App):
             def installation_token(self, o): return None
-        self.assertEqual(TokenProvider(self.gh(), app=NoApp()).resolve("a", "repo")[0], "gh")
+        self.assertEqual(TokenProvider(self.gh(), app=NoApp()).resolve("a", "repo"), ("app-unavailable", None))
         self.assertEqual(TokenProvider(self.gh(False), app=None).resolve("a", "repo"), ("none", None))
 
     def test_app_repo_listing_uses_installation_endpoint(self):
