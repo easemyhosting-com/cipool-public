@@ -171,6 +171,52 @@ class ExecutorPaths(unittest.TestCase):
         self.assertIn("--memory 2g", cmd[2])
         self.assertIn("--cpus 2", cmd[2])
 
+    def test_start_wraps_run_in_worker_lifetime_watchdog(self):
+        rec = Recorder()
+        ex = machines.LocalExecutor({"kind": "local"}, {**CFG, "max_job_seconds": 3600}, rec)
+        ex.start("r1", "o/r", "SECRETJIT")
+        cmd = rec.calls[0][0][2]
+        self.assertTrue(cmd.startswith("( trap '' HUP;"))
+        self.assertIn("sleep 4500 & p=$!; wait $p && docker rm -f r1 ) </dev/null", cmd)
+        self.assertIn("docker run -i --rm --name r1 ", cmd)
+        self.assertIn("docker container inspect r1 >/dev/null 2>&1 || kill $w 2>/dev/null; exit $s", cmd)
+        self.assertLess(cmd.index("docker run"), cmd.index("container inspect"))
+        self.assertNotIn("SECRETJIT", cmd)
+        self.assertEqual(rec.calls[0][1], "SECRETJIT\n")
+
+    def test_worker_lifetime_defaults_grace_and_podman(self):
+        rec = Recorder()
+        ex = machines.LocalExecutor({"kind": "local", "container_runtime": "podman"},
+                                    {**CFG, "worker_lifetime_grace_seconds": 60}, rec)
+        ex.start("r1", "o/r", "JIT")
+        self.assertIn(f"sleep {machines.MAX_JOB_SECONDS + 60} & p=$!; wait $p && podman rm -f r1 ", rec.calls[0][0][2])
+        self.assertEqual(machines.worker_lifetime_seconds(CFG), machines.MAX_JOB_SECONDS + 900)
+
+    def test_worker_lifetime_watchdog_disabled_leaves_plain_run(self):
+        rec = Recorder()
+        ex = machines.LocalExecutor({"kind": "local"}, {**CFG, "worker_lifetime_watchdog": False}, rec)
+        ex.start("r1", "o/r", "JIT")
+        cmd = rec.calls[0][0][2]
+        self.assertTrue(cmd.startswith("docker run -i --rm --name r1 "))
+        self.assertNotIn("sleep", cmd)
+        self.assertNotIn("rm -f", cmd)
+        self.assertIsNone(machines.worker_lifetime_seconds({"worker_lifetime_watchdog": False}))
+
+    def test_worker_lifetime_config_validation(self):
+        for bad in ({"worker_lifetime_watchdog": "no"}, {"worker_lifetime_grace_seconds": -1},
+                    {"worker_lifetime_grace_seconds": "900"}, {"worker_lifetime_grace_seconds": True},
+                    {"worker_lifetime_grace_seconds": machines.MAX_WORKER_LIFETIME_GRACE_SECONDS + 1}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "worker_lifetime"):
+                machines.validate_runner_config({**CFG, **bad})
+        machines.validate_runner_config({**CFG, "worker_lifetime_watchdog": False, "worker_lifetime_grace_seconds": 0})
+
+    def test_ssh_launch_carries_watchdog_to_worker(self):
+        rec = Recorder()
+        self.ssh(rec).start("r1", "o/r", "JIT")
+        remote = rec.calls[0][0][-1]
+        self.assertIn("wait $p && docker rm -f r1 )", remote)
+        self.assertIn("kill $w", remote)
+
     def test_stop_paths(self):
         rec = Recorder()
         machines.LocalExecutor({"kind": "local"}, CFG, rec).stop("bad name;")

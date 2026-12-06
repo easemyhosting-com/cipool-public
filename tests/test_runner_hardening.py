@@ -26,7 +26,8 @@ class Recorder:
 
 def docker_argv(**cfg):
     rec = Recorder()
-    machines.LocalExecutor({"kind": "local"}, {**CFG, **cfg}, rec).start("r1", "o/r", "JIT")
+    # The lifetime watchdog wraps the launch; these tests check the run arguments, so keep the plain command.
+    machines.LocalExecutor({"kind": "local"}, {"worker_lifetime_watchdog": False, **CFG, **cfg}, rec).start("r1", "o/r", "JIT")
     (cmd, stdin), = rec.calls
     assert cmd[:2] == ["sh", "-c"] and stdin == "JIT\n"
     return shlex.split(cmd[2])
@@ -71,7 +72,8 @@ class DockerReadOnly(unittest.TestCase):
     def test_ssh_worker_gets_the_same_quoted_command(self):
         rec = Recorder()
         m = {"name": "w", "kind": "ssh", "host": "w.example.test"}
-        machines.SSHExecutor(m, {**CFG, "read_only_root": True}, rec).start("r1", "o/r", "JIT")
+        machines.SSHExecutor(m, {**CFG, "read_only_root": True, "worker_lifetime_watchdog": False},
+                             rec).start("r1", "o/r", "JIT")
         (cmd, _), = rec.calls
         self.assertEqual(shlex.split(cmd[-1]), docker_argv(read_only_root=True))
 

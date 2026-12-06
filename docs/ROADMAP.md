@@ -32,7 +32,7 @@ Keep the existing primary controller in dry run. Code, simulation and isolated-s
 | **FIX-09 · Private SQLite state** | Implemented for new state. | Local fixtures under umask 022 verify private state and sidecars. Existing storage requires operator review. |
 | **FIX-10 · SSH connection checks** | Implemented. | Simulated checks use SSH configuration for aliases and custom ports and enforce safe client options. Real host and proxy verification remains open. |
 | **FIX-12 · Stuck-runner alerts** | Implemented. | Simulated default health passes produce one deduplicated alert while leaving the runner and worker unchanged. |
-| **FIX-07 · Docker/Podman job deadline** | Implemented in controller recovery. | Fake-clock tests cover expiry, persisted deadlines, unreachable workers and drain. Real Docker/Podman host behavior remains unverified; a disconnected worker cannot confirm cleanup and remains blocked with an owner recovery alert. |
+| **FIX-07 · Docker/Podman job deadline** | Implemented in controller recovery. | Fake-clock tests cover expiry, persisted deadlines, unreachable workers and drain. Real Docker/Podman host behavior remains unverified; a disconnected worker cannot confirm cleanup and remains blocked with an owner recovery alert. A worker-side lifetime watchdog (`runner.worker_lifetime_watchdog`, default on; grace `runner.worker_lifetime_grace_seconds`, default 900) removes a container whose job start the controller never observed. Simulated command tests cover it; its behavior on a real worker is unverified. |
 
 These can be selected independently of the larger first-batch fixes. They do not require enabling live mode.
 
@@ -52,6 +52,8 @@ If any prerequisite is inconclusive, keep that profile in dry run. A fresh first
 ## Phase 2 · Dependable everyday operation
 
 Promote work when the canary or later operator evidence exposes demand. Prove two authorized repositories or accounts under contention before expanding. Validate dollar and SKU billing against actual data, management of offline capacity, backup and restore, and one outside operator’s installation before broader claims. Add targeted workflow change checks, disk admission, runner inventory, credential rotation and per-job routing in that order when they address a measured issue. Keep the controller independently operable. Name three follow-ups now: reliable alert delivery (FIX-11), exhausted-allowance policy (RTE-08), and forecast (USE-01) after current-SKU billing and coverage are trustworthy. Treat early exhaustion as operator-reported demand. Verify its frequency and cost in the billing samples.
+
+**Planned, not built: per-device job duration tracking.** Record how long each completed job took, grouped by worker and repository, so the controller can later set per-device timers from observed history. Acceptance: real-service evidence from completed jobs is required before any adaptive timer is trusted; simulated data does not count.
 
 ### Contributor tooling and release operations (after Phase 0)
 

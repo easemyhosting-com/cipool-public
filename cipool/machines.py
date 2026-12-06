@@ -17,7 +17,7 @@ def valid_ssh_user(value):
 
 
 RUNNER_KEYS = ("image", "entrypoint", "uid", "gid", "memory", "cpus", "pids_limit", "read_only_root", "tmpfs_size",
-               "network", "max_job_seconds")
+               "network", "max_job_seconds", "worker_lifetime_watchdog", "worker_lifetime_grace_seconds")
 # A Docker network name the operator created on every Docker worker. No ':' (refuses container:<id>).
 NETWORK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 TMPFS_SIZE_RE = re.compile(r"([1-9][0-9]{0,5})([kmg])")
@@ -29,6 +29,10 @@ MAX_JOB_SECONDS = 5 * 24 * 60 * 60
 # cache), the listener's logs, HOME, and the directory the decoded JIT config is written to through symlinks.
 RUNNER_SCRATCH = ("/home/runner/_work", "/home/runner/_diag", "/home/runner/_home", "/home/runner/.cipool")
 RUNNER_HOME_DIR = "/home/runner/_home"
+# The worker removes its own container this long after max_job_seconds, even if the controller never saw the job
+# start or can no longer reach GitHub. The slack covers the wait for a job and the runner's startup.
+DEFAULT_WORKER_LIFETIME_GRACE_SECONDS = 900
+MAX_WORKER_LIFETIME_GRACE_SECONDS = 24 * 60 * 60
 
 
 def tmpfs_size(cfg):
@@ -59,6 +63,35 @@ def validate_hardening(cfg):
     deadline = cfg.get("max_job_seconds", MAX_JOB_SECONDS)
     if type(deadline) is not int or not 1 <= deadline <= MAX_JOB_SECONDS:
         raise ValueError(f"[runner] max_job_seconds must be a whole number from 1 to {MAX_JOB_SECONDS}")
+    if type(cfg.get("worker_lifetime_watchdog", True)) is not bool:
+        raise ValueError("[runner] worker_lifetime_watchdog must be true or false")
+    grace = cfg.get("worker_lifetime_grace_seconds", DEFAULT_WORKER_LIFETIME_GRACE_SECONDS)
+    if type(grace) is not int or not 0 <= grace <= MAX_WORKER_LIFETIME_GRACE_SECONDS:
+        raise ValueError("[runner] worker_lifetime_grace_seconds must be a whole number from 0 to "
+                         f"{MAX_WORKER_LIFETIME_GRACE_SECONDS}")
+
+
+def worker_lifetime_seconds(cfg):
+    """Seconds after launch at which the worker removes the container itself, or None when the watchdog is off."""
+    if not cfg.get("worker_lifetime_watchdog", True):
+        return None
+    return (cfg.get("max_job_seconds", MAX_JOB_SECONDS)
+            + cfg.get("worker_lifetime_grace_seconds", DEFAULT_WORKER_LIFETIME_GRACE_SECONDS))
+
+
+def with_lifetime_watchdog(engine, name, run_cmd, seconds):
+    """Wrap `run_cmd` in POSIX sh so the worker removes container `name` after `seconds`, without GitHub.
+
+    The watchdog ignores SIGHUP so it outlives a dropped SSH session, and keeps off the launch's stdin (the JIT
+    payload). When the run returns and the container is gone, the shell cancels the watchdog so it cannot remove a
+    later container with the same name. If the container is still there (only the client died), the watchdog stays.
+    """
+    target = shlex.quote(name)
+    remove = f"{engine} rm -f {target}"
+    watchdog = (f"( trap '' HUP; trap 'kill $p 2>/dev/null; exit 0' TERM; sleep {int(seconds)} & p=$!; "
+                f"wait $p && {remove} ) </dev/null >/dev/null 2>&1 &")
+    return (f"{watchdog} w=$!; {run_cmd}; s=$?; "
+            f"{engine} container inspect {target} >/dev/null 2>&1 || kill $w 2>/dev/null; exit $s")
 
 
 def validate_runner_config(cfg):
@@ -529,6 +562,9 @@ class Executor(WorkerBackend):
             parts += ["--network", c["network"]]
         parts += ["--entrypoint", c["entrypoint"], c["image"]]
         cmd = " ".join(shlex.quote(p) for p in parts)
+        lifetime = worker_lifetime_seconds(c)
+        if lifetime is not None:
+            cmd = with_lifetime_watchdog(self.engine, name, cmd, lifetime)
         self._launch(cmd, input=jit + "\n", on_failure=on_failure)
 
     def _launch(self, cmd, input, on_failure=None):
