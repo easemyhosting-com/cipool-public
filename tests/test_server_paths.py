@@ -383,6 +383,65 @@ class Writes(Base):
         self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "enabled": True})[0], 400)
         self.assertEqual(self.db.one("SELECT recovery_pending FROM managed_variables")["recovery_pending"], 1)
 
+    def test_f1_readmission_refuses_repository_replaced_after_review(self):
+        self.db.x("UPDATE repos SET github_id=7, enabled=0, workflow_verified=0 WHERE full_name='alice/api'")
+        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) "
+                  "VALUES('alice/api','alice',7,'pool',1,1)")
+        original = server._transaction
+
+        def discovery_replaces_first(db, statements):
+            # Discovery records a different repository under the same name after the reviewed row was read.
+            db.x("UPDATE repos SET github_id=8 WHERE full_name='alice/api'")
+            return original(db, statements)
+
+        payload = {"full_name": "alice/api", "enabled": True, "workflow_verified": True}
+        with patch.object(server, "_transaction", side_effect=discovery_replaces_first):
+            status, body = self.post("/api/v1/repo", payload)
+        self.assertEqual(status, 400)
+        self.assertIn("Review the replacement", body["error"])
+        self.assertEqual(self.db.one("SELECT enabled,workflow_verified FROM repos WHERE full_name='alice/api'"),
+                         {"enabled": 0, "workflow_verified": 0})
+        self.assertEqual(self.db.one("SELECT recovery_pending FROM managed_variables")["recovery_pending"], 1)
+        # Reviewing the replacement (a fresh read of the same identity) admits it.
+        self.assertEqual(self.post("/api/v1/repo", payload), (200, {"ok": True}))
+        self.assertEqual(self.db.one("SELECT enabled FROM repos WHERE full_name='alice/api'")["enabled"], 1)
+
+    def test_f1_same_identity_updates_still_work(self):
+        self.db.x("UPDATE repos SET github_id=7, enabled=0 WHERE full_name='alice/api'")
+        self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "enabled": True}), (200, {"ok": True}))
+        self.db.x("UPDATE repos SET github_id=NULL, enabled=0 WHERE full_name='alice/api'")
+        self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "enabled": True}), (200, {"ok": True}))
+
+    def test_f6_restore_with_ambiguous_write_names_unknown_outcome(self):
+        self.db.x("UPDATE repos SET github_id=7 WHERE full_name='alice/api'")
+        self.db.x("""INSERT INTO routing_write_intents(repo,owner,github_id,value,started_at,state)
+                     VALUES('alice/api','alice',7,'pool',1,'sending')""")
+        # No routing cycle holds the lock, so this 'sending' intent outlived its controller: never ownership.
+        status, body = self.post("/api/v1/repo", {"full_name": "alice/api", "restore_hosted": True})
+        self.assertEqual(status, 400)
+        self.assertIn("unknown outcome", body["error"])
+        self.assertIn("Confirm hosted", body["error"])
+        self.assertEqual(self.db.one("SELECT enabled FROM repos WHERE full_name='alice/api'")["enabled"], 0)
+
+    def test_f13_confirm_hosted_endpoint_reads_and_clears_without_readmitting(self):
+        self.db.x("UPDATE repos SET github_id=7, enabled=0, workflow_verified=0 WHERE full_name='alice/api'")
+        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) "
+                  "VALUES('alice/api','alice',7,'pool',1,1)")
+        self.db.raise_alert("hosted-recovery", "alice/api", "synthetic")
+        self.gh.repos["alice/api"] = {"id": 7}
+        self.gh.vars["alice/api"] = "pool"
+        status, body = self.post("/api/v1/repo-confirm-hosted", {"full_name": "alice/api"})
+        self.assertEqual(status, 400)
+        self.assertIn("not the JSON string", body["error"])
+        self.gh.vars["alice/api"] = '"ubuntu-latest"'  # The owner fixed it in GitHub with a personal token.
+        self.assertEqual(self.post("/api/v1/repo-confirm-hosted", {"full_name": "alice/api"}), (200, {"ok": True}))
+        self.assertIsNone(self.db.one("SELECT 1 FROM managed_variables WHERE repo='alice/api'"))
+        self.assertEqual(self.db.one("SELECT enabled,workflow_verified FROM repos WHERE full_name='alice/api'"),
+                         {"enabled": 0, "workflow_verified": 0})
+        self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind='hosted-recovery' AND resolved_at IS NULL"))
+        self.assertFalse([c for c in self.gh.calls if c[0] in ("PATCH", "POST") and "variables" in c[1]])
+        self.assertEqual(self.post("/api/v1/repo-confirm-hosted", {"full_name": 5})[0], 400)
+
     def test_priority(self):
         self.assertEqual(self.post("/api/priority", {"id": "1", "prioritized": True})[0], 400)
         self.assertEqual(self.post("/api/priority", {"id": 1, "prioritized": 1})[0], 400)

@@ -1,7 +1,7 @@
 """Billing router: per owner, pick hosted vs fleet and write CI_RUNNER only when it changes."""
-import datetime, itertools, json, math, time
+import copy, datetime, itertools, json, math, threading, time
 from dataclasses import dataclass
-from .github import GHError, RateLimited
+from .github import GHError, RateLimited, WriteRefused
 from .machines import machine_labels
 from . import telemetry, usage as usage_ledger
 
@@ -10,6 +10,93 @@ FLEET_DEFAULT = ["self-hosted", "fleet"]
 # Share of router_interval_s after a cycle starts during which it may start variable writes.
 WRITE_DEADLINE_FRACTION = 0.5
 DEFERRED = "cycle write deadline passed, deferred to the next cycle"
+# Hosted recovery runs first in each cycle. It may use at most this share of the write window from its start, and
+# never the final ROUTING_RESERVE share, which stays for ordinary routing. Every recovery step is bounded by it.
+RECOVERY_SHARE = 0.4
+ROUTING_RESERVE = 0.2
+VARIABLE = "CI_RUNNER"
+MANUAL_RESTORE = ('verify the exact repository in GitHub, set its existing CI_RUNNER value to the JSON string '
+                  '"ubuntu-latest" (including its quote characters), then use Confirm hosted '
+                  '(POST /api/v1/repo-confirm-hosted), which reads GitHub to verify the value and clears the '
+                  'recovery without re-admitting the repository')
+
+# A routing write is recorded here before it is sent. A confirmed write moves to managed_variables in the same
+# transaction that removes the intent. An intent left over from a stopped controller, or a send whose outcome is
+# unknown, becomes 'ambiguous': it is never ownership evidence, so it never enables automatic recovery.
+WRITE_INTENTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS routing_write_intents(
+  repo TEXT PRIMARY KEY, owner TEXT NOT NULL, github_id INTEGER, value TEXT NOT NULL, started_at REAL NOT NULL,
+  state TEXT NOT NULL DEFAULT 'sending', restore_requested INTEGER NOT NULL DEFAULT 0);
+"""
+
+
+def ensure_write_intents(db):
+    db.script(WRITE_INTENTS_SCHEMA)
+
+
+def _atomic(db, work):
+    """Run work(connection) in one immediate transaction, so other processes cannot interleave."""
+    with db._lock:
+        c = db._conn()
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            result = work(c)
+            c.commit()
+            return result
+        except BaseException:
+            c.rollback()
+            raise
+        finally:
+            if db._mem is None:
+                c.close()
+
+
+class _AppOnlyTokens:
+    """Installation credentials from the approved GitHub App only. Never a PAT or a gh login."""
+
+    def __init__(self, tokens):
+        self.app = getattr(tokens, "app", None)
+
+    def resolve(self, owner, purpose="repo"):
+        if purpose == "repo" and self.app is not None and self.app.configured():
+            token = self.app.installation_token(owner)
+            if token:
+                return "app", token
+        return "app-unavailable", None
+
+    def token(self, owner, purpose="repo"):
+        return self.resolve(owner, purpose)[1]
+
+    def kind(self, owner, purpose="repo"):
+        return self.resolve(owner, purpose)[0]
+
+
+class _BudgetExhausted(Exception):
+    """The recovery budget ended before a request finished. `sent` is True when a write may have gone out."""
+
+    def __init__(self, sent=False):
+        super().__init__("recovery budget exhausted")
+        self.sent = sent
+
+
+class _SendGate:
+    """Decides, under one lock, whether an abandoned request may still send or whether it already did."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._closed = self._opened = False
+
+    def open(self):
+        with self._lock:
+            if self._closed:
+                return False
+            self._opened = True
+            return True
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            return self._opened
 
 
 def fleet_value(labels=None):
@@ -123,6 +210,7 @@ class Router:
         self._completed_scans = {}  # login -> latest CompletedScan whose estimate had no unknown minutes
         self._slow_sync = set()  # logins whose last ledger sync took longer than the whole write window
         self._write_window = 0.0
+        ensure_write_intents(db)
 
     def _start_cycle(self):
         """No write may start after half the router interval, so the last one lands well within the next interval."""
@@ -196,6 +284,7 @@ class Router:
 
     def _run(self, apply, owner_filter, repo_filter, can_apply, rotate=True):
         self._start_cycle()
+        self._reconcile_write_intents()
         self._recover_hosted(apply, owner_filter, repo_filter, can_apply)
         accounts = []
         if repo_filter:
@@ -288,16 +377,126 @@ class Router:
         telemetry.DEFERRED_WRITES.set(len(self._deferred))
         return [row for o, *_ in accounts for row in decisions.get(o["login"], [])]
 
+    # --- routing write intents ----------------------------------------------------------------------------------
+    def _reconcile_write_intents(self):
+        """Runs under the router lock, so no routing write is in flight: a 'sending' intent outlived its controller."""
+        for intent in self.db.q("SELECT repo FROM routing_write_intents WHERE state='sending'"):
+            self._ambiguous_write(intent["repo"], "the controller stopped before it recorded the outcome")
+
+    def _ambiguous_write(self, repo, why):
+        self.db.x("UPDATE routing_write_intents SET state='ambiguous' WHERE repo=?", (repo,))
+        self.db.raise_alert(
+            "routing-write-ambiguous", repo,
+            f"{repo}: a CIPool CI_RUNNER write may have reached GitHub, but {why}. CIPool does not treat the current "
+            f"value as its own, so disable-and-restore cannot recover it automatically; {MANUAL_RESTORE}",
+            self.notify)
+
+    def _begin_write_intent(self, login, repo, github_id, value):
+        self.db.x("""INSERT INTO routing_write_intents(repo,owner,github_id,value,started_at,state,restore_requested)
+                     VALUES(?,?,?,?,?,'sending',0) ON CONFLICT(repo) DO UPDATE SET owner=excluded.owner,
+                     github_id=excluded.github_id,value=excluded.value,started_at=excluded.started_at,
+                     state='sending',restore_requested=0""", (repo, login, github_id, value, self.now()))
+
+    def _drop_write_intent(self, repo):
+        """Nothing reached GitHub. A restore requested meanwhile has no CIPool write to restore."""
+        def drop(c):
+            row = c.execute("SELECT restore_requested FROM routing_write_intents WHERE repo=? AND state='sending'",
+                            (repo,)).fetchone()
+            c.execute("DELETE FROM routing_write_intents WHERE repo=? AND state='sending'", (repo,))
+            pending = c.execute("SELECT 1 FROM managed_variables WHERE repo=? AND recovery_pending=1",
+                                (repo,)).fetchone()
+            return bool(row and row["restore_requested"] and not pending)
+        if _atomic(self.db, drop):
+            self.db.raise_alert("hosted-recovery", repo,
+                                f"{repo}: disabled while a routing write was pending; the write was not sent, so "
+                                f"CIPool has no recorded write to restore. {MANUAL_RESTORE}", self.notify)
+
+    def _confirm_write(self, login, repo, github_id, value):
+        """Record a confirmed write and remove its intent together, honoring a restore requested while it was sent."""
+        def confirm(c):
+            intent = c.execute("SELECT restore_requested FROM routing_write_intents WHERE repo=?", (repo,)).fetchone()
+            requested = int(bool(intent and intent["restore_requested"]))
+            c.execute("""INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending,
+                                                       recovery_status)
+                         VALUES(?,?,?,?,?,?,?) ON CONFLICT(repo) DO UPDATE SET owner=excluded.owner,
+                         github_id=excluded.github_id,value=excluded.value,updated_at=excluded.updated_at,
+                         recovery_pending=MAX(managed_variables.recovery_pending,excluded.recovery_pending),
+                         recovery_status=CASE WHEN excluded.recovery_pending=1 THEN 'pending'
+                                              ELSE managed_variables.recovery_status END""",
+                      (repo, login, github_id, value, self.now(), requested, "pending" if requested else ""))
+            c.execute("DELETE FROM routing_write_intents WHERE repo=?", (repo,))
+        _atomic(self.db, confirm)
+        self.db.resolve_alert("routing-write-ambiguous", repo)
+
+    # --- hosted recovery ---------------------------------------------------------------------------------------
+    def _app_client(self):
+        """A view of the GitHub client that can only authenticate as the approved App. It shares rate-limit state."""
+        client = copy.copy(self.gh)
+        client.tokens = _AppOnlyTokens(self.gh.tokens)
+        return client
+
+    def _bounded(self, deadline, fn, *args, gate=None, **kwargs):
+        """Run fn within the recovery budget. Wall-clock bounded, including App token minting and DNS.
+
+        A request still running at the deadline is abandoned: a read's late result is discarded, and a write whose
+        `gate` was not yet opened can no longer send. A write that may have been sent is reported as such.
+        """
+        remaining = deadline - self.now()
+        if remaining <= 0:
+            raise _BudgetExhausted()
+        result, done = {}, threading.Event()
+
+        def call():
+            try:
+                result["value"] = fn(*args, **kwargs)
+            except BaseException as error:  # handed back to the waiting thread
+                result["error"] = error
+            finally:
+                done.set()
+
+        threading.Thread(target=call, name="cipool-hosted-recovery", daemon=True).start()
+        if not done.wait(remaining):
+            raise _BudgetExhausted(sent=gate.close() if gate is not None else False)
+        if "error" in result:
+            raise result["error"]
+        return result["value"]
+
+    @staticmethod
+    def _same_repository(client, item):
+        """The repository GitHub serves at this name is the recorded private, unarchived repository ID."""
+        _, data = client.request(item["owner"], "GET", f"/repos/{item['repo']}")
+        return (isinstance(data, dict) and data.get("id") == item["github_id"] and data.get("private") is True
+                and data.get("archived") is False
+                and str(data.get("full_name", "")).casefold() == item["repo"].casefold())
+
+    @staticmethod
+    def _read_variable(client, owner, repo):
+        """Return {"value", "updated_at"}, or None when the variable does not exist."""
+        try:
+            status, data = client.request(owner, "GET", f"/repos/{repo}/actions/variables/{VARIABLE}")
+        except GHError as error:
+            if error.status == 404:
+                return None
+            raise
+        if status != 200 or not isinstance(data, dict) or not isinstance(data.get("value"), str):
+            raise GHError(status or 0, "unexpected variable response")
+        return {"value": data["value"], "updated_at": data.get("updated_at")}
+
+    def _complete_recovery(self, repo, value):
+        self.db.x("DELETE FROM managed_variables WHERE repo=?", (repo,))
+        self.db.x("UPDATE repos SET ci_runner=? WHERE full_name=?", (value, repo))
+        self.db.resolve_alert("hosted-recovery", repo)
+
     def _recover_hosted(self, apply, owner_filter, repo_filter, can_apply):
-        """Retry only explicit, durable recovery intents backed by a successful CIPool write."""
-        # Recovery shares the cycle's write window. Keep most of it available for ordinary routing,
-        # and never start a recovery write after the full deadline.
-        # Recovery runs first in every cycle, so it gets a guaranteed turn: at most 40% of the write window from its
-        # start, and never past the final fifth reserved for ordinary routing. Pending intents therefore always advance,
-        # and routing keeps at least 60% of the window. One read can still overrun the budget; the write guard rechecks
-        # the deadline before any PATCH.
-        recovery_deadline = min(self._write_deadline - self._write_window * 0.2,
-                                self.now() + self._write_window * 0.4)
+        """Retry only explicit, durable recovery intents backed by a successful CIPool write.
+
+        Recovery shares the cycle's write window and runs first. Every GitHub request it makes, including App token
+        minting, is bounded by the recovery deadline: at most RECOVERY_SHARE of the window from its start and never
+        into the final ROUTING_RESERVE share. Ordinary routing therefore keeps at least 1 - RECOVERY_SHARE of the
+        window. Recovery reads and writes use only the approved App credential.
+        """
+        recovery_deadline = min(self._write_deadline - self._write_window * ROUTING_RESERVE,
+                                self.now() + self._write_window * RECOVERY_SHARE)
 
         def may_recover():
             return (apply and self.db.is_live() and self.now() < recovery_deadline
@@ -309,6 +508,10 @@ class Router:
                           WHERE m.recovery_pending=1"""
         identity_fields = ("owner", "github_id", "value", "current_id", "current_owner", "current_name",
                            "private", "archived", "accessible")
+        identity_blocked = "blocked: repository identity, visibility, archive state, or access changed; " + MANUAL_RESTORE
+        changed_blocked = "blocked: CI_RUNNER changed after CIPool wrote it; CIPool will not overwrite it; " + MANUAL_RESTORE
+        missing_blocked = ("blocked: CI_RUNNER no longer exists in GitHub (HTTP 404); CIPool never creates it during "
+                           "recovery; " + MANUAL_RESTORE)
 
         def unchanged(item):
             # Discovery or a dashboard change may land while GitHub reads are outstanding. Re-read the
@@ -316,6 +519,7 @@ class Router:
             row = self.db.one(recovery_sql + " AND m.repo=?", (item["repo"],))
             return row is not None and all(row[field] == item[field] for field in identity_fields)
 
+        client = self._app_client()
         cursor = self.db.get("hosted_recovery_cursor", "")
         pending = self.db.q(recovery_sql + " ORDER BY CASE WHEN m.repo > ? THEN 0 ELSE 1 END, m.repo", (cursor,))
         for item in pending:
@@ -326,63 +530,162 @@ class Router:
             # Persist progress before network work. A slow or conflicting entry then cannot
             # keep later repositories behind it on every cycle; the ordering wraps at the end.
             self.db.put("hosted_recovery_cursor", item["repo"])
-            if (item["github_id"] is None or item["current_id"] != item["github_id"] or item["current_owner"] != item["owner"]
-                    or item["current_name"] != item["repo"] or item["private"] != 1
+            owner, repo = item["owner"], item["repo"]
+            if (item["github_id"] is None or item["current_id"] != item["github_id"] or item["current_owner"] != owner
+                    or item["current_name"] != repo or item["private"] != 1
                     or item["archived"] != 0 or item["accessible"] != 1):
-                status = "blocked: repository identity, visibility, archive state, or access changed"
-                self._recovery_status(item["repo"], status)
+                self._recovery_status(repo, identity_blocked)
                 continue
             try:
-                if self.gh._kind(item["owner"]) != "app":
-                    self._recovery_status(item["repo"], 'blocked: approved GitHub App credential unavailable; manually set the existing CI_RUNNER value to the JSON string "ubuntu-latest" (including its quote characters), then refresh inventory')
+                if self._bounded(recovery_deadline, client.tokens.kind, owner) != "app":
+                    self._recovery_status(repo, "blocked: approved GitHub App credential unavailable; recovery "
+                                                "never uses a personal token; " + MANUAL_RESTORE)
                     continue
                 if not may_recover():
                     break
-                self.gh.require_private_repo(item["owner"], item["repo"], item["github_id"])
-                if not may_recover():
-                    break
-                current = self.gh.get_variable(item["owner"], item["repo"])
-                if current == HOSTED:
-                    self.db.x("DELETE FROM managed_variables WHERE repo=?", (item["repo"],))
-                    self.db.x("UPDATE repos SET ci_runner=? WHERE full_name=?", (current, item["repo"]))
-                    self.db.resolve_alert("hosted-recovery", item["repo"])
-                    continue
-                if current != item["value"]:
-                    self._recovery_status(item["repo"], 'blocked: CI_RUNNER changed; verify the exact repository, then manually set its existing value to the JSON string "ubuntu-latest" (including its quote characters) and refresh inventory')
+                if not self._bounded(recovery_deadline, self._same_repository, client, item):
+                    self._recovery_status(repo, identity_blocked)
                     continue
                 if not may_recover():
                     break
-                identity_changed = []
+                observed = self._bounded(recovery_deadline, self._read_variable, client, owner, repo)
+                if observed is not None and observed["value"] == HOSTED:
+                    self._complete_recovery(repo, HOSTED)
+                    continue
+                if observed is None:
+                    self._recovery_status(repo, missing_blocked)
+                    continue
+                if observed["value"] != item["value"]:
+                    self._recovery_status(repo, changed_blocked)
+                    continue
+                if not may_recover():
+                    break
 
-                def may_write(item=item):
+                # GitHub's Variables API has no conditional update and no repository-ID-addressed endpoint. Just
+                # before the PATCH leaves, re-read the repository ID and the variable (value and updated_at) and
+                # refuse on any difference, then recheck admission last so an abandoned request cannot send late.
+                gate, conflict = _SendGate(), []
+
+                def guard(item=item, observed=observed, gate=gate, conflict=conflict):
+                    if not self._same_repository(client, item):
+                        conflict.append(identity_blocked)
+                        return False
+                    fresh = self._read_variable(client, item["owner"], item["repo"])
+                    if fresh != observed:
+                        conflict.append("hosted" if fresh is not None and fresh["value"] == HOSTED
+                                        else missing_blocked if fresh is None else changed_blocked)
+                        return False
                     if not may_recover():
                         return False
                     if not unchanged(item):
-                        identity_changed.append(True)
+                        conflict.append(identity_blocked)
                         return False
-                    return True
+                    return gate.open()
 
-                if not self.gh.set_variable(item["owner"], item["repo"], HOSTED, allow=may_write, create=False):
-                    if identity_changed and self.db.one(
-                            "SELECT 1 FROM managed_variables WHERE repo=? AND recovery_pending=1", (item["repo"],)):
-                        self._recovery_status(item["repo"], "blocked: repository identity, visibility, archive state, or access changed")
+                try:
+                    self._bounded(recovery_deadline, client.request, owner, "PATCH",
+                                  f"/repos/{repo}/actions/variables/{VARIABLE}", {"name": VARIABLE, "value": HOSTED},
+                                  before_send=guard, gate=gate)
+                except WriteRefused:
+                    if conflict == ["hosted"]:
+                        self._complete_recovery(repo, HOSTED)
+                    elif conflict:
+                        self._recovery_status(repo, conflict[0])
+                    elif not may_recover():
+                        break
                     continue
-                if not may_recover():
+                except _BudgetExhausted as error:
+                    if error.sent:
+                        self._recovery_status(repo, "blocked: hosted restore was sent but its outcome is unknown; "
+                                                    "the next cycle re-reads CI_RUNNER before any further write")
+                    break
+                except RateLimited:
+                    break
+                except GHError as error:
+                    if error.status == 404:
+                        self._recovery_status(repo, missing_blocked)
+                    elif error.status == 0 or error.status >= 500:
+                        self._recovery_status(repo, f"blocked: hosted restore outcome unknown (HTTP {error.status}); "
+                                                    "the next cycle re-reads CI_RUNNER before any further write")
+                    else:
+                        raise
                     continue
-                observed = self.gh.get_variable(item["owner"], item["repo"])
-                if observed != HOSTED:
-                    self._recovery_status(item["repo"], 'blocked: hosted restore read-back did not match; verify the exact repository, then manually set the existing CI_RUNNER value to the JSON string "ubuntu-latest" (including its quote characters)')
+
+                # Written. GitHub addresses the variable by name, so confirm the same repository ID still holds the
+                # name after the write, then read the value back.
+                try:
+                    same = self._bounded(recovery_deadline, self._same_repository, client, item)
+                    written = self._bounded(recovery_deadline, self._read_variable, client, owner, repo)
+                except _BudgetExhausted:
+                    self._recovery_status(repo, "blocked: hosted restore written; verification continues next cycle")
+                    break
+                if not same:
+                    self._recovery_status(repo, "blocked: repository identity changed around the hosted restore "
+                                                "write, so the write target is ambiguous; " + MANUAL_RESTORE)
                     continue
-                self.db.x("DELETE FROM managed_variables WHERE repo=?", (item["repo"],))
-                self.db.x("UPDATE repos SET ci_runner=? WHERE full_name=?", (observed, item["repo"]))
-                self.db.resolve_alert("hosted-recovery", item["repo"])
+                if written is None or written["value"] != HOSTED:
+                    self._recovery_status(repo, "blocked: hosted restore read-back did not match; " + MANUAL_RESTORE)
+                    continue
+                self._complete_recovery(repo, HOSTED)
+            except _BudgetExhausted:
+                break
+            except RateLimited:
+                break
             except Exception as error:
-                status = f'blocked: GitHub recovery unavailable ({getattr(error, "status", "access error")}); verify the exact repository, then manually set its existing CI_RUNNER value to the JSON string "ubuntu-latest" (including its quote characters)'
-                self._recovery_status(item["repo"], status)
+                status = (f'blocked: GitHub recovery unavailable ({getattr(error, "status", "access error")}); '
+                          + MANUAL_RESTORE)
+                self._recovery_status(repo, status)
 
     def _recovery_status(self, repo, detail):
         self.db.x("UPDATE managed_variables SET recovery_status=? WHERE repo=?", (detail, repo))
         self.db.raise_alert("hosted-recovery", repo, detail, self.notify)
+
+    def confirm_hosted(self, repo):
+        """Owner action after a manual fix: verify by reading GitHub that CI_RUNNER is hosted, then clear CIPool's
+        pending recovery and unconfirmed write records. It never writes to GitHub and never re-admits the repository.
+        Returns None on success or a message. Reads may use any repository credential, including a PAT.
+        """
+        if not isinstance(repo, str) or not repo:
+            return "full_name is required"
+        with self.db.operation("router", blocking=False) as acquired:
+            if not acquired:
+                return "A routing cycle is running. Retry when it finishes."
+            managed = self.db.one("SELECT * FROM managed_variables WHERE repo=? AND recovery_pending=1", (repo,))
+            intent = self.db.one("SELECT * FROM routing_write_intents WHERE repo=?", (repo,))
+            current = self.db.one("SELECT owner, github_id FROM repos WHERE full_name=?", (repo,))
+            record = managed or intent
+            if record is None:
+                return "This repository has no pending hosted recovery or unconfirmed CIPool write."
+            if (current is None or record["github_id"] is None or current["github_id"] != record["github_id"]
+                    or current["owner"] != record["owner"]):
+                return "The recorded repository identity no longer matches inventory; refresh inventory and review it."
+            item = {"owner": record["owner"], "repo": repo, "github_id": record["github_id"]}
+            try:
+                same_before = self._identity_only(item)
+                observed = self._read_variable(self.gh, item["owner"], repo)
+                same_after = self._identity_only(item)
+            except GHError as error:
+                return f"GitHub could not be read (HTTP {error.status}); retry after checking access."
+            if not (same_before and same_after):
+                return "GitHub serves a different repository under this name; CIPool cannot confirm it."
+            if observed is None or observed["value"] != HOSTED:
+                return 'CI_RUNNER is not the JSON string "ubuntu-latest" yet; set it in GitHub, then confirm again.'
+
+            def clear(c):
+                c.execute("DELETE FROM managed_variables WHERE repo=? AND github_id IS ? AND recovery_pending=1",
+                          (repo, item["github_id"]))
+                c.execute("DELETE FROM routing_write_intents WHERE repo=? AND github_id IS ?", (repo, item["github_id"]))
+                c.execute("UPDATE repos SET ci_runner=? WHERE full_name=?", (HOSTED, repo))
+            _atomic(self.db, clear)
+            self.db.resolve_alert("hosted-recovery", repo)
+            self.db.resolve_alert("routing-write-ambiguous", repo)
+            return None
+
+    def _identity_only(self, item):
+        """The repository at this name has the recorded ID; visibility is not required for a read-only check."""
+        _, data = self.gh.request(item["owner"], "GET", f"/repos/{item['repo']}")
+        return (isinstance(data, dict) and data.get("id") == item["github_id"]
+                and str(data.get("full_name", "")).casefold() == item["repo"].casefold())
 
     def _forget_slow_sync(self, logins):
         """After a full cycle, drop accounts no longer routed and close slow-sync alerts that no longer apply."""
@@ -614,6 +917,29 @@ class Router:
                                 AND r.private=1 AND r.accessible=1 AND r.archived=0 AND r.workflow_verified=1""",
                            (repo, owner, github_id, observation.usage_mode)) is not None
 
+    def _send_routing_write(self, login, repo, github_id, value, allowed):
+        """Persist the write intent, send the write, and classify its outcome. True only for a confirmed write.
+
+        A refusal or an HTTP 4xx rejection means nothing changed, so the intent is dropped. A lost connection or a
+        5xx response may or may not have applied, so the intent is kept as ambiguous. Any other exception leaves
+        the intent 'sending' for the next cycle to reconcile.
+        """
+        self._begin_write_intent(login, repo, github_id, value)
+        try:
+            sent = self.gh.set_variable(login, repo, value, allow=allowed)
+        except RateLimited:
+            self._drop_write_intent(repo)
+            raise
+        except GHError as error:
+            if 400 <= error.status < 500 or "credential unavailable" in str(error):
+                self._drop_write_intent(repo)
+            else:
+                self._ambiguous_write(repo, f"the request failed without a confirmed result (HTTP {error.status})")
+            raise
+        if not sent:
+            self._drop_write_intent(repo)
+        return sent
+
     def _apply_route(self, login, repo, github_id, target, value, reason, can_apply, observation):
         def allowed(deadline=True):
             # Read the database again: an observation taken earlier in this pass may be out of date.
@@ -632,13 +958,10 @@ class Router:
             changed = live != value
             if not allowed(deadline=changed):
                 return refused()
-            if changed and not self.gh.set_variable(login, repo, value, allow=allowed):
-                return refused()
             if changed:
-                self.db.x("""INSERT INTO managed_variables(repo,owner,github_id,value,updated_at)
-                              VALUES(?,?,?,?,?) ON CONFLICT(repo) DO UPDATE SET owner=excluded.owner,
-                              github_id=excluded.github_id,value=excluded.value,updated_at=excluded.updated_at""",
-                          (repo, login, github_id, value, self.now()))
+                if not self._send_routing_write(login, repo, github_id, value, allowed):
+                    return refused()
+                self._confirm_write(login, repo, github_id, value)
             self.db.x("UPDATE repos SET ci_runner=? WHERE full_name=?", (value, repo))
             self.db.x("UPDATE owners SET last_target=? WHERE login=?", (target, login))
             self.db.resolve_alert("variable-write", repo)

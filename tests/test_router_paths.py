@@ -1,5 +1,8 @@
 """SIMULATED: router branches driven through the fake GitHub transport. No network."""
 import datetime
+import json
+import threading
+import time
 import unittest
 import urllib.parse
 from unittest import mock
@@ -7,7 +10,8 @@ from unittest import mock
 from prometheus_client import REGISTRY
 
 from cipool.github import GHError, ts
-from cipool.router import HOSTED, fleet_value, hosted_minutes
+from cipool.router import HOSTED, Router, fleet_value, hosted_minutes
+from cipool.server import apply_change
 from cipool.usage import DAY, HISTORY_LOOKBACK
 from test_cipool import NOW, add_machine, add_repo, make_engine
 
@@ -20,6 +24,24 @@ def item(**kw):
 
 def writes(g):
     return [c for c in g.calls if c[0] in ("PATCH", "POST") and "variables" in c[1]]
+
+
+class FakeApp:
+    """Stands in for the approved GitHub App; tokens are synthetic."""
+
+    def __init__(self):
+        self.token, self.on_mint = True, None
+
+    def configured(self):
+        return True
+
+    def installation_token(self, owner):
+        if self.on_mint:
+            self.on_mint()
+        return None if self.token is None else f"app-{owner}"
+
+    def invalidate_installation(self, owner):
+        pass
 
 
 class HostedMinutes(unittest.TestCase):
@@ -80,215 +102,435 @@ class RouterPaths(unittest.TestCase):
         self.assertEqual([r["repo"] for r in rows], ["alice/a1"])
         self.assertEqual(self.g.vars, {"alice/a1": fleet_value()})
 
-    def test_hosted_recovery_requires_exact_managed_value_and_identity(self):
-        self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
-        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) VALUES(?,?,?,?,?,1)",
-                  ("alice/a1", "alice", 44, fleet_value(), NOW))
+    # --- hosted recovery (SIMULATED: fake transport and fake App; no network) ----------------------------------
+    def _recovery(self, value=None, github_id=44, repo="alice/a1"):
+        """A pending recovery for repo, an App credential, and a transport whose requests tests can intercept."""
+        self.db.x("UPDATE repos SET github_id=? WHERE full_name=?", (github_id, repo))
+        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) "
+                  "VALUES(?,?,?,?,?,1)", (repo, repo.split("/")[0], github_id, fleet_value(), NOW))
         self.db.put("apply", 1)
+        self.g.repos[repo] = {"id": github_id}
+        self.g.vars[repo] = fleet_value() if value is None else value
+        self.app = FakeApp()
+        self.r.gh.tokens.app = self.app
+        self._hook_transport()
         self.r._start_cycle()
-        state = {"value": fleet_value(), "writes": []}
-        self.r.gh._kind = lambda owner: "app"
-        self.r.gh.require_private_repo = lambda *args: None
-        self.r.gh.get_variable = lambda *args: state["value"]
-        def write(owner, repo, value, **kwargs):
-            state["writes"].append((value, kwargs))
-            state["value"] = value
-            return True
-        self.r.gh.set_variable = write
+
+    def _hook_transport(self):
+        """Hooks see (method, path, headers) before the fake GitHub answers and may return a response instead."""
+        self.hooks, self.sent, self.updated_at = [], [], {}
+
+        def transport(method, url, headers, body):
+            path = url.replace("https://api.github.com", "")
+            self.sent.append((method, path, headers.get("Authorization")))
+            for hook in list(self.hooks):
+                response = hook(method, path)
+                if response is not None:
+                    return response
+            status, rh, raw = self.g(method, url, headers, body)
+            if method == "GET" and "/actions/variables/" in path and status == 200:
+                data = json.loads(raw)
+                data["updated_at"] = self.updated_at.get(path, "2026-01-01T00:00:00Z")
+                raw = json.dumps(data).encode()
+            return status, rh, raw
+
+        self.r.gh.transport = transport
+
+    def _count(self, method, fragment):
+        return len([c for c in self.sent if c[0] == method and fragment in c[1]])
+
+    def _status(self, repo="alice/a1"):
+        return self.db.one("SELECT recovery_pending,recovery_status FROM managed_variables WHERE repo=?", (repo,))
+
+    def test_hosted_recovery_requires_exact_managed_value_and_identity(self):
+        self._recovery()
         self.r._recover_hosted(True, "alice", "alice/a1", None)
-        self.assertEqual(state["value"], HOSTED)
-        self.assertEqual(state["writes"][0][0], HOSTED)
-        self.assertFalse(state["writes"][0][1]["create"])
-        self.assertTrue(callable(state["writes"][0][1]["allow"]))
+        self.assertEqual(self.g.vars["alice/a1"], HOSTED)
+        self.assertEqual(self._count("PATCH", "/variables/CI_RUNNER"), 1)
+        self.assertEqual(self._count("POST", "/variables"), 0, "recovery never creates the variable")
         self.assertIsNone(self.db.one("SELECT * FROM managed_variables WHERE repo='alice/a1'"))
 
     def test_hosted_recovery_completes_if_a_retry_already_observes_hosted(self):
-        self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
-        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) VALUES(?,?,?,?,?,1)",
-                  ("alice/a1", "alice", 44, fleet_value(), NOW))
-        self.db.put("apply", 1)
-        self.r._start_cycle()
-        self.r.gh._kind = lambda owner: "app"
-        self.r.gh.require_private_repo = lambda *args: None
-        self.r.gh.get_variable = lambda *args: HOSTED
-        self.r.gh.set_variable = lambda *args, **kwargs: self.fail("already-hosted recovery must not write")
+        self._recovery(value=HOSTED)
         self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertEqual(self._count("PATCH", "variables"), 0)
         self.assertIsNone(self.db.one("SELECT * FROM managed_variables WHERE repo='alice/a1'"))
         self.assertEqual(self.db.one("SELECT ci_runner FROM repos WHERE full_name='alice/a1'")["ci_runner"], HOSTED)
 
     def test_hosted_recovery_rechecks_admission_after_credential_resolution(self):
-        self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
-        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) VALUES(?,?,?,?,?,1)",
-                  ("alice/a1", "alice", 44, fleet_value(), NOW))
-        self.db.put("apply", 1)
-        self.r._start_cycle()
-        self.r.gh._kind = lambda owner: "app"
-        self.r.gh.require_private_repo = lambda *args: None
-        self.r.gh.get_variable = lambda *args: fleet_value()
-        writes_seen = []
-
-        def write(owner, repo, value, *, allow, create):
-            self.db.put("apply", 0)  # Simulate mode changing while credentials are resolved.
-            if allow():
-                writes_seen.append(value)
-                return True
-            return False
-
-        self.r.gh.set_variable = write
+        self._recovery()
+        self.app.on_mint = lambda: self.db.put("apply", 0)  # Mode changes while the App token is minted.
         self.r._recover_hosted(True, "alice", "alice/a1", None)
-        self.assertEqual(writes_seen, [])
-        self.assertIsNotNone(self.db.one("SELECT 1 FROM managed_variables WHERE repo='alice/a1'"))
+        self.assertEqual(self._count("PATCH", "variables"), 0)
+        self.assertEqual(self._status()["recovery_pending"], 1)
 
     def test_hosted_recovery_refuses_write_when_repository_is_replaced_during_read(self):
-        self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
-        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) VALUES(?,?,?,?,?,1)",
-                  ("alice/a1", "alice", 44, fleet_value(), NOW))
-        self.db.put("apply", 1)
-        self.r._start_cycle()
-        self.r.gh._kind = lambda owner: "app"
-        self.r.gh.require_private_repo = lambda *args: None
+        self._recovery()
 
-        def read_then_replace(*args):
-            # Discovery records a replacement repository with the same name while the read is outstanding.
-            self.db.x("UPDATE repos SET github_id=45 WHERE full_name='alice/a1'")
-            return fleet_value()
+        def replace_during_read(method, path):
+            if method == "GET" and path.endswith("/variables/CI_RUNNER"):
+                self.db.x("UPDATE repos SET github_id=45 WHERE full_name='alice/a1'")
 
-        self.r.gh.get_variable = read_then_replace
-        self.g.vars["alice/a1"] = fleet_value()
+        self.hooks.append(replace_during_read)
         self.r._recover_hosted(True, "alice", "alice/a1", None)
-        self.assertEqual(writes(self.g), [])
+        self.assertEqual(self._count("PATCH", "variables"), 0)
         self.assertEqual(self.g.vars["alice/a1"], fleet_value())
-        row = self.db.one("SELECT recovery_pending,recovery_status FROM managed_variables WHERE repo='alice/a1'")
-        self.assertEqual(row["recovery_pending"], 1)
-        self.assertIn("identity", row["recovery_status"])
+        self.assertEqual(self._status()["recovery_pending"], 1)
+        self.assertIn("identity", self._status()["recovery_status"])
 
-    def test_hosted_recovery_leaves_time_for_normal_routing(self):
-        self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
-        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) VALUES(?,?,?,?,?,1)",
-                  ("alice/a1", "alice", 44, fleet_value(), NOW))
-        self.db.put("apply", 1)
+    def _clock(self):
         clock = [NOW]
         self.r.now = lambda: clock[0]
         self.r._start_cycle()
-        self.r.gh._kind = lambda owner: "app"
-        self.r.gh.require_private_repo = lambda *args: clock.__setitem__(0, clock[0] + 235)
-        self.r.gh.get_variable = lambda *args: (clock.__setitem__(0, clock[0] + 10) or fleet_value())
-        writes_seen = []
-        self.r.gh.set_variable = lambda *args, **kwargs: writes_seen.append(args)
+        return clock
+
+    def _advance(self, clock, method, fragment, seconds):
+        def hook(m, path):
+            if m == method and path.endswith(fragment):
+                clock[0] += seconds
+        self.hooks.append(hook)
+
+    def test_hosted_recovery_leaves_time_for_normal_routing(self):
+        self._recovery()
+        clock = self._clock()
+        self._advance(clock, "GET", "/repos/alice/a1", 235)
         self.r._recover_hosted(True, "alice", "alice/a1", None)
-        self.assertEqual(writes_seen, [])
+        self.assertEqual(self._count("PATCH", "variables"), 0)
         self.assertLess(clock[0], self.r._write_deadline)
 
     def test_slow_successful_reads_can_reach_recovery_write(self):
-        self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
-        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) VALUES(?,?,?,?,?,1)",
-                  ("alice/a1", "alice", 44, fleet_value(), NOW))
-        self.db.put("apply", 1)
-        clock = [NOW]
-        self.r.now = lambda: clock[0]
-        self.r._start_cycle()
-        self.r.gh._kind = lambda owner: "app"
-        self.r.gh.require_private_repo = lambda *args: clock.__setitem__(0, clock[0] + 35)
-        self.r.gh.get_variable = lambda *args: (clock.__setitem__(0, clock[0] + 30) or fleet_value())
-        writes_seen = []
-        self.r.gh.set_variable = lambda owner, repo, value, **kwargs: writes_seen.append(value) or True
+        self._recovery()
+        clock = self._clock()
+        self._advance(clock, "GET", "/repos/alice/a1", 30)
+        self._advance(clock, "GET", "/variables/CI_RUNNER", 25)
         self.r._recover_hosted(True, "alice", "alice/a1", None)
-        self.assertEqual(writes_seen, [HOSTED])
+        self.assertEqual(self._count("PATCH", "variables"), 1)
+        self.assertEqual(self.g.vars["alice/a1"], HOSTED)
 
     def test_slow_first_app_resolution_retries_with_cached_token_next_cycle(self):
-        self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
-        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) VALUES(?,?,?,?,?,1)",
-                  ("alice/a1", "alice", 44, fleet_value(), NOW))
-        self.db.put("apply", 1)
+        self._recovery()
         self.r.cfg["router_interval_s"] = 400
-        clock = [NOW]
-        self.r.now = lambda: clock[0]
-        self.r._start_cycle()
-        resolutions = [0]
+        clock = self._clock()
+        mints = [0]
 
-        def resolve(owner):
-            resolutions[0] += 1
-            if resolutions[0] == 1:
+        def slow_first_mint():
+            mints[0] += 1
+            if mints[0] == 1:
                 clock[0] += 120  # Initial installation lookup and token mint; the App caches the token.
-            return "app"
 
-        self.r.gh._kind = resolve
-        self.r.gh.require_private_repo = lambda *args: clock.__setitem__(0, clock[0] + 30)
-        value = [fleet_value()]
-
-        def get_variable(*args):
-            clock[0] += 30
-            return value[0]
-
-        self.r.gh.get_variable = get_variable
-        writes_seen = []
-
-        def set_variable(owner, repo, updated, **kwargs):
-            writes_seen.append(updated)
-            value[0] = updated
-            return True
-
-        self.r.gh.set_variable = set_variable
+        self.app.on_mint = slow_first_mint
         self.r._recover_hosted(True, "alice", "alice/a1", None)
-        self.assertEqual(writes_seen, [])
+        self.assertEqual(self._count("PATCH", "variables"), 0)
         self.assertIsNotNone(self.db.one("SELECT 1 FROM managed_variables WHERE repo='alice/a1'"))
-
         self.r._start_cycle()
         self.r._recover_hosted(True, "alice", "alice/a1", None)
-        self.assertEqual(writes_seen, [HOSTED])
+        self.assertEqual(self._count("PATCH", "variables"), 1)
 
     def test_slow_recovery_rotates_to_later_repositories_next_cycle(self):
         add_repo(self.db, "alice/a2")
-        for repo, github_id in (("alice/a1", 44), ("alice/a2", 45)):
-            self.db.x("UPDATE repos SET github_id=? WHERE full_name=?", (github_id, repo))
-            self.db.x("""INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending)
-                         VALUES(?,?,?,?,?,1)""", (repo, "alice", github_id, fleet_value(), NOW))
-        self.db.put("apply", 1)
-        clock = [NOW]
-        self.r.now = lambda: clock[0]
-        self.r.gh._kind = lambda owner: "app"
-        self.r.gh.get_variable = lambda *args: fleet_value()
-        attempted_writes = []
-        self.r.gh.set_variable = lambda owner, repo, value, **kwargs: attempted_writes.append(repo) or True
-
-        def slow_first_repo(owner, repo, github_id):
-            if repo == "alice/a1":
-                clock[0] += 241
-
-        self.r.gh.require_private_repo = slow_first_repo
-        self.r._start_cycle()
+        self._recovery()
+        self.db.x("UPDATE repos SET github_id=45 WHERE full_name='alice/a2'")
+        self.db.x("""INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending)
+                     VALUES('alice/a2','alice',45,?,?,1)""", (fleet_value(), NOW))
+        self.g.repos["alice/a2"] = {"id": 45}
+        self.g.vars["alice/a2"] = fleet_value()
+        clock = self._clock()
+        self._advance(clock, "GET", "/repos/alice/a1", 241)
         self.r._recover_hosted(True, "alice", None, None)
         self.assertEqual(self.db.get("hosted_recovery_cursor"), "alice/a1")
-        self.assertEqual(attempted_writes, [])
-
+        self.assertEqual(self._count("PATCH", "variables"), 0)
         clock[0] = NOW + 100
         self.r._start_cycle()
         self.r._recover_hosted(True, "alice", None, None)
-        self.assertEqual(attempted_writes[0], "alice/a2")
+        patched = [c[1] for c in self.sent if c[0] == "PATCH"]
+        self.assertTrue(patched and "alice/a2" in patched[0], patched)
 
     def test_hosted_recovery_conflict_identity_loss_and_dry_mode_do_not_write(self):
-        self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
-        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) VALUES(?,?,?,?,?,1)",
-                  ("alice/a1", "alice", 44, fleet_value(), NOW))
-        writes_seen = []
-        self.r.gh._kind = lambda owner: "app"
-        self.r.gh.require_private_repo = lambda *args: None
-        self.r.gh.get_variable = lambda *args: "externally-changed"
-        self.r.gh.set_variable = lambda *args, **kwargs: writes_seen.append(args) or True
-        self.db.put("apply", 1)
-        self.r._start_cycle()
+        self._recovery(value="externally-changed")
         self.r._recover_hosted(True, "alice", "alice/a1", None)
-        self.assertEqual(writes_seen, [])
-        self.assertIn("blocked", self.db.one("SELECT recovery_status FROM managed_variables")["recovery_status"])
-        self.r.gh.get_variable = lambda *args: fleet_value()
+        self.assertEqual(self._count("PATCH", "variables"), 0)
+        self.assertIn("blocked", self._status()["recovery_status"])
+        self.g.vars["alice/a1"] = fleet_value()
         self.db.x("UPDATE repos SET github_id=45 WHERE full_name='alice/a1'")
         self.r._recover_hosted(True, "alice", "alice/a1", None)
-        self.assertEqual(writes_seen, [])
-        self.assertIn("identity", self.db.one("SELECT recovery_status FROM managed_variables")["recovery_status"])
+        self.assertEqual(self._count("PATCH", "variables"), 0)
+        self.assertIn("identity", self._status()["recovery_status"])
         self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
         self.db.put("apply", 0)
         self.r._recover_hosted(True, "alice", "alice/a1", None)
-        self.assertEqual(writes_seen, [])
+        self.assertEqual(self._count("PATCH", "variables"), 0)
+
+    def test_f5_intervening_edit_before_patch_is_never_overwritten(self):
+        """A maintainer edit after the first read is caught by the re-read just before the PATCH leaves."""
+        self._recovery()
+        reads = [0]
+
+        def maintainer_edits_after_first_read(method, path):
+            if method == "GET" and path.endswith("/variables/CI_RUNNER"):
+                reads[0] += 1
+                if reads[0] == 2:
+                    self.g.vars["alice/a1"] = '"maintainer-choice"'
+
+        self.hooks.append(maintainer_edits_after_first_read)
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertEqual(self._count("PATCH", "variables"), 0)
+        self.assertEqual(self.g.vars["alice/a1"], '"maintainer-choice"')
+        self.assertIn("will not overwrite", self._status()["recovery_status"])
+        self.assertEqual(self._status()["recovery_pending"], 1)
+
+    def test_f5_same_value_rewritten_after_first_read_is_not_overwritten(self):
+        """An external write that restores the same value still changes updated_at, which refuses the PATCH."""
+        self._recovery()
+        path = "/repos/alice/a1/actions/variables/CI_RUNNER"
+        reads = [0]
+
+        def rewrite(method, p):
+            if method == "GET" and p == path:
+                reads[0] += 1
+                if reads[0] == 2:
+                    self.updated_at[path] = "2026-01-02T00:00:00Z"
+
+        self.hooks.append(rewrite)
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertEqual(self._count("PATCH", "variables"), 0)
+        self.assertIn("blocked", self._status()["recovery_status"])
+
+    def test_f5_hosted_set_by_maintainer_before_patch_completes_without_write(self):
+        self._recovery()
+        reads = [0]
+
+        def maintainer_restores(method, path):
+            if method == "GET" and path.endswith("/variables/CI_RUNNER"):
+                reads[0] += 1
+                if reads[0] == 2:
+                    self.g.vars["alice/a1"] = HOSTED
+
+        self.hooks.append(maintainer_restores)
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertEqual(self._count("PATCH", "variables"), 0)
+        self.assertIsNone(self.db.one("SELECT * FROM managed_variables WHERE repo='alice/a1'"))
+
+    def _block_on(self, method, fragment):
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def hook(m, path):
+            if m == method and path.endswith(fragment):
+                release.wait(10)
+        self.hooks.append(hook)
+        return release
+
+    def test_f11_hung_recovery_read_is_cut_off_at_the_recovery_budget(self):
+        self._recovery()
+        self.r.cfg["router_interval_s"] = 1.0  # Write window 0.5 s; recovery budget 0.2 s of real time here.
+        self.r._start_cycle()
+        self._block_on("GET", "/variables/CI_RUNNER")
+        started = time.monotonic()
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0, "recovery must not hold the cycle past its budget")
+        self.assertEqual(self._count("PATCH", "variables"), 0)
+        self.assertEqual(self._status()["recovery_pending"], 1)
+
+    def test_f11_patch_cut_off_after_sending_is_reported_ambiguous_and_reread(self):
+        self._recovery()
+        self.r.cfg["router_interval_s"] = 1.0
+        self.r._start_cycle()
+        release = self._block_on("PATCH", "/variables/CI_RUNNER")
+        started = time.monotonic()
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertIn("outcome is unknown", self._status()["recovery_status"])
+        self.assertEqual(self._status()["recovery_pending"], 1)
+        release.set()
+        for _ in range(100):  # The abandoned PATCH lands later in the fake GitHub.
+            if self.g.vars["alice/a1"] == HOSTED:
+                break
+            time.sleep(0.01)
+        self.hooks.clear()
+        self.r.cfg["router_interval_s"] = 600
+        self.r._start_cycle()
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertIsNone(self.db.one("SELECT * FROM managed_variables WHERE repo='alice/a1'"))
+        self.assertEqual(self._count("PATCH", "variables"), 1, "the re-read found hosted; no second write")
+
+    def test_f14_recovery_uses_only_the_app_credential(self):
+        self._recovery()  # FakeTokens supplies a PAT for ordinary routing.
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        recovery = [auth for method, path, auth in self.sent]
+        self.assertTrue(recovery)
+        self.assertEqual(set(recovery), {"Bearer app-alice"}, "every recovery request, including the PATCH, is App-only")
+
+    def test_f14_unavailable_app_keeps_recovery_pending_without_pat_fallback(self):
+        self._recovery()
+        self.app.token = None  # The App cannot mint a token; a valid PAT is available.
+        self.assertEqual(self.r.gh.tokens.kind("alice"), "pat")
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertEqual(self._count("PATCH", "variables"), 0)
+        self.assertFalse([c for c in self.sent if c[2] == "Bearer tok-alice"], "no request with the PAT")
+        self.assertEqual(self._status()["recovery_pending"], 1)
+        self.assertIn("App credential unavailable", self._status()["recovery_status"])
+
+    def test_f15_variable_deleted_before_patch_is_blocked_and_never_created(self):
+        self._recovery()
+        self.hooks.append(lambda method, path: (404, {}, b'{"message":"Not Found"}')
+                          if method == "PATCH" else None)
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertEqual(self._count("POST", "variables"), 0)
+        self.assertEqual(self._status()["recovery_pending"], 1)
+        self.assertIn("no longer exists", self._status()["recovery_status"])
+        self.assertTrue(self.db.one("SELECT 1 FROM alerts WHERE kind='hosted-recovery' AND resolved_at IS NULL"))
+
+    def test_f16_repository_replaced_just_before_patch_is_not_written(self):
+        self._recovery()
+        reads = [0]
+
+        def transfer(method, path):
+            if method == "GET" and path == "/repos/alice/a1":
+                reads[0] += 1
+                if reads[0] == 2:  # The re-read just before the PATCH sees a different repository ID.
+                    self.g.repos["alice/a1"] = {"id": 99}
+
+        self.hooks.append(transfer)
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertEqual(self._count("PATCH", "variables"), 0)
+        self.assertIn("identity", self._status()["recovery_status"])
+
+    def test_f16_repository_replaced_around_patch_is_ambiguous_and_blocked(self):
+        self._recovery()
+
+        def transfer_during_patch(method, path):
+            if method == "PATCH":
+                self.g.repos["alice/a1"] = {"id": 99}
+
+        self.hooks.append(transfer_during_patch)
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertEqual(self._count("PATCH", "variables"), 1)
+        status = self._status()
+        self.assertEqual(status["recovery_pending"], 1)
+        self.assertIn("ambiguous", status["recovery_status"])
+
+    # --- first managed write intents (F9) and restore during a write (F6), SIMULATED -------------------------
+    def _intent(self, repo="alice/a1"):
+        return self.db.one("SELECT state,restore_requested FROM routing_write_intents WHERE repo=?", (repo,))
+
+    def test_f9_confirmed_write_is_recorded_without_leftover_intent(self):
+        self._hook_transport()
+        self.r.run(apply=True, owner_filter="alice")
+        self.assertEqual(self.db.one("SELECT value FROM managed_variables WHERE repo='alice/a1'")["value"],
+                         fleet_value())
+        self.assertIsNone(self._intent())
+
+    def test_f9_lost_connection_keeps_ambiguous_intent_not_ownership(self):
+        self._hook_transport()
+
+        def lost(method, path):
+            if method == "PATCH":
+                self.g.vars["alice/a1"] = fleet_value()  # GitHub applied it, but the response was lost.
+                raise GHError(0, "GitHub connection failed")
+
+        self.hooks.append(lost)
+        self.r.run(apply=True, owner_filter="alice")
+        self.assertIsNone(self.db.one("SELECT 1 FROM managed_variables WHERE repo='alice/a1'"))
+        self.assertEqual(self._intent()["state"], "ambiguous")
+        self.assertTrue(self.db.one("SELECT 1 FROM alerts WHERE kind='routing-write-ambiguous' AND key='alice/a1'"))
+        # The matching value is not ownership evidence: later cycles do not record a managed write for it.
+        self.hooks.clear()
+        self.db.x("UPDATE repos SET ci_runner='' WHERE full_name='alice/a1'")
+        self.r.run(apply=True, owner_filter="alice")
+        self.assertIsNone(self.db.one("SELECT 1 FROM managed_variables WHERE repo='alice/a1'"))
+        self.assertEqual(self._intent()["state"], "ambiguous")
+        error = apply_change(self.db, "repo", {"full_name": "alice/a1", "restore_hosted": True})
+        self.assertIn("unknown outcome", error)
+
+    def test_f9_controller_exit_after_send_is_reconciled_as_ambiguous_on_restart(self):
+        self._hook_transport()
+
+        def exits_after_send(method, path):
+            if method == "PATCH":
+                self.g.vars["alice/a1"] = fleet_value()
+                raise KeyboardInterrupt  # The controller stops before it records the outcome.
+
+        self.hooks.append(exits_after_send)
+        with self.assertRaises(KeyboardInterrupt):
+            self.r.run(apply=True, owner_filter="alice")
+        self.assertEqual(self._intent()["state"], "sending")
+        self.hooks.clear()
+        restarted = Router(self.db, self.r.gh, self.r.cfg, now=lambda: NOW)
+        restarted.run(apply=True, owner_filter="alice")
+        self.assertEqual(self._intent()["state"], "ambiguous")
+        self.assertIsNone(self.db.one("SELECT 1 FROM managed_variables WHERE repo='alice/a1'"))
+
+    def test_f9_rejected_write_drops_intent_and_later_confirmed_write_clears_ambiguity(self):
+        self._hook_transport()
+        self.db.x("""INSERT INTO routing_write_intents(repo,owner,github_id,value,started_at,state)
+                     VALUES('alice/a1','alice',NULL,'"old"',1,'ambiguous')""")
+        self.db.raise_alert("routing-write-ambiguous", "alice/a1", "synthetic")
+        self.hooks.append(lambda method, path: (422, {}, b"{}") if method == "PATCH" else None)
+        self.r.run(apply=True, owner_filter="alice")
+        self.assertIsNone(self._intent(), "a rejected write sent nothing; its intent is dropped")
+        self.hooks.clear()
+        self.r.run(apply=True, owner_filter="alice")
+        self.assertIsNotNone(self.db.one("SELECT 1 FROM managed_variables WHERE repo='alice/a1'"))
+        self.assertIsNone(self.db.one(
+            "SELECT 1 FROM alerts WHERE kind='routing-write-ambiguous' AND key='alice/a1' AND resolved_at IS NULL"))
+
+    def test_f6_restore_during_in_flight_first_write_queues_recovery(self):
+        self._hook_transport()
+        results = []
+
+        def restore_while_patch_in_flight(method, path):
+            if method == "PATCH":
+                results.append(apply_change(self.db, "repo", {"full_name": "alice/a1", "restore_hosted": True}))
+
+        self.hooks.append(restore_while_patch_in_flight)
+        self.r.run(apply=True, owner_filter="alice")
+        self.assertEqual(results, [None], "the restore is queued, not refused")
+        self.assertEqual(self.db.one("SELECT enabled FROM repos WHERE full_name='alice/a1'")["enabled"], 0)
+        self.assertEqual(self._status(), {"recovery_pending": 1, "recovery_status": "pending"})
+        self.assertIsNone(self._intent())
+
+    def test_f6_restore_before_send_refuses_write_and_alerts_for_manual_restore(self):
+        self._hook_transport()
+        results = []
+        original = self.r._begin_write_intent
+
+        def begin_then_restore(*args):
+            original(*args)  # The intent is persisted; the owner restores before the write is sent.
+            results.append(apply_change(self.db, "repo", {"full_name": "alice/a1", "restore_hosted": True}))
+
+        with mock.patch.object(self.r, "_begin_write_intent", side_effect=begin_then_restore):
+            self.r.run(apply=True, owner_filter="alice")
+        self.assertEqual(results, [None])
+        self.assertEqual(self._count("PATCH", "variables"), 0)
+        self.assertIsNone(self.db.one("SELECT 1 FROM managed_variables WHERE repo='alice/a1'"))
+        self.assertIsNone(self._intent())
+        alert = self.db.one("SELECT detail FROM alerts WHERE kind='hosted-recovery' AND key='alice/a1'")
+        self.assertIn("was not sent", alert["detail"])
+
+    def test_f13_confirm_hosted_clears_recovery_by_reading_without_readmitting(self):
+        self._recovery(value=HOSTED)
+        self.db.x("UPDATE repos SET enabled=0, workflow_verified=0 WHERE full_name='alice/a1'")
+        self.r.gh.tokens.app = None  # PAT-only owner: automatic recovery would refuse.
+        self.assertIsNone(self.r.confirm_hosted("alice/a1"))
+        self.assertEqual([c[0] for c in self.sent], ["GET", "GET", "GET"], "read-only")
+        self.assertEqual({c[2] for c in self.sent}, {"Bearer tok-alice"})
+        self.assertIsNone(self.db.one("SELECT 1 FROM managed_variables WHERE repo='alice/a1'"))
+        self.assertEqual(self.db.one("SELECT enabled,workflow_verified FROM repos WHERE full_name='alice/a1'"),
+                         {"enabled": 0, "workflow_verified": 0})
+
+    def test_f13_confirm_hosted_refuses_unless_github_reads_hosted(self):
+        self._recovery()
+        self.assertIn("not the JSON string", self.r.confirm_hosted("alice/a1"))
+        self.assertEqual(self._status()["recovery_pending"], 1)
+        self.g.vars["alice/a1"] = HOSTED
+        self.g.repos["alice/a1"] = {"id": 99}
+        self.assertIn("different repository", self.r.confirm_hosted("alice/a1"))
+        self.assertEqual(self._status()["recovery_pending"], 1)
+        self.assertEqual(self._count("PATCH", "variables") + self._count("POST", "variables"), 0)
+        self.assertIn("no pending", self.r.confirm_hosted("bob/b1"))
+        with self.db.operation("router"):
+            self.assertIn("routing cycle is running", self.r.confirm_hosted("alice/a1"))
 
     def test_enabled_unverified_repo_reads_billing_without_routing(self):
         self.db.x("UPDATE repos SET workflow_verified=0 WHERE full_name='alice/a1'")
