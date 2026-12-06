@@ -782,6 +782,8 @@ class Engine:
             executor.stop(r["name"])
         self.db.x("UPDATE runners SET state='gone', ended_at=? WHERE name=?", (self.now(), r["name"]))
         self.db.resolve_alert("cleanup-failed", r["name"])
+        # Confirmed removal closes the deadline alert on every path, including an operator's manual cleanup.
+        self.db.resolve_alert("job-deadline", r["name"])
         return True
 
     # --- worker health ---------------------------------------------------------

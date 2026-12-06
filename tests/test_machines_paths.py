@@ -173,7 +173,7 @@ class ExecutorPaths(unittest.TestCase):
 
     def test_start_wraps_run_in_worker_lifetime_watchdog(self):
         rec = Recorder()
-        ex = machines.LocalExecutor({"kind": "local"}, {**CFG, "max_job_seconds": 3600}, rec)
+        ex = machines.LocalExecutor({"kind": "local"}, {**CFG, "max_job_seconds": 3600, "worker_lifetime_watchdog": True}, rec)
         ex.start("r1", "o/r", "SECRETJIT")
         cmd = rec.calls[0][0][2]
         self.assertTrue(cmd.startswith("( trap '' HUP;"))
@@ -187,10 +187,12 @@ class ExecutorPaths(unittest.TestCase):
     def test_worker_lifetime_defaults_grace_and_podman(self):
         rec = Recorder()
         ex = machines.LocalExecutor({"kind": "local", "container_runtime": "podman"},
-                                    {**CFG, "worker_lifetime_grace_seconds": 60}, rec)
+                                    {**CFG, "worker_lifetime_watchdog": True, "worker_lifetime_grace_seconds": 60}, rec)
         ex.start("r1", "o/r", "JIT")
         self.assertIn(f"sleep {machines.MAX_JOB_SECONDS + 60} & p=$!; wait $p && podman rm -f r1 ", rec.calls[0][0][2])
-        self.assertEqual(machines.worker_lifetime_seconds(CFG), machines.MAX_JOB_SECONDS + 900)
+        self.assertEqual(machines.worker_lifetime_seconds({**CFG, "worker_lifetime_watchdog": True}),
+                         machines.MAX_JOB_SECONDS + 900)
+        self.assertIsNone(machines.worker_lifetime_seconds(CFG))
 
     def test_worker_lifetime_watchdog_disabled_leaves_plain_run(self):
         rec = Recorder()
@@ -212,7 +214,8 @@ class ExecutorPaths(unittest.TestCase):
 
     def test_ssh_launch_carries_watchdog_to_worker(self):
         rec = Recorder()
-        self.ssh(rec).start("r1", "o/r", "JIT")
+        machines.SSHExecutor({"name": "w", "kind": "ssh", "host": "w.example.test"},
+                             {**CFG, "worker_lifetime_watchdog": True}, rec).start("r1", "o/r", "JIT")
         remote = rec.calls[0][0][-1]
         self.assertIn("wait $p && docker rm -f r1 )", remote)
         self.assertIn("kill $w", remote)

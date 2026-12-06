@@ -427,6 +427,13 @@ deregistering it. A worker outage leaves the slot reserved and raises a deadline
 controller-driven cleanup is separate from startup grace and controller shutdown drain; real Docker/Podman host
 behavior has not been verified.
 
+There are two clocks. The controller deadline starts when GitHub records the job start and CIPool observes it. An
+optional worker lifetime watchdog starts when the container launches and removes it after `max_job_seconds` plus
+`worker_lifetime_grace_seconds` (900 by default). It is off by default (`worker_lifetime_watchdog = true` enables it).
+Because it starts at launch, it can stop a job earlier than the controller deadline if the job waited for assignment.
+It also does not survive a controller replacement and is not retried after a failed removal, so it is a partial bound,
+not a guarantee. It is unverified on real workers.
+
 To check what you are pinning: `docker buildx imagetools inspect ghcr.io/OWNER/cipool-runner@sha256:DIGEST`
 (platforms, provenance, SBOM) and `gh attestation verify
 oci://ghcr.io/OWNER/cipool-runner@sha256:DIGEST --owner OWNER`.

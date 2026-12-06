@@ -128,7 +128,7 @@ def apply_change(db, kind, d, *, dashboard_connection=None):
         if field == key:
             continue
         rule = fields.get(field, bool if field == "enabled" else None)
-        if field == "restore_hosted":
+        if field == "restore_hosted" and kind == "repo":
             continue
         if rule is bool:
             if type(value) is not bool:

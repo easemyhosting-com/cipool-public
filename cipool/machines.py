@@ -63,7 +63,7 @@ def validate_hardening(cfg):
     deadline = cfg.get("max_job_seconds", MAX_JOB_SECONDS)
     if type(deadline) is not int or not 1 <= deadline <= MAX_JOB_SECONDS:
         raise ValueError(f"[runner] max_job_seconds must be a whole number from 1 to {MAX_JOB_SECONDS}")
-    if type(cfg.get("worker_lifetime_watchdog", True)) is not bool:
+    if type(cfg.get("worker_lifetime_watchdog", False)) is not bool:
         raise ValueError("[runner] worker_lifetime_watchdog must be true or false")
     grace = cfg.get("worker_lifetime_grace_seconds", DEFAULT_WORKER_LIFETIME_GRACE_SECONDS)
     if type(grace) is not int or not 0 <= grace <= MAX_WORKER_LIFETIME_GRACE_SECONDS:
@@ -73,7 +73,7 @@ def validate_hardening(cfg):
 
 def worker_lifetime_seconds(cfg):
     """Seconds after launch at which the worker removes the container itself, or None when the watchdog is off."""
-    if not cfg.get("worker_lifetime_watchdog", True):
+    if not cfg.get("worker_lifetime_watchdog", False):
         return None
     return (cfg.get("max_job_seconds", MAX_JOB_SECONDS)
             + cfg.get("worker_lifetime_grace_seconds", DEFAULT_WORKER_LIFETIME_GRACE_SECONDS))
@@ -377,7 +377,7 @@ def attached_launch(run, args, input, on_failure=None):
                     exit_code = process.wait()
                 except Exception:
                     exit_code = None
-                if exit_code != 0 and on_failure is not None:
+                if isinstance(exit_code, int) and exit_code != 0 and on_failure is not None:
                     on_failure(exit_code)
 
             threading.Thread(target=watch_exit, daemon=True).start()
