@@ -255,6 +255,17 @@ class Engine:
                             WHERE r.enabled=1 AND r.private=1 AND r.archived=0 AND r.accessible=1
                               AND o.enabled=1 AND o.token_ok=1""")
 
+    def _collection_repos(self):
+        """Admitted repos, plus repos with tracked runners that were disabled after placement. A job that GitHub
+        started before disablement still needs its lifecycle recorded, or its runner never gets a deadline."""
+        admitted = self._repos()
+        names = {r["full_name"] for r in admitted}
+        tracked = self.db.q("""SELECT r.* FROM repos r JOIN owners o ON o.login=r.owner
+                               WHERE r.accessible=1 AND o.token_ok=1
+                                 AND r.full_name IN (SELECT repo FROM runners
+                                                     WHERE state IN ('starting','idle','busy','stopping'))""")
+        return admitted + [r for r in tracked if r["full_name"] not in names]
+
     def _upsert_job(self, repo, run, j):
         head = (run.get("head_repository") or {}).get("full_name")
         trusted = run.get("event") in ("push", "workflow_dispatch") and isinstance(head, str) and head.lower() == repo.lower()
@@ -282,7 +293,7 @@ class Engine:
                           (started, deadline, j["runner_name"]))
 
     def collect(self):
-        for r in self._repos():
+        for r in self._collection_repos():
             repo, owner = r["full_name"], r["owner"]
             poll_started = self.now()
             self.db.x("UPDATE repos SET jobs_checked_at=NULL WHERE full_name=?", (repo,))
@@ -677,7 +688,8 @@ class Engine:
             try:
                 cleaned = self._cleanup_runner(r, m, force=expired, can_apply=can_apply,
                                                reconcile_runtime=r["state"] == "stopping")
-                if expired and cleaned:
+                if cleaned:
+                    # Confirmed removal clears the alert even when the job finished before access returned.
                     self.db.resolve_alert("job-deadline", r["name"])
                 elif expired:
                     self.db.raise_alert("job-deadline", r["name"],
@@ -699,7 +711,10 @@ class Engine:
             except queue.Empty:
                 return
             row = self.db.one("SELECT state FROM runners WHERE name=? AND machine=?", (runner, machine))
-            if row and row["state"] != "gone":
+            if row and row["state"] == "gone":
+                # Cleanup already confirmed removal; a forced stop can still exit nonzero, which is not a launch failure.
+                continue
+            if row:
                 self.db.x("UPDATE runners SET state='stopping' WHERE name=? AND machine=?", (runner, machine))
             worker = self.db.one("SELECT fail_count FROM machines WHERE name=?", (machine,))
             if not worker:

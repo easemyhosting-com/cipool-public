@@ -1,5 +1,5 @@
 """Engine path coverage. SIMULATED: fake GitHub transport, fake shell, fixed clock. No network."""
-import io, json, os, tempfile, threading, unittest
+import io, json, os, tempfile, threading, time, unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -289,6 +289,54 @@ class SpawnAndReap(unittest.TestCase):
         self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "stopping")
         alert = self.db.one("SELECT detail FROM alerts WHERE kind='job-deadline' AND key='r1'")
         self.assertIn("cleanup is unconfirmed", alert["detail"])
+
+    def test_expired_alert_clears_when_cleanup_confirms_after_job_finished(self):
+        add_machine(self.db, "offline", online=0)
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                      VALUES('r1','offline','alice/app','busy',?,?,?)""", (NOW - 10, NOW - 9, NOW - 1))
+        self.e.reap(apply=True)
+        self.assertIsNotNone(self.db.one("SELECT 1 FROM alerts WHERE kind='job-deadline' AND key='r1' AND resolved_at IS NULL"))
+        # The job finished while the worker was unreachable: its deadline is cleared, and access returns.
+        self.db.x("UPDATE runners SET deadline_at=NULL WHERE name='r1'")
+        self.db.x("UPDATE machines SET online=1 WHERE name='offline'")
+        self.e.reap(apply=True)
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "gone")
+        self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind='job-deadline' AND key='r1' AND resolved_at IS NULL"))
+
+    def test_forced_stop_exit_after_confirmed_removal_does_not_back_off_worker(self):
+        self.db.x("UPDATE machines SET fail_count=0, backoff_until=0 WHERE name='m1'")
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('gone1','m1','alice/app','gone',?)", (NOW,))
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('pending1','m1','alice/app','starting',?)", (NOW,))
+        # docker rm -f kills the attached docker run, so its monitor reports a nonzero exit after removal.
+        self.e.launch_failures.put(("gone1", "m1"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='gone1'")["state"], "gone")
+        self.assertEqual(self.db.one("SELECT fail_count, backoff_until FROM machines WHERE name='m1'"),
+                         {"fail_count": 0, "backoff_until": 0})
+        self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind='spawn-failed' AND key='m1'"))
+        # An unresolved launch still stops the runner and backs the worker off.
+        self.e.launch_failures.put(("pending1", "m1"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='pending1'")["state"], "stopping")
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 1)
+
+    def test_job_started_before_repo_disable_still_sets_runner_deadline(self):
+        self.e.cfg["runner"]["max_job_seconds"] = 60
+        self.db.x("UPDATE repos SET enabled=0 WHERE full_name='alice/app'")
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','busy',?)", (NOW - 20,))
+        started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - 10))
+        self.g.runs_["alice/app"] = [{"id": 9, "status": "in_progress", "name": "CI", "event": "push",
+                                      "head_repository": {"full_name": "alice/app"}}]
+        self.g.jobs_[9] = [{"id": 9, "name": "job9", "status": "in_progress", "labels": [], "runner_name": "r1",
+                            "created_at": started, "started_at": started, "html_url": "u"}]
+        self.e.collect()
+        row = self.db.one("SELECT job_started_at, deadline_at FROM runners WHERE name='r1'")
+        self.assertEqual(row["deadline_at"], NOW - 10 + 60)
+        self.assertEqual(row["job_started_at"], NOW - 10)
+        # Admission stays closed: the disabled repo's queued work is not dispatched.
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        self.assertEqual(self.e.dispatch(apply=False), [])
 
     def test_persisted_deadline_survives_database_reopen(self):
         with tempfile.TemporaryDirectory() as d:
