@@ -20,6 +20,15 @@ import sys
 
 
 ZERO_SHA = "0" * 40
+
+# Commits already published on the public main branch whose author or committer
+# address was published before this rule. Each entry exempts only the pii.email
+# metadata finding for that exact commit. Content, secret, local-pattern and
+# other metadata checks still apply to these commits and to all new history.
+PUBLIC_HISTORY_EMAIL_EXEMPTIONS = frozenset({
+    "b2b27594c6ce8b9dc5366f3a40e93684c9ee3345",
+    "f9d88e92f282bd84c06452da0daf79ba49e7b52e",
+})
 ALLOW_MARKER = "hygiene: allow"
 
 ALLOWED_CONFIG_TOML = {
@@ -362,7 +371,10 @@ def scan_push(
         commits = run_git(repo_root, "rev-list", *rev_args).stdout.decode("utf-8", errors="replace").split()
         for commit in commits:
             raw = run_git(repo_root, "show", "-s", "--format=%an <%ae>%n%cn <%ce>%n%B", commit).stdout
-            findings.extend(scan_metadata(f"{commit[:8]}:commit", raw.decode("utf-8", errors="replace"), custom_patterns))
+            commit_findings = scan_metadata(f"{commit[:8]}:commit", raw.decode("utf-8", errors="replace"), custom_patterns)
+            if commit in PUBLIC_HISTORY_EMAIL_EXEMPTIONS:
+                commit_findings = [finding for finding in commit_findings if finding.rule != "pii.email"]
+            findings.extend(commit_findings)
             paths = run_git(repo_root, "diff-tree", "--root", "-m", "-r", "--no-commit-id",
                             "--name-only", "--diff-filter=ACMRT", "-z", commit).stdout
             for path in set(paths.split(b"\x00")) - {b""}:

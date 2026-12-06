@@ -214,6 +214,7 @@ class HygieneTests(unittest.TestCase):
             self.assertIn("local-pattern:.hygiene-local-patterns", proc_new_destination.stderr)
             self.assertNotIn(custom_word, proc_new_destination.stderr)
 
+
             # Staged scan on clean index succeeds.
             proc_staged = subprocess.run(
                 [sys.executable, str(REPO_ROOT / "scripts" / "check_hygiene.py"),
@@ -278,6 +279,48 @@ class HygieneTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PublicHistoryEmailExemption(unittest.TestCase):
+    def test_exemption_covers_only_the_listed_commit_email(self):
+        zero = "0" * 40
+        # Drop inherited GIT_* repository variables so every git call here
+        # addresses only the temporary repository.
+        inherited_env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        with mock.patch.dict(os.environ, inherited_env, clear=True), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            address = "person" + "@" + "synthetic-" + "corp.io"
+            env = {"GIT_AUTHOR_NAME": "Test", "GIT_COMMITTER_NAME": "Test",
+                   "GIT_AUTHOR_EMAIL": address, "GIT_COMMITTER_EMAIL": address,
+                   "PATH": os.environ["PATH"], "HOME": tmp}
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True, env=env)
+            (root / "notes.txt").write_text("clean start\n", encoding="utf-8")
+            subprocess.run(["git", "add", "notes.txt"], cwd=root, check=True, env=env)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=root, check=True, env=env)
+            first = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            private_ip = "10." + "20.30.40"
+            (root / "notes.txt").write_text(f"host {private_ip}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "notes.txt"], cwd=root, check=True, env=env)
+            subprocess.run(["git", "commit", "-q", "-m", "second"], cwd=root, check=True, env=env)
+            second = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            updates = [("refs/heads/export", second, "refs/heads/export", zero)]
+
+            findings, _ = check_hygiene.scan_push(root, updates, [])
+            rules = {finding.rule for finding in findings}
+            self.assertIn("pii.email", rules)
+            self.assertIn("pii.private-ip", rules)
+
+            with mock.patch.object(check_hygiene, "PUBLIC_HISTORY_EMAIL_EXEMPTIONS", frozenset({first})):
+                findings, _ = check_hygiene.scan_push(root, updates, [])
+            rules = {finding.rule for finding in findings}
+            self.assertIn("pii.email", rules, "only commits in the exemption list may skip the email finding")
+            self.assertIn("pii.private-ip", rules)
+
+            with mock.patch.object(check_hygiene, "PUBLIC_HISTORY_EMAIL_EXEMPTIONS", frozenset({first, second})):
+                findings, _ = check_hygiene.scan_push(root, updates, [])
+            rules = {finding.rule for finding in findings}
+            self.assertNotIn("pii.email", rules)
+            self.assertIn("pii.private-ip", rules, "exemption must not hide content findings")
 
 
 class GitleaksConfig(unittest.TestCase):
