@@ -69,6 +69,21 @@ describe("Repositories page", () => {
     });
   });
 
+  it("offers Confirm hosted only for a repository whose recovery is pending", async () => {
+    render(<RepositoriesPage />);
+    expect(within(await row("alice/api")).queryByRole("button", { name: "Confirm hosted for alice/api" })).not.toBeInTheDocument();
+  });
+
+  it("confirms a pending hosted recovery without re-admitting the repository", async () => {
+    withState((d) => {
+      d.repos = d.repos.map((r) => (r.full_name === "alice/api" ? { ...r, enabled: 0, recovery_pending: 1 } : r)) as typeof d.repos;
+    });
+    render(<RepositoriesPage />);
+    await userEvent.click(within(await row("alice/api")).getByRole("button", { name: "Confirm hosted for alice/api" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toMatchObject({ url: "/api/v1/repo-confirm-hosted", body: { full_name: "alice/api" }, headers: { "X-CiPool": "1" } });
+  });
+
   it("keeps public and archived repositories off the pool and explains unverified workflows", async () => {
     withState((d) => {
       d.repos = d.repos.map((r) =>

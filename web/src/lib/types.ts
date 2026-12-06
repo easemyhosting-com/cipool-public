@@ -197,6 +197,8 @@ export const RepoSchema = z.object({
   concurrent_jobs: time,
   ci_runner: text,
   workflow_verified: flag,
+  recovery_pending: flag.default(0),
+  recovery_status: z.string().default(""),
 });
 export const JobSchema = z.object({
   id: z.number().int(),

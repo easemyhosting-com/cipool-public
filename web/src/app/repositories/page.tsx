@@ -103,6 +103,15 @@ function RepoRow({ repo, fleetLabels, action }: { repo: Repo; fleetLabels: strin
             () => api.setRepo(repo.full_name, { enabled: false, restore_hosted: true }))}>
           {repo.enabled ? "Disable and restore hosted" : "Restore hosted"}
         </Button>
+        {repo.recovery_pending ? (
+          <Button size="sm" variant="secondary" disabled={action.pending !== null}
+            aria-label={`Confirm hosted for ${repo.full_name}`}
+            onClick={() => void action.run(`confirm:${repo.full_name}`,
+              `${repo.full_name}: hosted recovery confirmed.`,
+              () => api.confirmHosted(repo.full_name))}>
+            Confirm hosted
+          </Button>
+        ) : null}
         {!blocker ? (
           <Button size="sm" variant="secondary" disabled={action.pending !== null}
             aria-label={`${verificationAction} for ${repo.full_name}`}

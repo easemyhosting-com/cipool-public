@@ -1154,8 +1154,12 @@ class Engine:
             "now": now, "live": self.db.is_live(), "version": "0.0.1", "health": self.health(),
             "live_blocker": self.live_blocker,
             "owners": owners,
-            "repos": self.db.q("""SELECT full_name,owner,private,archived,enabled,priority,max_slots,expected_job_minutes,concurrent_jobs,
-                               ci_runner,workflow_verified,accessible FROM repos ORDER BY enabled DESC, priority DESC, full_name"""),
+            "repos": self.db.q("""SELECT r.full_name,r.owner,r.private,r.archived,r.enabled,r.priority,r.max_slots,
+                               r.expected_job_minutes,r.concurrent_jobs,r.ci_runner,r.workflow_verified,r.accessible,
+                               COALESCE(v.recovery_pending,0) AS recovery_pending,
+                               COALESCE(v.recovery_status,'') AS recovery_status
+                               FROM repos r LEFT JOIN managed_variables v ON v.repo=r.full_name
+                               ORDER BY r.enabled DESC, r.priority DESC, r.full_name"""),
             "machines": machines, "queue": jobs, "recent": done, "plan": self.last_plan,
             "plan_checked_at": self.plan_checked_at,
             "freshness_s": max(30, self.cfg["loop_interval_s"] * 3),

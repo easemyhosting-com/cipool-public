@@ -111,6 +111,8 @@ export const api = {
   /** One validated change to a worker; the controller applies all fields or none. */
   setMachine: (name: string, changes: MachineChanges) => post("machine", { name, ...changes }, OkSchema),
   setRepo: (fullName: string, changes: RepoChanges) => post("repo", { full_name: fullName, ...changes }, OkSchema),
+  /** Read-only on GitHub: verifies the repository ID and CI_RUNNER, then clears a blocked hosted recovery without re-admitting. */
+  confirmHosted: (fullName: string) => post("repo-confirm-hosted", { full_name: fullName }, OkSchema),
   setOwner: (login: string, changes: OwnerChanges) => post("owner", { login, ...changes }, OkSchema),
   resolveAlert: (id: number) => post("alert-resolve", { id }, OkSchema),
   /** Runs the router without applying anything; it reads usage from GitHub and writes no variables. */
