@@ -171,6 +171,9 @@ class TokenProvider:
         return self.resolve(owner, purpose)[0]
 
 
+APP_UNAVAILABLE_REASON = "GitHub App credential unavailable; verify the App installation and permissions"
+
+
 class GHError(Exception):
     def __init__(self, status, message=""):
         super().__init__(f"HTTP {status} {message}".strip())
@@ -240,6 +243,7 @@ class GH:
         self.rate = {}           # owner -> {"remaining": int, "reset": epoch}, for display
         self.limits = {}         # rate-limit bucket -> {"remaining", "limit", "reset"}
         self.backoff_until = {}  # rate-limit bucket -> epoch
+        self.token_failures = {}  # owner -> fixed reason from the last failed check_token (never a token or path)
 
     def _credential(self, owner, purpose):
         """Return (token, rate-limit bucket, source kind), including failure kind."""
@@ -268,7 +272,7 @@ class GH:
         tok, credential, kind = self._credential(owner, purpose)
         if not tok:
             if kind == "app-unavailable":
-                raise GHError(0, "GitHub App credential unavailable; verify the App installation and permissions")
+                raise GHError(0, APP_UNAVAILABLE_REASON)
             raise GHError(0, "credential unavailable")
         # Requests sent while limited risk banning the integration, so every caller of the credential waits.
         now = time.time()
@@ -327,7 +331,11 @@ class GH:
         return k(owner, purpose) if k else "pat"
 
     def check_token(self, owner, purpose="repo"):
-        """Status code only; the body is never returned."""
+        """Status code only; the body is never returned.
+
+        When the configured GitHub App has no installation token, `token_failures[owner]` keeps the fixed App
+        reason, so a missing credential reads differently from a connection failure. Both report status 0."""
+        self.token_failures.pop(owner, None)
         try:
             if purpose == "repo" and self._kind(owner) == "app":
                 s, _ = self.request(owner, "GET", "/installation/repositories?per_page=1")
@@ -336,6 +344,8 @@ class GH:
             login = (d or {}).get("login", "")
             return (s, login) if login.casefold() == owner.casefold() else (0, "")
         except GHError as e:
+            if e.status == 0 and e.args and e.args[0] == f"HTTP 0 {APP_UNAVAILABLE_REASON}":
+                self.token_failures[owner] = APP_UNAVAILABLE_REASON
             return e.status, ""
 
     def paged(self, owner, path, key=None, purpose="repo", use_etag=False):

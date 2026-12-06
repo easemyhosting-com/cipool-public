@@ -509,6 +509,31 @@ class Helpers(unittest.TestCase):
         self.assertEqual(self.gh((200, None)).check_token("demo-owner"), (0, ""))
         self.assertEqual(self.gh((401, {})).check_token("demo-owner"), (401, ""))
 
+    def test_check_token_keeps_the_app_reason_apart_from_a_connection_failure(self):
+        class AppTokens:
+            def resolve(self, owner, purpose="repo"): return "app-unavailable", None
+            def token(self, owner, purpose="repo"): return None
+            def kind(self, owner, purpose="repo"): return "app-unavailable"
+
+        sent = []
+        app = GH(AppTokens(), lambda *a: sent.append(a))
+        self.assertEqual(app.check_token("demo-owner"), (0, ""))
+        self.assertEqual(sent, [])  # nothing is sent and no other credential is tried
+        self.assertEqual(app.token_failures, {"demo-owner": gh_mod.APP_UNAVAILABLE_REASON})
+        self.assertNotIn("tok", app.token_failures["demo-owner"])
+
+        def down(*args):
+            raise GHError(0, "GitHub connection failed")
+
+        net = GH(StaticTokens(), down)
+        self.assertEqual(net.check_token("demo-owner"), (0, ""))
+        self.assertEqual(net.token_failures, {})  # a connection failure carries no App reason
+        # A later success clears an earlier reason.
+        app.tokens = StaticTokens(kind="app")
+        app.transport = Transport().push(200, {"repositories": []})
+        self.assertEqual(app.check_token("demo-owner"), (200, "demo-owner"))
+        self.assertEqual(app.token_failures, {})
+
     def test_paged_walks_pages_and_stops_on_short_page(self):
         full = [{"i": n} for n in range(100)]
         gh = self.gh((200, {"runners": full, "total_count": 101}), (200, {"runners": [{"i": 100}], "total_count": 101}))

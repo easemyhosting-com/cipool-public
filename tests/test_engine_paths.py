@@ -137,6 +137,48 @@ class Discovery(unittest.TestCase):
         self.assertEqual(db.one("SELECT accessible FROM repos WHERE full_name='carol/kept'")["accessible"], 1)
 
 
+class TokenFailureReasons(unittest.TestCase):
+    """SIMULATED: a fake token source and GitHub transport drive the real GH.check_token and Engine._discover."""
+
+    def discover_note(self, kind, transport):
+        from cipool.github import GH
+        e, db, g, _ = make_engine()
+
+        class Tokens:
+            refused = {}
+
+            def accounts(self): return ["dana"]
+            def kind(self, owner, purpose="repo"): return kind
+            def resolve(self, owner, purpose="repo"): return (kind, None if kind == "app-unavailable" else "tok")
+            def token(self, owner, purpose="repo"): return self.resolve(owner, purpose)[1]
+
+        e.gh = GH(Tokens(), transport)
+        e.discover()
+        return db.one("SELECT token_ok, token_note FROM owners WHERE login='dana'")
+
+    def test_missing_app_credential_and_connection_failure_show_different_reasons(self):
+        def down(method, url, headers, body):
+            raise GHError(0, "GitHub connection failed")
+
+        sent = []
+
+        def never(method, url, headers, body):
+            sent.append(url)
+            raise AssertionError("no request may be sent without a credential")
+
+        app = self.discover_note("app-unavailable", never)
+        net = self.discover_note("pat", down)
+        self.assertEqual(sent, [])  # no fallback to a gh login or any other credential
+        self.assertEqual(app["token_ok"], 0)
+        self.assertEqual(net, {"token_ok": 0, "token_note": "token check HTTP 0"})
+        self.assertIn("GitHub App credential unavailable", app["token_note"])
+        self.assertNotEqual(app["token_note"], net["token_note"])
+        # The note is the fixed App message and nothing else: no token, key or path.
+        self.assertEqual(app["token_note"],
+                         "token check failed: GitHub App credential unavailable; "
+                         "verify the App installation and permissions")
+
+
 class Collection(unittest.TestCase):
     def test_stale_run_records_completed_state(self):
         e, db, g, _ = make_engine()
@@ -361,6 +403,80 @@ class SpawnAndReap(unittest.TestCase):
         self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='pending1'")["state"], "stopping")
         self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 1)
 
+    def test_cleanup_does_not_mark_gone_when_container_appears_after_stop_saw_none(self):
+        """Order matters: pending is read first, then the runtime. A client that exits between them has already
+        created its container, so the later runtime read sees it."""
+        from cipool.machines import _mark_pending, launch_pending
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','stopping',?)", (NOW,))
+        _mark_pending("r1", 1)
+        original_run = self.e.run
+
+        def run(command, **kwargs):
+            result = original_run(command, **kwargs)
+            if "docker rm" in " ".join(command):
+                # The stop found no container. Now the launch creates it and its client exits.
+                self.sh.containers.add("r1")
+                _mark_pending("r1", -1)
+            return result
+
+        self.e.run = run
+        try:
+            m = self.db.one("SELECT * FROM machines WHERE name='m1'")
+            row = self.db.one("SELECT * FROM runners WHERE name='r1'")
+            self.assertFalse(self.e._cleanup_runner(row, m))
+            self.assertFalse(launch_pending("r1"))
+            self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "stopping")
+            # The next pass removes the container, then confirms it is gone.
+            self.e.run = original_run
+            self.assertTrue(self.e._cleanup_runner(self.db.one("SELECT * FROM runners WHERE name='r1'"), m))
+            self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "gone")
+        finally:
+            from cipool import machines
+            machines._PENDING_LAUNCHES.pop("r1", None)
+
+    def test_forced_stop_exit_while_deregistration_is_blocked_does_not_penalize_the_worker(self):
+        self.db.x("UPDATE machines SET fail_count=0, backoff_until=0 WHERE name='m1'")
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                      VALUES('r1','m1','alice/app','busy',?,?,?)""", (NOW - 100, NOW - 90, NOW - 1))
+        self.sh.containers.add("r1")
+
+        def runners(owner, repo):
+            raise GHError(502, "bad gateway")
+
+        self.e.gh.runners = runners
+        self.e.reap(apply=True)
+        self.assertNotIn("r1", self.sh.containers)  # the forced stop succeeded
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "stopping")  # still reserved
+        # The stopped client now exits nonzero.
+        self.e.launch_failures.put(("r1", "m1"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count, backoff_until FROM machines WHERE name='m1'"),
+                         {"fail_count": 0, "backoff_until": 0})
+        self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind='spawn-failed' AND key='m1'"))
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "stopping")
+        # An exit with no stop before it is still a launch failure.
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r2','m1','alice/app','starting',?)", (NOW,))
+        self.e.launch_failures.put(("r2", "m1"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 1)
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r2'")["state"], "stopping")
+        self.assertIsNotNone(self.db.one("SELECT 1 FROM alerts WHERE kind='spawn-failed' AND key='m1'"))
+
+    def test_failed_stop_does_not_hide_a_later_client_exit(self):
+        self.db.x("UPDATE machines SET fail_count=0, backoff_until=0 WHERE name='m1'")
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','stopping',?)", (NOW,))
+        original_run = self.e.run
+        self.e.run = lambda command, **kw: (SimpleNamespace(returncode=1, stdout="r1", stderr="busy")
+                                            if "docker rm" in " ".join(command) or "docker ps" in " ".join(command)
+                                            else original_run(command, **kw))
+        m = self.db.one("SELECT * FROM machines WHERE name='m1'")
+        with self.assertRaises(RuntimeError):
+            self.e._cleanup_runner(self.db.one("SELECT * FROM runners WHERE name='r1'"), m)
+        self.assertNotIn(("r1", "m1"), self.e.intentional_stops)
+        self.e.launch_failures.put(("r1", "m1"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 1)
+
     def test_job_started_before_repo_disable_still_sets_runner_deadline(self):
         self.e.cfg["runner"]["max_job_seconds"] = 60
         self.db.x("UPDATE repos SET enabled=0 WHERE full_name='alice/app'")
@@ -413,8 +529,10 @@ class SpawnAndReap(unittest.TestCase):
 
         self.e.gh.runners = runners
         self.e.reap(apply=True)
+        # A read-only runtime listing may happen before the runners callback sets draining; the cleanup writes
+        # (GitHub deregistration and container removal) must not.
         self.assertEqual(self.g.deleted, [])
-        self.assertEqual(self.sh.cmds, [])
+        self.assertEqual([c for c in self.sh.cmds if "rm" in " ".join(c).split()], [])
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
 
     def test_reap_rechecks_github_after_runtime_reconciliation(self):

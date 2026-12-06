@@ -85,13 +85,16 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds):
     The watchdog ignores SIGHUP so it outlives a dropped SSH session, and keeps off the launch's stdin (the JIT
     payload). When the run returns and the container is gone, the shell cancels the watchdog so it cannot remove a
     later container with the same name. If the container is still there (only the client died), the watchdog stays.
+    After the deadline the watchdog keeps removing the name for as long as the launch shell is alive, and once more
+    when it ends, so a container created late (a slow image pull) is still removed instead of escaping the timer.
     """
     target = shlex.quote(name)
     remove = f"{engine} rm -f {target}"
     watchdog = (f"( trap '' HUP; trap 'kill $p 2>/dev/null; exit 0' TERM; sleep {int(seconds)} & p=$!; "
-                f"wait $p && {remove} ) </dev/null >/dev/null 2>&1 &")
+                f"wait $p && {{ {remove}; while kill -0 $m 2>/dev/null; do sleep 1; {remove}; done; {remove}; }} "
+                f") </dev/null >/dev/null 2>&1 &")
     absent = f"out=$({engine} ps -aq --filter {shlex.quote('name=^' + name + '$')}) && [ -z \"$out\" ]"
-    return f"{watchdog} w=$!; {run_cmd}; s=$?; {absent} && kill $w 2>/dev/null; exit $s"
+    return f"m=$$; {watchdog} w=$!; {run_cmd}; s=$?; {absent} && kill $w 2>/dev/null; exit $s"
 
 
 def validate_runner_config(cfg):
@@ -440,7 +443,15 @@ def attached_launch(run, args, input, on_failure=None, name=None):
         try:
             threading.Thread(target=wait_then_release, daemon=True).start()
         except BaseException:
-            release()
+            # No thread to wait for the client: wait here, so the mark never ends while it may still run.
+            try:
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            finally:
+                release()
         raise
     release()
     if code:

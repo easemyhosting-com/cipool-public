@@ -135,6 +135,9 @@ class Engine:
         self.draining = threading.Event()
         # Launch monitor threads report outcomes here; the controller tick owns all database changes.
         self.launch_failures = queue.SimpleQueue()
+        # (runner, machine) pairs whose container this controller stopped on purpose. The attached client then
+        # exits nonzero, which is the expected result of the stop and not a failed launch.
+        self.intentional_stops = set()
         self.routing_preview = RoutingPreview(self)
 
     # --- notifications ------------------------------------------------------
@@ -201,7 +204,9 @@ class Engine:
                                        (login,))["account_type"] == "organization"
             status, _ = self.gh.check_token(login)
             refused = getattr(self.gh.tokens, "refused", {}).get(login)
+            app_reason = getattr(self.gh, "token_failures", {}).get(login)
             note = "" if status == 200 else (f"token file refused: {refused}" if refused
+                                             else f"token check failed: {app_reason}" if app_reason
                                              else f"token check HTTP {status}")
             self.db.x("UPDATE owners SET token_ok=?, token_note=?, token_kind=? WHERE login=?",
                       (1 if status == 200 else 0, note, self._token_kind(login) if status == 200 else "", login))
@@ -715,6 +720,11 @@ class Engine:
             except queue.Empty:
                 return
             row = self.db.one("SELECT state FROM runners WHERE name=? AND machine=?", (runner, machine))
+            if (runner, machine) in self.intentional_stops:
+                # The runner was stopped on purpose and stays reserved for deregistration retries. The worker
+                # launched and stopped it successfully, so it is not penalized for the client's exit.
+                self.intentional_stops.discard((runner, machine))
+                continue
             if row and row["state"] == "gone":
                 # Cleanup already confirmed removal; a forced stop can still exit nonzero, which is not a launch failure.
                 continue
@@ -729,6 +739,19 @@ class Engine:
                       (failures, "runner launch failed", until, machine))
             self.db.raise_alert("spawn-failed", machine, f"{machine}: runner launch failed",
                                 self.notify if self.db.is_live() else None)
+
+    def _stop_runner_container(self, executor, r, m):
+        """Stop a runner's container and record the stop as intentional, apart from any launch failure.
+
+        The mark goes up before the stop so a client exit it causes is never read as a failed launch. If the
+        stop itself raises, the mark comes down: an exit after a failed stop is still unexpected."""
+        key = (r["name"], m["name"])
+        self.intentional_stops.add(key)
+        try:
+            executor.stop(r["name"])
+        except BaseException:
+            self.intentional_stops.discard(key)
+            raise
 
     def _cleanup_runner(self, r, m, force=False, can_apply=None, reconcile_runtime=False):
         """Deregister a runner and remove its container. Returns False when busy or cleanup is blocked.
@@ -748,7 +771,7 @@ class Engine:
         if force:
             if not allowed():
                 return False
-            executor.stop(r["name"])
+            self._stop_runner_container(executor, r, m)
         registered = None
         if owner:
             registered = next((item for item in self.gh.runners(owner, repo) if item["name"] == r["name"]), None)
@@ -779,13 +802,14 @@ class Engine:
         if not force:
             if not allowed():
                 return False
-            executor.stop(r["name"])
+            self._stop_runner_container(executor, r, m)
         # A launch still running can create this container after the stop saw it absent. Keep the slot reserved
         # until that launch has ended; the next reap pass confirms the removal again.
         # Check the runtime again after the launch settles: a client can exit after an earlier absence check.
         if launch_pending(r["name"]) or r["name"] in executor.list():
             return False
         self.db.x("UPDATE runners SET state='gone', ended_at=? WHERE name=?", (self.now(), r["name"]))
+        self.intentional_stops.discard((r["name"], m["name"]))
         self.db.resolve_alert("cleanup-failed", r["name"])
         # Confirmed removal closes the deadline alert on every path, including an operator's manual cleanup.
         self.db.resolve_alert("job-deadline", r["name"])

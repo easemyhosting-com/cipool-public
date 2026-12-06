@@ -250,8 +250,10 @@ The router can display an exact billing balance as soon as an enabled account ha
 repository. Workflow verification is required before routing or dispatch can use that repository.
 
 Dry run starts no runners. Check running-job completion during drain in the owner-approved live canary.
-For live Docker and Podman workers, `[runner] max_job_seconds` bounds job runtime from GitHub's recorded start time.
-If an expired runner cannot be cleaned up because a worker is unreachable, its capacity stays reserved and the
+For live Docker and Podman workers, the controller enforces `[runner] max_job_seconds` from GitHub's recorded start time.
+If the controller is down or cannot reach a worker at the deadline, it cannot remove the container, so the job can run
+past the limit until cleanup succeeds. The worker-side lifetime watchdog (`worker_lifetime_watchdog`) is opt-in and off
+by default. If an expired runner cannot be cleaned up because a worker is unreachable, its capacity stays reserved and the
 deadline alert explains how to restore access and retry cleanup. This behavior is covered by simulated tests;
 real Docker/Podman host behavior remains unverified.
 Confirm slot sharing across accounts and repositories before expanding to multi-account live operation.
