@@ -19,6 +19,8 @@ describe("api client", () => {
     expect(liveReadinessError(new ApiError("refused", 409, { readiness: report }))).toEqual(report);
     expect(liveReadinessError(new ApiError("refused", 409, { readiness: { repository: 1 } }))).toBeNull();
     expect(liveReadinessError(new ApiError("refused", 409))).toBeNull();
+    // A runtime array can have named properties even though JSON arrays cannot.
+    expect(liveReadinessError(new ApiError("refused", 409, Object.assign([], { readiness: report })))).toBeNull();
     expect(liveReadinessError(new ApiError("refused", 409, "invalid body"))).toBeNull();
     expect(liveReadinessError(new ApiError("refused", 409, { error: "no report" }))).toBeNull();
     expect(liveReadinessError(new Error("network failure"))).toBeNull();

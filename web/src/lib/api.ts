@@ -33,7 +33,13 @@ const BOOTSTRAP_TIMEOUT_MS = 15000;
 const LIVE_CHECK_TIMEOUT_MS = 180000;
 
 export function liveReadinessError(error: unknown) {
-  if (!(error instanceof ApiError) || !error.body || typeof error.body !== "object" || !("readiness" in error.body)) {
+  if (
+    !(error instanceof ApiError) ||
+    !error.body ||
+    typeof error.body !== "object" ||
+    Array.isArray(error.body) ||
+    !("readiness" in error.body)
+  ) {
     return null;
   }
   return LiveReadinessSchema.safeParse(error.body.readiness).data ?? null;

@@ -87,6 +87,7 @@ describe("Settings page", () => {
     expect(checks).toHaveTextContent("image_pull (worker-a, unknown). Verify the digest.");
     expect(checks).toHaveTextContent("worker_rootless (worker-a, fail). Select the rootless context.");
     expect(checks).not.toHaveTextContent("repository_access");
+    expect(await section("Controller mode")).not.toHaveTextContent("Set [readiness] in config.toml");
   });
 
   it("shows readiness failures without naming scope when scope is unavailable", async () => {
@@ -104,8 +105,10 @@ describe("Settings page", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Go live…" }));
     await userEvent.type(screen.getByLabelText(/Type GO LIVE/), PHRASE);
     await userEvent.click(screen.getByRole("button", { name: "Yes, go live" }));
-    expect(await screen.findByText("Readiness checks")).toBeInTheDocument();
-    expect(screen.getByRole("list", { name: "Failed or unknown readiness checks" }))
+    const mode = await section("Controller mode");
+    expect(mode).toHaveTextContent("Set [readiness] in config.toml to one approved repository and worker");
+    expect(mode).toHaveTextContent("Readiness checks");
+    expect(within(mode).getByRole("list", { name: "Failed or unknown readiness checks" }))
       .toHaveTextContent("image_pull (worker, unknown). Verify the digest.");
   });
 

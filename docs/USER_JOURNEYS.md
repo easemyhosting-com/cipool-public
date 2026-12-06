@@ -1,6 +1,6 @@
 # CIPool user journeys
 
-**Current and planned journeys, 2026-12-05.** Baseline: public `main` at `b2b2759`. Epics (F01-F25) and child items are in [FEATURES.md](FEATURES.md), and the order of work is in [ROADMAP.md](ROADMAP.md).
+**Current and planned journeys, 2026-12-06.** Baseline: public `main` at `b2b2759`. Epics (F01-F25) and child items are in [FEATURES.md](FEATURES.md), and the order of work is in [ROADMAP.md](ROADMAP.md).
 
 Use J-01 to J-03 and J-07 for first run, J-08 for the canary, and J-21/J-23 for exit and rollback. The remaining IDs are scenarios to test when their parent feature is scheduled.
 
@@ -39,14 +39,26 @@ GitHub charges eligible CI compute against the account’s included allowance. A
 4. Install on selected private repositories. Authorize the billing read, or choose estimate mode.
 5. Add one worker (J-03). Run the routing preview and check the available readiness evidence.
 
-**Today:** *Partial.* Installation, repository access and billing are verified on real GitHub. Fresh App creation through the public HTTPS callback remains unverified. The manifest defaults to public visibility. The CLI can report readiness evidence for one repository and rootless Linux Docker worker.
+**Today:** *Partial.* A fresh private App completed its public HTTPS callback and was installed only on a selected private fixture repository. `cipool auth check` returned HTTP 200 for repository and billing access. A disabled worker passed its SSH/Docker connection check over Tailscale. The pending billing flow expired in the verified owner session and CIPool showed retry guidance. No new flow was started, so explicit consent denial/cancellation remains unverified.
+
+**Local browser check:** A fresh isolated dry-run controller was checked at 390 CSS px in a touch-enabled iPhone browser context. This was not a physical phone and did not exercise GitHub consent. There was no horizontal overflow. Touch activated the owner/name fields, organization checkbox, permission disclosure and Settings navigation. Keyboard activation reached the skip link, Settings and permission disclosure. The GitHub submission remained disabled. In this fixture, `cipool auth check` returned `(none)`; `cipool router` without `--apply` confirmed no `CI_RUNNER` write. Read-only state showed `live:false`, no repositories or workers, an empty queue and no runners. No routing write or runner launch occurred.
+
+The manifest defaults to public visibility. The CLI can report readiness evidence for one repository and rootless Linux Docker worker.
 **Complete when:** a fresh operator reaches a healthy dry run through the documented path. Cancelled, denied and timed-out steps each give a next action, and the operator can return after a restart. Desktop, phone and keyboard all work.
 **Epics:** F01, F02, F03, F06
 
-### J-02 · Bring in another account (Operator, Account owner)
-The account owner installs the App on chosen private repositories and authorizes the billing read, or the operator sets estimate mode. App configuration, installation, repository access and billing show as separate states. Pending and denied consent are distinguished from verified consent.
-**Today:** *Works* for personal accounts.
-**Complete when:** a second account authorizes its own installation without exposing unrelated repositories or machines.
+### J-02 · Bring another account into the shared controller (Operator, Account owner)
+1. The operator confirms the intended controller is in dry run and identifies the existing public GitHub App. A private App can only be installed on its owner account, so it cannot serve a second account. The first account's installation and repository selection stay unchanged.
+2. The second account owner opens that App's installation link while signed in to their own GitHub account. Before approving, they review the App's permission disclosure. They select only the private repositories they want CIPool to discover.
+3. The owner returns to CIPool. The operator refreshes inventory and confirms the new account and selected repositories appear under the correct account. Newly discovered repositories stay disabled until separately reviewed and explicitly admitted.
+4. For a personal account, its owner separately authorizes `Plan: read` through Device Flow after reviewing the billing permission disclosure. Complete one account's flow at a time. A pending, denied or expired flow must show a retry step and must not be reported as authorized. Organization billing uses the installation permission and does not use personal Device Flow.
+5. Run `cipool auth check` and record repository access and billing access separately for each account. A 200 response for both confirms those reads. If billing consent is declined, estimate mode remains available; do not reuse one account's approval for another.
+6. Confirm the new account's repositories remain disabled and the controller stays in dry run. Preserve the first account's existing settings. The queue and runner counts should not increase, and the flow must not write a `CI_RUNNER` variable or launch a runner.
+
+The controller is operated by one trusted owner and does not provide tenant isolation. Connected accounts share its queue and worker capacity; account and repository selection must therefore stay explicit.
+
+**Today:** *Partial.* The shared App installation path, private repository selection, separate personal billing authorization and dry-run checks are documented. Real-service verification of a second personal account through this complete sequence remains open. Organization behavior has simulated coverage only.
+**Complete when:** a second account completes its own installation and billing (or chooses estimate mode), its selected repositories remain disabled until reviewed, and read-only checks show no cross-account authorization reuse or new routing writes or runner launches.
 **Epics:** F01, F12, F19
 
 ### J-03 · Add a Linux worker (Operator, Worker maintainer)
@@ -92,7 +104,7 @@ Apply the dedicated namespace, launcher Role, admission policy and egress. Verif
 3. Run the job. Watch registration, assignment, limits and cleanup. Drain mid-job and confirm the job finishes.
 4. Roll back (J-23).
 
-**Today:** *Simulated.* API, CLI and startup use the same decision. On restart the service stays dry if the saved approval is missing, the scope changed, or any required check fails or is unknown. Fresh registry pull evidence has no source yet, so the current profile stays dry. The App and worker checks still need real-service verification.
+**Today:** *Simulated.* API, CLI and startup use the same decision. On restart the service stays dry if the saved approval is missing, the scope changed, or any required check fails or is unknown. Settings shows how to configure `[readiness]` when a refusal has no repository or worker scope, alongside the failed checks. Fresh registry pull evidence has no source yet, so the current profile stays dry. The App and worker checks still need real-service verification.
 **Complete when:** every item on the roadmap's canary checklist is recorded.
 **Epics:** F06, F07, F08, F10, F11, F13, F14
 

@@ -20,6 +20,15 @@ const HEALTH: Record<string, { label: string; unit: string; help: string }> = {
 };
 const SOURCE: Record<string, string> = { worker: "Worker override", settings: "Saved setting", config: "config.toml", default: "Default" };
 
+function ReadinessScopeHint() {
+  return (
+    <p className="text-[13px] leading-5">
+      Set <code className="font-mono">[readiness]</code> in config.toml to one approved repository and worker,
+      then restart the controller. Run <code className="font-mono">cipool readiness --configured</code> for details.
+    </p>
+  );
+}
+
 function Mode({ data, action }: { data: FleetState; action: Action }) {
   const [confirming, setConfirming] = useState(false);
   const [typed, setTyped] = useState("");
@@ -85,10 +94,7 @@ function Mode({ data, action }: { data: FleetState; action: Action }) {
           config.toml, then restart the controller.
         </p>
       ) : !phrase ? (
-        <p className="text-[13px] leading-5">
-          Set <code className="font-mono">[readiness]</code> in config.toml to one approved repository and worker,
-          then restart the controller. Run <code className="font-mono">cipool readiness --configured</code> for details.
-        </p>
+        <ReadinessScopeHint />
       ) : showConfirmation ? (
         <div role="group" aria-label="Confirm live mode" className="flex flex-col gap-3 rounded-xl border border-warn/40 bg-warn-wash p-4"
           onKeyDown={(event) => {
@@ -121,6 +127,7 @@ function Mode({ data, action }: { data: FleetState; action: Action }) {
       )}
       {readiness && (
         <div className="flex flex-col gap-2 text-[13px]">
+          {failed && (!failed.repository || !failed.worker) && <ReadinessScopeHint />}
           <p className="font-semibold">Readiness checks{readiness.repository && readiness.worker
             ? ` for ${readiness.repository} on ${readiness.worker}` : ""}</p>
           <ul className="space-y-2" aria-label="Failed or unknown readiness checks">
