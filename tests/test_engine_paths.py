@@ -281,6 +281,47 @@ class SpawnAndReap(unittest.TestCase):
         self.assertEqual(plan[0]["action"], "spawn")
         self.assertEqual(plan[0]["machine"], "m1")
 
+    def test_completed_runner_on_unavailable_worker_does_not_cover_queued_job(self):
+        add_machine(self.db, "offline", online=0)
+        # Its job completed, so collection cleared both timestamps; reconciliation then marked it stopping.
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels)
+                      VALUES('done','offline','alice/app','stopping',?,'["self-hosted","fleet"]')""", (NOW - 200,))
+        self.db.x("""INSERT INTO jobs(id,run_id,repo,status,conclusion,runner_name,labels,created_at)
+                      VALUES(50,50,'alice/app','completed','success','done','["self-hosted","fleet"]',?)""", (NOW - 300,))
+        # A launch that never received a job is still unresolved and keeps covering demand.
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels)
+                      VALUES('pending','offline','alice/app','stopping',?,'["self-hosted","fleet"]')""", (NOW - 200,))
+        queue_job(self.g, "alice/app", 1, created=NOW - 60)
+        queue_job(self.g, "alice/app", 2, created=NOW - 30)
+        self.e.collect()
+        plan = {p["job_id"]: p for p in self.e.dispatch(apply=False)}
+        self.assertEqual([p["action"] for p in plan.values()].count("covered"), 1)
+        spawned = [p for p in plan.values() if p["action"] == "spawn"]
+        self.assertEqual([p["machine"] for p in spawned], ["m1"])
+
+    def test_runner_timing_updates_are_scoped_to_the_repository(self):
+        self.e.cfg["runner"]["max_job_seconds"] = 60
+        add_repo(self.db, "bob/lib")
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                      VALUES('r1','m1','alice/app','busy',?,?,?)""", (NOW - 20, NOW - 10, NOW + 50))
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r2','m1','alice/app','busy',?)",
+                  (NOW - 20,))
+        started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - 5))
+        self.g.runs_["bob/lib"] = [{"id": 7, "status": "in_progress", "name": "CI", "event": "push",
+                                    "head_repository": {"full_name": "bob/lib"}}]
+        # Another repository reports runners with the same names: one finished, one started.
+        self.g.jobs_[7] = [
+            {"id": 71, "name": "a", "status": "completed", "conclusion": "success", "labels": [],
+             "runner_name": "r1", "created_at": started, "started_at": started, "completed_at": started,
+             "html_url": "u"},
+            {"id": 72, "name": "b", "status": "in_progress", "labels": [], "runner_name": "r2",
+             "created_at": started, "started_at": started, "html_url": "u"}]
+        self.e.collect()
+        self.assertEqual(self.db.one("SELECT job_started_at, deadline_at FROM runners WHERE name='r1'"),
+                         {"job_started_at": NOW - 10, "deadline_at": NOW + 50})
+        self.assertEqual(self.db.one("SELECT job_started_at, deadline_at FROM runners WHERE name='r2'"),
+                         {"job_started_at": None, "deadline_at": None})
+
     def test_expired_runner_on_unreachable_worker_is_explicitly_blocked(self):
         add_machine(self.db, "offline", online=0)
         self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,deadline_at)

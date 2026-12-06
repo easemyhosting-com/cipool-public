@@ -283,14 +283,15 @@ class Engine:
                   j.get("runner_name"), fork, ts(j.get("created_at")), ts(j.get("started_at")),
                   ts(j.get("completed_at")), j.get("html_url"), self.now(), "event" in run))
         if j.get("runner_name") and j.get("status") == "completed":
-            self.db.x("UPDATE runners SET job_started_at=NULL,deadline_at=NULL WHERE name=?", (j["runner_name"],))
+            self.db.x("UPDATE runners SET job_started_at=NULL,deadline_at=NULL WHERE name=? AND repo=?",
+                      (j["runner_name"], repo))
         elif j.get("runner_name") and j.get("started_at"):
             started = ts(j["started_at"])
             if started is not None:
                 deadline = started + self.cfg["runner"].get("max_job_seconds", 5 * 24 * 60 * 60)
                 self.db.x("""UPDATE runners SET job_started_at=COALESCE(job_started_at,?),
-                            deadline_at=COALESCE(deadline_at,?) WHERE name=?""",
-                          (started, deadline, j["runner_name"]))
+                            deadline_at=COALESCE(deadline_at,?) WHERE name=? AND repo=?""",
+                          (started, deadline, j["runner_name"], repo))
 
     def collect(self):
         for r in self._collection_repos():
@@ -552,9 +553,12 @@ class Engine:
                   AND m.enabled=1 AND m.online=1 AND m.backoff_until<=?""", (self.now(),)):
             if machine_allows(r, r["repo"]):
                 covered.setdefault(r["repo"], []).append(r)
-        # A failed or ambiguous launch remains reserved across workers until reap confirms its state.
+        # A failed or ambiguous launch remains reserved across workers until reap confirms its state. A runner that
+        # GitHub already assigned a job to is not an unresolved launch: completion clears its timestamps, but it
+        # cannot take another job. Its worker slot stays reserved for cleanup without covering new demand.
         for r in self.db.q("""SELECT r.*, m.allowed FROM runners r JOIN machines m ON m.name=r.machine
-                              WHERE r.state='stopping' AND r.job_started_at IS NULL AND r.deadline_at IS NULL"""):
+                              WHERE r.state='stopping' AND r.job_started_at IS NULL AND r.deadline_at IS NULL
+                                AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.repo=r.repo AND j.runner_name=r.name)"""):
             covered.setdefault(r["repo"], []).append(r)
         active_by_repo = {r["repo"]: r["c"] for r in self.db.q(
             "SELECT repo, COUNT(*) c FROM runners WHERE state!='gone' GROUP BY repo")}
