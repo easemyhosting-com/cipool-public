@@ -300,12 +300,21 @@ class Router:
             return (apply and self.db.is_live() and self.now() < recovery_deadline
                     and not self._deadline_passed() and (can_apply is None or can_apply()))
 
+        recovery_sql = """SELECT m.*,r.private,r.archived,r.accessible,r.github_id AS current_id,
+                                 r.owner AS current_owner,r.full_name AS current_name
+                          FROM managed_variables m LEFT JOIN repos r ON r.full_name=m.repo
+                          WHERE m.recovery_pending=1"""
+        identity_fields = ("owner", "github_id", "value", "current_id", "current_owner", "current_name",
+                           "private", "archived", "accessible")
+
+        def unchanged(item):
+            # Discovery or a dashboard change may land while GitHub reads are outstanding. Re-read the
+            # intent and the repository row so the name-addressed write cannot reach a replacement.
+            row = self.db.one(recovery_sql + " AND m.repo=?", (item["repo"],))
+            return row is not None and all(row[field] == item[field] for field in identity_fields)
+
         cursor = self.db.get("hosted_recovery_cursor", "")
-        pending = self.db.q("""SELECT m.*,r.private,r.archived,r.accessible,r.github_id AS current_id,
-                                     r.owner AS current_owner,r.full_name AS current_name
-                              FROM managed_variables m LEFT JOIN repos r ON r.full_name=m.repo
-                              WHERE m.recovery_pending=1
-                              ORDER BY CASE WHEN m.repo > ? THEN 0 ELSE 1 END, m.repo""", (cursor,))
+        pending = self.db.q(recovery_sql + " ORDER BY CASE WHEN m.repo > ? THEN 0 ELSE 1 END, m.repo", (cursor,))
         for item in pending:
             if owner_filter and item["owner"] != owner_filter or repo_filter and item["repo"] != repo_filter:
                 continue
@@ -340,7 +349,20 @@ class Router:
                     continue
                 if not may_recover():
                     break
-                if not self.gh.set_variable(item["owner"], item["repo"], HOSTED, allow=may_recover, create=False):
+                identity_changed = []
+
+                def may_write(item=item):
+                    if not may_recover():
+                        return False
+                    if not unchanged(item):
+                        identity_changed.append(True)
+                        return False
+                    return True
+
+                if not self.gh.set_variable(item["owner"], item["repo"], HOSTED, allow=may_write, create=False):
+                    if identity_changed and self.db.one(
+                            "SELECT 1 FROM managed_variables WHERE repo=? AND recovery_pending=1", (item["repo"],)):
+                        self._recovery_status(item["repo"], "blocked: repository identity, visibility, archive state, or access changed")
                     continue
                 if not may_recover():
                     continue

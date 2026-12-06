@@ -67,6 +67,25 @@ class _normalized:
         return ",".join(self.parse(value))
 
 
+def _transaction(db, statements):
+    """Run statements atomically; later statements run only when the first one changes a row."""
+    with db._lock:
+        c = db._conn()
+        try:
+            changed = c.execute(*statements[0]).rowcount
+            if changed:
+                for statement in statements[1:]:
+                    c.execute(*statement)
+            c.commit()
+            return changed
+        except BaseException:
+            c.rollback()
+            raise
+        finally:
+            if db._mem is None:
+                c.close()
+
+
 def apply_change(db, kind, d, *, dashboard_connection=None):
     """Validate a whole change before committing it."""
     if kind == "mode":
@@ -152,12 +171,19 @@ def apply_change(db, kind, d, *, dashboard_connection=None):
             return "public repos are never allowed on the pool"
         if row["archived"]:
             return "archived repos cannot be enabled"
-        updated = db.x(
-            f"UPDATE repos SET {', '.join(f'{field}=?' for field in changes)} "
-            "WHERE full_name=? AND private=1 AND archived=0 AND accessible=1",
-            (*changes.values(), identity),
-        )
-        return None if updated else "Restore GitHub access to this repository, then refresh inventory."
+        # The owner has explicitly re-admitted the repository, so an earlier hosted-restore intent is withdrawn
+        # in the same transaction. Otherwise recovery would later write hosted to an admitted repository.
+        updated = _transaction(db, [
+            (f"UPDATE repos SET {', '.join(f'{field}=?' for field in changes)} "
+             "WHERE full_name=? AND private=1 AND archived=0 AND accessible=1",
+             (*changes.values(), identity)),
+            ("UPDATE managed_variables SET recovery_pending=0,recovery_status='' WHERE repo=? AND recovery_pending=1",
+             (identity,)),
+        ])
+        if not updated:
+            return "Restore GitHub access to this repository, then refresh inventory."
+        db.resolve_alert("hosted-recovery", identity)
+        return None
 
     if kind == "machine" and "enabled" in changes and (changes["enabled"] or row["enabled"]):
         if dashboard_connection is not None and not (row["enabled"] or row["ever_enabled"]):

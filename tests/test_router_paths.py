@@ -139,6 +139,29 @@ class RouterPaths(unittest.TestCase):
         self.assertEqual(writes_seen, [])
         self.assertIsNotNone(self.db.one("SELECT 1 FROM managed_variables WHERE repo='alice/a1'"))
 
+    def test_hosted_recovery_refuses_write_when_repository_is_replaced_during_read(self):
+        self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
+        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) VALUES(?,?,?,?,?,1)",
+                  ("alice/a1", "alice", 44, fleet_value(), NOW))
+        self.db.put("apply", 1)
+        self.r._start_cycle()
+        self.r.gh._kind = lambda owner: "app"
+        self.r.gh.require_private_repo = lambda *args: None
+
+        def read_then_replace(*args):
+            # Discovery records a replacement repository with the same name while the read is outstanding.
+            self.db.x("UPDATE repos SET github_id=45 WHERE full_name='alice/a1'")
+            return fleet_value()
+
+        self.r.gh.get_variable = read_then_replace
+        self.g.vars["alice/a1"] = fleet_value()
+        self.r._recover_hosted(True, "alice", "alice/a1", None)
+        self.assertEqual(writes(self.g), [])
+        self.assertEqual(self.g.vars["alice/a1"], fleet_value())
+        row = self.db.one("SELECT recovery_pending,recovery_status FROM managed_variables WHERE repo='alice/a1'")
+        self.assertEqual(row["recovery_pending"], 1)
+        self.assertIn("identity", row["recovery_status"])
+
     def test_hosted_recovery_leaves_time_for_normal_routing(self):
         self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
         self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) VALUES(?,?,?,?,?,1)",

@@ -355,6 +355,34 @@ class Writes(Base):
         self.assertEqual(self.db.one("SELECT recovery_pending,recovery_status FROM managed_variables"),
                          {"recovery_pending": 1, "recovery_status": "pending"})
 
+    def test_enable_after_restore_cancels_pending_hosted_recovery(self):
+        self.db.x("UPDATE repos SET github_id=7, ci_runner='pool' WHERE full_name='alice/api'")
+        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at) "
+                  "VALUES('alice/api','alice',7,'pool',1)")
+        self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "restore_hosted": True}),
+                         (200, {"ok": True}))
+        self.assertEqual(self.db.one("SELECT recovery_pending FROM managed_variables")["recovery_pending"], 1)
+        payload = {"full_name": "alice/api", "enabled": True, "workflow_verified": True}
+        self.assertEqual(self.post("/api/v1/repo", payload), (200, {"ok": True}))
+        self.assertEqual(self.db.one("SELECT recovery_pending FROM managed_variables")["recovery_pending"], 0)
+        self.assertEqual(self.db.one("SELECT enabled,workflow_verified FROM repos WHERE full_name='alice/api'"),
+                         {"enabled": 1, "workflow_verified": 1})
+        router = self.e.router
+        self.db.put("apply", 1)
+        router._start_cycle()
+        router.gh._kind = lambda owner: "app"
+        router.gh.require_private_repo = lambda *args: None
+        router.gh.get_variable = lambda *args: "pool"
+        router.gh.set_variable = lambda *args, **kwargs: self.fail("re-admitted repository must not be restored")
+        router._recover_hosted(True, None, None, None)
+
+    def test_enable_refused_for_inaccessible_repository_keeps_recovery_pending(self):
+        self.db.x("UPDATE repos SET github_id=7, accessible=0 WHERE full_name='alice/api'")
+        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) "
+                  "VALUES('alice/api','alice',7,'pool',1,1)")
+        self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "enabled": True})[0], 400)
+        self.assertEqual(self.db.one("SELECT recovery_pending FROM managed_variables")["recovery_pending"], 1)
+
     def test_priority(self):
         self.assertEqual(self.post("/api/priority", {"id": "1", "prioritized": True})[0], 400)
         self.assertEqual(self.post("/api/priority", {"id": 1, "prioritized": 1})[0], 400)
