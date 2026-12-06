@@ -53,6 +53,22 @@ describe("Repositories page", () => {
     });
   });
 
+  it("keeps hosted recovery available for a disabled pool repository without reopening admission", async () => {
+    withState((d) => {
+      d.repos = d.repos.map((r) => (r.full_name === "alice/api" ? { ...r, enabled: 0 } : r)) as typeof d.repos;
+    });
+    render(<RepositoriesPage />);
+    const repo = within(await row("alice/api"));
+    expect(repo.queryByRole("button", { name: "Enable alice/api" })).toBeInTheDocument();
+    await userEvent.click(repo.getByRole("button", { name: "Restore hosted for alice/api" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toMatchObject({
+      url: "/api/v1/repo",
+      body: { full_name: "alice/api", enabled: false, restore_hosted: true },
+      headers: { "X-CiPool": "1" },
+    });
+  });
+
   it("keeps public and archived repositories off the pool and explains unverified workflows", async () => {
     withState((d) => {
       d.repos = d.repos.map((r) =>
@@ -63,7 +79,8 @@ describe("Repositories page", () => {
     const web = await row("alice/web");
     expect(within(web).getByText("Public")).toBeInTheDocument();
     expect(within(web).getByText("Public repositories never use the pool.")).toBeInTheDocument();
-    expect(within(web).queryByRole("button")).not.toBeInTheDocument();
+    expect(within(web).getByRole("button")).toHaveAccessibleName("Restore hosted for alice/web");
+    expect(within(web).queryByRole("button", { name: /^(Enable|Verify)/ })).not.toBeInTheDocument();
     expect(within(web).queryByText("Edit priority and caps")).not.toBeInTheDocument();
     const docs = await row("bob/docs");
     expect(within(docs).getByText("Archived repositories can't be enabled.")).toBeInTheDocument();
