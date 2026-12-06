@@ -68,16 +68,20 @@ class _normalized:
 
 
 def _transaction(db, statements):
-    """Run statements atomically; later statements run only when the first one changes a row."""
+    """Run statements atomically. The first always runs; later ones run only when it changed a row.
+
+    Returns each executed statement's row count, so a caller can tell whether the guarded write happened.
+    """
     with db._lock:
         c = db._conn()
+        counts = []
         try:
-            changed = c.execute(*statements[0]).rowcount
-            if changed:
-                for statement in statements[1:]:
-                    c.execute(*statement)
+            for index, (sql, params) in enumerate(statements):
+                counts.append(c.execute(sql, params).rowcount)
+                if index == 0 and not counts[0]:
+                    break
             c.commit()
-            return changed
+            return counts
         except BaseException:
             c.rollback()
             raise
@@ -152,18 +156,17 @@ def apply_change(db, kind, d, *, dashboard_connection=None):
         changes[field] = value
     if kind == "repo" and restore_hosted:
         # Restore wins over any enable or workflow_verified in the same payload: it only ever disables.
-        db.x("UPDATE repos SET enabled=0,workflow_verified=0 WHERE full_name=?", (identity,))
-        managed_write = db.one("""SELECT 1 FROM managed_variables
-                                 WHERE repo=? AND owner=?
-                                   AND github_id IS (SELECT github_id FROM repos WHERE full_name=?)""",
-                               (identity, row["owner"], identity))
-        if not managed_write:
+        # The disable and the recovery intent commit together, so a concurrent enable cannot land between them.
+        counts = _transaction(db, [
+            ("UPDATE repos SET enabled=0,workflow_verified=0 WHERE full_name=?", (identity,)),
+            ("""UPDATE managed_variables SET recovery_pending=1,recovery_status='pending'
+                WHERE repo=? AND owner=? AND github_id IS (SELECT github_id FROM repos WHERE full_name=?)""",
+             (identity, row["owner"], identity)),
+        ])
+        if len(counts) < 2 or not counts[1]:
             return ('Repository disabled, but CIPool has no recorded CI_RUNNER write to restore safely. '
                     'Verify the repository in GitHub, set its existing CI_RUNNER value to the JSON string '
                     '"ubuntu-latest" (including the quote characters), then refresh inventory.')
-        db.x("""UPDATE managed_variables SET recovery_pending=1,recovery_status='pending'
-              WHERE repo=? AND owner=? AND github_id IS (SELECT github_id FROM repos WHERE full_name=?)""",
-             (identity, row["owner"], identity))
         return None
 
     if kind == "repo" and (changes.get("enabled") or changes.get("workflow_verified")):
@@ -173,14 +176,14 @@ def apply_change(db, kind, d, *, dashboard_connection=None):
             return "archived repos cannot be enabled"
         # The owner has explicitly re-admitted the repository, so an earlier hosted-restore intent is withdrawn
         # in the same transaction. Otherwise recovery would later write hosted to an admitted repository.
-        updated = _transaction(db, [
+        counts = _transaction(db, [
             (f"UPDATE repos SET {', '.join(f'{field}=?' for field in changes)} "
              "WHERE full_name=? AND private=1 AND archived=0 AND accessible=1",
              (*changes.values(), identity)),
             ("UPDATE managed_variables SET recovery_pending=0,recovery_status='' WHERE repo=? AND recovery_pending=1",
              (identity,)),
         ])
-        if not updated:
+        if not counts or not counts[0]:
             return "Restore GitHub access to this repository, then refresh inventory."
         db.resolve_alert("hosted-recovery", identity)
         return None

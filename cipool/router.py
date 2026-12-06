@@ -192,11 +192,14 @@ class Router:
         with self.db.operation("router"):
             if begin_preview is not None and not begin_preview():
                 return []
-            return self._run(apply, owner_filter, repo_filter, can_apply, rotate and begin_preview is None)
+            decisions = self._run(apply, owner_filter, repo_filter, can_apply, rotate and begin_preview is None)
+            # Ordinary routing goes first so deferred recovery writes cannot consume its write window. Recovery still
+            # checks its own deadline before every write, and a busy cycle leaves pending intents for the next one.
+            self._recover_hosted(apply, owner_filter, repo_filter, can_apply)
+            return decisions
 
     def _run(self, apply, owner_filter, repo_filter, can_apply, rotate=True):
         self._start_cycle()
-        self._recover_hosted(apply, owner_filter, repo_filter, can_apply)
         accounts = []
         if repo_filter:
             target_repo = self.db.one("SELECT owner FROM repos WHERE full_name=?", (repo_filter,))
