@@ -336,6 +336,25 @@ class Writes(Base):
         row = self.db.one("SELECT enabled,workflow_verified FROM repos WHERE full_name='alice/api'")
         self.assertEqual(row, {"enabled": 0, "workflow_verified": 0})
 
+    def test_restore_hosted_with_workflow_verified_still_runs_restore(self):
+        """A restore request that also sets workflow_verified must not take the ordinary update path."""
+        self.db.x("UPDATE repos SET github_id=7, ci_runner='pool' WHERE full_name='alice/api'")
+        payload = {"full_name": "alice/api", "restore_hosted": True, "workflow_verified": True, "enabled": True}
+        # No recorded CI_RUNNER write yet: the restore path must refuse, not report success.
+        status, body = self.post("/api/v1/repo", payload)
+        self.assertEqual(status, 400)
+        self.assertIn("no recorded CI_RUNNER write", body["error"])
+        self.assertEqual(self.db.one("SELECT enabled,workflow_verified FROM repos WHERE full_name='alice/api'"),
+                         {"enabled": 0, "workflow_verified": 0})
+        # With a recorded write, the restore path runs and marks recovery pending.
+        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at) "
+                  "VALUES('alice/api','alice',7,'pool',1)")
+        self.assertEqual(self.post("/api/v1/repo", payload), (200, {"ok": True}))
+        self.assertEqual(self.db.one("SELECT enabled,workflow_verified FROM repos WHERE full_name='alice/api'"),
+                         {"enabled": 0, "workflow_verified": 0})
+        self.assertEqual(self.db.one("SELECT recovery_pending,recovery_status FROM managed_variables"),
+                         {"recovery_pending": 1, "recovery_status": "pending"})
+
     def test_priority(self):
         self.assertEqual(self.post("/api/priority", {"id": "1", "prioritized": True})[0], 400)
         self.assertEqual(self.post("/api/priority", {"id": 1, "prioritized": 1})[0], 400)

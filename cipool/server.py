@@ -131,19 +131,8 @@ def apply_change(db, kind, d, *, dashboard_connection=None):
         elif value not in rule:
             return f"invalid {field}"
         changes[field] = value
-    if kind == "repo" and (changes.get("enabled") or changes.get("workflow_verified")):
-        if not row["private"]:
-            return "public repos are never allowed on the pool"
-        if row["archived"]:
-            return "archived repos cannot be enabled"
-        updated = db.x(
-            f"UPDATE repos SET {', '.join(f'{field}=?' for field in changes)} "
-            "WHERE full_name=? AND private=1 AND archived=0 AND accessible=1",
-            (*changes.values(), identity),
-        )
-        return None if updated else "Restore GitHub access to this repository, then refresh inventory."
-
     if kind == "repo" and restore_hosted:
+        # Restore wins over any enable or workflow_verified in the same payload: it only ever disables.
         db.x("UPDATE repos SET enabled=0,workflow_verified=0 WHERE full_name=?", (identity,))
         managed_write = db.one("""SELECT 1 FROM managed_variables
                                  WHERE repo=? AND owner=?
@@ -157,6 +146,18 @@ def apply_change(db, kind, d, *, dashboard_connection=None):
               WHERE repo=? AND owner=? AND github_id IS (SELECT github_id FROM repos WHERE full_name=?)""",
              (identity, row["owner"], identity))
         return None
+
+    if kind == "repo" and (changes.get("enabled") or changes.get("workflow_verified")):
+        if not row["private"]:
+            return "public repos are never allowed on the pool"
+        if row["archived"]:
+            return "archived repos cannot be enabled"
+        updated = db.x(
+            f"UPDATE repos SET {', '.join(f'{field}=?' for field in changes)} "
+            "WHERE full_name=? AND private=1 AND archived=0 AND accessible=1",
+            (*changes.values(), identity),
+        )
+        return None if updated else "Restore GitHub access to this repository, then refresh inventory."
 
     if kind == "machine" and "enabled" in changes and (changes["enabled"] or row["enabled"]):
         if dashboard_connection is not None and not (row["enabled"] or row["ever_enabled"]):
