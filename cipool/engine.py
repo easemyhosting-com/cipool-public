@@ -10,7 +10,7 @@ import json, os, queue, re, secrets, sys, threading, time, traceback, urllib.req
 
 from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
-from .machines import (Executor, NAME_RE, executor_for, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
+from .machines import (Executor, NAME_RE, executor_for, launch_pending, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
                        tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run)
 from .router import Router
 from .preview import RoutingPreview
@@ -780,6 +780,10 @@ class Engine:
             if not allowed():
                 return False
             executor.stop(r["name"])
+        # A launch still running can create this container after the stop saw it absent. Keep the slot reserved
+        # until that launch has ended; the next reap pass confirms the removal again.
+        if launch_pending(r["name"]):
+            return False
         self.db.x("UPDATE runners SET state='gone', ended_at=? WHERE name=?", (self.now(), r["name"]))
         self.db.resolve_alert("cleanup-failed", r["name"])
         # Confirmed removal closes the deadline alert on every path, including an operator's manual cleanup.

@@ -176,13 +176,18 @@ def apply_change(db, kind, d, *, dashboard_connection=None):
             return "archived repos cannot be enabled"
         # The owner has explicitly re-admitted the repository, so an earlier hosted-restore intent is withdrawn
         # in the same transaction. Otherwise recovery would later write hosted to an admitted repository.
-        counts = _transaction(db, [
-            (f"UPDATE repos SET {', '.join(f'{field}=?' for field in changes)} "
-             "WHERE full_name=? AND private=1 AND archived=0 AND accessible=1",
-             (*changes.values(), identity)),
-            ("UPDATE managed_variables SET recovery_pending=0,recovery_status='' WHERE repo=? AND recovery_pending=1",
-             (identity,)),
-        ])
+        # Re-admission takes the router operation lock, so it cannot commit while a recovery PATCH is in flight.
+        # It does not wait for a running cycle: the owner retries once the cycle finishes.
+        with db.operation("router", blocking=False) as acquired:
+            if not acquired:
+                return "A routing cycle is running. Retry the change when it finishes."
+            counts = _transaction(db, [
+                (f"UPDATE repos SET {', '.join(f'{field}=?' for field in changes)} "
+                 "WHERE full_name=? AND private=1 AND archived=0 AND accessible=1",
+                 (*changes.values(), identity)),
+                ("UPDATE managed_variables SET recovery_pending=0,recovery_status='' WHERE repo=? AND recovery_pending=1",
+                 (identity,)),
+            ])
         if not counts or not counts[0]:
             return "Restore GitHub access to this repository, then refresh inventory."
         db.resolve_alert("hosted-recovery", identity)

@@ -354,7 +354,30 @@ def prune_stale_nodes(db, listed, now, stale_after_s):
     return pruned
 
 
-def attached_launch(run, args, input, on_failure=None):
+_PENDING_LOCK = threading.Lock()
+_PENDING_LAUNCHES = {}
+
+
+def _mark_pending(name, delta):
+    with _PENDING_LOCK:
+        count = _PENDING_LAUNCHES.get(name, 0) + delta
+        if count > 0:
+            _PENDING_LAUNCHES[name] = count
+        else:
+            _PENDING_LAUNCHES.pop(name, None)
+
+
+def launch_pending(name):
+    """True while an attached launch for runner `name` is still running in this process.
+
+    The launch client may not have created the container yet, so an absent container does not prove that
+    the launch has ended. Cleanup must not mark the runner gone while this is true.
+    """
+    with _PENDING_LOCK:
+        return _PENDING_LAUNCHES.get(name, 0) > 0
+
+
+def attached_launch(run, args, input, on_failure=None, name=None):
     """Run a launch command with `input` on its stdin and leave it attached while the runner works."""
     if run is not _run:
         result = run(args, input=input, timeout=30)
@@ -364,30 +387,48 @@ def attached_launch(run, args, input, on_failure=None):
 
     # Keep the attached client (docker, kubectl, and any SSH connection) alive
     # while the job runs. Never capture the runner's output or place its input in argv.
-    process = subprocess.Popen(args, stdin=subprocess.PIPE,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        with process.stdin:
-            process.stdin.write(input.encode())
-        try:
-            code = process.wait(timeout=0.2)
-        except subprocess.TimeoutExpired:
-            def watch_exit():
-                try:
-                    exit_code = process.wait()
-                except Exception:
-                    exit_code = None
-                if isinstance(exit_code, int) and exit_code != 0 and on_failure is not None:
-                    on_failure(exit_code)
+    if name is not None:
+        _mark_pending(name, 1)
+    released = False
+    watching = False
 
-            threading.Thread(target=watch_exit, daemon=True).start()
-            return
-    except BaseException:
-        process.terminate()
-        threading.Thread(target=process.wait, daemon=True).start()
-        raise
-    if code:
-        raise RuntimeError("runner launch failed")
+    def release():
+        nonlocal released
+        if name is not None and not released:
+            released = True
+            _mark_pending(name, -1)
+
+    try:
+        process = subprocess.Popen(args, stdin=subprocess.PIPE,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            with process.stdin:
+                process.stdin.write(input.encode())
+            try:
+                code = process.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                def watch_exit():
+                    try:
+                        exit_code = process.wait()
+                    except Exception:
+                        exit_code = None
+                    finally:
+                        release()
+                    if isinstance(exit_code, int) and exit_code != 0 and on_failure is not None:
+                        on_failure(exit_code)
+
+                watching = True
+                threading.Thread(target=watch_exit, daemon=True).start()
+                return
+        except BaseException:
+            process.terminate()
+            threading.Thread(target=process.wait, daemon=True).start()
+            raise
+        if code:
+            raise RuntimeError("runner launch failed")
+    finally:
+        if not watching:
+            release()
 
 
 # --- Worker backends -----------------------------------------------------------
@@ -565,10 +606,10 @@ class Executor(WorkerBackend):
         lifetime = worker_lifetime_seconds(c)
         if lifetime is not None:
             cmd = with_lifetime_watchdog(self.engine, name, cmd, lifetime)
-        self._launch(cmd, input=jit + "\n", on_failure=on_failure)
+        self._launch(cmd, input=jit + "\n", on_failure=on_failure, name=name)
 
-    def _launch(self, cmd, input, on_failure=None):
-        attached_launch(self.run, self._command(cmd), input, on_failure=on_failure)
+    def _launch(self, cmd, input, on_failure=None, name=None):
+        attached_launch(self.run, self._command(cmd), input, on_failure=on_failure, name=name)
 
     def stop(self, name):
         if NAME_RE.match(name):

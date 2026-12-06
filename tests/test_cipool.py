@@ -575,6 +575,15 @@ class Safety(unittest.TestCase):
         e, db, *_ = make_engine(); add_repo(db, "alice/pub", enabled=0, private=0)
         self.assertIn("public", apply_change(db, "repo", {"full_name": "alice/pub", "enabled": True}))
 
+    def test_readmission_waits_while_a_routing_cycle_holds_the_lock(self):
+        e, db, *_ = make_engine(); add_repo(db, "alice/p", enabled=0, private=1)
+        with db.operation("router"):
+            message = apply_change(db, "repo", {"full_name": "alice/p", "enabled": True})
+        self.assertIn("routing cycle is running", message)
+        self.assertEqual(db.one("SELECT enabled FROM repos")["enabled"], 0)
+        self.assertIsNone(apply_change(db, "repo", {"full_name": "alice/p", "enabled": True}))
+        self.assertEqual(db.one("SELECT enabled FROM repos")["enabled"], 1)
+
     def test_discovery_disables_repo_that_turned_public(self):
         e, db, *_ = make_engine(); add_repo(db, "alice/x", enabled=1, private=0)
         e.discover()
