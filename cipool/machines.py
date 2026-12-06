@@ -90,8 +90,8 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds):
     remove = f"{engine} rm -f {target}"
     watchdog = (f"( trap '' HUP; trap 'kill $p 2>/dev/null; exit 0' TERM; sleep {int(seconds)} & p=$!; "
                 f"wait $p && {remove} ) </dev/null >/dev/null 2>&1 &")
-    return (f"{watchdog} w=$!; {run_cmd}; s=$?; "
-            f"{engine} container inspect {target} >/dev/null 2>&1 || kill $w 2>/dev/null; exit $s")
+    absent = f"out=$({engine} ps -aq --filter {shlex.quote('name=^' + name + '$')}) && [ -z \"$out\" ]"
+    return f"{watchdog} w=$!; {run_cmd}; s=$?; {absent} && kill $w 2>/dev/null; exit $s"
 
 
 def validate_runner_config(cfg):

@@ -179,8 +179,8 @@ class ExecutorPaths(unittest.TestCase):
         self.assertTrue(cmd.startswith("( trap '' HUP;"))
         self.assertIn("sleep 4500 & p=$!; wait $p && docker rm -f r1 ) </dev/null", cmd)
         self.assertIn("docker run -i --rm --name r1 ", cmd)
-        self.assertIn("docker container inspect r1 >/dev/null 2>&1 || kill $w 2>/dev/null; exit $s", cmd)
-        self.assertLess(cmd.index("docker run"), cmd.index("container inspect"))
+        self.assertIn("out=$(docker ps -aq --filter 'name=^r1$') && [ -z \"$out\" ] && kill $w 2>/dev/null; exit $s", cmd)
+        self.assertLess(cmd.index("docker run"), cmd.index("ps -aq"))
         self.assertNotIn("SECRETJIT", cmd)
         self.assertEqual(rec.calls[0][1], "SECRETJIT\n")
 

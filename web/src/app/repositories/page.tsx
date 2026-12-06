@@ -95,14 +95,14 @@ function RepoRow({ repo, fleetLabels, action }: { repo: Repo; fleetLabels: strin
             {repo.enabled ? "Disable" : "Enable"}
           </Button>
         ) : null}
-        {repo.enabled === 1 || target === "Pool" ? (
-          <Button size="sm" variant="secondary" disabled={action.pending !== null}
-            aria-label={`${repo.enabled ? "Disable and restore hosted" : "Restore hosted"} for ${repo.full_name}`}
-            onClick={() => void action.run(`restore:${repo.full_name}`, `${repo.full_name} disabled; hosted recovery requested.`,
-              () => api.setRepo(repo.full_name, { enabled: false, restore_hosted: true }))}>
-            {repo.enabled ? "Disable and restore hosted" : "Restore hosted"}
-          </Button>
-        ) : null}
+        {/* The fleet label may already be gone, so the button is always offered. The server accepts the restore only when
+            CIPool has a recorded CI_RUNNER write for this repository and otherwise returns the manual steps. */}
+        <Button size="sm" variant="secondary" disabled={action.pending !== null}
+          aria-label={`${repo.enabled ? "Disable and restore hosted" : "Restore hosted"} for ${repo.full_name}`}
+          onClick={() => void action.run(`restore:${repo.full_name}`, `${repo.full_name} disabled; hosted recovery requested.`,
+            () => api.setRepo(repo.full_name, { enabled: false, restore_hosted: true }))}>
+          {repo.enabled ? "Disable and restore hosted" : "Restore hosted"}
+        </Button>
         {!blocker ? (
           <Button size="sm" variant="secondary" disabled={action.pending !== null}
             aria-label={`${verificationAction} for ${repo.full_name}`}
