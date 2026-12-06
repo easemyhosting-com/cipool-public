@@ -23,17 +23,6 @@ MANUAL_RESTORE = ('verify the exact repository in GitHub, set its existing CI_RU
 # A routing write is recorded here before it is sent. A confirmed write moves to managed_variables in the same
 # transaction that removes the intent. An intent left over from a stopped controller, or a send whose outcome is
 # unknown, becomes 'ambiguous': it is never ownership evidence, so it never enables automatic recovery.
-WRITE_INTENTS_SCHEMA = """
-CREATE TABLE IF NOT EXISTS routing_write_intents(
-  repo TEXT PRIMARY KEY, owner TEXT NOT NULL, github_id INTEGER, value TEXT NOT NULL, started_at REAL NOT NULL,
-  state TEXT NOT NULL DEFAULT 'sending', restore_requested INTEGER NOT NULL DEFAULT 0);
-"""
-
-
-def ensure_write_intents(db):
-    db.script(WRITE_INTENTS_SCHEMA)
-
-
 def _atomic(db, work):
     """Run work(connection) in one immediate transaction, so other processes cannot interleave."""
     with db._lock:
@@ -210,7 +199,6 @@ class Router:
         self._completed_scans = {}  # login -> latest CompletedScan whose estimate had no unknown minutes
         self._slow_sync = set()  # logins whose last ledger sync took longer than the whole write window
         self._write_window = 0.0
-        ensure_write_intents(db)
 
     def _start_cycle(self):
         """No write may start after half the router interval, so the last one lands well within the next interval."""

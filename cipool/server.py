@@ -5,7 +5,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .appauth import DashboardOnboarding
 from .machines import parse_allow_list, parse_extra_labels, valid_ssh_user, validate_runner_config
-from .router import MANUAL_RESTORE, ensure_write_intents
+from .router import MANUAL_RESTORE
 from . import setup_status, telemetry
 
 WEB_DIST = os.path.join(os.path.dirname(__file__), "web_dist")
@@ -161,7 +161,6 @@ def apply_change(db, kind, d, *, dashboard_connection=None):
         # so neither a concurrent enable nor the completion of a routing write can land between them. When no
         # routing cycle holds the router lock, this holds it so no write starts during the transaction. When a
         # cycle is running, a write it is sending records the restore request at completion (Router._confirm_write).
-        ensure_write_intents(db)
         with db.operation("router", blocking=False) as idle:
             counts = _transaction(db, [
                 ("UPDATE repos SET enabled=0,workflow_verified=0 WHERE full_name=?", (identity,)),
