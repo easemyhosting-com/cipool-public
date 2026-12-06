@@ -390,45 +390,61 @@ def attached_launch(run, args, input, on_failure=None, name=None):
     if name is not None:
         _mark_pending(name, 1)
     released = False
-    watching = False
 
     def release():
+        # The pending mark ends only when the client has exited. Releasing it exactly once is enough.
         nonlocal released
-        if name is not None and not released:
-            released = True
-            _mark_pending(name, -1)
+        with _PENDING_LOCK:
+            if name is not None and not released:
+                released = True
+                count = _PENDING_LAUNCHES.get(name, 0) - 1
+                if count > 0:
+                    _PENDING_LAUNCHES[name] = count
+                else:
+                    _PENDING_LAUNCHES.pop(name, None)
 
     try:
         process = subprocess.Popen(args, stdin=subprocess.PIPE,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except BaseException:
+        release()
+        raise
+    try:
+        with process.stdin:
+            process.stdin.write(input.encode())
         try:
-            with process.stdin:
-                process.stdin.write(input.encode())
-            try:
-                code = process.wait(timeout=0.2)
-            except subprocess.TimeoutExpired:
-                def watch_exit():
-                    try:
-                        exit_code = process.wait()
-                    except Exception:
-                        exit_code = None
-                    finally:
-                        release()
-                    if isinstance(exit_code, int) and exit_code != 0 and on_failure is not None:
-                        on_failure(exit_code)
+            code = process.wait(timeout=0.2)
+        except subprocess.TimeoutExpired:
+            def watch_exit():
+                try:
+                    exit_code = process.wait()
+                except Exception:
+                    exit_code = None
+                finally:
+                    release()
+                if isinstance(exit_code, int) and exit_code != 0 and on_failure is not None:
+                    on_failure(exit_code)
 
-                watching = True
-                threading.Thread(target=watch_exit, daemon=True).start()
-                return
+            threading.Thread(target=watch_exit, daemon=True).start()
+            return
+    except BaseException:
+        # Stop the client, then keep the pending mark until it has actually exited.
+        process.terminate()
+
+        def wait_then_release():
+            try:
+                process.wait()
+            finally:
+                release()
+
+        try:
+            threading.Thread(target=wait_then_release, daemon=True).start()
         except BaseException:
-            process.terminate()
-            threading.Thread(target=process.wait, daemon=True).start()
-            raise
-        if code:
-            raise RuntimeError("runner launch failed")
-    finally:
-        if not watching:
             release()
+        raise
+    release()
+    if code:
+        raise RuntimeError("runner launch failed")
 
 
 # --- Worker backends -----------------------------------------------------------

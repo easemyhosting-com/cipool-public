@@ -353,7 +353,7 @@ class KubernetesBackend(WorkerBackend):
                              f"--overrides={json.dumps(overrides, sort_keys=True, separators=(',', ':'))}")
         # No --rm: if kubectl's attach ended early, --rm would delete a pod mid-job. A finished pod drops out of
         # list(), and reap deletes it.
-        attached_launch(self.run, args, jit + "\n", on_failure=on_failure)
+        attached_launch(self.run, args, jit + "\n", on_failure=on_failure, name=name)
 
     def stop(self, name):
         if not isinstance(name, str) or not POD_NAME_RE.fullmatch(name):

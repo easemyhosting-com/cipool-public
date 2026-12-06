@@ -287,7 +287,11 @@ class RealLaunch(unittest.TestCase):
         with self.assertRaises(BrokenPipeError):
             self.launch(p)
         p.terminate.assert_called_once()
-        self.thread.assert_called_once_with(target=p.wait, daemon=True)
+        self.thread.assert_called_once()
+        self.assertTrue(self.thread.call_args.kwargs["daemon"])
+        # The waiter holds the pending mark until the client has exited.
+        self.thread.call_args.kwargs["target"]()
+        p.wait.assert_called_once()
 
 
 class Labels(unittest.TestCase):

@@ -782,7 +782,8 @@ class Engine:
             executor.stop(r["name"])
         # A launch still running can create this container after the stop saw it absent. Keep the slot reserved
         # until that launch has ended; the next reap pass confirms the removal again.
-        if launch_pending(r["name"]):
+        # Check the runtime again after the launch settles: a client can exit after an earlier absence check.
+        if launch_pending(r["name"]) or r["name"] in executor.list():
             return False
         self.db.x("UPDATE runners SET state='gone', ended_at=? WHERE name=?", (self.now(), r["name"]))
         self.db.resolve_alert("cleanup-failed", r["name"])
