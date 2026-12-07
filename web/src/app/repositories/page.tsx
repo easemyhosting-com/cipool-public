@@ -130,7 +130,8 @@ function RepoRow({ repo, fleetLabels, action }: { repo: Repo; fleetLabels: strin
       {!blocker ? (
         <details>
           <summary className="w-fit cursor-pointer rounded-md text-[13px] font-medium">Edit priority and caps</summary>
-          <Caps key={CAPS.map((c) => repo[c.key]).join("|")} repo={repo} action={action} />
+          {/* Keyed by the identity too: a replacement repository under the same name starts with a fresh draft. */}
+          <Caps key={`${repo.github_id ?? ""}|${CAPS.map((c) => repo[c.key]).join("|")}`} repo={repo} action={action} />
         </details>
       ) : null}
     </li>

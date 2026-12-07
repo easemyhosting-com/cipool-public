@@ -775,7 +775,7 @@ class Engine:
                 runner, machine = self.launch_failures.get_nowait()
             except queue.Empty:
                 return
-            row = self.db.one("SELECT state FROM runners WHERE name=? AND machine=?", (runner, machine))
+            row = self.db.one("SELECT state, job_started_at FROM runners WHERE name=? AND machine=?", (runner, machine))
             if (runner, machine) in self.intentional_stops:
                 # The runner was stopped on purpose and stays reserved for deregistration retries. The worker
                 # launched and stopped it successfully, so it is not penalized for the client's exit.
@@ -783,6 +783,10 @@ class Engine:
                 continue
             if row and row["state"] == "gone":
                 # Cleanup already confirmed removal; a forced stop can still exit nonzero, which is not a launch failure.
+                continue
+            if row and (row["job_started_at"] is not None or row["state"] == "busy"):
+                # The launch already produced a runner that took a job. A client that exits afterwards is not a launch
+                # failure, and penalizing the worker would back off a healthy machine.
                 continue
             worker = self.db.one("SELECT * FROM machines WHERE name=?", (machine,))
             if row and worker and self._runtime_still_has(runner, worker):
@@ -861,6 +865,10 @@ class Engine:
                     self.db.x("UPDATE runners SET state='busy', seen_at=? WHERE name=?",
                               (self.now(), r["name"]))
                     return False
+        # An attached launch in this process may still start its pod or container, and deleting its JIT registration
+        # first would leave that runner unable to take a job. Ordinary cleanup waits until the client has returned.
+        if not force and launch_pending(r["name"]):
+            return False
         if owner and (registered or r["runner_id"]):
             if not allowed():
                 return False

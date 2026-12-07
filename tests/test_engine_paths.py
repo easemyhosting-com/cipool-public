@@ -534,10 +534,23 @@ class SpawnAndReap(unittest.TestCase):
         try:
             m = self.db.one("SELECT * FROM machines WHERE name='m1'")
             row = self.db.one("SELECT * FROM runners WHERE name='r1'")
+            # While the launch client is attached, cleanup makes no runtime or GitHub call at all.
+            commands = len(self.sh.cmds)
             self.assertFalse(self.e._cleanup_runner(row, m))
-            self.assertFalse(launch_pending("r1"))
+            self.assertEqual(len(self.sh.cmds), commands, "no runtime command while the launch is attached")
+            self.assertTrue(launch_pending("r1"))
+            # The client returns. Its container appears while the next pass's stop runs: that pass must not confirm.
+            _mark_pending("r1", -1)
+
+            def late_container(command, **kwargs):
+                result = original_run(command, **kwargs)
+                if "docker rm" in " ".join(command):
+                    self.sh.containers.add("r1")
+                return result
+            self.e.run = late_container
+            self.assertFalse(self.e._cleanup_runner(row, m))
             self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "stopping")
-            # The next pass removes the container, then confirms it is gone.
+            # A later pass removes the container, then confirms it is gone.
             self.e.run = original_run
             self.assertTrue(self.e._cleanup_runner(self.db.one("SELECT * FROM runners WHERE name='r1'"), m))
             self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "gone")

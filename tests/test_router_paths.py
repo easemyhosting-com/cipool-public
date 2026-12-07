@@ -570,12 +570,13 @@ class RouterPaths(unittest.TestCase):
         self.assertIn("refresh inventory", self.r.confirm_hosted("alice/a1"))
         self.assertTrue(self.db.one("SELECT 1 FROM manual_recoveries WHERE repo='alice/a1'"))
 
-    def test_fc_confirmed_routing_write_records_updated_at_baseline(self):
+    def test_fc_confirmed_routing_write_records_no_ownership_baseline(self):
+        # A read-back cannot prove that a revision is CIPool's, so no baseline is stored and recovery stays manual.
         self._hook_transport()
         self.updated_at["/repos/alice/a1/actions/variables/CI_RUNNER"] = "2026-03-04T05:06:07Z"
         self.r.run(apply=True, owner_filter="alice")
         self.assertEqual(self.db.one("SELECT value,baseline_updated_at FROM managed_variables WHERE repo='alice/a1'"),
-                         {"value": fleet_value(), "baseline_updated_at": "2026-03-04T05:06:07Z"})
+                         {"value": fleet_value(), "baseline_updated_at": None})
 
     def test_fc_failed_baseline_read_leaves_no_baseline(self):
         self._hook_transport()

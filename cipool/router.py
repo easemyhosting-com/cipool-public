@@ -14,6 +14,9 @@ DEFERRED = "cycle write deadline passed, deferred to the next cycle"
 # never the final ROUTING_RESERVE share, which stays for ordinary routing. Every recovery step is bounded by it.
 RECOVERY_SHARE = 0.4
 ROUTING_RESERVE = 0.2
+# How long a fence from an exited controller keeps its repository blocked. A recovery PATCH sent before a crash can
+# still reach GitHub after the process is gone; the request timeout is far shorter than this.
+FENCE_GRACE_SECONDS = 600
 VARIABLE = "CI_RUNNER"
 MANUAL_RESTORE = ('verify the exact repository in GitHub, set its existing CI_RUNNER value to the JSON string '
                   '"ubuntu-latest" (including its quote characters), then use Confirm hosted '
@@ -520,23 +523,8 @@ class Router:
             c.execute("DELETE FROM routing_write_intents WHERE repo=?", (repo,))
         _atomic(self.db, confirm)
         self.db.resolve_alert("routing-write-ambiguous", repo)
-        self._record_baseline(login, repo, github_id, value)
-
-    def _record_baseline(self, login, repo, github_id, value):
-        """Read the variable right after a confirmed write and keep its updated_at as the ownership baseline.
-
-        Automatic recovery later writes only while GitHub still reports this exact revision. Without a baseline
-        (read failed, or the value already differs) recovery stays manual."""
-        try:
-            seen = self._read_variable(self.gh, login, repo)
-        except GHError:
-            return
-        if seen is None or seen["value"] != value or not isinstance(seen.get("updated_at"), str) \
-                or not seen["updated_at"]:
-            return
-        self.db.x("""UPDATE managed_variables SET baseline_updated_at=? WHERE repo=? AND owner=? AND github_id IS ?
-                     AND value=? AND baseline_updated_at IS NULL""",
-                  (seen["updated_at"], repo, login, github_id, value))
+        # No ownership baseline is recorded. GitHub's write response has no revision and a read-back cannot prove that
+        # the revision is ours, so automatic recovery is off: a recovery waits for the owner's manual confirmation.
 
     # --- hosted recovery ---------------------------------------------------------------------------------------
     def _app_client(self):
@@ -606,11 +594,18 @@ class Router:
             self.db.resolve_alert("hosted-recovery", repo)
 
     def _open_fence(self, repo, attempt):
+        """Record the fence before a request can leave. Returns False, and opens nothing, when another request's fence
+        still holds the repository: an overwrite would hide a request that may still land."""
         with _INFLIGHT_LOCK:
             _INFLIGHT.add(attempt)
-        self.db.x("""INSERT INTO recovery_write_fences(repo,process,attempt,opened_at) VALUES(?,?,?,?)
-                     ON CONFLICT(repo) DO UPDATE SET process=excluded.process,attempt=excluded.attempt,
-                     opened_at=excluded.opened_at""", (repo, _process_token(), attempt, self.now()))
+        inserted = self.db.x("""INSERT INTO recovery_write_fences(repo,process,attempt,opened_at) VALUES(?,?,?,?)
+                                ON CONFLICT(repo) DO NOTHING""",
+                             (repo, _process_token(), attempt, self.now()))
+        if not inserted:
+            with _INFLIGHT_LOCK:
+                _INFLIGHT.discard(attempt)
+            return False
+        return True
 
     def _close_fence(self, repo, attempt):
         with _INFLIGHT_LOCK:
@@ -626,7 +621,11 @@ class Router:
         Runs under the router lock. The caller then reads CI_RUNNER before any further action on the repository."""
         unsettled = set()
         for fence in self.db.q("SELECT * FROM recovery_write_fences"):
-            if _fence_in_flight(fence):
+            # A request sent by a process that has since exited may still reach GitHub for a while, so its fence
+            # holds for the grace period after it opened. The same process's own finished requests clear at once.
+            orphan_in_grace = (fence["process"] != _process_token()
+                               and self.now() - fence["opened_at"] < FENCE_GRACE_SECONDS)
+            if orphan_in_grace or _fence_in_flight(fence):
                 unsettled.add(fence["repo"])
             else:
                 self.db.x("DELETE FROM recovery_write_fences WHERE repo=? AND attempt=?",
@@ -743,7 +742,9 @@ class Router:
                         conflict.append(identity_blocked)
                         return False
                     # The fence is durable before the request can leave; it outlives an abandoned request.
-                    self._open_fence(item["repo"], attempt)
+                    if not self._open_fence(item["repo"], attempt):
+                        conflict.append(FENCED)
+                        return False
                     if gate.open():
                         return True
                     self._close_fence(item["repo"], attempt)
