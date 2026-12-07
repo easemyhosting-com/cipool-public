@@ -26,7 +26,9 @@ every permission, is [GitHub App setup](../GITHUB_APP.md).
 ## Create the App
 
 1. On **Get started** (step 1, Connect GitHub) or the GitHub App panel on **Integrations**, enter the owner account
-   and the App name. Tick **An organization owns the App** if it does. Before continuing, select **View App
+   and the App name. Tick **An organization owns the App** if it does. Visibility defaults to single owner (private);
+   select **Multiple account owners (public)** if other GitHub accounts will install it, because a private App can
+   only be installed by its owner. Before continuing, select **View App
    permissions** and review the names, levels, purpose and approval owner for each requested permission. Select
    **Create on GitHub** when ready.
 2. GitHub asks the owner to sign in, including two-factor authentication, and shows the prefilled manifest.
