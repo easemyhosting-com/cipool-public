@@ -1006,7 +1006,8 @@ class Router:
         """Fresh totals can route either way; older totals only move to an online pool on observed usage."""
         return not self._stale(scan) or any(
             self.pool_online(repo["full_name"])
-            and self._target(o, reserve, estimate.known, True)[0] == "fleet" for repo in repos)
+            and self._target(o, reserve, estimate.known, True, self._repo_last_target(o, repo))[0] == "fleet"
+            for repo in repos)
 
     def _route_estimate(self, o, selected, reserve, policy, estimate, scan, apply, can_apply, decisions,
                         billing_errors):
@@ -1015,7 +1016,9 @@ class Router:
         stale = self._stale(scan)
         # Older totals can justify moving to the pool only when observed usage alone calls for it.
         supports_pool = (estimate is not None and online
-                         and self._target(o, reserve, estimate.known, online)[0] == "fleet")
+                         and any(self._target(o, reserve, estimate.known, online,
+                                              self._repo_last_target(o, repo))[0] == "fleet"
+                                 for repo in selected))
         usable = None if stale and not supports_pool else estimate
         used, calibrated = self._estimated_usage(login, usable, billing_errors.get(login), apply, stale)
         observation = (RoutingObservation(scan.cutoff, o["usage_mode"] or "auto", scan,
@@ -1116,9 +1119,21 @@ class Router:
             self._usage_alert(login, billing_error, apply)
         return None, False
 
+    def _repo_last_target(self, owner, repo):
+        """Where a repository is routed now: its own CI_RUNNER value, or the owner's last target if unrecognised.
+
+        Hysteresis must read this per repository. The owner row keeps only the last repository written, so a sibling's
+        write would otherwise move this repository's threshold.
+        """
+        value = repo["ci_runner"]
+        if value == fleet_value(self.cfg.get("fleet_labels")):
+            return "fleet"
+        if value == HOSTED:
+            return "hosted"
+        return owner["last_target"] or None
+
     @staticmethod
-    def _target(owner, reserve, used, online):
-        last_target = owner["last_target"] or None
+    def _target(owner, reserve, used, online, last_target):
         return decide(owner["allowance_minutes"], used, reserve, last_target or "hosted",
                       owner["hysteresis_minutes"], online, used is not None, last_target)
 
@@ -1138,10 +1153,12 @@ class Router:
                 # Re-decide on observed usage with the pool online now; never write hosted from stale totals,
                 # and never send new jobs to a pool with no machine to run them.
                 current = self.db.one("SELECT * FROM owners WHERE login=?", (owner,))
-                if (target != "fleet" or observation.known_used is None or current is None
+                current_repo = self.db.one("SELECT ci_runner FROM repos WHERE full_name=?", (repo,))
+                if (target != "fleet" or observation.known_used is None or current is None or current_repo is None
                         or not self.pool_online(repo)
                         or self._target(current, observation.reserve, observation.known_used,
-                                        self.pool_online(repo))[0] != "fleet"):
+                                        self.pool_online(repo),
+                                        self._repo_last_target(current, current_repo))[0] != "fleet"):
                     return False
         if observation.calibrated and self.ledger.coverage(owner) is None:
             return False
@@ -1233,14 +1250,8 @@ class Router:
         online_by_repo = {repo["full_name"]: self.pool_online(repo["full_name"]) for repo in repos}
         targets = {}
         for repo in repos:
-            route_owner = o
-            if not usage_known:
-                current_value = repo.get("ci_runner")
-                current_target = ("fleet" if current_value == fleet_value(self.cfg.get("fleet_labels"))
-                                  else "hosted" if current_value == HOSTED else o["last_target"])
-                route_owner = {**o, "last_target": current_target}
             targets[repo["full_name"]] = self._target(
-                route_owner, reserve, used, online_by_repo[repo["full_name"]])
+                o, reserve, used, online_by_repo[repo["full_name"]], self._repo_last_target(o, repo))
         if usage_known:
             exhausted_without_eligible_worker = any(
                 target == "fleet" and not online_by_repo[repo]

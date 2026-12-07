@@ -886,6 +886,18 @@ class RouterPaths(unittest.TestCase):
             self.assertTrue(self.r._write_allowed("alice", "alice/a1", None, "fleet", None,
                                                   observation, deadline=False))
 
+    def test_stale_revalidation_uses_the_repos_own_target(self):
+        """Same hysteresis on the stale path: a repository already on the pool stays on it at 250 remaining."""
+        self.db.x("""UPDATE owners SET allowance_minutes=500, reserve_minutes=200, hysteresis_minutes=100,
+                     last_target='hosted' WHERE login='alice'""")
+        self.db.x("UPDATE repos SET ci_runner=? WHERE full_name='alice/a1'", (fleet_value(),))
+        self.db.x("UPDATE machines SET allowed='alice/a1' WHERE name='m1'")
+        scan = CompletedScan(NOW - 1000, ("alice/a1",), (("alice/a1", None),))
+        observation = RoutingObservation(scan.cutoff, "auto", scan, 250, 200)
+        with mock.patch.object(self.r.ledger, "is_current", return_value=True):
+            self.assertTrue(self.r._write_allowed("alice", "alice/a1", None, "fleet", None,
+                                                  observation, deadline=False))
+
     def test_unknown_usage_holds_existing_target_when_worker_is_ineligible(self):
         self.db.x("UPDATE owners SET last_target='fleet' WHERE login='alice'")
         self.db.x("UPDATE repos SET ci_runner=? WHERE full_name='alice/a1'", (fleet_value(),))
@@ -907,6 +919,32 @@ class RouterPaths(unittest.TestCase):
         self.assertEqual(rows["alice/a1"]["target"], "fleet")
         self.assertEqual(rows["alice/a2"]["target"], "hosted")
         self.assertEqual(writes(self.g), [])
+
+    def test_hysteresis_uses_each_repos_own_target_when_siblings_differ(self):
+        """Remaining 250, reserve 200, hysteresis 100: a repository already on the pool stays there up to 300.
+
+        The owner row records only the last repository written. An ineligible sibling that goes hosted must not
+        lower the threshold for the eligible repository, which is still on the pool.
+        """
+        add_repo(self.db, "alice/a2")
+        self.db.x("""UPDATE owners SET allowance_minutes=500, reserve_minutes=200, hysteresis_minutes=100,
+                     last_target='fleet' WHERE login='alice'""")
+        self.g.usage["alice"] = {"usageItems": [item(quantity=250, repositoryName="a1")]}
+        self.db.x("UPDATE machines SET allowed='alice/a1' WHERE name='m1'")  # only a1 has a worker
+        self.db.x("UPDATE repos SET ci_runner=? WHERE full_name IN ('alice/a1','alice/a2')", (fleet_value(),))
+        self.g.vars.update({"alice/a1": fleet_value(), "alice/a2": fleet_value()})
+
+        first = {row["repo"]: row for row in self.r.run(apply=True, owner_filter="alice")}
+        self.assertEqual((first["alice/a1"]["target"], first["alice/a2"]["target"]), ("fleet", "hosted"))
+        self.assertEqual(self.g.vars["alice/a2"], HOSTED)
+        self.assertEqual(self.db.one("SELECT last_target FROM owners WHERE login='alice'")["last_target"], "hosted",
+                         "the sibling's write is what the owner row now records")
+
+        self.g.calls.clear()
+        second = {row["repo"]: row for row in self.r.run(apply=True, owner_filter="alice")}
+        self.assertEqual(second["alice/a1"]["target"], "fleet")
+        self.assertEqual(self.g.vars["alice/a1"], fleet_value(), "unchanged usage keeps the eligible repo on the pool")
+        self.assertEqual([c for c in writes(self.g) if "/alice/a1/" in c[1]], [])
 
     def test_exhausted_allowance_keeps_future_pool_target_and_does_not_change_queued_jobs(self):
         self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}
