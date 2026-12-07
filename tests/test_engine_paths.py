@@ -1,5 +1,5 @@
 """Engine path coverage. SIMULATED: fake GitHub transport, fake shell, fixed clock. No network."""
-import io, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
+import io, json, os, shutil, sqlite3, subprocess, sys, tempfile, threading, time, unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -561,6 +561,11 @@ class LifecycleFollowups(unittest.TestCase):
         self.assertEqual(self.g.deleted, [], "deleting it would strand a runner the client may still create")
         process.kill()
         process.wait()
+        # Its exit was never recorded, so the window runs from when cleanup saw it gone; cleanup proceeds after that.
+        self.e.reap(apply=True)
+        self.assertEqual(self.g.deleted, [])
+        self.assertEqual(self.until(), NOW + 300 + self.settle)
+        self.e.now = lambda: NOW + 300 + self.settle + 1
         self.e.reap(apply=True)
         self.assertTrue(self.g.deleted)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
@@ -575,6 +580,9 @@ class LifecycleFollowups(unittest.TestCase):
         self.db.x("UPDATE runners SET launch_client_pid=?", (process.pid,))
         self.e.now = lambda: NOW + 300
         self.assertFalse(self.e._client_elsewhere(self.name))
+        # The recorded client is gone and its exit was never recorded: the window runs from now, then unblock proceeds.
+        self.assertIn("launch in progress", self.e.unblock(self.name, force=True))
+        self.e.now = lambda: NOW + 300 + self.settle + 1
         self.assertIsNone(self.e.unblock(self.name, force=True))
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
@@ -582,7 +590,10 @@ class LifecycleFollowups(unittest.TestCase):
         from cipool import machines
         self.addCleanup(machines._PENDING_LAUNCHES.pop, self.name, None)
         self.addCleanup(lambda: [p.kill() for p in machines._LAUNCH_CLIENTS.pop(self.name, [])])
-        machines.attached_launch(machines._run, ["sleep", "60"], "", name=self.name)
+        # The same exit callback _spawn registers, so the forced stop's exit really reaches the engine's queue.
+        machines.attached_launch(machines._run, ["sleep", "60"], "", name=self.name,
+                                 on_failure=lambda code, refused=False: self.e.launch_failures.put(
+                                     (self.name, "m1", code, self.e.now(), refused)))
         client = machines._LAUNCH_CLIENTS[self.name][0]
         self.e.now = lambda: NOW + 300
         with mock.patch.object(self.e.gh, "runners", side_effect=GHError(502)):
@@ -593,12 +604,73 @@ class LifecycleFollowups(unittest.TestCase):
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping", "the slot stays reserved")
         # Ending the client opened one fresh window from the termination, for a create it had already sent. Its exit
         # was caused on purpose: it is not a failed launch and does not extend that window. A retry after it completes.
+        self.assertFalse(self.e.launch_failures.empty(), "the forced stop's exit was reported")
         self.e._record_delayed_launch_failures()
+        self.assertTrue(self.e.launch_failures.empty())
         self.assertEqual(self.until(), NOW + 300 + self.settle)
         self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 0)
         self.e.now = lambda: NOW + 300 + self.settle + 1
         self.assertIsNone(self.e.unblock(self.name, force=True))
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
+    def test_matching_owner_pid_alone_does_not_make_a_client_local(self):
+        # A replacement controller given the PID of the one that started a still-running client does not track it.
+        process = self.foreign_client()
+        self.db.x("UPDATE runners SET launch_owner_pid=?", (os.getpid(),))
+        self.assertTrue(self.e._client_elsewhere(self.name))
+        self.e.now = lambda: NOW + 300
+        self.assertIn("belongs to another process", self.e.unblock(self.name, force=True))
+        self.assertEqual(self.g.deleted, [])
+        process.kill()
+        process.wait()
+
+    def test_exit_window_write_is_retried_after_a_database_error(self):
+        self.db.x("UPDATE runners SET state='stopping'")
+        self.e.launch_failures.put((self.name, "m1", 1, NOW + 239, False))
+        original = self.db.x
+        failures = []
+
+        def flaky(sql, *args):
+            if "launch_until=MAX" in sql and not failures:
+                failures.append(sql)
+                raise sqlite3.OperationalError("database is locked")
+            return original(sql, *args)
+        with mock.patch.object(self.db, "x", side_effect=flaky):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.e._absorb_launch_exits()
+        self.e.now = lambda: NOW + 241
+        self.e.reap(apply=True)
+        self.assertEqual(self.g.deleted, [], "the retried write kept the window that runs from the exit")
+        self.assertEqual(self.until(), NOW + 239 + self.settle)
+
+    def test_unconfirmed_termination_does_not_keep_the_intentional_stop_mark(self):
+        self.e.now = lambda: NOW + 300
+        with mock.patch("cipool.engine.launch_pending", return_value=True), \
+                mock.patch("cipool.engine.terminate_launch", return_value=False):
+            self.e.unblock(self.name, force=True)
+        self.assertNotIn((self.name, "m1"), self.e.intentional_stops)
+        # The client later fails on its own: that exit gets the normal window and failure handling.
+        self.e.launch_failures.put((self.name, "m1", 1, NOW + 400, False))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.until(), NOW + 400 + self.settle)
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 1)
+
+    def test_automatic_unblock_persists_an_exit_queued_after_the_ticks_drain(self):
+        self.db.x("UPDATE runners SET state='stopping'")
+        self.e.now = lambda: NOW + 241
+        exited = []
+
+        def exits_now(name):
+            # The client fails after the tick's drain: its exit is queued, then its pending mark is released.
+            if not exited:
+                exited.append(name)
+                self.e.launch_failures.put((name, "m1", 1, NOW + 240.5, False))
+            return False
+        with mock.patch("cipool.engine.launch_pending", side_effect=exits_now):
+            message = self.e._unblock({"name": self.name, "machine": "m1", "reason": "stuck"}, auto=True)
+        self.assertIn("launch in progress", message)
+        self.assertEqual(self.g.deleted, [])
+        self.assertEqual(self.until(), NOW + 240.5 + self.settle)
 
 
 class ForcedUnblockAcrossProcesses(unittest.TestCase):
@@ -662,9 +734,19 @@ class ForcedUnblockAcrossProcesses(unittest.TestCase):
         self.assertEqual(sh.cmds[cmds_before:], [])
         self.assertIsNone(client.poll(), "the CLI cannot end a client it does not own")
 
-        # Once the controller's client has exited, the CLI no longer sees a client it cannot confirm ended.
+        # The client exits after the spawn-time window ended; its exit is still only in the controller's queue.
         self.assertTrue(machines.terminate_launch(name, wait_s=5))
-        self.assertFalse(self.cli(path, name, "check")[1])
+        self.assertFalse(e.launch_failures.empty())
+        # The CLI sees the client gone with no exit recorded, so it opens the window from what it observed and keeps
+        # the registration until that window ends.
+        message, elsewhere = self.cli(path, name, "unblock")
+        self.assertFalse(elsewhere)
+        self.assertIn("launch in progress", message)
+        self.assertEqual(db.one("SELECT state, runner_id IS NOT NULL registered, launch_until, launch_client_pid "
+                                "FROM runners"),
+                         {"state": "starting", "registered": 1, "launch_until": NOW + 300 + e._launch_settle_s(),
+                          "launch_client_pid": None})
+        self.assertEqual(g.deleted, [])
 
 
 class Config(unittest.TestCase):

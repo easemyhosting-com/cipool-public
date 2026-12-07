@@ -208,7 +208,7 @@ class ExecutorPaths(unittest.TestCase):
         ex.start("r1", "o/r", "SECRETJIT")
         cmd = rec.calls[0][0][2]
         self.assertTrue(cmd.startswith(machines.NEED_BOUND + "; m=$$; ( trap '' HUP;"))
-        self.assertIn("sleep 4500 & p=$!; q=0; dl=0; while :; do", cmd)
+        self.assertIn("sleep 4500 & p=$!; q=0; dl=0; r=1; while :; do", cmd)
         self.assertIn("kill $p 2>/dev/null ) </dev/null", cmd)
         self.assertIn("docker run -i --rm --name r1 ", cmd)
         # The launch shell never cancels the watchdog: only the watchdog's own absence window stands it down.
@@ -227,7 +227,7 @@ class ExecutorPaths(unittest.TestCase):
         ex = machines.LocalExecutor({"kind": "local", "container_runtime": "podman"},
                                     {**CFG, "worker_lifetime_watchdog": True, "worker_lifetime_grace_seconds": 60}, rec)
         ex.start("r1", "o/r", "JIT")
-        self.assertIn(f"sleep {machines.MAX_JOB_SECONDS + 60} & p=$!; q=0; dl=0; while :; do", rec.calls[0][0][2])
+        self.assertIn(f"sleep {machines.MAX_JOB_SECONDS + 60} & p=$!; q=0; dl=0; r=1; while :; do", rec.calls[0][0][2])
         self.assertEqual(machines.worker_lifetime_seconds({**CFG, "worker_lifetime_watchdog": True}),
                          machines.MAX_JOB_SECONDS + 900)
         self.assertIsNone(machines.worker_lifetime_seconds(CFG))
@@ -256,7 +256,7 @@ class ExecutorPaths(unittest.TestCase):
                              {**CFG, "worker_lifetime_watchdog": True}, rec).start("r1", "o/r", "JIT")
         remote = rec.calls[0][0][-1]
         self.assertTrue(remote.startswith(machines.NEED_BOUND))
-        self.assertIn("p=$!; q=0; dl=0; while :; do", remote)
+        self.assertIn("p=$!; q=0; dl=0; r=1; while :; do", remote)
 
     def test_stop_paths(self):
         rec = Recorder()
@@ -630,7 +630,10 @@ exit 0
                                      env={"PATH": old}, capture_output=True, timeout=10)
             self.assertEqual(refused.returncode, machines.NO_BOUND_EXIT, "a timeout that rejects -k does not count")
             # With perl present as well, b() skips the rejecting timeout and bounds the call with perl instead.
-            os.symlink(shutil.which("perl"), os.path.join(old, "perl"))
+            perl = shutil.which("perl")
+            if perl is None:
+                self.skipTest("perl is required to exercise the fallback")
+            os.symlink(perl, os.path.join(old, "perl"))
             bounded = subprocess.run(["/bin/sh", "-c", machines.NEED_BOUND + "; " + machines.BOUND + "; b docker ps"],
                                      env={"PATH": old}, capture_output=True, timeout=10)
             self.assertEqual(bounded.returncode, 0)
@@ -665,6 +668,18 @@ class ForcedClientTermination(unittest.TestCase):
             for p in machines._LAUNCH_CLIENTS.pop(name, []):
                 p.kill()
             machines._PENDING_LAUNCHES.pop(name, None)
+
+
+    def test_terminate_launch_never_signals_a_client_already_reaped(self):
+        # Its monitor reaped it before the copy of the tracked list was used: the group ID may now be someone else's.
+        name = "r-reaped"
+        process = subprocess.Popen(["true"])
+        process.wait()
+        machines._LAUNCH_CLIENTS[name] = [process]
+        self.addCleanup(machines._LAUNCH_CLIENTS.pop, name, None)
+        with mock.patch.object(machines.os, "killpg") as killpg:
+            self.assertTrue(machines.terminate_launch(name, wait_s=0.2))
+        killpg.assert_not_called()
 
 
 class KubernetesPendingMark(unittest.TestCase):
@@ -739,7 +754,10 @@ class LifecycleFollowups(unittest.TestCase):
             f.write(f"#!/bin/sh\n: > {marker}\n")
         for tool in ("timeout", "docker"):
             os.chmod(os.path.join(tmp, tool), 0o755)
-        os.symlink(shutil.which("perl"), os.path.join(tmp, "perl"))
+        perl = shutil.which("perl")
+        if perl is None:
+            self.skipTest("perl is required to exercise the fallback")
+        os.symlink(perl, os.path.join(tmp, "perl"))
         env = {"PATH": tmp, "PERL5LIB": tmp, "PERL5OPT": "-MNoFork"}
         result = subprocess.run(["/bin/sh", "-c", machines.BOUND + "; b docker ps"], env=env,
                                 capture_output=True, timeout=10)
@@ -824,6 +842,33 @@ class LifecycleFollowups(unittest.TestCase):
         _launch(self, ["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20)
         calls = os.path.join(tmp, "calls")
         deadline = time.time() + 12
+        while time.time() < deadline and "rm" not in self.lines(calls):
+            time.sleep(0.1)
+        self.assertIn("rm", self.lines(calls))
+
+    def test_watchdog_does_not_remove_a_name_it_just_confirmed_absent(self):
+        tmp = self.tool_dir("#!/bin/sh\necho \"$1\" >> \"$FAKE_DOCKER_DIR/calls\"\n"
+                            "[ \"$1\" = run ] && exit 1\nexit 0\n")
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 1,
+                                              late_create_s=30, poll_s=1)
+        env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+        _launch(self, ["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20)
+        time.sleep(6)
+        calls = self.lines(os.path.join(tmp, "calls"))
+        self.assertEqual(calls.count("rm"), 1, "removed once at the deadline, then only observed")
+        self.assertGreaterEqual(calls.count("ps"), 3, "it kept reading the runtime")
+
+    def test_deadline_that_passes_during_the_last_read_is_honoured_before_stand_down(self):
+        # Each read takes 3 s, the threshold is reached on the second empty read, and the 6 s deadline passes while
+        # that read runs. Stand-down must wait for the deadline's removal.
+        tmp = self.tool_dir("#!/bin/sh\necho \"$1\" >> \"$FAKE_DOCKER_DIR/calls\"\n"
+                            "case \"$1\" in run) exit 1 ;; ps) sleep 3 ;; esac\nexit 0\n")
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 6,
+                                              late_create_s=0, poll_s=1)
+        env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+        _launch(self, ["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20)
+        calls = os.path.join(tmp, "calls")
+        deadline = time.time() + 15
         while time.time() < deadline and "rm" not in self.lines(calls):
             time.sleep(0.1)
         self.assertIn("rm", self.lines(calls))

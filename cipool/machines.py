@@ -126,8 +126,9 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
     does). A container seen in that time (a client that died while its container runs, or one
     created late after a failed or empty launch) or a read that fails restarts that count, so the deadline stays
     armed while the container may exist. At the deadline it
-    removes the name, and keeps removing it while the launch shell is alive and once more when it ends. Each removal
-    is retried with backoff until the runtime confirms the container absent.
+    removes the name, and keeps removing it while the launch shell is alive and once more when it ends; after that it
+    removes again only when a read finds the container present or fails. Each removal is retried with backoff until the
+    runtime confirms the container absent.
     """
     target = shlex.quote(name)
     pattern = shlex.quote("name=^" + name + "$")
@@ -138,21 +139,24 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
                f"o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ] && return 0; "
                f"sleep $d; q=0; [ $d -lt 60 ] && d=$((d*2)); done; }}")
     # The deadline (sleep $p) sets dl=1 and removes the name then; from that point it is removed again each second for as
-    # long as the launch shell lives. Stand-down happens only after the launch shell has ended and the name has been
-    # confirmed absent for `late` consecutive seconds, which is also after the deadline: a late create keeps being watched
-    # through the whole window. q counts that absence; a present container or a failed read resets it. The first empty
-    # read already counts one poll, so the threshold is two polls past `late`: at least late + poll seconds elapse
-    # between the first empty read and stand-down. The deadline is checked again right after each read, so a read in
-    # flight when it passes delays removal by at most one bounded call (35 s), well inside the lifetime grace.
+    # long as the launch shell lives, and once more after it ends. After that, a removal runs only when a read finds the
+    # container present or cannot be read (r=1): a name just confirmed absent is not removed again. Stand-down happens
+    # only after the launch shell has ended and the name has been confirmed absent for `late` consecutive seconds:
+    # a late create keeps being watched through the whole window. q counts that absence; a present container or a
+    # failed read resets it. The first empty read already counts one poll, so the threshold is two polls past `late`:
+    # at least late + poll seconds elapse between the first empty read and stand-down. The deadline is checked again
+    # right after each read, before stand-down is accepted, so a deadline that passes during a read always gets its
+    # removal, and a read in flight delays that removal by at most one bounded call (35 s), well inside the grace.
     watchdog = (f"( trap '' HUP; trap 'kill $p 2>/dev/null; exit 0' TERM; {BOUND}; {confirm}; "
-                f"sleep {int(seconds)} & p=$!; q=0; dl=0; "
+                f"sleep {int(seconds)} & p=$!; q=0; dl=0; r=1; "
                 f"while :; do "
-                f"if [ $dl = 0 ] && ! kill -0 $p 2>/dev/null; then dl=1; fi; "
-                f"if [ $dl = 1 ]; then c; fi; "
-                f"if kill -0 $m 2>/dev/null; then sleep 1; continue; fi; "
+                f"if [ $dl = 0 ] && ! kill -0 $p 2>/dev/null; then dl=1; r=1; fi; "
+                f"if [ $dl = 1 ] && [ $r = 1 ]; then c; r=0; fi; "
+                f"if kill -0 $m 2>/dev/null; then r=1; sleep 1; continue; fi; "
                 f"if o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ]; then q=$((q+{poll})); "
-                f"[ $q -ge {late + 2 * poll} ] && break; else q=0; fi; "
+                f"else q=0; r=1; fi; "
                 f"if [ $dl = 0 ] && ! kill -0 $p 2>/dev/null; then continue; fi; "
+                f"[ $q -ge {late + 2 * poll} ] && break; "
                 f"sleep {poll}; done; "
                 f"kill $p 2>/dev/null "
                 f") </dev/null >/dev/null 2>&1 &")
@@ -444,12 +448,35 @@ def launch_pending(name):
         return _PENDING_LAUNCHES.get(name, 0) > 0
 
 
-def _group_alive(pgid):
+def _reap_lock(process):
+    """The lock held while a launch client is signalled or reaped. A client's process-group ID stays its own only until
+    the client is reaped; holding this lock around both keeps a signal from reaching a group whose ID the OS reused."""
+    lock = getattr(process, "cipool_reap_lock", None)
+    return lock if lock is not None else _UNTRACKED_REAP_LOCK
+
+
+_UNTRACKED_REAP_LOCK = threading.Lock()
+
+
+def _wait_unreaped(process):
+    """Block until `process` exits, leaving it unreaped so its PID (and group ID) stays reserved until it is reaped
+    under its lock. Returns at once where the platform cannot wait without reaping; the caller then reaps it."""
     try:
-        os.killpg(pgid, 0)
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+    except (AttributeError, OSError, TypeError):
+        pass
+
+
+def _leader_exited(process):
+    """True once the launch client has exited (reaped or not), without reaping it."""
+    if process.returncode is not None:
         return True
-    except OSError:
-        return False
+    try:
+        return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
+    except (AttributeError, OSError, TypeError):
+        return process.poll() is not None
 
 
 def launch_client_pids(name):
@@ -512,17 +539,22 @@ def terminate_launch(name, wait_s=10):
     with _PENDING_LOCK:
         clients = list(_LAUNCH_CLIENTS.get(name, ()))
     for process in clients:
-        try:
-            # The launch runs in its own session, so the group holds the launch command and its runtime client too.
-            os.killpg(process.pid, signal.SIGTERM)
-            deadline = time.time() + wait_s
-            while time.time() < deadline and _group_alive(process.pid):
-                time.sleep(0.05)
-            if _group_alive(process.pid):
+        # Its monitor reaps it only under this lock, so while the lock is held an unreaped client keeps its group ID:
+        # every signal below reaches this launch's group and no other. A client already reaped is not signalled.
+        with _reap_lock(process):
+            if process.returncode is not None:
+                continue
+            try:
+                # The launch runs in its own session, so the group holds the launch command and its runtime client too.
+                os.killpg(process.pid, signal.SIGTERM)
+                deadline = time.time() + wait_s
+                while time.time() < deadline and not _leader_exited(process):
+                    time.sleep(0.05)
+                # Ends any group member still running; the leader is not reaped yet, so the group ID is still this one.
                 os.killpg(process.pid, signal.SIGKILL)
-            process.wait(timeout=wait_s)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
+                process.wait(timeout=wait_s)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     # The monitor thread releases the pending mark once it has seen the exit; give it a moment.
     deadline = time.monotonic() + wait_s
     while launch_pending(name) and time.monotonic() < deadline:
@@ -580,6 +612,8 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
     except BaseException:
         release()
         raise
+    # Every reap of this client below takes this lock, as terminate_launch does around each signal.
+    process.cipool_reap_lock = threading.Lock()
     if name is not None:
         with _PENDING_LOCK:
             if not released:
@@ -592,16 +626,20 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
             # The worker stopped reading before the payload was written. Its exit status says why: the bounding-tool
             # preflight refused (nothing started), which is a LaunchRefused; anything else keeps the original error.
             time.sleep(0.2)  # the worker exits right after its refusal; a short wait lets that status be read
-            status = process.poll()
+            with process.cipool_reap_lock:
+                status = process.poll()
             if refused(status):
                 raise LaunchRefused(NO_BOUND_MESSAGE)
             raise
         try:
-            code = process.wait(timeout=0.2)
+            with process.cipool_reap_lock:
+                code = process.wait(timeout=0.2)
         except subprocess.TimeoutExpired:
             def watch_exit():
                 try:
-                    exit_code = process.wait()
+                    _wait_unreaped(process)
+                    with process.cipool_reap_lock:
+                        exit_code = process.wait()
                 except Exception:
                     exit_code = None
                 # Report the failure before releasing the pending mark: anyone who sees the mark gone can then find
@@ -619,11 +657,14 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
             return
     except BaseException:
         # Stop the client, then keep the pending mark until it has actually exited.
-        process.terminate()
+        with process.cipool_reap_lock:
+            process.terminate()
 
         def wait_then_release():
             try:
-                process.wait()
+                _wait_unreaped(process)
+                with process.cipool_reap_lock:
+                    process.wait()
             finally:
                 release()
 
@@ -632,11 +673,12 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
         except BaseException:
             # No thread to wait for the client: wait here, so the mark never ends while it may still run.
             try:
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                with process.cipool_reap_lock:
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
             finally:
                 release()
         raise

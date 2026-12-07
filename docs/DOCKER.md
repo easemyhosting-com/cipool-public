@@ -364,8 +364,18 @@ Attached launch clients run in their own session. The shipped supervisors end th
 signals the whole control group, and stopping the container or pod ends every process in it. A controller run in a
 terminal is different: Ctrl-C does not reach its launch clients, which keep running. A client that then hangs keeps
 its runner's slot reserved, because neither the next controller nor `cipool unblock --force` can confirm that another
-process's client has ended. The CLI's refusal names the client's process group. End it on the controller host with
-`kill -TERM -- -PID`, then run the unblock again.
+process's client has ended. The CLI's refusal names the client's process group. On the controller host:
+
+1. Check that the group is still the launch: `ps -o pid,pgid,command -A | awk -v g=PID '$2 == g'` should list the
+   launch shell and its runtime client (`docker`, `podman`, `ssh` or `kubectl`) for that runner. If nothing is listed,
+   the client has already exited; skip to step 4.
+2. Send `kill -TERM -- -PID`, then wait about 10 seconds (the controller's own forced stop waits the same).
+3. Run the check from step 1 again. Only if the same launch processes are still listed, send `kill -KILL -- -PID`.
+4. Confirm the group is gone: `kill -0 -- -PID` must report no such process. Then run the unblock again.
+
+The runtime may still create the runner after the client ends. If no controller has recorded the client's exit, the
+CLI opens one more launch window (`spawn_grace_s` × 2) from when it first sees the client gone and keeps the slot
+reserved until it ends; the refusal gives the remaining seconds. Run the unblock again after that window.
 
 The drain is covered by simulated tests (real threads, fake GitHub and shell). It has not been exercised under a
 real supervisor.

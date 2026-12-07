@@ -143,7 +143,9 @@ class Engine:
         self.draining = threading.Event()
         # Launch monitor threads report outcomes here; the controller tick owns all database changes.
         self.launch_failures = queue.SimpleQueue()
-        # Events taken off launch_failures whose launch window is already persisted, awaiting the rest of their handling.
+        # Events taken off launch_failures whose launch window is not yet persisted (a database error is retried on the
+        # next drain), then those whose window is persisted, awaiting the rest of their handling.
+        self._unpersisted_exits = []
         self._exit_events = []
         # (runner, machine) pairs whose container this controller stopped on purpose. The attached client then
         # exits nonzero, which is the expected result of the stop and not a failed launch.
@@ -195,16 +197,37 @@ class Engine:
                       (pids[0], os.getpid(), process_start(pids[0]), name))
 
     def _client_elsewhere(self, name):
-        """True when a launch client started by another process may still be running for `name`.
+        """True when a launch client this process does not track may still be running for `name`.
 
-        This process cannot signal or reap that client, so it cannot confirm the launch ended. A client this process
-        started is covered by launch_pending(). A PID now held by a process with a different start time is a reused PID,
-        not the client."""
-        row = self.db.one("SELECT launch_client_pid, launch_owner_pid, launch_client_start FROM runners WHERE name=?",
-                          (name,))
-        if not row or not row["launch_client_pid"] or row["launch_owner_pid"] == os.getpid():
+        This process cannot signal or reap that client, so it cannot confirm the launch ended. Only a client this
+        process still tracks is left to launch_pending(): a recorded owner PID equal to this process's PID is not proof
+        of ownership, because a replacement controller can be given the PID of the one that started the client. A PID
+        now held by a process with a different start time is a reused PID, not the client.
+
+        Every exit this process has queued is persisted first, which clears its client record. A recorded client that
+        has ended with no exit persisted (its controller still holds the exit in memory, or stopped without one) opens
+        the launch window from now, which is never earlier than one from the exit itself. Callers read the window after
+        this call."""
+        self._absorb_launch_exits()
+        row = self.db.one("SELECT machine, launch_client_pid, launch_client_start FROM runners WHERE name=?", (name,))
+        if not row or not row["launch_client_pid"] or row["launch_client_pid"] in launch_client_pids(name):
             return False
-        return launch_client_alive(row["launch_client_pid"], row["launch_client_start"])
+        if launch_client_alive(row["launch_client_pid"], row["launch_client_start"]):
+            return True
+        self._persist_client_exit(name, row["machine"], self.now())
+        return False
+
+    def _persist_client_exit(self, runner, machine, exited_at, extend=True):
+        """Record that the launch client for `runner` has ended: open the launch window from `exited_at` (unless
+        `extend` is false: a refusal or an exit this controller caused), then clear the client record. The window is
+        written first, so a failure between the two writes leaves the record and only ever repeats the extension."""
+        if extend:
+            self.db.x("""UPDATE runners SET launch_until=MAX(COALESCE(launch_until, 0), ?)
+                         WHERE name=? AND machine=? AND never_launched=0 AND state NOT IN ('gone','busy')
+                           AND job_started_at IS NULL AND launch_outcome!=?
+                           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.repo=runners.repo AND j.runner_name=runners.name)""",
+                      (exited_at + self._launch_settle_s(), runner, machine, LAUNCH_FAILED))
+        self.db.x("UPDATE runners SET launch_client_pid=NULL WHERE name=? AND machine=?", (runner, machine))
 
     def _launch_settling(self, name):
         """Seconds left in the durable launch window, or 0. Readable from any process."""
@@ -837,22 +860,22 @@ class Engine:
 
         The window runs from the exit itself, whatever the runtime shows and even if it cannot be read, so cleanup never
         acts on a window that an exit has already extended. A refusal (nothing started) and an exit this controller
-        caused on purpose extend nothing. The rest of the handling stays with _record_delayed_launch_failures."""
+        caused on purpose extend nothing. The rest of the handling stays with _record_delayed_launch_failures.
+
+        An event moves on only after its write succeeds; after a database error it stays first in line and the next
+        drain (every tick, and every cleanup check) retries it."""
         while True:
             try:
-                event = self.launch_failures.get_nowait()
+                self._unpersisted_exits.append(self.launch_failures.get_nowait())
             except queue.Empty:
-                return
-            self._exit_events.append(event)
+                break
+        while self._unpersisted_exits:
+            event = self._unpersisted_exits[0]
             runner, machine = event[:2]
             failed_at = event[3] if len(event) > 3 and event[3] is not None else self.now()
-            if (len(event) > 4 and event[4]) or (runner, machine) in self.intentional_stops:
-                continue
-            self.db.x("""UPDATE runners SET launch_until=MAX(COALESCE(launch_until, 0), ?)
-                         WHERE name=? AND machine=? AND never_launched=0 AND state NOT IN ('gone','busy')
-                           AND job_started_at IS NULL AND launch_outcome!=?
-                           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.repo=runners.repo AND j.runner_name=runners.name)""",
-                      (failed_at + self._launch_settle_s(), runner, machine, LAUNCH_FAILED))
+            extend = not ((len(event) > 4 and event[4]) or (runner, machine) in self.intentional_stops)
+            self._persist_client_exit(runner, machine, failed_at, extend)
+            self._exit_events.append(self._unpersisted_exits.pop(0))
 
     def _record_delayed_launch_failures(self):
         """Record asynchronous client failures on the tick thread with fixed, sanitized diagnostics.
@@ -998,6 +1021,9 @@ class Engine:
             # list(), because a pod that reached Failed is left out of the listing but still exists.
             self.intentional_stops.add((r["name"], m["name"]))
             if not terminate_launch(r["name"]):
+                # The client outlived the attempt, so a later exit is not confirmed to be this stop's: it gets the normal
+                # exit window and failure handling.
+                self.intentional_stops.discard((r["name"], m["name"]))
                 return False
             # Ending the client does not cancel a create request it already sent: the daemon or API server can still
             # create the runner after both reads below. Open a fresh window from the termination so the final check
@@ -1006,6 +1032,9 @@ class Engine:
             # Shutdown may have begun while the client was being reaped.
             if not allowed():
                 return False
+        elif end_client and (self._client_elsewhere(r["name"]) or self._launch_settling(r["name"])):
+            # The client exited after the caller's check, and its exit (now persisted) opened a window: leave it.
+            return False
         # An expired job must stop even when GitHub is unavailable. For unresolved launches, retain
         # the runtime read before GitHub cleanup so an ambiguous attach is not deregistered blindly.
         if force:
@@ -1040,12 +1069,11 @@ class Engine:
         # Only a launch that has not started a job and has not registered can still be creating its runner.
         # A client another process started (seen through its recorded PID) is checked here too, before anything is
         # deleted: the final check below can keep the slot, but it cannot restore a deleted registration.
+        # _client_elsewhere also persists every queued exit: a client that exited after the pending check queued its exit
+        # before releasing its mark, so a failure arriving during this pass is not deregistered on the old window.
         if not force and r["job_started_at"] is None and not r["seen_at"]:
             if launch_pending(r["name"]) or self._client_elsewhere(r["name"]):
                 return False
-            # The client has exited, and its exit was queued before its pending mark was released: persist that
-            # exit's window now, so a failure arriving during this pass is not deregistered on the old window.
-            self._absorb_launch_exits()
             if self._launch_settling(r["name"]) and self._launch_outcome(r["name"]) != LAUNCH_FAILED:
                 return False
         if owner and (registered or r["runner_id"]):
@@ -1064,7 +1092,8 @@ class Engine:
         # The durable window covers a launch in another process or one whose client already exited.
         # A client started by another process (the controller, seen from the CLI) cannot be ended or reaped from here,
         # so the launch cannot be confirmed over: keep the slot reserved.
-        if (launch_pending(r["name"]) or self._launch_settling(r["name"]) or self._client_elsewhere(r["name"])
+        # _client_elsewhere runs before the window is read, because it persists exits that extend the window.
+        if (launch_pending(r["name"]) or self._client_elsewhere(r["name"]) or self._launch_settling(r["name"])
                 or r["name"] in executor.list()):
             return False
         self.db.x("UPDATE runners SET state='gone', ended_at=? WHERE name=?", (self.now(), r["name"]))
@@ -1167,10 +1196,15 @@ class Engine:
         # retry. After the window, an operator's forced cleanup ends a hung attached client this process started: that
         # client is not evidence that a runner is running. A client another process started cannot be ended here, so
         # the CLI refuses while it runs. Automatic unblock stays conservative and still waits for the client.
+        # Order matters: a client reports its exit before releasing its pending mark, so once the mark is read, every
+        # exit that could clear it is queued. _client_elsewhere persists those exits (and one the CLI can only observe
+        # through the recorded PID) before the window is read.
+        pending = launch_pending(r["name"])
+        elsewhere = self._client_elsewhere(r["name"])
         settling = self._launch_settling(r["name"])
-        if settling or (auto and launch_pending(r["name"])):
+        if settling or (auto and pending):
             return f"launch in progress in the controller; retry in about {int(settling) + 1} s"
-        if self._client_elsewhere(r["name"]):
+        if elsewhere:
             # Only the process that started the client can end it. Touch nothing and keep the reservation.
             return ("the launch client for this runner belongs to another process (the controller) and cannot be "
                     "confirmed ended from here; the slot stays reserved. Retry once that client has exited. If the "
