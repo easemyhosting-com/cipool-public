@@ -63,11 +63,36 @@ def _end_session(sid, timeout=10):
         if time.monotonic() > deadline:
             return False
         for pid in members:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+            _kill_session_member(pid, sid)
         time.sleep(0.05)
+
+
+def _kill_session_member(pid, sid):
+    """SIGKILL `pid` only if it is still in session `sid`: the PID came from an earlier scan, and the member may have
+    exited and its PID been reused since. Where the OS has process handles (Linux pidfd), membership is checked after
+    the handle is taken and the signal goes through it, so a reused PID is never signalled. Elsewhere (macOS) membership
+    is read again just before the signal, which narrows the window but cannot close it."""
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if pidfd_open is None:
+        try:
+            if os.getsid(pid) == sid:
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        return
+    try:
+        fd = pidfd_open(pid)
+    except OSError:
+        return  # already gone
+    try:
+        # Read after the handle was taken: a PID reused before then is no longer in the session, and one reused after
+        # it is not the process the handle names, which the signal below then misses (ESRCH).
+        if os.getsid(pid) == sid:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def _end_session_or_fail(test, sid):
@@ -85,14 +110,24 @@ def _wait_session_exit(test, sid, timeout=15):
         time.sleep(0.1)
 
 
-def _end_tracked_client(name, process):
+def _end_tracked_client(name, process, timeout=10):
     """Test cleanup for a client started by attached_launch. A live client is ended by tracked termination, which signals
     its group only under the client's reap lock while it is unreaped. Once it has been reaped its group ID may belong to
-    another process group, so no raw group signal is sent."""
+    another process group, so no raw group signal is sent.
+
+    If tracked termination did not finish, the client is killed and reaped (bounded) under its reap lock, and then, with
+    the lock released, its monitor gets `timeout` seconds to release the pending mark. Cleanup fails (AssertionError, or
+    TimeoutExpired from the reap) rather than clearing the tracking of a client that is not confirmed reaped."""
     if not machines.terminate_launch(name, wait_s=2):
         with machines._reap_lock(process):
             if process.returncode is None:
-                process.kill()
+                process.kill()  # the client itself only, never its group
+                process.wait(timeout=timeout)
+        deadline = time.monotonic() + timeout
+        while machines.launch_pending(name) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if machines.launch_pending(name):
+            raise AssertionError(f"the launch monitor for {name} did not release its pending mark")
     machines._LAUNCH_CLIENTS.pop(name, None)
     machines._PENDING_LAUNCHES.pop(name, None)
 
@@ -918,10 +953,12 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
         with mock.patch.object(machines.os, "waitid", side_effect=AttributeError, create=True):
             self.assertTrue(machines.terminate_launch(name, wait_s=1))
         self.assertIsNotNone(process.returncode)
+        # Zombie-aware (Fluffle review of 6f734f6): where nothing reaps orphans, the killed member can stay a zombie,
+        # which has exited. Only a live member counts as a survivor.
         deadline = time.monotonic() + 5
-        while machines.process_alive(member_pid) and time.monotonic() < deadline:
+        while member_pid in _session_members(process.pid) and time.monotonic() < deadline:
             time.sleep(0.02)
-        self.assertFalse(machines.process_alive(member_pid), "a member of the launch outlived the forced stop")
+        self.assertNotIn(member_pid, _session_members(process.pid), "a member of the launch outlived the forced stop")
 
     def test_the_group_signals_are_sent_while_the_leader_is_unreaped(self):
         name = "r-no-waitid-kill"
@@ -945,6 +982,37 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
         # SIGTERM ended the leader, and the exit check left it unreaped, so it still held the group ID when SIGKILL
         # went to the group. It is reaped only after that.
         self.assertEqual(sent, [(signal.SIGTERM, None), (signal.SIGKILL, None)])
+
+    def test_a_slow_exit_probe_is_bounded_by_the_time_left_in_the_sigterm_wait(self):
+        # Fluffle review of 6f734f6: without os.waitid the exit check runs ps, which had its own 5 s timeout. A ps that
+        # hangs stretched the SIGTERM wait past the bound the engine's fence assumes.
+        name = "r-no-waitid-slow-ps"
+        sent = []
+        real_killpg, real_run = os.killpg, subprocess.run
+
+        def record(pgid, sig):
+            sent.append((sig, time.monotonic()))
+            return real_killpg(pgid, sig)
+
+        def hung_ps(cmd, *args, **kwargs):
+            if cmd[0] == "ps":
+                time.sleep(kwargs["timeout"])
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return real_run(cmd, *args, **kwargs)
+        process = subprocess.Popen(["sh", "-c", "trap '' TERM; exec sleep 60"], start_new_session=True)
+        process.cipool_reap_lock = __import__("threading").Lock()
+        machines._LAUNCH_CLIENTS[name] = [process]
+        self.addCleanup(machines._LAUNCH_CLIENTS.pop, name, None)
+        self.addCleanup(process.wait)
+        self.addCleanup(lambda: process.returncode is None and process.kill())
+        time.sleep(0.2)  # the trap is installed before SIGTERM arrives
+        wait_s = 0.5
+        with mock.patch.object(machines.os, "waitid", side_effect=AttributeError, create=True), \
+                mock.patch.object(machines.os, "killpg", side_effect=record), \
+                mock.patch.object(machines.subprocess, "run", side_effect=hung_ps):
+            self.assertTrue(machines.terminate_launch(name, wait_s=wait_s))
+        self.assertEqual([sig for sig, _ in sent], [signal.SIGTERM, signal.SIGKILL])
+        self.assertLess(sent[1][1] - sent[0][1], wait_s + 0.5, "the exit probe outlasted the SIGTERM wait")
 
 
 class SessionMembers(unittest.TestCase):
@@ -973,16 +1041,52 @@ class TestHelpers(unittest.TestCase):
             self.assertEqual(sorted(_process_states(proc)), [(11, "S"), (12, "Z")])
 
     def test_tracked_client_cleanup_sends_no_group_signal_after_the_client_was_reaped(self):
+        import threading
         name = "r-cleanup-reaped"
         process = subprocess.Popen(["true"], start_new_session=True)
         process.wait()  # reaped: its group ID may now be someone else's
         machines._LAUNCH_CLIENTS[name] = [process]
         machines._PENDING_LAUNCHES[name] = 1
-        with mock.patch.object(machines.os, "killpg") as killpg, mock.patch.object(os, "killpg", killpg):
+        # Its monitor releases the mark late, after tracked termination has given up.
+        late_monitor = threading.Timer(0.3, machines._PENDING_LAUNCHES.pop, (name, None))
+        with mock.patch.object(machines.os, "killpg") as killpg, mock.patch.object(os, "killpg", killpg), \
+                mock.patch.object(machines, "terminate_launch", return_value=False):
+            late_monitor.start()
             _end_tracked_client(name, process)
+        late_monitor.join()
         killpg.assert_not_called()
         self.assertNotIn(name, machines._LAUNCH_CLIENTS)
         self.assertNotIn(name, machines._PENDING_LAUNCHES)
+
+    def test_tracked_client_cleanup_fails_while_the_client_is_not_confirmed_reaped(self):
+        # Fluffle review of 6f734f6: the fallback killed the client and cleared its tracking at once, without waiting
+        # for the reap its monitor confirms by releasing the pending mark.
+        name = "r-cleanup-unconfirmed"
+        process = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(process.wait)
+        self.addCleanup(lambda: process.returncode is None and process.kill())
+        process.cipool_reap_lock = __import__("threading").Lock()
+        machines._LAUNCH_CLIENTS[name] = [process]
+        machines._PENDING_LAUNCHES[name] = 1  # a monitor that never releases it
+        self.addCleanup(machines._LAUNCH_CLIENTS.pop, name, None)
+        self.addCleanup(machines._PENDING_LAUNCHES.pop, name, None)
+        with mock.patch.object(machines, "terminate_launch", return_value=False):
+            with self.assertRaises(AssertionError):
+                _end_tracked_client(name, process, timeout=0.3)
+        self.assertIsNotNone(process.returncode, "the client itself was killed and reaped")
+        self.assertIn(name, machines._PENDING_LAUNCHES, "tracking is kept while the reap is unconfirmed")
+
+    def test_session_cleanup_does_not_signal_a_pid_that_left_the_session(self):
+        # Fluffle review of 6f734f6: the member list is a snapshot. A PID from it that now belongs to a process outside
+        # the session (exited, then reused) must not be signalled.
+        unrelated = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(unrelated.wait)
+        self.addCleanup(unrelated.kill)
+        sid = 1  # not the unrelated process's session (its own)
+        stale = iter([[unrelated.pid]])
+        with mock.patch(f"{__name__}._session_members", side_effect=lambda _sid: next(stale, [])):
+            self.assertTrue(_end_session(sid))
+        self.assertIsNone(unrelated.poll(), "a process outside the session was signalled")
 
 
 class LaunchTeardown(unittest.TestCase):

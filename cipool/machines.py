@@ -494,9 +494,10 @@ def _leader_exited(process):
         return process.poll() is not None
 
 
-def _leader_exited_unreaped(process):
+def _leader_exited_unreaped(process, timeout=5):
     """True once the launch client has exited, and never reaps it. Without os.waitid an exited client is a zombie, read
-    from ps; a failed read counts as running. While it is unreaped the client keeps its group ID."""
+    from ps (bounded by `timeout` seconds); a failed or late read counts as running. While it is unreaped the client
+    keeps its group ID."""
     if process.returncode is not None:
         return True
     try:
@@ -506,7 +507,8 @@ def _leader_exited_unreaped(process):
     except (AttributeError, OSError, TypeError):
         pass
     try:
-        out = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True, timeout=5)
+        out = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True,
+                             timeout=max(0.01, timeout))
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
     return out.returncode == 0 and out.stdout.strip().startswith("Z")
@@ -579,9 +581,10 @@ def launch_client_alive(pid, start=None):
 
 
 TERMINATE_WAIT_S = 10
-# The longest terminate_launch can run for one client at the default wait: the SIGTERM wait, the reap wait and the
-# wait for the pending mark. A caller's fence written before the first signal covers an exit up to this long after it.
-TERMINATE_BOUND_S = 3 * TERMINATE_WAIT_S
+# The longest terminate_launch can run for one client at the default wait: the SIGTERM wait (its exit probe is bounded
+# by the time left in it), the reap wait and the wait for the pending mark, plus a second for the polling interval and
+# the probe's own teardown. A caller's fence written before the first signal covers an exit up to this long after it.
+TERMINATE_BOUND_S = 3 * TERMINATE_WAIT_S + 1
 
 
 def terminate_launch(name, wait_s=TERMINATE_WAIT_S, before_signal=None):
@@ -612,7 +615,8 @@ def terminate_launch(name, wait_s=TERMINATE_WAIT_S, before_signal=None):
                 deadline = time.monotonic() + wait_s
                 # The exit check never reaps the leader, so a member that outlives SIGTERM (a runtime CLI that proxies
                 # it, for one) is still in a group whose ID the leader holds, and the SIGKILL below reaches it.
-                while time.monotonic() < deadline and not _leader_exited_unreaped(process):
+                while (time.monotonic() < deadline
+                       and not _leader_exited_unreaped(process, timeout=deadline - time.monotonic())):
                     time.sleep(0.05)
                 # Ends any group member still running, but only while the leader is unreaped and so still holds the
                 # group ID. A leader already reaped (by another path) may have had its ID reused: send nothing more.

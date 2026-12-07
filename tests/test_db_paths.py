@@ -1,6 +1,6 @@
 """SIMULATED: SQLite store paths on temporary files. No network, GitHub or Docker."""
 from contextlib import closing
-import fcntl, os, sqlite3, sys, tempfile, unittest
+import fcntl, os, sqlite3, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -243,6 +243,36 @@ class Atomic(unittest.TestCase):
         # Ordinary DDL and DML are still accepted and commit together.
         d.atomic([("CREATE TABLE made_in_batch(x)", ()), ("INSERT INTO made_in_batch VALUES(1)", ())])
         self.assertEqual(d.one("SELECT x FROM made_in_batch")["x"], 1)
+
+    def test_transaction_control_after_a_byte_order_mark_is_refused(self):
+        # Fluffle review of 6f734f6: SQLite treats a leading U+FEFF as whitespace and runs "\ufeffCOMMIT" as a COMMIT.
+        d = DB(":memory:")
+        self.addCleanup(d._mem.close)
+        traced = []
+        d._mem.set_trace_callback(traced.append)
+        self.addCleanup(lambda: d._mem.set_trace_callback(None))
+        for control in ("\ufeffCOMMIT", "\ufeff end", " \ufeff;ROLLBACK", "/* a */\ufeffSAVEPOINT s"):
+            with self.subTest(control=control):
+                traced.clear()
+                with self.assertRaises(ValueError):
+                    d.atomic([("INSERT INTO settings(key,value) VALUES('leak','1')", ()), (control, ()),
+                              ("INSERT INTO no_such_table VALUES(1)", ())])
+                self.assertEqual([t for t in traced if "leak" in t], [], "the INSERT ran before the refusal")
+                self.assertIsNone(d.get("leak"), "part of the batch was committed")
+        d.atomic([("\ufeffCREATE TABLE bom_batch(x)", ()), ("\ufeffINSERT INTO bom_batch VALUES(1)", ())])
+        self.assertEqual(d.one("SELECT x FROM bom_batch")["x"], 1)
+
+    def test_pathological_comment_input_is_scanned_in_linear_time(self):
+        # CodeQL on PR #22 (6f734f6): the old regex's overlapping repetition backtracked exponentially on this input.
+        # It is an unterminated block comment, so it holds no transaction control and is not refused.
+        sql = "/*" + "*//*" * 50000
+        started = time.monotonic()
+        self.assertFalse(DB._starts_with_transaction_control(sql))
+        self.assertLess(time.monotonic() - started, 1.0)
+        for text, control in (("/**/COMMIT", True), ("/*/ COMMIT */ select 1", False), ("-- x", False),
+                              ("--x\nEND", True), ("/* open", False), ("SELECT 1; COMMIT", False), ("ENDS", False)):
+            with self.subTest(text=text):
+                self.assertIs(DB._starts_with_transaction_control(text), control)
 
     def test_row_counts_include_returning_dml(self):
         # Fluffle review of 752216c: the driver reports rowcount 0 for UPDATE ... RETURNING until its rows are read.

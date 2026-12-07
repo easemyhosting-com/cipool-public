@@ -549,8 +549,13 @@ class EngineWiring(EngineCase):
             self.cmds.append((cmd, input))
             if "delete" in cmd:
                 # Only a delete of the pod resource by its exact name removes it; a selector delete removes nothing.
+                # Every argument after the name is checked: kubectl deletes every name it is given, so a second name
+                # or a selector among the flags must fail here too (Fluffle review of 6f734f6).
                 at = cmd.index("delete")
                 target = cmd[at + 1:at + 3]
+                extra = [arg for arg in cmd[at + 3:] if arg not in ("--ignore-not-found", "--wait=true")
+                         and not arg.startswith(("--timeout=", "--request-timeout="))]
+                target += extra
                 deletes.append((target, machines.launch_pending(POD)))
                 if target != ["pod", POD]:
                     return res(1)  # an untargeted delete fails on every pass, the final reap included

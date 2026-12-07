@@ -312,6 +312,23 @@ class LaunchMarkers(unittest.TestCase):
                          engine.LAUNCH_FAILURE_PENDING)
         self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 0)
 
+    def test_synchronous_launch_failure_is_penalized_even_after_reap_released_the_slot(self):
+        # Fluffle review of 6f734f6: the tick reaps before it records queued failures. A synchronous failure whose
+        # window had expired by then was released by reap and then discarded as an exit caused by cleanup.
+        from cipool import machines
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        with mock.patch.object(machines.LocalExecutor, "start", side_effect=RuntimeError("runner launch failed")):
+            self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "failed")
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 0)
+        self.e.now = lambda: NOW + self.e._launch_settle_s() + 1  # the next tick runs after the window
+        self.e.reap(apply=True)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone", "reap released the slot first")
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 1)
+        self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"], engine.LAUNCH_FAILED)
+        self.assertTrue(self.db.one("SELECT 1 FROM alerts WHERE kind='spawn-failed' AND key='m1'"))
+
     def test_synchronous_refusal_penalty_rolls_back_with_a_failed_alert_claim_and_is_retried(self):
         from cipool import machines
         queue_job(self.g, "alice/app", 1)
@@ -1170,7 +1187,6 @@ class LaunchClientIdentity(unittest.TestCase):
         self.assertEqual(committed, pid, "the gate opened before the client identity was committed")
 
     def test_drain_while_the_identity_is_written_keeps_the_gate_closed(self):
-        from cipool import machines
         real = self.e._record_launch_client
 
         def record_then_drain(name):
@@ -1179,10 +1195,9 @@ class LaunchClientIdentity(unittest.TestCase):
         with mock.patch.object(self.e, "_record_launch_client", side_effect=record_then_drain):
             plan = self.dispatch()
         self.assertEqual(plan[0]["action"], "wait")
-        deadline = time.time() + 5
-        while machines.launch_pending(self.names[0]) and time.time() < deadline:
-            time.sleep(0.05)
-        time.sleep(0.2)
+        # Fluffle review of 6f734f6: the client must have exited (and been reaped) before the marker check, so the
+        # command cannot still run later; no fixed sleep stands in for that.
+        self.wait_for_client_exit()
         self.assertFalse(os.path.exists(self.marker), "the launch command ran after drain began")
         self.assertEqual(self.db.one("SELECT state, never_launched, launch_until FROM runners"),
                          {"state": "stopping", "never_launched": 1, "launch_until": None})
@@ -1190,7 +1205,6 @@ class LaunchClientIdentity(unittest.TestCase):
 
     def test_drain_during_the_final_admission_read_keeps_the_gate_closed(self):
         # Fluffle review of 5a79bd9: shutdown begins while the repository row is read, after both drain checks passed.
-        from cipool import machines
         real_record, real_one = self.e._record_launch_client, self.db.one
         recorded = []
 
@@ -1207,10 +1221,9 @@ class LaunchClientIdentity(unittest.TestCase):
                 mock.patch.object(self.db, "one", side_effect=one):
             plan = self.dispatch()
         self.assertEqual(plan[0]["action"], "wait")
-        deadline = time.time() + 5
-        while machines.launch_pending(self.names[0]) and time.time() < deadline:
-            time.sleep(0.05)
-        time.sleep(0.2)
+        # Fluffle review of 6f734f6: the client must have exited (and been reaped) before the marker check, so the
+        # command cannot still run later; no fixed sleep stands in for that.
+        self.wait_for_client_exit()
         self.assertFalse(os.path.exists(self.marker), "the launch command ran after drain began")
         self.assertEqual(self.db.one("SELECT never_launched FROM runners")["never_launched"], 1)
 
@@ -1257,17 +1270,86 @@ class LaunchClientIdentity(unittest.TestCase):
         self.assertTrue(os.path.exists(self.marker), "the launch runs once its identity is committed")
 
     def test_a_launch_whose_identity_cannot_be_committed_never_starts(self):
-        from cipool import machines
         with mock.patch.object(self.e, "_record_launch_client",
                                side_effect=sqlite3.OperationalError("database is locked")):
             with self.assertRaises(sqlite3.OperationalError):
                 self.dispatch()
+        self.wait_for_client_exit()
+        self.assertFalse(os.path.exists(self.marker), "the client exited without starting the create")
+
+    def wait_for_client_exit(self):
+        from cipool import machines
         deadline = time.time() + 5
         while machines.launch_pending(self.names[0]) and time.time() < deadline:
             time.sleep(0.05)
-        self.assertFalse(machines.launch_pending(self.names[0]))
-        time.sleep(0.2)
+        self.assertFalse(machines.launch_pending(self.names[0]), "the launch client did not exit")
+
+    def test_a_database_error_before_the_gate_marks_the_runner_never_launched(self):
+        # Fluffle review of 6f734f6: the row stayed 'starting' and covered the job although no client could run it.
+        with mock.patch.object(self.e, "_record_launch_client",
+                               side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.dispatch()
+        self.wait_for_client_exit()
+        self.assertEqual(self.db.one("SELECT state, never_launched, launch_until FROM runners"),
+                         {"state": "stopping", "never_launched": 1, "launch_until": None})
+        self.assertNotEqual(self.e.dispatch(apply=False)[0]["action"], "covered")
+
+    def test_a_never_launched_mark_that_cannot_be_written_is_retried_by_the_next_dispatch(self):
+        real_one, real_x = self.db.one, self.db.x
+        recorded = []
+        real_record = self.e._record_launch_client
+
+        def record(name):
+            real_record(name)
+            recorded.append(name)
+
+        def one(sql, args=()):
+            if recorded and "FROM repos r JOIN owners o" in sql:
+                raise sqlite3.OperationalError("database is locked")  # the final admission read
+            return real_one(sql, args)
+
+        def x(sql, args=()):
+            if recorded and "never_launched=1" in sql:
+                raise sqlite3.OperationalError("database is locked")
+            return real_x(sql, args)
+        with mock.patch.object(self.e, "_record_launch_client", side_effect=record), \
+                mock.patch.object(self.db, "one", side_effect=one), mock.patch.object(self.db, "x", side_effect=x):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.dispatch()
+        self.wait_for_client_exit()
+        self.assertEqual(self.db.one("SELECT state, never_launched FROM runners"),
+                         {"state": "starting", "never_launched": 0})
+        plan = self.e.dispatch(apply=False)  # the database is back
+        self.assertNotEqual(plan[0]["action"], "covered")
+        self.assertEqual(self.db.one("SELECT state, never_launched, launch_until FROM runners"),
+                         {"state": "stopping", "never_launched": 1, "launch_until": None})
         self.assertFalse(os.path.exists(self.marker), "the client exited without starting the create")
+
+    def test_a_launch_error_keeps_the_client_identity_until_the_client_is_reaped(self):
+        # Fluffle review of 6f734f6: the monitor thread cannot start after the gate opened, so attached_launch only
+        # sends SIGTERM and leaves the reap to another thread. That error does not prove the client exited: its recorded
+        # PID must stay, or another process (the CLI) could treat the launch as over while the client still runs.
+        from cipool import machines
+        real_start = threading.Thread.start
+
+        def start(thread):
+            if getattr(thread, "_target", None) is not None and thread._target.__name__ == "watch_exit":
+                raise RuntimeError("can't start new thread")
+            return real_start(thread)
+        with mock.patch.object(threading.Thread, "start", autospec=True, side_effect=start):
+            plan = self.dispatch(command="trap '' TERM; exec sleep 60")  # outlives the SIGTERM
+        self.assertEqual(plan[0]["action"], "failed")
+        name = self.names[0]
+        client = machines._LAUNCH_CLIENTS[name][0]
+        self.assertIsNone(client.poll(), "the client is still running")
+        self.e._absorb_launch_exits()
+        self.assertEqual(self.committed_pid(), client.pid, "an unconfirmed exit cleared the client identity")
+        self.assertTrue(self.e._exit_queued(name), "the failure itself is still queued for the tick")
+        # Once the client is ended and reaped, the next check confirms its exit and clears the identity.
+        self.assertTrue(machines.terminate_launch(name, wait_s=2))
+        self.assertFalse(self.e._client_elsewhere(name))
+        self.assertIsNone(self.committed_pid())
 
 
 class ForcedUnblockAcrossProcesses(unittest.TestCase):
@@ -1292,8 +1374,11 @@ class ForcedUnblockAcrossProcesses(unittest.TestCase):
            "            raise AssertionError('the CLI called GitHub')\n"
            "        return call\n"
            "e = Engine(DB(sys.argv[1]), gh=NoGitHub(), cfg=cfg, run=no_runtime, now=lambda: float(sys.argv[3]))\n"
-           "elsewhere = e._client_elsewhere(sys.argv[2])\n"
-           "message = e.unblock(sys.argv[2], force=True) if sys.argv[4] == 'unblock' else None\n"
+           # unblock makes the first observation of the client itself: no probe runs before it (Fluffle, 6f734f6).
+           "if sys.argv[4] == 'unblock':\n"
+           "    message, elsewhere = e.unblock(sys.argv[2], force=True), None\n"
+           "else:\n"
+           "    message, elsewhere = None, e._client_elsewhere(sys.argv[2])\n"
            "print(json.dumps([message, elsewhere, calls]))\n")
 
     def cli(self, path, name, action):
@@ -1333,10 +1418,14 @@ class ForcedUnblockAcrossProcesses(unittest.TestCase):
         cmds_before = len(sh.cmds)
 
         # The CLI sees the durable window ended, but the controller's client still runs: it touches nothing.
-        message, elsewhere = self.cli(path, name, "unblock")
+        message, _ = self.cli(path, name, "unblock")
         self.assertIn("belongs to another process", message)
-        self.assertIn(f"kill -TERM -- -{client.pid}", message)  # the recovery step when the controller is gone
-        self.assertTrue(elsewhere)
+        # The recovery step when the controller is gone: the group, and the identity checks to run before any signal.
+        # The PID check above predates the message, so no standalone signal command is printed (Fluffle, 6f734f6).
+        self.assertIn(f"process group {client.pid}", message)
+        self.assertIn("docs/DOCKER.md", message)
+        self.assertNotIn("kill ", message)
+        self.assertTrue(self.cli(path, name, "probe")[1], "a direct probe also sees the client running")
         self.assertEqual(db.one("SELECT state, runner_id IS NOT NULL registered FROM runners"),
                          {"state": "starting", "registered": 1})
         self.assertEqual(g.deleted, [])
@@ -1348,8 +1437,7 @@ class ForcedUnblockAcrossProcesses(unittest.TestCase):
         self.assertFalse(e.launch_failures.empty())
         # The CLI sees the client gone with no exit recorded, so it opens the window from what it observed and keeps
         # the registration until that window ends.
-        message, elsewhere = self.cli(path, name, "unblock")
-        self.assertFalse(elsewhere)
+        message, _ = self.cli(path, name, "unblock")
         self.assertIn("launch in progress", message)
         self.assertEqual(db.one("SELECT state, runner_id IS NOT NULL registered, launch_until, launch_client_pid "
                                 "FROM runners"),

@@ -159,6 +159,9 @@ class Engine:
         # (runner, machine) pairs whose container this controller stopped on purpose. The attached client then
         # exits nonzero, which is the expected result of the stop and not a failed launch.
         self.intentional_stops = set()
+        # Runners whose launch failed before the gate opened (a database error) and whose never-launched mark could not
+        # be written yet: the next dispatch retries the mark before it counts coverage.
+        self._never_launched_retry = set()
         self.routing_preview = RoutingPreview(self)
         self._ensure_launch_columns()
 
@@ -226,17 +229,19 @@ class Engine:
         self._persist_client_exit(name, row["machine"], self.now())
         return False
 
-    def _persist_client_exit(self, runner, machine, exited_at, extend=True):
+    def _persist_client_exit(self, runner, machine, exited_at, extend=True, clear_client=True):
         """Record that the launch client for `runner` has ended: open the launch window from `exited_at` (unless
-        `extend` is false: a refusal or an exit this controller caused), then clear the client record. The window is
-        written first, so a failure between the two writes leaves the record and only ever repeats the extension."""
+        `extend` is false: a refusal or an exit this controller caused), then clear the client record (unless
+        `clear_client` is false: the exit is not confirmed yet). The window is written first, so a failure between the
+        two writes leaves the record and only ever repeats the extension."""
         if extend:
             self.db.x("""UPDATE runners SET launch_until=MAX(COALESCE(launch_until, 0), ?)
                          WHERE name=? AND machine=? AND never_launched=0 AND state NOT IN ('gone','busy')
                            AND job_started_at IS NULL AND launch_outcome!=?
                            AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.repo=runners.repo AND j.runner_name=runners.name)""",
                       (exited_at + self._launch_settle_s(), runner, machine, LAUNCH_FAILED))
-        self.db.x("UPDATE runners SET launch_client_pid=NULL WHERE name=? AND machine=?", (runner, machine))
+        if clear_client:
+            self.db.x("UPDATE runners SET launch_client_pid=NULL WHERE name=? AND machine=?", (runner, machine))
 
     def _launch_settling(self, name):
         """Seconds left in the durable launch window, or 0. Readable from any process."""
@@ -655,6 +660,9 @@ class Engine:
         return min(eligible, key=lambda item: item[:3])[3], ""
 
     def dispatch(self, apply=False, can_apply=None):
+        for name in sorted(self._never_launched_retry):
+            self._mark_never_launched(name)
+            self._never_launched_retry.discard(name)
         machines = self._free_machines()
         covered = {}
         for r in self.db.q("""SELECT r.*, m.allowed FROM runners r JOIN machines m ON m.name=r.machine
@@ -771,6 +779,7 @@ class Engine:
         if not reserved:
             return False
         attempted = False
+        gate_closed = []  # set when a database error before the gate opened kept the client from starting anything
         try:
             jit, rid = self.gh.jit_config(owner, repo, name, labels, allow=can_start_reserved_runner)
             self.db.x("UPDATE runners SET runner_id=? WHERE name=?", (rid, name))
@@ -792,9 +801,15 @@ class Engine:
                 # The client's identity is committed before it may start a create: a controller that stops before that
                 # commit closes the client's stdin and the client exits without starting anything. Drain or a lost
                 # admission during that write leaves the gate closed the same way.
-                self._record_launch_client(name)
-                # Drain is checked again after the admission read, so a shutdown that began during it keeps the gate shut.
-                if self.draining.is_set() or not can_start_reserved_runner() or self.draining.is_set():
+                try:
+                    self._record_launch_client(name)
+                    # Drain is checked again after the admission read, so a shutdown that began during it keeps the gate
+                    # shut.
+                    withdrawn = self.draining.is_set() or not can_start_reserved_runner() or self.draining.is_set()
+                except sqlite3.Error:
+                    gate_closed.append(True)
+                    raise
+                if withdrawn:
                     raise _AdmissionWithdrawn()
 
             # Each exit event carries the client's exit time, which anchors the controller's launch window. A failure
@@ -822,6 +837,17 @@ class Engine:
             # The gate stayed closed, so the client started nothing: keep the slot for cleanup, penalize nobody.
             self._mark_never_launched(name)
             return False
+        except sqlite3.Error:
+            if gate_closed:
+                # The same holds for a database error before the gate opened. If the database is still unavailable,
+                # the mark is retried by the next dispatch, so the row does not cover a job it cannot run.
+                self._never_launched_retry.add(name)
+                try:
+                    self._mark_never_launched(name)
+                    self._never_launched_retry.discard(name)
+                except sqlite3.Error:
+                    pass
+            raise
         except (GHError, RuntimeError, ValueError, TimeoutError, OSError) as error:
             if attempted:
                 # The executor was called, so a pod or container may exist even though its client failed at once. The
@@ -924,7 +950,11 @@ class Engine:
             failed_at = event[3] if len(event) > 3 and event[3] is not None else self.now()
             # A clean exit (code 0) opens the window from its own time too; only the failure handling below skips it.
             extend = not ((len(event) > 4 and event[4]) or (runner, machine) in self.intentional_stops)
-            self._persist_client_exit(runner, machine, failed_at, extend)
+            # A synchronous launch error (no exit code) does not prove the client exited: after the gate opened it may
+            # only have been sent SIGTERM, with its reap left to a thread. Its recorded PID stays until that client is
+            # reaped here (its pending mark released); _client_elsewhere then confirms the exit and clears it.
+            unconfirmed = len(event) > 2 and event[2] is None and launch_pending(runner)
+            self._persist_client_exit(runner, machine, failed_at, extend, clear_client=not unconfirmed)
             self._exit_events.append(self._unpersisted_exits.pop(0))
 
     def _exit_queued(self, name):
@@ -958,12 +988,15 @@ class Engine:
                 # launched and stopped it successfully, so it is not penalized for the client's exit.
                 self.intentional_stops.discard((runner, machine))
             else:
-                self._launch_failure(runner, machine, refused=refused, reads=reads)
+                # A synchronous failure from executor.start is queued with no exit code. It happened inside dispatch,
+                # before any cleanup could stop this runner, so cleanup cannot have caused it.
+                self._launch_failure(runner, machine, refused=refused, reads=reads,
+                                     synchronous=len(event) > 2 and event[2] is None)
             self._exit_events.pop(0)
         for row in self.db.q("SELECT name, machine FROM runners WHERE launch_outcome=?", (LAUNCH_FAILURE_PENDING,)):
             self._launch_failure(row["name"], row["machine"], pending=True, reads=reads)
 
-    def _launch_failure(self, runner, machine, refused=False, pending=False, reads=None):
+    def _launch_failure(self, runner, machine, refused=False, pending=False, reads=None, synchronous=False):
         """Handle one client failure (`pending`: a held one, re-checked on a later tick).
 
         Its launch window was already persisted from the client's exit by _absorb_launch_exits.
@@ -993,9 +1026,10 @@ class Engine:
             self._penalize(machine, refused, writes=[self._launch_outcome_write(runner, LAUNCH_FAILED)])
             return
         if row and row["state"] == "gone":
-            if refused:
-                # The launch's own preflight refused before starting anything, so cleanup cannot have caused this exit:
-                # record it and back the worker off even though cleanup has already released the runner.
+            if refused or (synchronous and row["job_started_at"] is None and not assigned):
+                # The launch's own preflight refused before starting anything, or executor.start failed before any
+                # cleanup could stop the runner, so cleanup cannot have caused this failure: record it and back the
+                # worker off even though cleanup (a reap whose window expired first) has already released the runner.
                 self._penalize(machine, refused, writes=[self._launch_outcome_write(runner, LAUNCH_FAILED)])
                 return
             # Cleanup already confirmed removal; a forced stop can still exit nonzero, which is not a launch failure.
@@ -1324,8 +1358,10 @@ class Engine:
             # Only the process that started the client can end it. Touch nothing and keep the reservation.
             return ("the launch client for this runner belongs to another process (the controller) and cannot be "
                     "confirmed ended from here; the slot stays reserved. Retry once that client has exited. If the "
-                    "controller that started it is no longer running and the client is hung, end the client's process "
-                    f"group on the controller host (kill -TERM -- -{r['launch_client_pid']}), then retry")
+                    "controller that started it is no longer running and the client is hung, check on the controller "
+                    f"host that process group {r['launch_client_pid']} is still this runner's launch, and end it "
+                    "only then, following the identity checks in docs/DOCKER.md (the group number may have been "
+                    "reused); then retry")
         try:
             if not self._cleanup_runner(r, m, force=True, can_apply=self.db.is_live if auto else None,
                                         end_client=not auto):

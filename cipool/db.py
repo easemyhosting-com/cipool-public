@@ -273,9 +273,32 @@ class DB:
                     c.close()
 
     # Statements that end or nest a transaction. One inside atomic() would commit part of the batch before a later failure.
-    # Leading whitespace, comments and empty statements (";") are skipped: SQLite runs "; COMMIT" as a COMMIT.
-    _TRANSACTION_CONTROL = re.compile(r"(?:\s|;|--[^\n]*(?:\n|$)|/\*.*?\*/)*(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b",
-                                      re.IGNORECASE | re.DOTALL)
+    _TRANSACTION_KEYWORD = re.compile(r"(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b", re.IGNORECASE)
+
+    @classmethod
+    def _starts_with_transaction_control(cls, sql):
+        """True when `sql`, after the leading trivia SQLite skips, starts with a transaction-control keyword.
+
+        Skipped: whitespace, a UTF-8 byte order mark (U+FEFF, which SQLite treats as whitespace), empty statements (";":
+        SQLite runs "; COMMIT" as a COMMIT), "--" line comments and "/* */" block comments. An unterminated comment runs
+        to the end of the text, so nothing follows it. A linear scan, not a regex repetition:
+        overlapping alternatives there backtrack exponentially on input such as "/*" + "*//*" * n."""
+        i, n = 0, len(sql)
+        while i < n:
+            if sql[i].isspace() or sql[i] in ";\ufeff":
+                i += 1
+            elif sql.startswith("--", i):
+                i = sql.find("\n", i)
+                if i < 0:
+                    return False
+            elif sql.startswith("/*", i):
+                i = sql.find("*/", i + 2)
+                if i < 0:
+                    return False
+                i += 2
+            else:
+                break
+        return cls._TRANSACTION_KEYWORD.match(sql, i) is not None
 
     def atomic(self, statements):
         """Run (sql, args) statements in one transaction: all commit or none do. Returns each one's row count.
@@ -284,7 +307,7 @@ class DB:
         owns the transaction. DDL and DML are allowed and roll back together."""
         statements = list(statements)
         for sql, _args in statements:
-            if self._TRANSACTION_CONTROL.match(sql):
+            if self._starts_with_transaction_control(sql):
                 raise ValueError("DB.atomic does not accept transaction-control statements")
         with self._lock:
             c = self._conn()
