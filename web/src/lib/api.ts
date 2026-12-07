@@ -115,7 +115,8 @@ export const api = {
   setMachine: (name: string, changes: MachineChanges) => post("machine", { name, ...changes }, OkSchema),
   setRepo: (fullName: string, changes: RepoChanges) => post("repo", { full_name: fullName, ...changes }, RepoSaveSchema),
   /** Read-only on GitHub: verifies the repository ID and CI_RUNNER, then clears a blocked hosted recovery without re-admitting. */
-  confirmHosted: (fullName: string) => post("repo-confirm-hosted", { full_name: fullName }, OkSchema),
+  confirmHosted: (fullName: string, githubId: number | null) =>
+    post("repo-confirm-hosted", { full_name: fullName, github_id: githubId }, OkSchema),
   setOwner: (login: string, changes: OwnerChanges) => post("owner", { login, ...changes }, OkSchema),
   resolveAlert: (id: number) => post("alert-resolve", { id }, OkSchema),
   /** Runs the router without applying anything; it reads usage from GitHub and writes no variables. */

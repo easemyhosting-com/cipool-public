@@ -34,6 +34,8 @@ FENCED = ("A hosted restore request to GitHub may still be in flight for this re
 # request finishes. A fence belongs to one process; only that process can tell whether its request is still running.
 _BOOT = uuid.uuid4().hex
 _INFLIGHT = set()
+# Attempts whose outcome is unknown in this process (no HTTP answer): their fence stays until the grace period ends.
+_UNSETTLED = set()
 _INFLIGHT_LOCK = threading.Lock()
 
 
@@ -46,7 +48,7 @@ def _fence_in_flight(fence):
     process = str(fence["process"])
     if process == _process_token():
         with _INFLIGHT_LOCK:
-            return fence["attempt"] in _INFLIGHT
+            return fence["attempt"] in _INFLIGHT or fence["attempt"] in _UNSETTLED
     pid = process.split(":", 1)[0]
     try:
         pid = int(pid)
@@ -610,6 +612,7 @@ class Router:
     def _close_fence(self, repo, attempt):
         with _INFLIGHT_LOCK:
             _INFLIGHT.discard(attempt)
+            _UNSETTLED.discard(attempt)
         try:
             self.db.x("DELETE FROM recovery_write_fences WHERE repo=? AND attempt=?", (repo, attempt))
         except Exception:  # A late request may finish after shutdown closed the database.
@@ -629,6 +632,8 @@ class Router:
             if young and (fence["process"] != _process_token() or _fence_in_flight(fence)):
                 unsettled.add(fence["repo"])
             else:
+                with _INFLIGHT_LOCK:
+                    _UNSETTLED.discard(fence["attempt"])
                 self.db.x("DELETE FROM recovery_write_fences WHERE repo=? AND attempt=?",
                           (fence["repo"], fence["attempt"]))
         return unsettled
@@ -753,10 +758,21 @@ class Router:
 
                 def send(owner=owner, repo=repo, guard=guard, attempt=attempt):
                     try:
-                        return client.request(owner, "PATCH", f"/repos/{repo}/actions/variables/{VARIABLE}",
-                                              {"name": VARIABLE, "value": HOSTED}, before_send=guard)
-                    finally:
+                        result = client.request(owner, "PATCH", f"/repos/{repo}/actions/variables/{VARIABLE}",
+                                                {"name": VARIABLE, "value": HOSTED}, before_send=guard)
+                    except GHError as error:
+                        if error.status == 0:
+                            # No HTTP answer: the PATCH may still apply. Keep the fence until the grace period ends.
+                            with _INFLIGHT_LOCK:
+                                _UNSETTLED.add(attempt)
+                        else:
+                            self._close_fence(repo, attempt)
+                        raise
+                    except BaseException:
                         self._close_fence(repo, attempt)
+                        raise
+                    self._close_fence(repo, attempt)
+                    return result
 
                 try:
                     self._bounded(recovery_deadline, send, gate=gate)
@@ -816,7 +832,7 @@ class Router:
         self.db.x("UPDATE managed_variables SET recovery_status=? WHERE repo=?", (detail, repo))
         self.db.raise_alert("hosted-recovery", repo, detail, self._defer_notify)
 
-    def confirm_hosted(self, repo):
+    def confirm_hosted(self, repo, expected=None, check_expected=False):
         """Owner action after a manual fix: verify by reading GitHub that CI_RUNNER is hosted, then clear CIPool's
         pending recovery and unconfirmed write records. It never writes to GitHub and never re-admits the repository.
         Returns None on success or a message. Reads may use any repository credential, including a PAT.
@@ -846,6 +862,8 @@ class Router:
                 # leave a pool value with no record, so confirmation waits out the same grace period as a fence.
                 return (f"An ordinary CI_RUNNER write for this repository was sent recently and may still reach GitHub; "
                         f"retry after {FENCE_GRACE_SECONDS // 60} minutes.")
+            if check_expected and current is not None and current["github_id"] != expected:
+                return "This repository changed in inventory since it was shown; refresh and review the replacement first."
             if record is None:
                 # A record for this name under another identity is not ours to confirm, and must be reviewed first.
                 other = self.db.one("""SELECT 1 FROM managed_variables WHERE repo=? AND recovery_pending=1

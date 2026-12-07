@@ -118,7 +118,7 @@ function RepoRow({ repo, fleetLabels, action, reviewedIds }: { repo: Repo; fleet
             aria-label={`Confirm hosted for ${repo.full_name}`}
             onClick={() => void action.run(`confirm:${repo.full_name}`,
               `${repo.full_name}: hosted recovery confirmed.`,
-              () => api.confirmHosted(repo.full_name))}>
+              () => api.confirmHosted(repo.full_name, reviewedId))}>
             Confirm hosted
           </Button>
         ) : null}

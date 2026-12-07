@@ -1241,10 +1241,12 @@ class Engine:
             "repos": self.db.q("""SELECT r.full_name,r.owner,r.private,r.archived,r.enabled,r.priority,r.max_slots,
                                r.expected_job_minutes,r.concurrent_jobs,r.ci_runner,r.workflow_verified,r.accessible,
                                r.github_id,
-                               CASE WHEN v.recovery_pending=1 OR EXISTS(SELECT 1 FROM manual_recoveries m
-                                   WHERE m.repo=r.full_name)
+                               CASE WHEN (v.recovery_pending=1 AND v.github_id IS r.github_id)
+                                   OR EXISTS(SELECT 1 FROM manual_recoveries m
+                                   WHERE m.repo=r.full_name AND m.github_id IS r.github_id)
                                    OR EXISTS(SELECT 1 FROM routing_write_intents i
-                                   WHERE i.repo=r.full_name) THEN 1 ELSE 0 END AS recovery_pending,
+                                   WHERE i.repo=r.full_name AND i.github_id IS r.github_id) THEN 1 ELSE 0 END
+                                   AS recovery_pending,
                                COALESCE(v.recovery_status,'') AS recovery_status
                                FROM repos r LEFT JOIN managed_variables v ON v.repo=r.full_name
                                ORDER BY r.enabled DESC, r.priority DESC, r.full_name"""),

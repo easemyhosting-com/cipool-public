@@ -570,6 +570,13 @@ class RouterPaths(unittest.TestCase):
         self.assertIn("refresh inventory", self.r.confirm_hosted("alice/a1"))
         self.assertTrue(self.db.one("SELECT 1 FROM manual_recoveries WHERE repo='alice/a1'"))
 
+    def test_confirm_hosted_refuses_a_replacement_the_operator_did_not_review(self):
+        self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
+        self.db.x("""INSERT INTO manual_recoveries(repo,owner,github_id,requested_at,reason)
+                     VALUES('alice/a1','alice',44,0,'manual')""")
+        self.assertIn("changed in inventory", self.r.confirm_hosted("alice/a1", expected=99, check_expected=True))
+        self.assertTrue(self.db.one("SELECT 1 FROM manual_recoveries WHERE repo='alice/a1'"))
+
     def test_confirm_hosted_waits_out_a_recently_sent_ordinary_write(self):
         self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
         self.r.now = lambda: 1000.0

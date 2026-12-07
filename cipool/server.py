@@ -495,7 +495,8 @@ def make_handler(engine, web_root=WEB_DIST):
                 return self._send(200, json.dumps(rows))
             if kind == "repo-confirm-hosted":
                 # Read-only check of a manual hosted restore; clears recovery without re-admitting the repository.
-                err = engine.router.confirm_hosted(d.get("full_name"))
+                err = engine.router.confirm_hosted(d.get("full_name"), expected=d.get("github_id"),
+                                                   check_expected="github_id" in d)
                 return self._send(400 if err else 200, json.dumps({"error": err} if err else {"ok": True}))
             if kind == "tailscale-connect":
                 return self._send(200, json.dumps(engine.connect_tailscale()))
