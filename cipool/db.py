@@ -272,6 +272,21 @@ class DB:
                 if self._mem is None:
                     c.close()
 
+    def atomic(self, statements):
+        """Run (sql, args) statements in one transaction: all commit or none do. Returns each one's row count."""
+        with self._lock:
+            c = self._conn()
+            try:
+                counts = [c.execute(sql, args).rowcount for sql, args in statements]
+                c.commit()
+                return counts
+            except BaseException:
+                c.rollback()
+                raise
+            finally:
+                if self._mem is None:
+                    c.close()
+
     def q(self, sql, args=()):
         with self._lock:
             c = self._conn()
@@ -298,12 +313,14 @@ class DB:
         return self.get("apply", "0") == "1" and (self.live_guard is None or self.live_guard())
 
     # alerts ---------------------------------------------------------------
-    def raise_alert(self, kind, key, detail, notifier=None, *, defer_notification=False):
-        """Open an alert once per key and optionally notify later. Return True for a new alert."""
-        inserted = self.x("""INSERT INTO alerts(ts,kind,key,detail,notification_pending)
+    def raise_alert(self, kind, key, detail, notifier=None, *, defer_notification=False, writes=()):
+        """Open an alert once per key and optionally notify later. Return True for a new alert.
+
+        writes: (sql, args) statements that commit in the same transaction as the alert row."""
+        inserted = self.atomic([*writes, ("""INSERT INTO alerts(ts,kind,key,detail,notification_pending)
             SELECT ?,?,?,?,? WHERE NOT EXISTS (
                 SELECT 1 FROM alerts WHERE kind=? AND key=? AND resolved_at IS NULL)""",
-                          (time.time(), kind, key, detail, int(defer_notification and notifier is None), kind, key))
+                          (time.time(), kind, key, detail, int(defer_notification and notifier is None), kind, key))])[-1]
         if notifier:
             should_notify = inserted or self.x("""UPDATE alerts SET notification_pending=0
                 WHERE kind=? AND key=? AND resolved_at IS NULL AND notification_pending=1""", (kind, key))

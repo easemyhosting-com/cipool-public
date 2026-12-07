@@ -366,9 +366,12 @@ terminal is different: Ctrl-C does not reach its launch clients, which keep runn
 its runner's slot reserved, because neither the next controller nor `cipool unblock --force` can confirm that another
 process's client has ended. The CLI's refusal names the client's process group. On the controller host:
 
-1. Check that the group is still the launch: `ps -o pid,pgid,command -A | awk -v g=PID '$2 == g'` should list the
-   launch shell and its runtime client (`docker`, `podman`, `ssh` or `kubectl`) for that runner. If nothing is listed,
-   the client has already exited; skip to step 4.
+1. Check that the group is still the launch: `ps -o pid,pgid,command -A | awk -v g=PID '$2 == g'`. What it lists
+   depends on the worker. For a local worker, the launch shell and its runtime client (`docker` or `podman`) for that
+   runner. For a Kubernetes worker, `kubectl run` with the runner's name. For an SSH worker, often only the local `ssh`
+   client: the launch shell and `docker` or `podman` run on the worker, not here. Check that its destination is that
+   worker and that its command names the runner. If nothing is listed, the client has already exited; skip to step 4.
+   If what is listed does not match, do not signal the group.
 2. Send `kill -TERM -- -PID`, then wait about 10 seconds (the controller's own forced stop waits the same).
 3. Run the check from step 1 again. Only if the same launch processes are still listed, send `kill -KILL -- -PID`.
 4. Confirm the group is gone: `kill -0 -- -PID` must report no such process. Then run the unblock again.
@@ -456,8 +459,11 @@ controller's starts when it sees its local launch client exit, and is dated from
 than the worker's view, which the extra poll is meant to cover (unverified over real SSH). Do not treat them as one
 shared expiry. Every runtime call it makes is bounded by `timeout -k 5 30` when the worker's `timeout` accepts those flags
 (coreutils does; a BusyBox build without `-k` falls back, and BusyBox is unverified), or else by `perl`; on a worker with
-neither, the launch is refused before anything starts and the worker shows an error naming the missing tools. It does not survive a controller replacement,
-so it is a partial bound, not a guarantee. It is unverified on real workers.
+neither, the launch is refused before anything starts and the worker shows an error naming the missing tools. Whether it
+outlives the controller depends on how the controller stops. On a local worker, the shipped supervisors (systemd,
+Compose, Kubernetes) end the launch client, and the watchdog with it. A terminal controller stopped with Ctrl-C leaves
+both running ([stopping](#stopping)). On an SSH worker, the watchdog ignores the dropped session's SIGHUP and keeps
+running. It is a partial bound, not a guaranteed deadline, and it is unverified on real workers.
 
 To check what you are pinning: `docker buildx imagetools inspect ghcr.io/OWNER/cipool-runner@sha256:DIGEST`
 (platforms, provenance, SBOM) and `gh attestation verify

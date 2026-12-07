@@ -459,12 +459,21 @@ _UNTRACKED_REAP_LOCK = threading.Lock()
 
 
 def _wait_unreaped(process):
-    """Block until `process` exits, leaving it unreaped so its PID (and group ID) stays reserved until it is reaped
-    under its lock. Returns at once where the platform cannot wait without reaping; the caller then reaps it."""
+    """Block until `process` exits. Where os.waitid exists it is left unreaped, so its PID (and group ID) stays reserved
+    until it is reaped under its lock. Where it does not (macOS with Python 3.11 or 3.12), the client is polled, and reaped,
+    under that lock, which is released between checks: a forced stop is never kept waiting behind a live client."""
     try:
         os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+        return
+    except ChildProcessError:
+        return  # already reaped
     except (AttributeError, OSError, TypeError):
         pass
+    while True:
+        with _reap_lock(process):
+            if process.poll() is not None:
+                return
+        time.sleep(0.05)
 
 
 def _leader_exited(process):
@@ -530,7 +539,13 @@ def launch_client_alive(pid, start=None):
     return current == start
 
 
-def terminate_launch(name, wait_s=10):
+TERMINATE_WAIT_S = 10
+# The longest terminate_launch can run for one client at the default wait: the SIGTERM wait, the reap wait and the
+# wait for the pending mark. A caller's fence written before the first signal covers an exit up to this long after it.
+TERMINATE_BOUND_S = 3 * TERMINATE_WAIT_S
+
+
+def terminate_launch(name, wait_s=TERMINATE_WAIT_S):
     """End every attached launch client this process runs for runner `name`, and wait for each to be reaped.
 
     SIGTERM first, then SIGKILL after `wait_s`. Returns True when no launch for `name` is still pending afterwards.
@@ -550,8 +565,10 @@ def terminate_launch(name, wait_s=10):
                 deadline = time.time() + wait_s
                 while time.time() < deadline and not _leader_exited(process):
                     time.sleep(0.05)
-                # Ends any group member still running; the leader is not reaped yet, so the group ID is still this one.
-                os.killpg(process.pid, signal.SIGKILL)
+                # Ends any group member still running, but only while the leader is unreaped and so still holds the
+                # group ID. Without os.waitid the exit check reaps it, and the ID may then be reused: send nothing more.
+                if process.returncode is None:
+                    os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=wait_s)
             except (OSError, subprocess.TimeoutExpired):
                 pass
@@ -562,8 +579,18 @@ def terminate_launch(name, wait_s=10):
     return not launch_pending(name)
 
 
-def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=None):
+# A real launch runs behind this gate: it starts the command only after reading GATE_OPEN on stdin. The caller records
+# the client (on_spawn) before that line is written, so a controller that stops first closes the pipe and the client
+# exits without starting anything. exec keeps the client's PID, group and start time.
+LAUNCH_GATE = ("sh", "-c", 'IFS= read -r gate && [ "$gate" = go ] && exec "$@"; exit 1', "cipool-launch")
+GATE_OPEN = b"go\n"
+
+
+def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None):
     """Run a launch command with `input` on its stdin and leave it attached while the runner works.
+
+    on_spawn: called once the client is running and tracked but before it may start anything (see LAUNCH_GATE). If it
+    raises, the client is never let through and the error propagates.
 
     refusal_exit: the exit status the launch's own preflight uses to say it refused before starting anything (the
     watchdog wrapper's NO_BOUND_EXIT), or None when the launch has no preflight. Only that status raises LaunchRefused
@@ -607,7 +634,7 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
 
     try:
         # Its own session, so a forced stop can signal the launch command and every process it started.
-        process = subprocess.Popen(args, stdin=subprocess.PIPE, start_new_session=True,
+        process = subprocess.Popen([*LAUNCH_GATE, *args], stdin=subprocess.PIPE, start_new_session=True,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except BaseException:
         release()
@@ -621,7 +648,9 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
     try:
         try:
             with process.stdin:
-                process.stdin.write(input.encode())
+                if on_spawn is not None:
+                    on_spawn()
+                process.stdin.write(GATE_OPEN + input.encode())
         except BrokenPipeError:
             # The worker stopped reading before the payload was written. Its exit status says why: the bounding-tool
             # preflight refused (nothing started), which is a LaunchRefused; anything else keeps the original error.
@@ -724,8 +753,10 @@ class WorkerBackend:
         """Names of the CIPool runners present on the worker. Raises RuntimeError if it cannot tell."""
         raise NotImplementedError
 
-    def start(self, name, repo, jit, on_failure=None):
-        """Start one ephemeral runner called `name` for `repo`, passing `jit` over stdin only."""
+    def start(self, name, repo, jit, on_failure=None, on_spawn=None):
+        """Start one ephemeral runner called `name` for `repo`, passing `jit` over stdin only.
+
+        on_spawn: see attached_launch."""
         raise NotImplementedError
 
     def stop(self, name):
@@ -833,7 +864,7 @@ class Executor(WorkerBackend):
             raise RuntimeError("Container list failed")
         return {x for x in r.stdout.split() if x}
 
-    def start(self, name, repo, jit, on_failure=None):
+    def start(self, name, repo, jit, on_failure=None, on_spawn=None):
         if not NAME_RE.match(name):
             raise ValueError("bad runner name")
         c = self.cfg
@@ -869,11 +900,11 @@ class Executor(WorkerBackend):
         if lifetime is not None:
             cmd = with_lifetime_watchdog(self.engine, name, cmd, lifetime, late_create_s=self.late_create_s)
             refusal = NO_BOUND_EXIT
-        self._launch(cmd, input=jit + "\n", on_failure=on_failure, name=name, refusal_exit=refusal)
+        self._launch(cmd, input=jit + "\n", on_failure=on_failure, name=name, refusal_exit=refusal, on_spawn=on_spawn)
 
-    def _launch(self, cmd, input, on_failure=None, name=None, refusal_exit=None):
+    def _launch(self, cmd, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None):
         attached_launch(self.run, self._command(cmd), input, on_failure=on_failure, name=name,
-                        refusal_exit=refusal_exit)
+                        refusal_exit=refusal_exit, on_spawn=on_spawn)
 
     def stop(self, name):
         if NAME_RE.match(name):

@@ -540,29 +540,38 @@ class EngineWiring(EngineCase):
                   (POD, "alice/app", NOW_LATER - 3600))
         failed_pod = {"metadata": {"name": POD, "labels": {"cipool": "1", "cipool.worker": "cluster-a"}},
                       "status": {"phase": "Failed"}}
-        pods, deletes = [failed_pod], []  # the hung attach created the pod, and it failed
+        other = "cipool-cluster-a-fedcba9876543210"  # another runner's pod, which the unblock must leave alone
+        other_pod = {"metadata": {"name": other, "labels": {"cipool": "1", "cipool.worker": "cluster-a"}},
+                     "status": {"phase": "Running"}}
+        pods, deletes = [failed_pod, other_pod], []  # the hung attach created the pod, and it failed
 
         def kubectl(cmd, input=None, timeout=60):
             self.cmds.append((cmd, input))
             if "delete" in cmd:
-                deletes.append(machines.launch_pending(POD))
-                pods.clear()
+                # Only a delete of the pod resource by its exact name removes it; a selector delete removes nothing.
+                at = cmd.index("delete")
+                target = cmd[at + 1:at + 3]
+                deletes.append((target, machines.launch_pending(POD)))
+                pods[:] = [p for p in pods if target != ["pod", p["metadata"]["name"]]]
                 return res(0)
             if "get" in cmd and "pods" in cmd:
                 return res(0, json.dumps({"items": pods}))
             return self.kubectl(cmd, input, timeout)
         self.e.run = kubectl
         self.e.now = lambda: NOW_LATER
-        try:
-            machines.attached_launch(machines._run, ["sleep", "60"], "", name=POD)
-            self.assertIn("slot stays reserved", self.e.unblock(POD, force=True))
-        finally:
+
+        def end_client():
+            machines.terminate_launch(POD, wait_s=2)
             for p in machines._LAUNCH_CLIENTS.pop(POD, []):
                 p.kill()
+                p.wait()
             machines._PENDING_LAUNCHES.pop(POD, None)
+        self.addCleanup(end_client)
+        machines.attached_launch(machines._run, ["sleep", "60"], "", name=POD)
+        self.assertIn("slot stays reserved", self.e.unblock(POD, force=True))
         # The client is reaped before any delete, and list() hides a Failed pod, so only the delete by name removes it.
-        self.assertEqual(deletes, [False])
-        self.assertEqual(pods, [])
+        self.assertEqual(deletes, [(["pod", POD], False)])
+        self.assertEqual([p["metadata"]["name"] for p in pods], [other])
         # A create the ended attach already sent can still land: the slot stays reserved for a fresh window.
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
         self.e.now = lambda: NOW_LATER + self.e._launch_settle_s() + 1

@@ -11,7 +11,7 @@ import json, os, queue, re, secrets, sqlite3, sys, threading, time, traceback, u
 from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
 from .machines import (Executor, LaunchRefused, NAME_RE, NO_BOUND_MESSAGE, executor_for, launch_pending,
-                       launch_client_pids, launch_client_alive, process_start, terminate_launch, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
+                       launch_client_pids, launch_client_alive, process_start, terminate_launch, TERMINATE_BOUND_S, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
                        tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run)
 from .router import Router
 from .preview import RoutingPreview
@@ -769,14 +769,16 @@ class Engine:
             self._extend_launch_window(name)
             attempted = True
             # The failure event carries the client's exit time, which anchors the controller's launch window, and
-            # whether the launch's own preflight refused before starting anything.
+            # whether the launch's own preflight refused before starting anything. The client's identity is committed
+            # (on_spawn) before it may start a create: a controller that stops before that commit closes the client's
+            # stdin and the client exits without starting anything.
             executor.start(name, repo, jit,
                            on_failure=lambda code, refused=False: self.launch_failures.put(
-                               (name, m["name"], code, self.now(), refused)))
+                               (name, m["name"], code, self.now(), refused)),
+                           on_spawn=lambda: self._record_launch_client(name))
             # The local client exiting does not prove the remote launch finished: keep the reservation for
             # a bounded window and let cleanup confirm absence on a later runtime read.
             self._extend_launch_window(name)
-            self._record_launch_client(name)
             return True
         except WriteRefused:
             # GitHub did not receive the registration request. Release the unused slot.
@@ -795,12 +797,15 @@ class Engine:
             raise
 
     def _set_launch_outcome(self, name, outcome):
+        self.db.x(*self._launch_outcome_write(name, outcome))
+
+    @staticmethod
+    def _launch_outcome_write(name, outcome):
         if outcome == LAUNCH_FAILED:
             # Nothing was started, so nothing can still be created: close the launch window, and the next cleanup
             # pass deregisters the runner and releases its slot.
-            self.db.x("UPDATE runners SET launch_outcome=?, launch_until=NULL WHERE name=?", (outcome, name))
-        else:
-            self.db.x("UPDATE runners SET launch_outcome=? WHERE name=?", (outcome, name))
+            return "UPDATE runners SET launch_outcome=?, launch_until=NULL WHERE name=?", (outcome, name)
+        return "UPDATE runners SET launch_outcome=? WHERE name=?", (outcome, name)
 
     def _launch_outcome(self, name):
         row = self.db.one("SELECT launch_outcome FROM runners WHERE name=?", (name,))
@@ -888,17 +893,20 @@ class Engine:
         unreachable worker costs one bounded read per tick, not one per runner. Every queued event is taken off the
         queue before the first read, so no listing used for a failure predates it."""
         self._absorb_launch_exits()
-        events, self._exit_events = self._exit_events, []
         reads = {}
-        for event in events:
+        # Each event leaves the list only after its handler has finished. A database error leaves it, and every event
+        # behind it, for the next pass; the handler's final writes commit together, so a retry never counts it twice.
+        while self._exit_events:
+            event = self._exit_events[0]
             runner, machine = event[:2]
             refused = len(event) > 4 and bool(event[4])
             if (runner, machine) in self.intentional_stops:
                 # The runner was stopped on purpose and stays reserved for deregistration retries. The worker
                 # launched and stopped it successfully, so it is not penalized for the client's exit.
                 self.intentional_stops.discard((runner, machine))
-                continue
-            self._launch_failure(runner, machine, refused=refused, reads=reads)
+            else:
+                self._launch_failure(runner, machine, refused=refused, reads=reads)
+            self._exit_events.pop(0)
         for row in self.db.q("SELECT name, machine FROM runners WHERE launch_outcome=?", (LAUNCH_FAILURE_PENDING,)):
             self._launch_failure(row["name"], row["machine"], pending=True, reads=reads)
 
@@ -928,10 +936,15 @@ class Engine:
             if assigned:
                 self._set_launch_outcome(runner, "")
                 return
-            self._set_launch_outcome(runner, LAUNCH_FAILED)
-            self._penalize(machine, refused)
+            # The outcome and the worker's penalty commit together, so a failed write leaves the held mark for a retry.
+            self._penalize(machine, refused, writes=[self._launch_outcome_write(runner, LAUNCH_FAILED)])
             return
         if row and row["state"] == "gone":
+            if refused:
+                # The launch's own preflight refused before starting anything, so cleanup cannot have caused this exit:
+                # record it and back the worker off even though cleanup has already released the runner.
+                self._penalize(machine, refused, writes=[self._launch_outcome_write(runner, LAUNCH_FAILED)])
+                return
             # Cleanup already confirmed removal; a forced stop can still exit nonzero, which is not a launch failure.
             self._set_launch_outcome(runner, "")
             return
@@ -946,30 +959,38 @@ class Engine:
             # take a job. Leave the runner reserved; the failure is recorded once the runtime confirms it absent.
             self._set_launch_outcome(runner, LAUNCH_FAILURE_PENDING)
             return
+        # The runner's transition and the worker's penalty commit together: a failed write changes neither, and the
+        # retry counts the failure once.
+        writes = []
         if row:
-            self.db.x("UPDATE runners SET state='stopping' WHERE name=? AND machine=?", (runner, machine))
+            writes.append(("UPDATE runners SET state='stopping' WHERE name=? AND machine=?", (runner, machine)))
             if refused:
                 # Definitive only when the worker refused before starting anything. An empty runtime read is not proof:
                 # a container can still be created after it.
-                self._set_launch_outcome(runner, LAUNCH_FAILED)
+                writes.append(self._launch_outcome_write(runner, LAUNCH_FAILED))
             elif pending:
                 # The held failure is now counted. Clear its mark so later ticks do not count it again; the launch
                 # window still holds the registration until it ends.
-                self._set_launch_outcome(runner, "")
+                writes.append(self._launch_outcome_write(runner, ""))
         if worker:
-            self._penalize(machine, refused)
+            self._penalize(machine, refused, writes=writes)
+        elif writes:
+            self.db.atomic(writes)
 
-    def _penalize(self, machine, refused=False):
+    def _penalize(self, machine, refused=False, writes=()):
+        """Back the worker off for a failed launch. `writes` commit in the same transaction as the penalty."""
         worker = self.db.one("SELECT fail_count FROM machines WHERE name=?", (machine,))
         if not worker:
+            if writes:
+                self.db.atomic(writes)
             return
         detail = NO_BOUND_MESSAGE if refused else "runner launch failed"
         failures = worker["fail_count"] + 1
         until = self.now() + min(300, 15 * 2 ** min(failures, 5))
-        self.db.x("UPDATE machines SET fail_count=?, detail=?, backoff_until=? WHERE name=?",
-                  (failures, detail, until, machine))
         self.db.raise_alert("spawn-failed", machine, f"{machine}: {detail}",
-                            self.notify if self.db.is_live() else None)
+                            self.notify if self.db.is_live() else None,
+                            writes=[*writes, ("UPDATE machines SET fail_count=?, detail=?, backoff_until=? WHERE name=?",
+                                              (failures, detail, until, machine))])
 
     def _runtime_still_has(self, runner, machine, reads=None):
         """True unless the runtime read confirms `runner` is absent. A failed read counts as present.
@@ -1019,11 +1040,20 @@ class Engine:
             # call, so a failed GitHub call below cannot leave it running. Its exit is caused on purpose and does not
             # count as a failed launch. The forced stop below then removes the runner by name; it is not gated on
             # list(), because a pod that reached Failed is left out of the listing but still exists.
+            # Shutdown may have begun before the client is signalled: then nothing is signalled.
+            if not allowed():
+                return False
+            # A fence, committed before the first signal, that covers a window from the latest moment the termination
+            # can end. Once the client is ended its exit is intentional and extends nothing, so without the fence a
+            # failed write below would leave only the expired window.
+            previous = self.db.one("SELECT launch_until FROM runners WHERE name=?", (r["name"],))["launch_until"]
+            self._extend_launch_window(r["name"], since=self.now() + TERMINATE_BOUND_S)
             self.intentional_stops.add((r["name"], m["name"]))
             if not terminate_launch(r["name"]):
                 # The client outlived the attempt, so a later exit is not confirmed to be this stop's: it gets the normal
-                # exit window and failure handling.
+                # exit window and failure handling. It is still pending, which keeps the slot, so drop the fence.
                 self.intentional_stops.discard((r["name"], m["name"]))
+                self.db.x("UPDATE runners SET launch_until=? WHERE name=?", (previous, r["name"]))
                 return False
             # Ending the client does not cancel a create request it already sent: the daemon or API server can still
             # create the runner after both reads below. Open a fresh window from the termination so the final check
