@@ -55,12 +55,12 @@ def _session_members(sid):
 
 def _end_session(sid, timeout=10):
     """Kill every process in session `sid` until none is left. Returns False if one survived `timeout` seconds."""
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     while True:
         members = _session_members(sid)
         if not members:
             return True
-        if time.time() > deadline:
+        if time.monotonic() > deadline:
             return False
         for pid in members:
             try:
@@ -78,9 +78,9 @@ def _end_session_or_fail(test, sid):
 
 def _wait_session_exit(test, sid, timeout=15):
     """Wait, bounded, until session `sid` (a launch and the watchdog it started) has no process left."""
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     while _session_members(sid):
-        if time.time() > deadline:
+        if time.monotonic() > deadline:
             test.fail("the watchdog did not exit")
         time.sleep(0.1)
 
@@ -825,7 +825,7 @@ class LaunchGate(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         out = os.path.join(tmp, "stdin")
         order = []
-        machines.attached_launch(machines._run, ["sh", "-c", f'cat > "{out}"'], "SYNTHETICJIT\n", name="r-gate",
+        machines.attached_launch(machines._run, ["sh", "-c", f"cat > {shlex.quote(out)}"], "SYNTHETICJIT\n", name="r-gate",
                                  on_spawn=lambda: order.append(os.path.exists(out)))
         deadline = time.time() + 5
         while machines.launch_pending("r-gate") and time.time() < deadline:
@@ -842,7 +842,7 @@ class LaunchGate(unittest.TestCase):
         def fail():
             raise OSError("cannot record the client")
         with self.assertRaises(OSError):
-            machines.attached_launch(machines._run, ["sh", "-c", f': > "{marker}"'], "JIT\n", name="r-gate-fail",
+            machines.attached_launch(machines._run, ["sh", "-c", f": > {shlex.quote(marker)}"], "JIT\n", name="r-gate-fail",
                                      on_spawn=fail)
         deadline = time.time() + 5
         while machines.launch_pending("r-gate-fail") and time.time() < deadline:
@@ -896,13 +896,40 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
         self.assertEqual(ended, [True])
         self.assertIsNotNone(process.returncode)
 
-    def test_no_group_signal_after_the_exit_check_reaps_the_leader(self):
+    def test_a_member_that_outlives_sigterm_is_killed_before_the_leader_is_reaped(self):
+        # Fluffle review of 752216c: the leader (the launch shell) exits on SIGTERM while a member that ignores it (a
+        # runtime CLI that proxies the signal) keeps going. The exit check must not reap the leader before SIGKILL.
+        name = "r-no-waitid-survivor"
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        pid_file = os.path.join(tmp, "member")
+        member = f"trap '' TERM; echo $$ > {shlex.quote(pid_file)}; exec sleep 60"
+        process = subprocess.Popen(["sh", "-c", f"sh -c {shlex.quote(member)} & wait"], start_new_session=True)
+        self.addCleanup(_end_session_or_fail, self, process.pid)
+        process.cipool_reap_lock = __import__("threading").Lock()
+        machines._LAUNCH_CLIENTS[name] = [process]
+        self.addCleanup(machines._LAUNCH_CLIENTS.pop, name, None)
+        self.addCleanup(lambda: process.returncode is None and (process.kill(), process.wait()))
+        deadline = time.monotonic() + 5
+        while not (os.path.exists(pid_file) and os.path.getsize(pid_file)) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        with open(pid_file) as f:
+            member_pid = int(f.read())
+        with mock.patch.object(machines.os, "waitid", side_effect=AttributeError, create=True):
+            self.assertTrue(machines.terminate_launch(name, wait_s=1))
+        self.assertIsNotNone(process.returncode)
+        deadline = time.monotonic() + 5
+        while machines.process_alive(member_pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(machines.process_alive(member_pid), "a member of the launch outlived the forced stop")
+
+    def test_the_group_signals_are_sent_while_the_leader_is_unreaped(self):
         name = "r-no-waitid-kill"
         sent = []
         real_killpg = os.killpg
 
         def record(pgid, sig):
-            sent.append(sig)
+            sent.append((sig, process.returncode))
             return real_killpg(pgid, sig)
         # Tracked directly, with no monitor thread, so only terminate_launch's own exit check can reap it.
         process = subprocess.Popen(["sleep", "60"], start_new_session=True)
@@ -915,8 +942,9 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
                 mock.patch.object(machines.os, "killpg", side_effect=record):
             self.assertTrue(machines.terminate_launch(name, wait_s=2))
         self.assertIsNotNone(process.returncode)
-        # SIGTERM ended the leader and the exit check reaped it; its group ID may be reused, so no SIGKILL follows.
-        self.assertEqual(sent, [signal.SIGTERM])
+        # SIGTERM ended the leader, and the exit check left it unreaped, so it still held the group ID when SIGKILL
+        # went to the group. It is reaped only after that.
+        self.assertEqual(sent, [(signal.SIGTERM, None), (signal.SIGKILL, None)])
 
 
 class SessionMembers(unittest.TestCase):

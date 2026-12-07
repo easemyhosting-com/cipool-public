@@ -680,8 +680,11 @@ class Engine:
                                 AND r.never_launched=0 AND r.launch_outcome != ?
                                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.repo=r.repo AND j.runner_name=r.name)""",
                            (self._launch_settle_s(), self.now(), LAUNCH_FAILED)):
+            # A recorded client that has ended with no exit persisted (another controller's) is reconciled as
+            # _client_elsewhere does: its window opens from now, so the job stays covered until that window ends.
             if (r["window_open"] or r["name"] in pending or launch_pending(r["name"])
-                    or (r["launch_client_pid"] and launch_client_alive(r["launch_client_pid"], r["launch_client_start"]))):
+                    or (r["launch_client_pid"] and launch_client_alive(r["launch_client_pid"], r["launch_client_start"]))
+                    or (r["launch_client_pid"] and (self._client_elsewhere(r["name"]) or self._launch_settling(r["name"])))):
                 covered.setdefault(r["repo"], []).append(r)
         active_by_repo = {r["repo"]: r["c"] for r in self.db.q(
             "SELECT repo, COUNT(*) c FROM runners WHERE state!='gone' GROUP BY repo")}
@@ -805,8 +808,10 @@ class Engine:
             # The local client exiting does not prove the remote launch finished: keep the reservation for
             # a bounded window and let cleanup confirm absence on a later runtime read. A client that has already
             # exited queued its exit first, and that exit opens the window from its own time; extending from now
-            # would hold it open past the exit-based expiry the worker watchdog uses.
-            if launch_pending(name):
+            # would hold it open past the exit-based expiry the worker watchdog uses. The monitor queues the exit before
+            # it releases the pending mark, so the queue is read after the mark: an exit already queued means the mark
+            # was stale, and the exit sets the window.
+            if launch_pending(name) and not self._exit_queued(name):
                 self._extend_launch_window(name)
             return True
         except WriteRefused:
@@ -825,9 +830,10 @@ class Engine:
                 # alert claim in one retryable transaction, and any other failure is held while the runtime still lists
                 # the runner. Dispatch does not penalize the worker for it. It is queued before the writes below, so a
                 # database error in them cannot lose it: its handling opens the window from the failure and records the outcome.
-                self.launch_failures.put((name, m["name"], None, self.now(), isinstance(error, LaunchRefused)))
+                failed_at = self.now()
+                self.launch_failures.put((name, m["name"], None, failed_at, isinstance(error, LaunchRefused)))
                 self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (name,))
-                self._extend_launch_window(name)
+                self._extend_launch_window(name, since=failed_at)
                 raise _LaunchFailureQueued(NO_BOUND_MESSAGE if isinstance(error, LaunchRefused)
                                            else "runner launch failed") from error
             else:
@@ -920,6 +926,11 @@ class Engine:
             extend = not ((len(event) > 4 and event[4]) or (runner, machine) in self.intentional_stops)
             self._persist_client_exit(runner, machine, failed_at, extend)
             self._exit_events.append(self._unpersisted_exits.pop(0))
+
+    def _exit_queued(self, name):
+        """True when a client exit for `name` has been queued and not yet handled. Drains the queue first."""
+        self._absorb_launch_exits()
+        return any(event[0] == name for event in (*self._unpersisted_exits, *self._exit_events))
 
     def _record_delayed_launch_failures(self):
         """Record asynchronous client failures on the tick thread with fixed, sanitized diagnostics.

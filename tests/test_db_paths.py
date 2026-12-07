@@ -224,18 +224,36 @@ class Atomic(unittest.TestCase):
 
     def test_transaction_control_is_refused_before_anything_runs(self):
         # Fluffle review of 5a79bd9: a COMMIT inside the batch would commit the setting before the later failure.
+        # Fluffle review of 752216c: SQLite runs "; COMMIT" as a COMMIT, so leading empty statements must not hide it,
+        # and the INSERT before it must never run (checked with a trace callback, not only by the persisted state).
         d = DB(":memory:")
         self.addCleanup(d._mem.close)
+        traced = []
+        d._mem.set_trace_callback(traced.append)
+        self.addCleanup(lambda: d._mem.set_trace_callback(None))  # holds d, whose finalizer closes the connection
         for control in ("COMMIT", "  end transaction", "-- note\nROLLBACK", "/* x */ SAVEPOINT s", "release s",
-                        "BEGIN IMMEDIATE"):
+                        "BEGIN IMMEDIATE", "; COMMIT", " ;; -- x\n ; end", "/* a */;/* b */ rollback"):
             with self.subTest(control=control):
+                traced.clear()
                 with self.assertRaises(ValueError):
                     d.atomic([("INSERT INTO settings(key,value) VALUES('leak','1')", ()), (control, ()),
                               ("INSERT INTO no_such_table VALUES(1)", ())])
+                self.assertEqual([t for t in traced if "leak" in t], [], "the INSERT ran before the refusal")
                 self.assertIsNone(d.get("leak"), "part of the batch was committed")
         # Ordinary DDL and DML are still accepted and commit together.
         d.atomic([("CREATE TABLE made_in_batch(x)", ()), ("INSERT INTO made_in_batch VALUES(1)", ())])
         self.assertEqual(d.one("SELECT x FROM made_in_batch")["x"], 1)
+
+    def test_row_counts_include_returning_dml(self):
+        # Fluffle review of 752216c: the driver reports rowcount 0 for UPDATE ... RETURNING until its rows are read.
+        d = DB(":memory:")
+        self.addCleanup(d._mem.close)
+        d.x("INSERT INTO settings(key,value) VALUES('n','0')")
+        counts = d.atomic([("UPDATE settings SET value='1' WHERE key='n' RETURNING value", ()),
+                           ("INSERT INTO settings(key,value) VALUES('m','0')", ()),
+                           ("UPDATE settings SET value='2' WHERE key='none'", ())])
+        self.assertEqual(counts, [1, 1, 0])
+        self.assertEqual(d.get("n"), "1")
 
 
 if __name__ == "__main__":

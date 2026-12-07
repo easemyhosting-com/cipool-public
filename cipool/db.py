@@ -273,7 +273,8 @@ class DB:
                     c.close()
 
     # Statements that end or nest a transaction. One inside atomic() would commit part of the batch before a later failure.
-    _TRANSACTION_CONTROL = re.compile(r"(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)*(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b",
+    # Leading whitespace, comments and empty statements (";") are skipped: SQLite runs "; COMMIT" as a COMMIT.
+    _TRANSACTION_CONTROL = re.compile(r"(?:\s|;|--[^\n]*(?:\n|$)|/\*.*?\*/)*(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b",
                                       re.IGNORECASE | re.DOTALL)
 
     def atomic(self, statements):
@@ -292,7 +293,11 @@ class DB:
                 # any statement before the first DML) would otherwise commit on its own and survive the rollback.
                 if not c.in_transaction:
                     c.execute("BEGIN")
-                counts = [c.execute(sql, args).rowcount for sql, args in statements]
+                counts = []
+                for sql, args in statements:
+                    cur = c.execute(sql, args)
+                    cur.fetchall()  # the driver updates rowcount of row-producing DML (RETURNING) only once drained
+                    counts.append(cur.rowcount)
                 c.commit()
                 return counts
             except BaseException:

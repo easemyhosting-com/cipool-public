@@ -494,6 +494,24 @@ def _leader_exited(process):
         return process.poll() is not None
 
 
+def _leader_exited_unreaped(process):
+    """True once the launch client has exited, and never reaps it. Without os.waitid an exited client is a zombie, read
+    from ps; a failed read counts as running. While it is unreaped the client keeps its group ID."""
+    if process.returncode is not None:
+        return True
+    try:
+        return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
+    except (AttributeError, OSError, TypeError):
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True, timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0 and out.stdout.strip().startswith("Z")
+
+
 def while_client_running(name, action):
     """Call `action` under a launch client's reap lock if a client for `name` has not exited yet; return whether it ran.
 
@@ -592,12 +610,17 @@ def terminate_launch(name, wait_s=TERMINATE_WAIT_S, before_signal=None):
                 # The launch runs in its own session, so the group holds the launch command and its runtime client too.
                 os.killpg(process.pid, signal.SIGTERM)
                 deadline = time.monotonic() + wait_s
-                while time.monotonic() < deadline and not _leader_exited(process):
+                # The exit check never reaps the leader, so a member that outlives SIGTERM (a runtime CLI that proxies
+                # it, for one) is still in a group whose ID the leader holds, and the SIGKILL below reaches it.
+                while time.monotonic() < deadline and not _leader_exited_unreaped(process):
                     time.sleep(0.05)
                 # Ends any group member still running, but only while the leader is unreaped and so still holds the
-                # group ID. Without os.waitid the exit check reaps it, and the ID may then be reused: send nothing more.
+                # group ID. A leader already reaped (by another path) may have had its ID reused: send nothing more.
                 if process.returncode is None:
-                    os.killpg(process.pid, signal.SIGKILL)
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except OSError:
+                        pass  # only the exited leader is left (macOS refuses the signal with EPERM): reap it below
                 process.wait(timeout=wait_s)
             except (OSError, subprocess.TimeoutExpired):
                 pass

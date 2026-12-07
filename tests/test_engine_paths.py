@@ -368,6 +368,42 @@ class LaunchMarkers(unittest.TestCase):
         self.e._absorb_launch_exits()
         self.assertEqual(self.db.one("SELECT launch_until FROM runners")["launch_until"], NOW + settle)
 
+    def test_a_stale_pending_mark_does_not_renew_the_window_past_the_exit(self):
+        # Fluffle review of 752216c: the client exits at NOW + 105 and its exit is queued, but its pending mark is not
+        # yet released when start() returns at NOW + 120. The exit, not the stale mark, sets the window.
+        settle = self.e._launch_settle_s()
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+
+        class ExitsWhileStillMarkedPending:
+            def start(backend, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None):
+                self.e.now = lambda: NOW + 105
+                on_exit()
+                self.e.now = lambda: NOW + 120
+        with mock.patch("cipool.engine.executor_for", return_value=ExitsWhileStillMarkedPending()), \
+                mock.patch("cipool.engine.launch_pending", return_value=True):
+            self.e.dispatch(apply=True)
+        self.e._absorb_launch_exits()
+        self.assertEqual(self.db.one("SELECT launch_until FROM runners")["launch_until"], NOW + 105 + settle)
+
+    def test_an_immediate_failure_opens_the_window_from_the_failure(self):
+        # Fluffle review of 752216c: the window write after the queued failure must not renew it from a later time.
+        from cipool import machines
+        settle = self.e._launch_settle_s()
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        real_x = self.db.x
+
+        def x(sql, args=()):
+            if sql.startswith("UPDATE runners SET state='stopping'"):
+                self.e.now = lambda: NOW + 15  # the stopping write is slow
+            return real_x(sql, args)
+        with mock.patch.object(machines.LocalExecutor, "start", side_effect=RuntimeError("attach dropped")), \
+                mock.patch.object(self.db, "x", side_effect=x):
+            self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "failed")
+        self.e._absorb_launch_exits()
+        self.assertEqual(self.db.one("SELECT launch_until FROM runners")["launch_until"], NOW + settle)
+
     def test_client_failure_after_a_recorded_job_does_not_penalize_the_worker(self):
         # The job completed before the queued failure was processed, so job_started_at is already cleared. The jobs table
         # still records the assignment, and that must stop the failure from counting as a launch failure.
@@ -770,9 +806,17 @@ class LifecycleFollowups(unittest.TestCase):
 
     def test_unconfirmed_termination_does_not_keep_the_intentional_stop_mark(self):
         self.e.now = lambda: NOW + 300
+        marked = []
+
+        def signalled_but_unconfirmed(_name, before_signal=None, **_kwargs):
+            # Fluffle review of 752216c: the signal is sent (which sets the mark), but the client outlives the wait.
+            self.assertTrue(before_signal())
+            marked.append((self.name, "m1") in self.e.intentional_stops)
+            return False
         with mock.patch("cipool.engine.launch_pending", return_value=True), \
-                mock.patch("cipool.engine.terminate_launch", return_value=False):
+                mock.patch("cipool.engine.terminate_launch", side_effect=signalled_but_unconfirmed):
             self.e.unblock(self.name, force=True)
+        self.assertEqual(marked, [True], "the mark was set before the termination")
         self.assertNotIn((self.name, "m1"), self.e.intentional_stops)
         # The client later fails on its own: that exit gets the normal window and failure handling.
         self.e.launch_failures.put((self.name, "m1", 1, NOW + 400, False))
@@ -972,6 +1016,26 @@ class LifecycleFollowups(unittest.TestCase):
         self.assertEqual(self.e.dispatch(apply=False)[0]["action"], "covered")
         self.assertEqual(self.until(), exited_at + self.settle)
 
+    def test_a_foreign_client_that_ended_after_the_window_is_reconciled_before_coverage_drops(self):
+        # Fluffle review of 752216c: another controller's client exited after its window ended, with no exit persisted.
+        # Dispatch opens the observation-based window, as _client_elsewhere does, instead of placing a second runner.
+        add_machine(self.db, "m2", slots=1)
+        process = self.foreign_client()
+        process.kill()
+        process.wait()
+        seen = NOW + self.settle + 1
+        self.e.now = lambda: seen
+        self.e.collect()
+        self.db.x("UPDATE machines SET probe_checked_at=?", (NOW + self.settle,))
+        self.assertEqual(self.e.dispatch(apply=False)[0]["action"], "covered")
+        self.assertEqual(self.until(), seen + self.settle)
+        self.assertIsNone(self.db.one("SELECT launch_client_pid FROM runners")["launch_client_pid"])
+        # Placement is allowed again once that window ends.
+        self.e.now = lambda: seen + self.settle + 1
+        self.e.collect()
+        self.db.x("UPDATE machines SET probe_checked_at=?", (seen + self.settle,))
+        self.assertEqual(self.e.dispatch(apply=False)[0]["action"], "spawn")
+
     def test_a_running_foreign_client_keeps_demand_covered_after_the_window(self):
         add_machine(self.db, "m2", slots=1)
         process = self.foreign_client()
@@ -981,6 +1045,12 @@ class LifecycleFollowups(unittest.TestCase):
         self.assertEqual(self.e.dispatch(apply=False)[0]["action"], "covered")
         process.kill()
         process.wait()
+        # Its end was never persisted: the window opens from now (Fluffle review of 752216c), and placement resumes
+        # after it (see the test above).
+        self.assertEqual(self.e.dispatch(apply=False)[0]["action"], "covered")
+        self.e.now = lambda: NOW + 2 * self.settle + 2
+        self.e.collect()
+        self.db.x("UPDATE machines SET probe_checked_at=?", (NOW + 2 * self.settle + 1,))
         self.assertEqual(self.e.dispatch(apply=False)[0]["action"], "spawn")
 
     def forced_unblock_with_fence_hook(self, hook):
@@ -1047,7 +1117,7 @@ class LaunchClientIdentity(unittest.TestCase):
     def dispatch(self, command=None):
         from cipool import machines
         test = self
-        command = command or f': > "{test.marker}"; exec sleep 60'
+        command = command or f": > {shlex.quote(test.marker)}; exec sleep 60"
 
         class Client:
             def start(self, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None):
