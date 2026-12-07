@@ -127,7 +127,7 @@ class ReadinessTests(unittest.TestCase):
     def test_app_missing_or_unreadable_and_no_fallback(self):
         self.tokens._gh.return_value = None
         self.app.configured.return_value = False
-        for error in (None, ValueError("private path")):
+        for error in (None, ValueError("private path"), subprocess.TimeoutExpired(["openssl"], 15)):
             with self.subTest(error=error):
                 self.app.configured.side_effect = error
                 rows = self.report()
@@ -141,7 +141,8 @@ class ReadinessTests(unittest.TestCase):
                                    ((200, self.installation | {"suspended_at": "date"}), "fail"),
                                    ((200, {"id": 101}), "unknown"),
                                    ((200, []), "unknown"), ((200, {"id": -1}), "unknown"),
-                                   ((403, {}), "unknown"), (GHError(0), "unknown")):
+                                   ((403, {}), "unknown"), (GHError(0), "unknown"),
+                                   (subprocess.TimeoutExpired(["openssl"], 15), "unknown")):
             with self.subTest(response=response):
                 self.app.repository_installation.side_effect = response if isinstance(response, Exception) else None
                 self.app.repository_installation.return_value = response
@@ -157,7 +158,8 @@ class ReadinessTests(unittest.TestCase):
                                  ((200, private_repo | {"full_name": "elsewhere/sample"}), "unknown"),
                                  ((200, private_repo | {"private": False}), "fail"),
                                  ((200, private_repo | {"archived": True}), "fail"),
-                                 (OSError("private path"), "unknown")):
+                                 (OSError("private path"), "unknown"),
+                                 (subprocess.TimeoutExpired(["openssl"], 15), "unknown")):
             with self.subTest(response=response):
                 self.app.read_installation_repository.side_effect = response if isinstance(response, Exception) else None
                 self.app.read_installation_repository.return_value = response

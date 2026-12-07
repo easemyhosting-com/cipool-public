@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import shlex
 import sqlite3
+import subprocess
 import sys
 import time
 from contextlib import closing
@@ -18,7 +19,7 @@ from .machines import (BACKENDS, LocalExecutor, SSHExecutor, _run, _ssh_failure_
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]{1,100}")
 PROBE_ERRORS = (OSError, TimeoutError, ValueError)
-GITHUB_ERRORS = (*PROBE_ERRORS, GHError, RuntimeError, KeyError, TypeError, AttributeError)
+GITHUB_ERRORS = (*PROBE_ERRORS, subprocess.SubprocessError, GHError, RuntimeError, KeyError, TypeError, AttributeError)
 REPO_PERMISSIONS = ("metadata", "actions", "actions_variables", "administration")
 
 
