@@ -166,17 +166,27 @@ else
 fi
 case "$endpoint" in unix:///*) ;; *) exit 1 ;; esac'''
 
+DOCKER_ENDPOINT = re.compile(r"unix:///[A-Za-z0-9._/@+-]+")
+# Print the resolved endpoint first, then read the daemon through that endpoint. Later probe launches
+# reuse the same endpoint, so evidence from different daemons cannot be combined.
 DOCKER_RUNTIME = DOCKER_LOCAL_SOCKET + """
-docker info --format '{"type":{{json .OSType}},"system":{{json .OperatingSystem}},"security":{{json .SecurityOptions}}}'"""
-DOCKER_STORE = DOCKER_LOCAL_SOCKET + '''
+printf '%s\\n' "$endpoint"
+unset DOCKER_CONTEXT DOCKER_HOST
+docker --host "$endpoint" info --format '{"type":{{json .OSType}},"system":{{json .OperatingSystem}},"security":{{json .SecurityOptions}}}'"""
+DOCKER_STORE = '''
 store=$(docker info --format '{{.DockerRootDir}}') || exit 1
 case "$store" in /*) ;; *) exit 1 ;; esac
 LC_ALL=C df -Pk "$store"'''
 
 
-def disk_check(executor, worker, now, min_free_gib):
+def pinned_docker(endpoint, script):
+    """Run Docker commands against the endpoint verified by probe_rootless, ignoring later context changes."""
+    return ("unset DOCKER_CONTEXT DOCKER_HOST\nexport DOCKER_HOST=" + shlex.quote(endpoint) + "\n" + script)
+
+
+def disk_check(executor, worker, now, min_free_gib, endpoint):
     try:
-        response = executor._wrap(DOCKER_STORE, timeout=15)
+        response = executor._wrap(pinned_docker(endpoint, DOCKER_STORE), timeout=15)
         # POSIX df -P writes one row per filesystem. Read available KiB ahead of Use% and the mount path.
         line = stdout(response).splitlines()[-1]
         free_kib = int(re.search(r"\s([0-9]+)\s+[0-9]+%\s+", line)[1])
@@ -190,17 +200,23 @@ def disk_check(executor, worker, now, min_free_gib):
 
 
 def probe_rootless(executor):
-    """Use the selected Docker CLI and its current daemon, independent of inventory history."""
+    """Use the selected Docker CLI and its current daemon, independent of inventory history.
+
+    Returns (status, reason, endpoint). The endpoint is the verified local socket, set only on a pass."""
     host_os = stdout(command(executor._wrap, "uname -s", timeout=12))
     if not host_os:
-        return "unknown", "Check that the worker login can report its operating system with uname -s."
+        return "unknown", "Check that the worker login can report its operating system with uname -s.", None
     if host_os != "Linux":
-        return "fail", "This profile requires a Linux worker host."
+        return "fail", "This profile requires a Linux worker host.", None
 
     response = command(executor._wrap, DOCKER_RUNTIME, timeout=25)
-    unknown = ("unknown", "Check that the Docker CLI uses a local Unix socket and reports daemon security options.")
+    unknown = ("unknown", "Check that the Docker CLI uses a local Unix socket and reports daemon security options.",
+               None)
+    endpoint, _, body = stdout(response).partition("\n")
+    if not DOCKER_ENDPOINT.fullmatch(endpoint):
+        return unknown
     try:
-        info = json.loads(stdout(response))
+        info = json.loads(body)
     except ValueError:
         return unknown
     if not isinstance(info, dict):
@@ -209,19 +225,20 @@ def probe_rootless(executor):
     if not isinstance(daemon_type, str) or not daemon_type or not isinstance(daemon_system, str) or not daemon_system:
         return unknown
     if daemon_type != "linux" or daemon_system == "Docker Desktop":
-        return "fail", "This profile requires a native Linux Docker daemon."
+        return "fail", "This profile requires a native Linux Docker daemon.", None
     if not isinstance(security, list) or not security or any(
             not isinstance(option, str) or not option.startswith("name=") or option == "name="
             for option in security):
         return unknown
     if "name=rootless" not in security:
-        return "fail", "The Docker daemon reports rootful operation. Select its rootless context for the worker login."
-    return "pass", "The Docker daemon reports rootless mode on the Linux worker."
+        return "fail", "The Docker daemon reports rootful operation. Select its rootless context for the worker login.", None
+    return "pass", "The Docker daemon reports rootless mode on the Linux worker.", endpoint
 
 
 def worker_checks(worker, machine, executor, runner, image_ok, probe, min_free_gib, clock, egress_targets=None):
     ssh = isinstance(executor, SSHExecutor)
-    eligible = connected = rootless = False
+    eligible = connected = False
+    endpoint = None
     if executor is not None:
         yield result("worker_runtime_config", worker, "configured", "worker inventory and engine selection",
                      f"CIPool uses the {executor.engine} CLI for this worker. Use --probe-worker for current daemon evidence.",
@@ -244,12 +261,12 @@ def worker_checks(worker, machine, executor, runner, image_ok, probe, min_free_g
             connected = True
         if connected:
             if executor.engine == "docker":
-                status, runtime_reason = probe_rootless(executor)
+                status, runtime_reason, endpoint = probe_rootless(executor)
                 source = "worker OS and Docker daemon security options"
             else:
-                status, runtime_reason = "fail", "The selected runtime is Podman. Choose a Docker worker for this profile."
+                status, runtime_reason, endpoint = "fail", "The selected runtime is Podman. Choose a Docker worker for this profile.", None
                 source = "worker engine selection"
-            rootless = eligible = status == "pass"
+            eligible = status == "pass"
             yield result("worker_rootless", worker, status, source, runtime_reason, clock())
         reason = "Verify the worker connection and Linux Docker backend before checking its runtime."
 
@@ -261,27 +278,27 @@ def worker_checks(worker, machine, executor, runner, image_ok, probe, min_free_g
                      "This worker uses a local connection." if local else reason, required=not local)
 
     if eligible:
-        yield disk_check(executor, worker, clock(), min_free_gib)
+        yield disk_check(executor, worker, clock(), min_free_gib, endpoint)
     else:
         yield result("disk", worker, "unknown", "Docker data-root filesystem", reason)
-    yield from image_checks(worker, executor if eligible else None, runner, image_ok, clock)
-    yield from egress_checks(worker, executor, runner, rootless and image_ok, clock, egress_targets)
+    yield from image_checks(worker, executor if eligible else None, runner, image_ok, clock, endpoint)
+    yield from egress_checks(worker, executor, runner, endpoint if image_ok else None, clock, egress_targets)
 
 
-def egress_checks(worker, executor, runner, eligible, clock, targets):
+def egress_checks(worker, executor, runner, endpoint, clock, targets):
+    """Launch the probe on the exact daemon endpoint that passed the rootless check."""
     if targets is None:
         network = "A runner network is configured." if runner.get("network") else "No runner network is configured."
         yield result("egress", worker, "unknown", egress.SOURCE,
                      f"{network} Use --probe-egress with approved listening fixtures to check isolation.")
         return
-    if not eligible:
+    if endpoint is None:
         yield result("egress", worker, "unknown", egress.SOURCE,
                      "Verify rootless Linux Docker and configure a pinned runner image before checking egress.")
         return
 
     def run(argv, **kwargs):
-        shell = DOCKER_LOCAL_SOCKET + '\nunset DOCKER_CONTEXT DOCKER_HOST\ndocker --host "$endpoint" ' + argv
-        return command(executor._wrap, shell, **kwargs)
+        return command(executor._wrap, pinned_docker(endpoint, "docker " + argv), **kwargs)
 
     status, reason, checks = egress.checks(run, runner, targets)
     checked_at = clock()
@@ -291,7 +308,7 @@ def egress_checks(worker, executor, runner, eligible, clock, targets):
                      required=False)
 
 
-def image_checks(worker, executor, runner, image_ok, clock):
+def image_checks(worker, executor, runner, image_ok, clock, endpoint=None):
     if executor is None or not image_ok:
         yield result("image_cached", worker, "unknown", "worker image store",
                      "Configure a pinned runner image and verify the Linux Docker connection.")
@@ -299,7 +316,7 @@ def image_checks(worker, executor, runner, image_ok, clock):
     else:
         template = "{{index .Config.Labels \"io.cipool.runner-version\"}}"
         argv = f"image inspect --format {shlex.quote(template)} -- {shlex.quote(runner['image'])}"
-        response = command(executor.container_command, argv, timeout=15)
+        response = command(executor._wrap, pinned_docker(endpoint, "docker " + argv), timeout=15)
         checked = clock()
         present = response is not None and response.returncode == 0
         missing = response is not None and "no such image" in (response.stderr or "").lower()

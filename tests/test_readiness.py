@@ -27,9 +27,16 @@ def process(out="", err="", code=0):
     return subprocess.CompletedProcess([], code, out, err)
 
 
-def docker_info(security=("name=seccomp,profile=builtin", "name=rootless"), *,
-                daemon_type="linux", daemon_system="Sample Linux"):
-    return process(json.dumps({"type": daemon_type, "system": daemon_system, "security": security}))
+SOCKET = "unix:///run/user/1000/docker.sock"
+
+
+def info_json(security=("name=seccomp,profile=builtin", "name=rootless"), *,
+              daemon_type="linux", daemon_system="Sample Linux"):
+    return json.dumps({"type": daemon_type, "system": daemon_system, "security": security})
+
+
+def docker_info(*args, endpoint=SOCKET, **kwargs):
+    return process(f"{endpoint}\n{info_json(*args, **kwargs)}")
 
 
 def by_name(rows):
@@ -121,8 +128,8 @@ class ReadinessTests(unittest.TestCase):
 
         def run(argv, **kwargs):
             if "run --rm" in argv[-1]:
-                self.assertIn('docker --host "$endpoint" run', argv[-1])
-                self.assertIn('unix:///*)', argv[-1])
+                self.assertTrue(argv[-1].startswith(readiness.pinned_docker(SOCKET, "docker run")))
+                self.assertNotIn("context inspect", argv[-1])
                 return process(json.dumps({"ipv6": False, "outcomes": outcomes}))
             return fake_runner(argv, **kwargs)
 
@@ -141,6 +148,29 @@ class ReadinessTests(unittest.TestCase):
                     self.assertEqual(rows["egress"]["checked_at"], NOW)
                     self.assertEqual(rows["egress_tailnet_ipv4"]["status"], rows["egress"]["status"])
                     self.assertNotIn("192.0.2.", json.dumps(value))
+
+    def test_egress_launches_on_the_daemon_that_passed_the_rootless_check(self):
+        verified = "unix:///run/user/2000/docker.sock"
+        launches, pinned = [], []
+
+        def run(argv, **kwargs):
+            if "SecurityOptions" in argv[-1]:
+                return docker_info(endpoint=verified)
+            if "df -Pk" in argv[-1] or "image inspect" in argv[-1]:
+                pinned.append(argv[-1])
+            if "run --rm" in argv[-1]:
+                launches.append(argv[-1])
+                return process(json.dumps({"ipv6": False, "outcomes": ["connected", *(["blocked"] * 5)]}))
+            return fake_runner(argv, **kwargs)
+
+        self.runtime.side_effect = run
+        self.report(egress_targets=egress.targets_from_args(TARGET_ARGS))
+        self.assertEqual(len(launches), 1)
+        prefix = f"unset DOCKER_CONTEXT DOCKER_HOST\nexport DOCKER_HOST={verified}\n"
+        self.assertTrue(launches[0].startswith(prefix + "docker run"))
+        # Disk and image cache evidence come from the same daemon; none re-resolves the Docker context.
+        self.assertEqual(len(pinned), 2)
+        self.assertTrue(all(cmd.startswith(prefix) and "context inspect" not in cmd for cmd in pinned + launches))
 
     def test_no_container_on_unverified_worker_or_invalid_image(self):
         probes = {"egress_targets": egress.targets_from_args(TARGET_ARGS)}
@@ -282,6 +312,9 @@ class ReadinessTests(unittest.TestCase):
                              (docker_info(security=["name=rootless", 9]), "unknown"),
                              (docker_info(security=["name=rootless", "unexpected"]), "unknown"),
                              (docker_info(security=["name=rootless", "name="]), "unknown"),
+                             (docker_info(endpoint="tcp://worker.example.invalid:2376"), "unknown"),
+                             (docker_info(endpoint=""), "unknown"),
+                             (process(SOCKET), "unknown"),
                              (process("[]"), "unknown"),
                              (process("legacy"), "unknown"),
                              (process(err="private error", code=1), "unknown"),
@@ -330,7 +363,8 @@ class ReadinessTests(unittest.TestCase):
             docker.write_text("#!/bin/sh\n"
                               'case "$1" in\n'
                               '    context) printf "%s\\n" "$FIXTURE_ENDPOINT"; exit "$FIXTURE_CONTEXT_EXIT" ;;\n'
-                              '    info) printf "%s\\n" "$FIXTURE_INFO" ;;\n'
+                              '    --host) [ -z "${DOCKER_CONTEXT:-}${DOCKER_HOST:-}" ] && [ "$3" = info ] &&\n'
+                              '            printf "%s\\n" "$2" > "$FIXTURE_HOST_LOG" && printf "%s\\n" "$FIXTURE_INFO" ;;\n'
                               'esac\n')
             docker.chmod(0o700)
             for settings, verified in (
@@ -344,12 +378,19 @@ class ReadinessTests(unittest.TestCase):
                   "FIXTURE_ENDPOINT": "ssh://worker.example.invalid"}, False),
             ):
                 with self.subTest(settings=settings):
-                    env = {"PATH": tmp, "FIXTURE_ENDPOINT": "unix:///run/user/1000/docker.sock",
-                           "FIXTURE_CONTEXT_EXIT": "0", "FIXTURE_INFO": docker_info().stdout} | settings
+                    host_log = Path(tmp) / "host.log"
+                    host_log.unlink(missing_ok=True)
+                    env = {"PATH": tmp, "FIXTURE_ENDPOINT": SOCKET, "FIXTURE_HOST_LOG": str(host_log),
+                           "FIXTURE_CONTEXT_EXIT": "0", "FIXTURE_INFO": info_json()} | settings
                     proc = subprocess.run(["/bin/sh", "-c", readiness.DOCKER_RUNTIME], env=env,
                                           capture_output=True, text=True, timeout=5)
                     self.assertEqual(proc.returncode, 0 if verified else 1)
-                    self.assertEqual(proc.stdout.strip(), env["FIXTURE_INFO"] if verified else "")
+                    if verified:
+                        # The endpoint printed for later launches is the one docker info read.
+                        endpoint = host_log.read_text().strip()
+                        self.assertEqual(proc.stdout.strip(), f"{endpoint}\n{env['FIXTURE_INFO']}")
+                    else:
+                        self.assertEqual(proc.stdout.strip(), "")
 
     def test_disk_threshold_and_unknown_filesystem(self):
         self.assertEqual(self.report(min_free_gib=20)["disk"]["status"], "fail")
