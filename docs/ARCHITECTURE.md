@@ -10,6 +10,7 @@ marked *planned* and tracked in the [roadmap](ROADMAP.md).
 ```mermaid
 flowchart LR
   owner([Owner's browser])
+  readiness[Operator CLI<br/>cipool readiness --probe-egress]
   subgraph controller [Controller: one process, one SQLite replica]
     dash[Dashboard + JSON API<br/>loopback only]
     loops[Service loops<br/>discover 300 s · tick 15 s · router 600 s]
@@ -26,6 +27,7 @@ flowchart LR
   subgraph worker [Worker machine]
     login[Dedicated cipool login<br/>Docker or Podman access]
     runner[One-job runner container<br/>GitHub runner + JIT on stdin]
+    probe[Temporary Docker probe<br/>Cached runner image]
     fw{{Host firewall on the runner network<br/>optional, operator-provided}}
   end
   subgraph cluster [Kubernetes namespace, optional]
@@ -47,6 +49,9 @@ flowchart LR
   loops -- "tailscale status: peer discovery" --> ts
   loops -- "SSH as cipool, container run/ps/rm" --> login
   login --> runner
+  readiness -. "Local or strict SSH worker connection" .-> login
+  login -. "Opt-in egress check" .-> probe
+  probe -. "TCP and TLS on the runner network" .-> fw
   loops -- "kubectl run --stdin, get, delete<br/>(namespace credential)" --> kapi
   kapi --> pod
   pod -- "outbound HTTPS (direct when no policy)" --> actions
@@ -285,7 +290,8 @@ sequenceDiagram
   operator's firewall (an example is in [DOCKER.md](DOCKER.md#egress-attach-runners-to-your-own-network)) or,
   on Kubernetes, the opt-in NetworkPolicy component in `deploy/kubernetes-worker/components/egress`. CIPool
   creates neither the firewall rules nor the network. Off by default; runners can then reach any address the
-  worker can.
+  worker can. The [opt-in CLI egress probe](REFERENCE.md#worker-egress-probe) checks selected destinations
+  from a temporary container in the existing Docker worker boundary. It has simulated coverage.
 - **Built and published from CI, not yet verified on a real worker:** a cipool-built runner image with buildx
   provenance and an SBOM. The GitHub artifact attestation step fails on a user-owned private repository, so the
   provenance is unsigned.

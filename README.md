@@ -121,8 +121,7 @@ labels: each reads "Would start a runner on" followed by the worker name, or the
 empty until a workflow asks for the pool. Dry run does not write repository variables or start runners, but the enable command does record local state.
 
 For the first rootless Linux Docker canary, review scoped setup and runtime evidence with
-`cipool readiness --repo OWNER/REPO --worker WORKER --probe-worker`. Verify that `worker_rootless` passes.
-The [CLI reference](docs/REFERENCE.md#readiness-report) explains the remaining evidence checks and exit status.
+`cipool readiness --repo OWNER/REPO --worker WORKER --probe-worker --probe-egress --egress-target CATEGORY=IP:PORT`. Verify `worker_rootless` passes. The opt-in egress probe tests isolation from the worker's runner network using approved listening fixtures. See flags, fixtures and exit status in the [CLI reference](docs/REFERENCE.md#readiness-report).
 
 For a long-running controller with Tailscale and remote access, use the
 [Docker Compose guide](docs/guides/controller-docker-compose.md). For every step in detail, follow

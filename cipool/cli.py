@@ -577,6 +577,10 @@ def main(argv=None):
     rd.add_argument("--repo", required=True, metavar="OWNER/REPO")
     rd.add_argument("--worker", required=True, help="registered worker name")
     rd.add_argument("--probe-worker", action="store_true", help="run read-only checks on the selected worker")
+    rd.add_argument("--probe-egress", action="store_true",
+                    help="include worker checks and test network access from a throwaway runner container")
+    rd.add_argument("--egress-target", action="append", default=[], metavar="KIND=ADDRESS:PORT",
+                    help="approved listening fixture for tailnet, lan, metadata, sibling or host (repeatable)")
     rd.add_argument("--probe-github", action="store_true", help="check the selected repository and App on GitHub")
     rd.add_argument("--min-free-gib", type=int, default=5, help="required free space in the Docker data root (default: 5)")
     rd.add_argument("--json", action="store_true", help="emit a machine-readable report")
