@@ -1,5 +1,6 @@
+import signal
 """SIMULATED: subprocess, sockets and Docker/SSH are faked. Nothing touches real hosts."""
-import json, os, subprocess, sys, unittest
+import contextlib, json, os, shutil, subprocess, sys, tempfile, unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -13,6 +14,36 @@ CFG = {"image": IMAGE, "uid": 1000, "gid": 1000, "entrypoint": "/usr/local/bin/c
 
 def res(code=0, out="", err=""):
     return SimpleNamespace(returncode=code, stdout=out, stderr=err)
+
+
+
+def _kill_group(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _keep_dir():
+    """A temporary directory that the caller removes in cleanup, after the watchdogs it hosts have been stopped."""
+    path = tempfile.mkdtemp()
+    yield path
+
+
+def _launch(test, args, **kwargs):
+    """Run a launch in its own session. The session (and any watchdog it started) is killed in test cleanup, which runs
+    before the test's directory is removed, so no watchdog outlives its test or keeps calling a fake runtime."""
+    kwargs.setdefault("stdout", subprocess.DEVNULL)
+    kwargs.setdefault("stderr", subprocess.DEVNULL)
+    timeout = kwargs.pop("timeout", 20)
+    kwargs.pop("text", None)
+    data = kwargs.pop("input", None)
+    proc = subprocess.Popen(args, start_new_session=True, stdin=subprocess.PIPE if data is not None else None,
+                            text=True, env=kwargs.pop("env", None), **kwargs)
+    test.addCleanup(_kill_group, proc.pid)
+    out, err = proc.communicate(data, timeout=timeout)
+    return subprocess.CompletedProcess(args, proc.returncode, out, err)
 
 
 class Recorder:
@@ -416,7 +447,8 @@ exit 0
 
     def test_container_created_after_the_deadline_is_still_removed(self):
         import tempfile, time
-        with tempfile.TemporaryDirectory() as tmp:
+        with _keep_dir() as tmp:
+            self.addCleanup(shutil.rmtree, tmp, True)
             script = os.path.join(tmp, "docker")
             with open(script, "w") as f:
                 f.write(self.FAKE_DOCKER)
@@ -424,7 +456,7 @@ exit 0
             # The deadline is checked every poll_s seconds, so it fires within a second here.
             cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 1, poll_s=1)
             env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
-            subprocess.run(["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20,
+            _launch(self, ["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             log = os.path.join(tmp, "log")
             def read():
@@ -462,7 +494,8 @@ exit 0
     def test_watchdog_retries_until_the_runtime_confirms_removal(self):
         """SIMULATED runtime that is unavailable for the first two removals, then recovers."""
         import tempfile, time
-        with tempfile.TemporaryDirectory() as tmp:
+        with _keep_dir() as tmp:
+            self.addCleanup(shutil.rmtree, tmp, True)
             script = os.path.join(tmp, "docker")
             with open(script, "w") as f:
                 f.write(self.FLAKY_DOCKER)
@@ -472,7 +505,7 @@ exit 0
             # come from the watchdog itself, not from the launch loop.
             cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 1, poll_s=1)
             env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
-            subprocess.run(["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20,
+            _launch(self, ["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             deadline = time.time() + 20
             while time.time() < deadline and not os.path.exists(os.path.join(tmp, "log")):
@@ -502,7 +535,7 @@ exit 0
         os.chmod(path, 0o755)
         cmd = machines.with_lifetime_watchdog("docker", "r1", run_cmd, seconds, late_create_s=late_create_s, poll_s=1)
         env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
-        return subprocess.run(["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20,
+        return _launch(self, ["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     @staticmethod
@@ -515,7 +548,8 @@ exit 0
     def test_container_created_after_a_failed_launch_and_empty_ps_still_gets_its_deadline(self):
         """The launch returns nonzero with no container; ps is empty; the runtime then creates it late."""
         import tempfile, time
-        with tempfile.TemporaryDirectory() as tmp:
+        with _keep_dir() as tmp:
+            self.addCleanup(shutil.rmtree, tmp, True)
             result = self.run_wrapper(tmp, self.LATE_DOCKER, seconds=5, late_create_s=8)
             self.assertEqual(result.returncode, 1)  # the launch exit status is passed through
             log = os.path.join(tmp, "log")
@@ -528,7 +562,8 @@ exit 0
     def test_watchdog_stands_down_after_the_absence_window_without_removing_anything(self):
         import tempfile, time
         quiet = self.LATE_DOCKER.replace("( sleep 2;", "( sleep 60;")  # the container never appears in time
-        with tempfile.TemporaryDirectory() as tmp:
+        with _keep_dir() as tmp:
+            self.addCleanup(shutil.rmtree, tmp, True)
             self.run_wrapper(tmp, quiet, seconds=30, late_create_s=2)
             calls = os.path.join(tmp, "calls")
             time.sleep(5)
@@ -541,7 +576,8 @@ exit 0
     def test_watchdog_launch_refuses_without_timeout_or_perl(self):
         """Both branches of the generated guard: no bounding tool refuses before anything starts; one tool proceeds."""
         import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
+        with _keep_dir() as tmp:
+            self.addCleanup(shutil.rmtree, tmp, True)
             empty = os.path.join(tmp, "empty")
             with_timeout = os.path.join(tmp, "with-timeout")
             os.mkdir(empty)
