@@ -39,7 +39,7 @@ GitHub charges eligible CI compute against the account’s included allowance. A
 4. Install on selected private repositories. Authorize the billing read, or choose estimate mode.
 5. Add one worker (J-03). Run the routing preview and check the available readiness evidence.
 
-**Today:** *Partial.* Installation, repository access and billing are verified on real GitHub. Fresh App creation through the public HTTPS callback remains unverified. The manifest defaults to public visibility. A single readiness report is planned.
+**Today:** *Partial.* Installation, repository access and billing are verified on real GitHub. Fresh App creation through the public HTTPS callback remains unverified. The manifest defaults to public visibility. The CLI can report readiness evidence for one repository and rootless Linux Docker worker.
 **Complete when:** a fresh operator reaches a healthy dry run through the documented path. Cancelled, denied and timed-out steps each give a next action, and the operator can return after a restart. Desktop, phone and keyboard all work.
 **Epics:** F01, F02, F03, F06
 
@@ -53,7 +53,7 @@ The account owner installs the App on chosen private repositories and authorizes
 1. Pick a tailnet peer, or an SSH host on any port or alias.
 2. Prepare the dedicated login and verify the selected rootless runtime and network policy for this host. A managed bootstrap is a follow-up option.
 3. Confirm the host fingerprint through a trusted channel, then pin it.
-4. The connection check and egress probe pass. Set slots and scope, and enable as a separate step.
+4. Run `cipool readiness --repo OWNER/REPO --worker WORKER --probe-worker`. Confirm the host key, rootless runtime and disk results. Verify egress separately before setting slots and scope and enabling the worker.
 
 **Today:** *Partial.* The bootstrap and checks run on real hosts. Rootless is opt-in. No network, firewall or probe is installed. The connection check uses the configured OpenSSH connection, including aliases and custom ports in simulated checks. Real host and proxy verification remains open.
 **Complete when:** the dashboard tells apart an offline peer, a DNS or port problem, a changed host key, a failed login, a runtime failure, and a worker that is connected but not live-ready. The first rootless Linux profile is live-ready only with verified effective limits and a passing isolation check.
@@ -87,12 +87,12 @@ Apply the dedicated namespace, launcher Role, admission policy and egress. Verif
 **Epics:** F11
 
 ### J-08 · Decide on and run a canary (Operator)
-1. Use the readiness results on an isolated repository fixture. Check the approved workflow scope and revision for every matching job. Unknown or changed scope and hosted-only matches block new provisioning. GitHub controls assignment to runners that already exist.
+1. Run the [CLI readiness report](REFERENCE.md#readiness-report) on the isolated repository fixture and its rootless Linux Docker worker. Check the approved workflow scope and revision for every matching job. Unknown or changed scope and hosted-only matches block new provisioning. GitHub controls assignment to runners that already exist.
 2. Record owner approval for one repository and one non-deployment workflow. Show the actor when an authenticated identity is available.
 3. Run the job. Watch registration, assignment, limits and cleanup. Drain mid-job and confirm the job finishes.
 4. Roll back (J-23).
 
-**Today:** *Partial.* UI, API, CLI and live startup enforce runner config. Full operational readiness and approved scope are pending. Prior K3s job evidence does not cover this rootless Linux canary.
+**Today:** *Partial.* UI, API, CLI and live startup enforce runner config. The CLI report has simulated App and worker coverage. Real rootless Linux worker evidence, registry pull, egress and approved scope are pending.
 **Complete when:** every item on the roadmap's canary checklist is recorded.
 **Epics:** F06, F07, F08, F10, F11, F13, F14
 

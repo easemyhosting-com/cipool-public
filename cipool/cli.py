@@ -1,7 +1,7 @@
 """cipool command line. Reads/writes the same SQLite file the service uses."""
 import argparse, json, os, signal, sys, time
 
-from . import access as acc, maint, observations
+from . import access as acc, maint, observations, readiness
 from .appauth import AppAuth, run_manifest_flow
 from .db import DB
 from .engine import Engine, Service, load_config
@@ -573,7 +573,18 @@ def main(argv=None):
     hub = sub.add_parser("fleethub", help="preview or publish mapped host observations")
     hub.add_argument("--apply", action="store_true")
     hub.set_defaults(fn=cmd_fleethub)
+    rd = sub.add_parser("readiness", help="report evidence for one repository and rootless Linux Docker worker")
+    rd.add_argument("--repo", required=True, metavar="OWNER/REPO")
+    rd.add_argument("--worker", required=True, help="registered worker name")
+    rd.add_argument("--probe-worker", action="store_true", help="run read-only checks on the selected worker")
+    rd.add_argument("--probe-github", action="store_true", help="check the selected repository and App on GitHub")
+    rd.add_argument("--min-free-gib", type=int, default=5, help="required free space in the Docker data root (default: 5)")
+    rd.add_argument("--json", action="store_true", help="emit a machine-readable report")
+    rd.set_defaults(fn=readiness.cli)
     a = p.parse_args(argv)
+    if a.fn is readiness.cli:
+        a.fn(a, load_config)
+        return
     e = Engine(DB(a.db), cfg=load_config(a.config))
     a.fn(e, a)
 
