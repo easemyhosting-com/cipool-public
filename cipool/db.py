@@ -21,10 +21,16 @@ CREATE TABLE IF NOT EXISTS repos(
   ci_runner TEXT DEFAULT '', last_seen REAL, accessible INTEGER NOT NULL DEFAULT 1, github_id INTEGER);
 CREATE TABLE IF NOT EXISTS managed_variables(
   repo TEXT PRIMARY KEY, owner TEXT NOT NULL, github_id INTEGER, value TEXT NOT NULL,
-  updated_at REAL NOT NULL, recovery_pending INTEGER NOT NULL DEFAULT 0, recovery_status TEXT NOT NULL DEFAULT '');
+  updated_at REAL NOT NULL, recovery_pending INTEGER NOT NULL DEFAULT 0, recovery_status TEXT NOT NULL DEFAULT '',
+  baseline_updated_at TEXT);
 CREATE TABLE IF NOT EXISTS routing_write_intents(
   repo TEXT PRIMARY KEY, owner TEXT NOT NULL, github_id INTEGER, value TEXT NOT NULL, started_at REAL NOT NULL,
-  state TEXT NOT NULL DEFAULT 'sending', restore_requested INTEGER NOT NULL DEFAULT 0);
+  state TEXT NOT NULL DEFAULT 'sending', restore_requested INTEGER NOT NULL DEFAULT 0, prior TEXT);
+CREATE TABLE IF NOT EXISTS manual_recoveries(
+  repo TEXT PRIMARY KEY, owner TEXT NOT NULL, github_id INTEGER, requested_at REAL NOT NULL,
+  reason TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS recovery_write_fences(
+  repo TEXT PRIMARY KEY, process TEXT NOT NULL, attempt TEXT NOT NULL, opened_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS machines(
   name TEXT PRIMARY KEY, kind TEXT DEFAULT 'ssh', host TEXT, ssh_user TEXT DEFAULT '', node_id TEXT,
   os TEXT DEFAULT '', arch TEXT DEFAULT '', enabled INTEGER DEFAULT 0, slots INTEGER DEFAULT 0,
@@ -122,6 +128,10 @@ class DB:
                     "repos": {"workflow_verified": "INTEGER NOT NULL DEFAULT 0", "jobs_checked_at": "REAL",
                               "jobs_poll_started_at": "REAL", "accessible": "INTEGER NOT NULL DEFAULT 1",
                               "github_id": "INTEGER"},
+                    # GitHub's updated_at read right after CIPool's confirmed write. NULL (including every write
+                    # recorded before this column existed) means no baseline, so recovery stays manual.
+                    "managed_variables": {"baseline_updated_at": "TEXT"},
+                    "routing_write_intents": {"prior": "TEXT"},
                     "runners": {"labels": "TEXT", "job_started_at": "REAL", "deadline_at": "REAL"},
                     # NULL marks a job recorded before these were collected; a later scan fills them in.
                     "usage_jobs": {"workflow": "TEXT", "job_name": "TEXT", "labels": "TEXT",

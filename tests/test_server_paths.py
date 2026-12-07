@@ -340,10 +340,11 @@ class Writes(Base):
         """A restore request that also sets workflow_verified must not take the ordinary update path."""
         self.db.x("UPDATE repos SET github_id=7, ci_runner='pool' WHERE full_name='alice/api'")
         payload = {"full_name": "alice/api", "restore_hosted": True, "workflow_verified": True, "enabled": True}
-        # No recorded CI_RUNNER write yet: the restore path must refuse, not report success.
+        # No recorded CI_RUNNER write yet: the disable is saved, and automatic recovery is reported as manual.
         status, body = self.post("/api/v1/repo", payload)
-        self.assertEqual(status, 400)
-        self.assertIn("no recorded CI_RUNNER write", body["error"])
+        self.assertEqual(status, 200)
+        self.assertEqual((body["disabled"], body["recovery"]), (True, "manual"))
+        self.assertIn("no recorded CI_RUNNER write", body["message"])
         self.assertEqual(self.db.one("SELECT enabled,workflow_verified FROM repos WHERE full_name='alice/api'"),
                          {"enabled": 0, "workflow_verified": 0})
         # With a recorded write, the restore path runs and marks recovery pending.
@@ -387,15 +388,15 @@ class Writes(Base):
         self.db.x("UPDATE repos SET github_id=7, enabled=0, workflow_verified=0 WHERE full_name='alice/api'")
         self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending) "
                   "VALUES('alice/api','alice',7,'pool',1,1)")
-        original = server._transaction
+        original = server._atomic
 
-        def discovery_replaces_first(db, statements):
+        def discovery_replaces_first(db, work):
             # Discovery records a different repository under the same name after the reviewed row was read.
             db.x("UPDATE repos SET github_id=8 WHERE full_name='alice/api'")
-            return original(db, statements)
+            return original(db, work)
 
         payload = {"full_name": "alice/api", "enabled": True, "workflow_verified": True}
-        with patch.object(server, "_transaction", side_effect=discovery_replaces_first):
+        with patch.object(server, "_atomic", side_effect=discovery_replaces_first):
             status, body = self.post("/api/v1/repo", payload)
         self.assertEqual(status, 400)
         self.assertIn("Review the replacement", body["error"])
@@ -418,9 +419,11 @@ class Writes(Base):
                      VALUES('alice/api','alice',7,'pool',1,'sending')""")
         # No routing cycle holds the lock, so this 'sending' intent outlived its controller: never ownership.
         status, body = self.post("/api/v1/repo", {"full_name": "alice/api", "restore_hosted": True})
-        self.assertEqual(status, 400)
-        self.assertIn("unknown outcome", body["error"])
-        self.assertIn("Confirm hosted", body["error"])
+        self.assertEqual(status, 200)
+        self.assertEqual((body["ok"], body["disabled"], body["recovery"], body["reason"]),
+                         (True, True, "manual", "unknown-outcome"))
+        self.assertIn("unknown outcome", body["message"])
+        self.assertIn("Confirm hosted", body["message"])
         self.assertEqual(self.db.one("SELECT enabled FROM repos WHERE full_name='alice/api'")["enabled"], 0)
 
     def test_f13_confirm_hosted_endpoint_reads_and_clears_without_readmitting(self):
@@ -441,6 +444,67 @@ class Writes(Base):
         self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind='hosted-recovery' AND resolved_at IS NULL"))
         self.assertFalse([c for c in self.gh.calls if c[0] in ("PATCH", "POST") and "variables" in c[1]])
         self.assertEqual(self.post("/api/v1/repo-confirm-hosted", {"full_name": 5})[0], 400)
+
+    def _pending_recovery(self):
+        self.db.x("UPDATE repos SET github_id=7, enabled=0, workflow_verified=0 WHERE full_name='alice/api'")
+        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending,"
+                  "recovery_status) VALUES('alice/api','alice',7,'pool',1,1,'pending')")
+        self.db.raise_alert("hosted-recovery", "alice/api", "synthetic")
+
+    def _recovery_open(self):
+        alert = self.db.one("SELECT 1 FROM alerts WHERE kind='hosted-recovery' AND key='alice/api' "
+                            "AND resolved_at IS NULL")
+        return self.db.one("SELECT recovery_pending FROM managed_variables")["recovery_pending"] == 1 and bool(alert)
+
+    def test_fa_verifying_workflow_without_enabling_keeps_hosted_recovery_pending(self):
+        self._pending_recovery()
+        self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "workflow_verified": True}),
+                         (200, {"ok": True}))
+        self.assertTrue(self._recovery_open(), "a disabled repository still needs hosted recovery")
+        self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "workflow_verified": False}),
+                         (200, {"ok": True}))
+        self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "enabled": True}), (200, {"ok": True}))
+        self.assertTrue(self._recovery_open(), "enabled but unverified is not eligible for routing")
+        self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "workflow_verified": True}),
+                         (200, {"ok": True}))
+        self.assertFalse(self._recovery_open(), "enabled and verified: the owner re-admitted it")
+
+    def test_fa_readmission_clears_manual_recovery_only_when_eligible(self):
+        self.db.x("UPDATE repos SET github_id=7 WHERE full_name='alice/api'")
+        self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "restore_hosted": True})[0], 200)
+        self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "enabled": True})[0], 200)
+        self.assertTrue(self.db.one("SELECT 1 FROM manual_recoveries WHERE repo='alice/api'"))
+        self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "workflow_verified": True})[0], 200)
+        self.assertIsNone(self.db.one("SELECT 1 FROM manual_recoveries WHERE repo='alice/api'"))
+
+    def test_fd_readmission_and_restore_refuse_while_a_recovery_write_is_unsettled(self):
+        self._pending_recovery()
+        # A fence written by the controller before its recovery PATCH could leave; this process cannot see it finish.
+        self.db.x("INSERT INTO recovery_write_fences(repo,process,attempt,opened_at) VALUES('alice/api',?,'a',1)",
+                  (f"{os.getppid()}:controller",))
+        for payload in ({"full_name": "alice/api", "enabled": True, "workflow_verified": True},
+                        {"full_name": "alice/api", "restore_hosted": True}):
+            status, body = self.post("/api/v1/repo", payload)
+            self.assertEqual(status, 400)
+            self.assertIn("may still be in flight", body["error"])
+        self.assertEqual(self.db.one("SELECT enabled,workflow_verified FROM repos"),
+                         {"enabled": 0, "workflow_verified": 0})
+        self.assertTrue(self._recovery_open())
+
+    def test_ff_restore_reports_committed_disable_separately_from_queued_recovery(self):
+        self.db.x("UPDATE repos SET github_id=7 WHERE full_name='alice/api'")
+        status, body = self.post("/api/v1/repo", {"full_name": "alice/api", "restore_hosted": True})
+        self.assertEqual(status, 200, "the disable was committed and dispatch has stopped")
+        self.assertEqual({key: body[key] for key in ("ok", "disabled", "recovery", "reason")},
+                         {"ok": True, "disabled": True, "recovery": "manual", "reason": "no-managed-write"})
+        self.assertIn("Confirm hosted", body["message"])
+        self.assertEqual(self.db.one("SELECT enabled FROM repos")["enabled"], 0)
+        # Queued automatic recovery stays a plain success.
+        self.db.x("UPDATE repos SET enabled=1, workflow_verified=1 WHERE full_name='alice/api'")
+        self.db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at) "
+                  "VALUES('alice/api','alice',7,'pool',1)")
+        self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "restore_hosted": True}),
+                         (200, {"ok": True}))
 
     def test_priority(self):
         self.assertEqual(self.post("/api/priority", {"id": "1", "prioritized": True})[0], 400)

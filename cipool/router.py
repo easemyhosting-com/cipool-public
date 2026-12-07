@@ -1,5 +1,5 @@
 """Billing router: per owner, pick hosted vs fleet and write CI_RUNNER only when it changes."""
-import copy, datetime, itertools, json, math, threading, time
+import copy, datetime, itertools, json, math, os, threading, time, uuid
 from dataclasses import dataclass
 from .github import GHError, RateLimited, WriteRefused
 from .machines import machine_labels
@@ -19,6 +19,55 @@ MANUAL_RESTORE = ('verify the exact repository in GitHub, set its existing CI_RU
                   '"ubuntu-latest" (including its quote characters), then use Confirm hosted '
                   '(POST /api/v1/repo-confirm-hosted), which reads GitHub to verify the value and clears the '
                   'recovery without re-admitting the repository')
+
+NO_BASELINE = ("blocked: CIPool has no ownership baseline (GitHub's updated_at read right after its confirmed write), "
+               "so it cannot tell whether an operator edited CI_RUNNER since; it will not write automatically; ")
+EDITED_SINCE = ("blocked: CI_RUNNER was changed in GitHub after CIPool's confirmed write (its updated_at differs from "
+                "the baseline CIPool recorded), even though the text matches; CIPool will not overwrite it; ")
+FENCED = ("A hosted restore request to GitHub may still be in flight for this repository. Retry after the next "
+          "routing cycle has confirmed its outcome.")
+
+# Unsettled recovery writes (F-D). A fence row is written before a recovery PATCH may leave and removed when that
+# request finishes. A fence belongs to one process; only that process can tell whether its request is still running.
+_BOOT = uuid.uuid4().hex
+_INFLIGHT = set()
+_INFLIGHT_LOCK = threading.Lock()
+
+
+def _process_token():
+    return f"{os.getpid()}:{_BOOT}"
+
+
+def _fence_in_flight(fence):
+    """Whether the request behind a fence row may still be running."""
+    process = str(fence["process"])
+    if process == _process_token():
+        with _INFLIGHT_LOCK:
+            return fence["attempt"] in _INFLIGHT
+    pid = process.split(":", 1)[0]
+    try:
+        pid = int(pid)
+    except ValueError:
+        return True
+    if pid == os.getpid():
+        return False  # An earlier process with this PID (a restarted container) has stopped.
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def record_manual_recovery(c, repo, owner, github_id, now, detail):
+    """Record an identity-bound recovery that only an operator can complete (Confirm hosted).
+
+    It lives outside managed_variables, so it is never ownership evidence and never reaches automatic recovery."""
+    c.execute("""INSERT INTO manual_recoveries(repo,owner,github_id,requested_at,reason) VALUES(?,?,?,?,?)
+                 ON CONFLICT(repo) DO UPDATE SET owner=excluded.owner,github_id=excluded.github_id,
+                 requested_at=excluded.requested_at,reason=excluded.reason""", (repo, owner, github_id, now, detail))
+
 
 # A routing write is recorded here before it is sent. A confirmed write moves to managed_variables in the same
 # transaction that removes the intent. An intent left over from a stopped controller, or a send whose outcome is
@@ -372,7 +421,16 @@ class Router:
             self._ambiguous_write(intent["repo"], "the controller stopped before it recorded the outcome")
 
     def _ambiguous_write(self, repo, why):
-        self.db.x("UPDATE routing_write_intents SET state='ambiguous' WHERE repo=?", (repo,))
+        def mark(c):
+            row = c.execute("SELECT owner,github_id,restore_requested FROM routing_write_intents WHERE repo=?",
+                            (repo,)).fetchone()
+            c.execute("UPDATE routing_write_intents SET state='ambiguous',prior=NULL WHERE repo=?", (repo,))
+            pending = c.execute("SELECT 1 FROM managed_variables WHERE repo=? AND recovery_pending=1",
+                                (repo,)).fetchone()
+            if row is not None and row["restore_requested"] and not pending:
+                record_manual_recovery(c, repo, row["owner"], row["github_id"], self.now(),
+                                       "manual: a CIPool CI_RUNNER write has an unknown outcome; " + MANUAL_RESTORE)
+        _atomic(self.db, mark)
         self.db.raise_alert(
             "routing-write-ambiguous", repo,
             f"{repo}: a CIPool CI_RUNNER write may have reached GitHub, but {why}. CIPool does not treat the current "
@@ -380,20 +438,43 @@ class Router:
             self.notify)
 
     def _begin_write_intent(self, login, repo, github_id, value):
-        self.db.x("""INSERT INTO routing_write_intents(repo,owner,github_id,value,started_at,state,restore_requested)
-                     VALUES(?,?,?,?,?,'sending',0) ON CONFLICT(repo) DO UPDATE SET owner=excluded.owner,
-                     github_id=excluded.github_id,value=excluded.value,started_at=excluded.started_at,
-                     state='sending',restore_requested=0""", (repo, login, github_id, value, self.now()))
+        """Record the intent. An earlier ambiguous record is kept in `prior` so a failed attempt cannot erase it."""
+        def begin(c):
+            old = c.execute("SELECT * FROM routing_write_intents WHERE repo=?", (repo,)).fetchone()
+            prior = None
+            if old is not None:
+                prior = (json.dumps({key: old[key] for key in ("owner", "github_id", "value", "started_at")})
+                         if old["state"] == "ambiguous" else old["prior"])
+            c.execute("""INSERT INTO routing_write_intents(repo,owner,github_id,value,started_at,state,
+                                                           restore_requested,prior)
+                         VALUES(?,?,?,?,?,'sending',0,?) ON CONFLICT(repo) DO UPDATE SET owner=excluded.owner,
+                         github_id=excluded.github_id,value=excluded.value,started_at=excluded.started_at,
+                         state='sending',restore_requested=0,prior=excluded.prior""",
+                      (repo, login, github_id, value, self.now(), prior))
+        _atomic(self.db, begin)
 
     def _drop_write_intent(self, repo):
-        """Nothing reached GitHub. A restore requested meanwhile has no CIPool write to restore."""
+        """Nothing reached GitHub. An earlier ambiguous record stays ambiguous; a restore requested meanwhile has no
+        CIPool write to restore, so it becomes a manual recovery that Confirm hosted can clear."""
         def drop(c):
-            row = c.execute("SELECT restore_requested FROM routing_write_intents WHERE repo=? AND state='sending'",
-                            (repo,)).fetchone()
-            c.execute("DELETE FROM routing_write_intents WHERE repo=? AND state='sending'", (repo,))
+            row = c.execute("""SELECT owner,github_id,restore_requested,prior FROM routing_write_intents
+                               WHERE repo=? AND state='sending'""", (repo,)).fetchone()
+            if row is None:
+                return False
+            if row["prior"]:
+                prior = json.loads(row["prior"])
+                c.execute("""UPDATE routing_write_intents SET owner=?,github_id=?,value=?,started_at=?,
+                             state='ambiguous',restore_requested=0,prior=NULL WHERE repo=?""",
+                          (prior["owner"], prior["github_id"], prior["value"], prior["started_at"], repo))
+            else:
+                c.execute("DELETE FROM routing_write_intents WHERE repo=? AND state='sending'", (repo,))
             pending = c.execute("SELECT 1 FROM managed_variables WHERE repo=? AND recovery_pending=1",
                                 (repo,)).fetchone()
-            return bool(row and row["restore_requested"] and not pending)
+            if row["restore_requested"] and not pending:
+                record_manual_recovery(c, repo, row["owner"], row["github_id"], self.now(),
+                                       "manual: CIPool has no recorded write to restore; " + MANUAL_RESTORE)
+                return True
+            return False
         if _atomic(self.db, drop):
             self.db.raise_alert("hosted-recovery", repo,
                                 f"{repo}: disabled while a routing write was pending; the write was not sent, so "
@@ -405,9 +486,10 @@ class Router:
             intent = c.execute("SELECT restore_requested FROM routing_write_intents WHERE repo=?", (repo,)).fetchone()
             requested = int(bool(intent and intent["restore_requested"]))
             c.execute("""INSERT INTO managed_variables(repo,owner,github_id,value,updated_at,recovery_pending,
-                                                       recovery_status)
-                         VALUES(?,?,?,?,?,?,?) ON CONFLICT(repo) DO UPDATE SET owner=excluded.owner,
+                                                       recovery_status,baseline_updated_at)
+                         VALUES(?,?,?,?,?,?,?,NULL) ON CONFLICT(repo) DO UPDATE SET owner=excluded.owner,
                          github_id=excluded.github_id,value=excluded.value,updated_at=excluded.updated_at,
+                         baseline_updated_at=NULL,
                          recovery_pending=MAX(managed_variables.recovery_pending,excluded.recovery_pending),
                          recovery_status=CASE WHEN excluded.recovery_pending=1 THEN 'pending'
                                               ELSE managed_variables.recovery_status END""",
@@ -415,6 +497,23 @@ class Router:
             c.execute("DELETE FROM routing_write_intents WHERE repo=?", (repo,))
         _atomic(self.db, confirm)
         self.db.resolve_alert("routing-write-ambiguous", repo)
+        self._record_baseline(login, repo, github_id, value)
+
+    def _record_baseline(self, login, repo, github_id, value):
+        """Read the variable right after a confirmed write and keep its updated_at as the ownership baseline.
+
+        Automatic recovery later writes only while GitHub still reports this exact revision. Without a baseline
+        (read failed, or the value already differs) recovery stays manual."""
+        try:
+            seen = self._read_variable(self.gh, login, repo)
+        except GHError:
+            return
+        if seen is None or seen["value"] != value or not isinstance(seen.get("updated_at"), str) \
+                or not seen["updated_at"]:
+            return
+        self.db.x("""UPDATE managed_variables SET baseline_updated_at=? WHERE repo=? AND owner=? AND github_id IS ?
+                     AND value=? AND baseline_updated_at IS NULL""",
+                  (seen["updated_at"], repo, login, github_id, value))
 
     # --- hosted recovery ---------------------------------------------------------------------------------------
     def _app_client(self):
@@ -475,6 +574,34 @@ class Router:
         self.db.x("UPDATE repos SET ci_runner=? WHERE full_name=?", (value, repo))
         self.db.resolve_alert("hosted-recovery", repo)
 
+    def _open_fence(self, repo, attempt):
+        with _INFLIGHT_LOCK:
+            _INFLIGHT.add(attempt)
+        self.db.x("""INSERT INTO recovery_write_fences(repo,process,attempt,opened_at) VALUES(?,?,?,?)
+                     ON CONFLICT(repo) DO UPDATE SET process=excluded.process,attempt=excluded.attempt,
+                     opened_at=excluded.opened_at""", (repo, _process_token(), attempt, self.now()))
+
+    def _close_fence(self, repo, attempt):
+        with _INFLIGHT_LOCK:
+            _INFLIGHT.discard(attempt)
+        try:
+            self.db.x("DELETE FROM recovery_write_fences WHERE repo=? AND attempt=?", (repo, attempt))
+        except Exception:  # A late request may finish after shutdown closed the database.
+            pass
+
+    def _reconcile_fences(self):
+        """Clear fences whose request has finished; return the repositories with a request possibly in flight.
+
+        Runs under the router lock. The caller then reads CI_RUNNER before any further action on the repository."""
+        unsettled = set()
+        for fence in self.db.q("SELECT * FROM recovery_write_fences"):
+            if _fence_in_flight(fence):
+                unsettled.add(fence["repo"])
+            else:
+                self.db.x("DELETE FROM recovery_write_fences WHERE repo=? AND attempt=?",
+                          (fence["repo"], fence["attempt"]))
+        return unsettled
+
     def _recover_hosted(self, apply, owner_filter, repo_filter, can_apply):
         """Retry only explicit, durable recovery intents backed by a successful CIPool write.
 
@@ -508,6 +635,7 @@ class Router:
             return row is not None and all(row[field] == item[field] for field in identity_fields)
 
         client = self._app_client()
+        unsettled = self._reconcile_fences()
         cursor = self.db.get("hosted_recovery_cursor", "")
         pending = self.db.q(recovery_sql + " ORDER BY CASE WHEN m.repo > ? THEN 0 ELSE 1 END, m.repo", (cursor,))
         for item in pending:
@@ -519,6 +647,10 @@ class Router:
             # keep later repositories behind it on every cycle; the ordering wraps at the end.
             self.db.put("hosted_recovery_cursor", item["repo"])
             owner, repo = item["owner"], item["repo"]
+            if repo in unsettled:
+                self._recovery_status(repo, "blocked: an earlier hosted restore request may still be in flight; the "
+                                            "next cycle re-reads CI_RUNNER once it has finished")
+                continue
             if (item["github_id"] is None or item["current_id"] != item["github_id"] or item["current_owner"] != owner
                     or item["current_name"] != repo or item["private"] != 1
                     or item["archived"] != 0 or item["accessible"] != 1):
@@ -546,15 +678,21 @@ class Router:
                 if observed["value"] != item["value"]:
                     self._recovery_status(repo, changed_blocked)
                     continue
+                if item["baseline_updated_at"] is None:
+                    self._recovery_status(repo, NO_BASELINE + MANUAL_RESTORE)
+                    continue
+                if observed["updated_at"] != item["baseline_updated_at"]:
+                    self._recovery_status(repo, EDITED_SINCE + MANUAL_RESTORE)
+                    continue
                 if not may_recover():
                     break
 
                 # GitHub's Variables API has no conditional update and no repository-ID-addressed endpoint. Just
                 # before the PATCH leaves, re-read the repository ID and the variable (value and updated_at) and
                 # refuse on any difference, then recheck admission last so an abandoned request cannot send late.
-                gate, conflict = _SendGate(), []
+                gate, conflict, attempt = _SendGate(), [], uuid.uuid4().hex
 
-                def guard(item=item, observed=observed, gate=gate, conflict=conflict):
+                def guard(item=item, observed=observed, gate=gate, conflict=conflict, attempt=attempt):
                     if not self._same_repository(client, item):
                         conflict.append(identity_blocked)
                         return False
@@ -568,12 +706,22 @@ class Router:
                     if not unchanged(item):
                         conflict.append(identity_blocked)
                         return False
-                    return gate.open()
+                    # The fence is durable before the request can leave; it outlives an abandoned request.
+                    self._open_fence(item["repo"], attempt)
+                    if gate.open():
+                        return True
+                    self._close_fence(item["repo"], attempt)
+                    return False
+
+                def send(owner=owner, repo=repo, guard=guard, attempt=attempt):
+                    try:
+                        return client.request(owner, "PATCH", f"/repos/{repo}/actions/variables/{VARIABLE}",
+                                              {"name": VARIABLE, "value": HOSTED}, before_send=guard)
+                    finally:
+                        self._close_fence(repo, attempt)
 
                 try:
-                    self._bounded(recovery_deadline, client.request, owner, "PATCH",
-                                  f"/repos/{repo}/actions/variables/{VARIABLE}", {"name": VARIABLE, "value": HOSTED},
-                                  before_send=guard, gate=gate)
+                    self._bounded(recovery_deadline, send, gate=gate)
                 except WriteRefused:
                     if conflict == ["hosted"]:
                         self._complete_recovery(repo, HOSTED)
@@ -585,7 +733,9 @@ class Router:
                 except _BudgetExhausted as error:
                     if error.sent:
                         self._recovery_status(repo, "blocked: hosted restore was sent but its outcome is unknown; "
-                                                    "the next cycle re-reads CI_RUNNER before any further write")
+                                                    "re-admission and disable-and-restore are refused until the "
+                                                    "request finishes; the next cycle re-reads CI_RUNNER before any "
+                                                    "further write")
                     break
                 except RateLimited:
                     break
@@ -638,14 +788,19 @@ class Router:
         with self.db.operation("router", blocking=False) as acquired:
             if not acquired:
                 return "A routing cycle is running. Retry when it finishes."
+            if repo in self._reconcile_fences():
+                return FENCED
             managed = self.db.one("SELECT * FROM managed_variables WHERE repo=? AND recovery_pending=1", (repo,))
             intent = self.db.one("SELECT * FROM routing_write_intents WHERE repo=?", (repo,))
+            manual = self.db.one("SELECT * FROM manual_recoveries WHERE repo=?", (repo,))
             current = self.db.one("SELECT owner, github_id FROM repos WHERE full_name=?", (repo,))
-            record = managed or intent
+            record = managed or intent or manual
             if record is None:
                 return "This repository has no pending hosted recovery or unconfirmed CIPool write."
-            if (current is None or record["github_id"] is None or current["github_id"] != record["github_id"]
-                    or current["owner"] != record["owner"]):
+            if record["github_id"] is None:
+                return ("CIPool did not record this repository's GitHub ID; refresh inventory, then use "
+                        "disable-and-restore again so the recovery is bound to the repository ID.")
+            if current is None or current["github_id"] != record["github_id"] or current["owner"] != record["owner"]:
                 return "The recorded repository identity no longer matches inventory; refresh inventory and review it."
             item = {"owner": record["owner"], "repo": repo, "github_id": record["github_id"]}
             try:
@@ -660,11 +815,20 @@ class Router:
                 return 'CI_RUNNER is not the JSON string "ubuntu-latest" yet; set it in GitHub, then confirm again.'
 
             def clear(c):
+                # Discovery may have recorded a different repository under this name during the GitHub reads.
+                now = c.execute("SELECT owner, github_id FROM repos WHERE full_name=?", (repo,)).fetchone()
+                if now is None or now["owner"] != item["owner"] or now["github_id"] != item["github_id"]:
+                    return False
                 c.execute("DELETE FROM managed_variables WHERE repo=? AND github_id IS ? AND recovery_pending=1",
                           (repo, item["github_id"]))
                 c.execute("DELETE FROM routing_write_intents WHERE repo=? AND github_id IS ?", (repo, item["github_id"]))
-                c.execute("UPDATE repos SET ci_runner=? WHERE full_name=?", (HOSTED, repo))
-            _atomic(self.db, clear)
+                c.execute("DELETE FROM manual_recoveries WHERE repo=? AND github_id IS ?", (repo, item["github_id"]))
+                c.execute("UPDATE repos SET ci_runner=? WHERE full_name=? AND owner=? AND github_id IS ?",
+                          (HOSTED, repo, item["owner"], item["github_id"]))
+                return True
+            if not _atomic(self.db, clear):
+                return ("The repository identity in inventory changed while CIPool was confirming; refresh inventory, "
+                        "review the repository, and confirm again.")
             self.db.resolve_alert("hosted-recovery", repo)
             self.db.resolve_alert("routing-write-ambiguous", repo)
             return None
