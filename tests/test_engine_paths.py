@@ -1,5 +1,5 @@
 """Engine path coverage. SIMULATED: fake GitHub transport, fake shell, fixed clock. No network."""
-import io, json, os, tempfile, threading, time, unittest
+import io, json, os, shutil, subprocess, sys, tempfile, threading, time, unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -172,6 +172,46 @@ class LaunchMarkers(unittest.TestCase):
                 p.kill()
             machines._PENDING_LAUNCHES.pop(name, None)
 
+    def _forced_unblock_with_terminate_hook(self, hook):
+        """Run an operator's forced unblock after the window; `hook` runs right after the client is reaped.
+        Returns the result and the runtime commands issued after the client was reaped."""
+        from cipool import machines
+        row = self.spawn_detached()
+        name = row["name"]
+        after = []
+        try:
+            machines.attached_launch(machines._run, ["sleep", "60"], "", name=name)
+            real_terminate = machines.terminate_launch
+
+            def terminate_then(runner, wait_s=10):
+                ended = real_terminate(runner, wait_s)
+                hook(runner)
+                after.append(len(self.sh.cmds))
+                return ended
+            self.e.now = lambda: NOW + 300
+            with mock.patch("cipool.engine.terminate_launch", side_effect=terminate_then):
+                result = self.e.unblock(name, force=True)
+        finally:
+            for p in machines._LAUNCH_CLIENTS.pop(name, []):
+                p.kill()
+            machines._PENDING_LAUNCHES.pop(name, None)
+        return name, result, [" ".join(c) for c in self.sh.cmds[after[0]:]] if after else []
+
+    def test_operator_forced_unblock_deletes_by_name_after_reaping_the_client(self):
+        # A pod that reached Failed is left out of list() but still exists; the stop after the client is reaped must
+        # not depend on the listing.
+        name, result, later = self._forced_unblock_with_terminate_hook(lambda _runner: None)
+        self.assertIsNone(result)
+        self.assertNotIn(name, self.sh.containers)
+        self.assertTrue(any("docker rm" in c and name in c for c in later), later)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
+    def test_operator_forced_unblock_rechecks_the_drain_guard_before_the_second_stop(self):
+        name, result, later = self._forced_unblock_with_terminate_hook(lambda _runner: self.e.draining.set())
+        self.assertEqual(result, "Cleanup paused and will be retried")
+        self.assertFalse(any("docker rm" in c for c in later), later)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+
     def test_client_failure_after_a_recorded_job_does_not_penalize_the_worker(self):
         # The job completed before the queued failure was processed, so job_started_at is already cleared. The jobs table
         # still records the assignment, and that must stop the failure from counting as a launch failure.
@@ -207,9 +247,57 @@ class LaunchMarkers(unittest.TestCase):
             self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "failed")
         row = self.db.one("SELECT * FROM runners")
         self.assertEqual((row["state"], row["launch_outcome"]), ("stopping", engine.LAUNCH_FAILED))
-        self.assertGreater(row["launch_until"], NOW)  # still inside the window
-        self.e.reap(apply=True)
+        self.assertIsNone(row["launch_until"])  # nothing started, so no launch window is held
+        self.e.reap(apply=True)  # the same clock: no window pass has gone by
         self.assertTrue(self.g.deleted, "a definitive failure is deregistered promptly")
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone", "and its slot is released")
+        self.assertEqual(self.db.one("SELECT COUNT(*) n FROM runners WHERE machine='m1' AND state!='gone'")["n"], 0)
+
+    def test_delayed_refusal_releases_its_slot_on_the_next_cleanup_pass(self):
+        from cipool.machines import NO_BOUND_EXIT
+        row = self.spawn_detached()
+        self.e.launch_failures.put((row["name"], "m1", NO_BOUND_EXIT, NOW))
+        self.e._record_delayed_launch_failures()
+        self.assertIsNone(self.db.one("SELECT launch_until FROM runners")["launch_until"])
+        self.e.reap(apply=True)
+        self.assertTrue(self.g.deleted)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
+    def test_launch_window_runs_from_the_client_exit_not_from_the_tick_that_records_it(self):
+        row = self.spawn_detached()
+        settle = self.e._launch_settle_s()
+        # The client exited at NOW + 5; the tick processes the failure 50 s later.
+        self.e.now = lambda: NOW + 55
+        self.e.launch_failures.put((row["name"], "m1", 1, NOW + 5))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT launch_until FROM runners")["launch_until"], NOW + 5 + settle)
+
+    def test_pending_failures_read_each_worker_once_per_pass(self):
+        """An unreachable worker costs one runtime read per pass, not one per held runner."""
+        add_machine(self.db, "m2", slots=2)
+        for name in ("h1", "h2", "h3"):
+            self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,launch_outcome)
+                         VALUES(?,'m1','alice/app','starting',?,?)""", (name, NOW, engine.LAUNCH_FAILURE_PENDING))
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,launch_outcome)
+                     VALUES('other','m2','alice/app','starting',?,?)""", (NOW, engine.LAUNCH_FAILURE_PENDING))
+        reads = []
+
+        class Listing:
+            def __init__(self, machine):
+                self.machine = machine["name"]
+
+            def list(self):
+                reads.append(self.machine)
+                if self.machine == "m1":
+                    raise TimeoutError("unreachable")
+                return set()
+        with mock.patch("cipool.engine.executor_for", side_effect=lambda machine, *_: Listing(machine)):
+            self.e._record_delayed_launch_failures()
+        self.assertEqual(sorted(reads), ["m1", "m2"])
+        held = {r["name"]: r["launch_outcome"] for r in self.db.q("SELECT name, launch_outcome FROM runners")}
+        # The unreachable worker's runners stay held; the reachable worker's runner is confirmed absent and recorded.
+        self.assertEqual(held, {"h1": engine.LAUNCH_FAILURE_PENDING, "h2": engine.LAUNCH_FAILURE_PENDING,
+                                "h3": engine.LAUNCH_FAILURE_PENDING, "other": ""})
 
     def test_runtime_absent_spawn_failure_waits_for_the_launch_window(self):
         # An empty runtime read after a failed start is not proof that no container will be created later.
@@ -247,8 +335,8 @@ class LaunchMarkers(unittest.TestCase):
         queue_job(self.g, "alice/app", 1)
         self.e.collect()
         plan = self.e.dispatch(apply=True)
-        self.assertIn("neither coreutils timeout nor perl", plan[0]["reason"])
-        self.assertIn("neither coreutils timeout nor perl",
+        self.assertIn("neither a timeout that accepts -k nor perl", plan[0]["reason"])
+        self.assertIn("neither a timeout that accepts -k nor perl",
                       self.db.one("SELECT detail FROM alerts WHERE kind='spawn-failed'")["detail"])
         self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"], engine.LAUNCH_FAILED)
 
@@ -261,7 +349,7 @@ class LaunchMarkers(unittest.TestCase):
         self.e._record_delayed_launch_failures()
         self.assertEqual(self.db.one("SELECT state, launch_outcome FROM runners"),
                          {"state": "stopping", "launch_outcome": engine.LAUNCH_FAILED})
-        self.assertIn("neither coreutils timeout nor perl",
+        self.assertIn("neither a timeout that accepts -k nor perl",
                       self.db.one("SELECT detail FROM machines WHERE name='m1'")["detail"])
 
     def test_engine_adds_the_launch_columns_to_an_older_database(self):
@@ -304,6 +392,71 @@ class LaunchMarkers(unittest.TestCase):
         # A later pass removes it and confirms absence on a subsequent read.
         self.assertTrue(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
+
+class ForcedUnblockAcrossProcesses(unittest.TestCase):
+    """SIMULATED, two real processes. This test process is the controller: it holds an attached launch client (a local
+    `sleep`). A child Python process is the CLI: it opens the same database file and runs `unblock --force`. Fake
+    GitHub and fake shell; no container engine."""
+
+    CLI = ("import copy, json, sys\n"
+           "from cipool.db import DB\n"
+           "from cipool.engine import DEFAULTS, Engine\n"
+           "cfg = copy.deepcopy(DEFAULTS)\n"
+           "cfg['placement']['enabled'] = False\n"
+           "def no_runtime(*args, **kwargs):\n"
+           "    raise AssertionError('the CLI touched the runtime')\n"
+           "e = Engine(DB(sys.argv[1]), gh=object(), cfg=cfg, run=no_runtime, now=lambda: float(sys.argv[3]))\n"
+           "elsewhere = e._client_elsewhere(sys.argv[2])\n"
+           "message = e.unblock(sys.argv[2], force=True) if sys.argv[4] == 'unblock' else None\n"
+           "print(json.dumps([message, elsewhere]))\n")
+
+    def cli(self, path, name, action):
+        env = {**os.environ, "PYTHONPATH": os.path.dirname(os.path.dirname(os.path.abspath(engine.__file__)))}
+        result = subprocess.run([sys.executable, "-c", self.CLI, path, name, str(NOW + 300), action], env=env,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout.strip().splitlines()[-1])
+
+    def test_cli_forced_unblock_keeps_the_slot_while_the_controllers_client_runs(self):
+        from cipool import machines
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "cipool.db")
+        e, db, g, sh = make_engine(path=path)
+        add_repo(db, "alice/app")
+        add_machine(db, "m1", slots=1)
+        queue_job(g, "alice/app", 1)
+        e.collect()
+        names = []
+
+        class HungClient:
+            def start(self, name, _repo, _jit, on_failure=None):
+                names.append(name)
+                machines.attached_launch(machines._run, ["sleep", "60"], "", on_failure=on_failure, name=name)
+        with mock.patch("cipool.engine.executor_for", return_value=HungClient()):
+            e.dispatch(apply=True)
+        name = names[0]
+        self.addCleanup(machines._PENDING_LAUNCHES.pop, name, None)
+        self.addCleanup(lambda: [p.kill() for p in machines._LAUNCH_CLIENTS.pop(name, [])])
+        client = machines._LAUNCH_CLIENTS[name][0]
+        row = db.one("SELECT * FROM runners")
+        self.assertEqual((row["launch_client_pid"], row["launch_owner_pid"]), (client.pid, os.getpid()))
+        cmds_before = len(sh.cmds)
+
+        # The CLI sees the durable window ended, but the controller's client still runs: it touches nothing.
+        message, elsewhere = self.cli(path, name, "unblock")
+        self.assertIn("belongs to another process", message)
+        self.assertTrue(elsewhere)
+        self.assertEqual(db.one("SELECT state, runner_id IS NOT NULL registered FROM runners"),
+                         {"state": "starting", "registered": 1})
+        self.assertEqual(g.deleted, [])
+        self.assertEqual(sh.cmds[cmds_before:], [])
+        self.assertIsNone(client.poll(), "the CLI cannot end a client it does not own")
+
+        # Once the controller's client has exited, the CLI no longer sees a client it cannot confirm ended.
+        self.assertTrue(machines.terminate_launch(name, wait_s=5))
+        self.assertFalse(self.cli(path, name, "check")[1])
 
 
 class Config(unittest.TestCase):

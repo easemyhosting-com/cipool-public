@@ -531,6 +531,42 @@ class EngineWiring(EngineCase):
         self.e._record_delayed_launch_failures()
         self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 1)
 
+    def test_forced_unblock_deletes_a_failed_pod_by_name_after_ending_the_client(self):
+        """SIMULATED: a local `sleep` is the hung kubectl attach; the fake kubectl lists the pod as Failed."""
+        from cipool import machines
+        self.db.put("apply", "1")  # an operator unblock is a live write
+        self.db.x("UPDATE machines SET online=1")
+        self.db.x("INSERT INTO runners(name, machine, repo, state, spawned_at) VALUES(?, 'cluster-a', ?, 'starting', ?)",
+                  (POD, "alice/app", NOW_LATER - 3600))
+        failed_pod = {"metadata": {"name": POD, "labels": {"cipool": "1", "cipool.worker": "cluster-a"}},
+                      "status": {"phase": "Failed"}}
+        pods, deletes = [], []
+
+        def kubectl(cmd, input=None, timeout=60):
+            self.cmds.append((cmd, input))
+            if "delete" in cmd:
+                deletes.append(machines.launch_pending(POD))
+                pods.clear()
+                if len(deletes) == 1:
+                    pods.append(failed_pod)  # the hung attach creates the pod after the first stop, and it fails
+                return res(0)
+            if "get" in cmd and "pods" in cmd:
+                return res(0, json.dumps({"items": pods}))
+            return self.kubectl(cmd, input, timeout)
+        self.e.run = kubectl
+        self.e.now = lambda: NOW_LATER
+        try:
+            machines.attached_launch(machines._run, ["sleep", "60"], "", name=POD)
+            self.assertIsNone(self.e.unblock(POD, force=True))
+        finally:
+            for p in machines._LAUNCH_CLIENTS.pop(POD, []):
+                p.kill()
+            machines._PENDING_LAUNCHES.pop(POD, None)
+        # list() hides a Failed pod, so only the delete by name after the client is reaped removes it.
+        self.assertEqual(deletes, [True, False])
+        self.assertEqual(pods, [])
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
     def test_unreadable_pod_list_keeps_the_runner_reserved(self):
         self.e.reconcile_machines()
         self.e.collect()

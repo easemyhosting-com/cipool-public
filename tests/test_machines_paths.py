@@ -590,11 +590,12 @@ exit 0
             with open(os.path.join(with_timeout, "timeout"), "w") as f:
                 f.write("#!/bin/sh\nshift 3; exec \"$@\"\n")
             os.chmod(os.path.join(with_timeout, "timeout"), 0o755)
+            os.symlink(shutil.which("true"), os.path.join(with_timeout, "true"))  # the guard's probe runs `true`
             cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 60)
             refused = subprocess.run(["/bin/sh", "-c", cmd], input="JIT\n", text=True, env={"PATH": empty},
                                      capture_output=True, timeout=10)
             self.assertEqual(refused.returncode, machines.NO_BOUND_EXIT)
-            self.assertIn("neither coreutils timeout nor perl", refused.stderr)
+            self.assertIn("neither a timeout that accepts -k nor perl", refused.stderr)
             self.assertFalse(os.path.exists(marker), "nothing is started without a bounding tool")
             allowed = subprocess.run(["/bin/sh", "-c", machines.NEED_BOUND + "; echo started"], text=True,
                                      env={"PATH": with_timeout}, capture_output=True, timeout=10)
@@ -605,10 +606,38 @@ exit 0
             self.assertEqual(unbounded.returncode, 124)
             self.assertFalse(os.path.exists(marker))
 
+    def test_bound_uses_only_flags_busybox_timeout_accepts_and_probes_them_first(self):
+        """SIMULATED: fake `timeout` scripts. A real BusyBox binary is not run here."""
+        for source in (machines.BOUND, machines.NEED_BOUND):
+            self.assertNotIn("--", source.split("perl")[0], "no GNU-only long option such as --foreground")
+            self.assertIn("timeout -k 5 30 ", source)
+        with _keep_dir() as tmp:
+            self.addCleanup(shutil.rmtree, tmp, True)
+            old = os.path.join(tmp, "old-busybox")
+            os.mkdir(old)
+            marker = os.path.join(tmp, "docker-called")
+            # Models a BusyBox timeout that predates -k: it prints usage and exits 1 for `-k`.
+            with open(os.path.join(old, "timeout"), "w") as f:
+                f.write("#!/bin/sh\n[ \"$1\" = -k ] && { echo usage >&2; exit 1; }\nexec \"$@\"\n")
+            with open(os.path.join(old, "docker"), "w") as f:
+                f.write(f"#!/bin/sh\n: > {marker}\n")
+            for tool in ("timeout", "docker"):
+                os.chmod(os.path.join(old, tool), 0o755)
+            os.symlink(shutil.which("true"), os.path.join(old, "true"))
+            refused = subprocess.run(["/bin/sh", "-c", machines.NEED_BOUND + "; echo started"], text=True,
+                                     env={"PATH": old}, capture_output=True, timeout=10)
+            self.assertEqual(refused.returncode, machines.NO_BOUND_EXIT, "a timeout that rejects -k does not count")
+            # With perl present as well, b() skips the rejecting timeout and bounds the call with perl instead.
+            os.symlink(shutil.which("perl"), os.path.join(old, "perl"))
+            bounded = subprocess.run(["/bin/sh", "-c", machines.NEED_BOUND + "; " + machines.BOUND + "; b docker ps"],
+                                     env={"PATH": old}, capture_output=True, timeout=10)
+            self.assertEqual(bounded.returncode, 0)
+            self.assertTrue(os.path.exists(marker))
+
     def test_refused_launch_raises_a_clear_error(self):
         rec = Recorder(res(machines.NO_BOUND_EXIT))
         ex = machines.LocalExecutor({"kind": "local"}, {**CFG, "worker_lifetime_watchdog": True}, rec)
-        with self.assertRaisesRegex(machines.LaunchRefused, "neither coreutils timeout nor perl"):
+        with self.assertRaisesRegex(machines.LaunchRefused, "neither a timeout that accepts -k nor perl"):
             ex.start("r1", "o/r", "JIT")
 
     def test_watchdog_stays_off_by_default(self):

@@ -1,4 +1,5 @@
 """SIMULATED: SQLite store paths on temporary files. No network, GitHub or Docker."""
+from contextlib import closing
 import fcntl, os, sqlite3, sys, tempfile, unittest
 from unittest import mock
 
@@ -8,7 +9,7 @@ from cipool.db import DB
 
 
 def columns(path, table):
-    with sqlite3.connect(path) as c:
+    with closing(sqlite3.connect(path)) as c, c:
         return {row[1] for row in c.execute(f"PRAGMA table_info({table})")}
 
 
@@ -67,7 +68,7 @@ class DefaultHome(unittest.TestCase):
     def test_existing_database_permissions_are_not_changed(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "existing.db")
-            with sqlite3.connect(path) as connection:
+            with closing(sqlite3.connect(path)) as connection, connection:
                 connection.execute("CREATE TABLE existing(value TEXT)")
             os.chmod(path, 0o640)
             DB(path)
@@ -82,25 +83,25 @@ class FileBacked(unittest.TestCase):
 
     def test_migration_adds_missing_columns_to_old_schema(self):
         os.makedirs(os.path.dirname(self.path))
-        with sqlite3.connect(self.path) as c:
+        with closing(sqlite3.connect(self.path)) as c, c:
             c.execute("CREATE TABLE repos(full_name TEXT PRIMARY KEY, owner TEXT)")
             c.execute("CREATE TABLE runners(name TEXT PRIMARY KEY)")
             c.execute("INSERT INTO repos VALUES('alice/app','alice')")
         DB(self.path)
         self.assertTrue({"workflow_verified", "jobs_checked_at", "accessible", "github_id"} <= columns(self.path, "repos"))
         self.assertIn("labels", columns(self.path, "runners"))
-        with sqlite3.connect(self.path) as c:
+        with closing(sqlite3.connect(self.path)) as c, c:
             # Older versions kept repositories that left the account; rows wait for discovery to confirm them.
             self.assertEqual(c.execute("SELECT accessible, workflow_verified FROM repos").fetchone(), (0, 0))
             c.execute("UPDATE repos SET accessible=1")  # discovery saw it
         DB(self.path)  # idempotent: second open adds nothing and does not fail
-        with sqlite3.connect(self.path) as c:
+        with closing(sqlite3.connect(self.path)) as c, c:
             self.assertEqual(c.execute("SELECT accessible FROM repos").fetchone(), (1,), "a later open keeps the flag")
         self.assertIn("labels", columns(self.path, "runners"))
 
     def test_failed_migration_rolls_back_earlier_alters(self):
         os.makedirs(os.path.dirname(self.path))
-        with sqlite3.connect(self.path) as c:
+        with closing(sqlite3.connect(self.path)) as c, c:
             c.execute("CREATE TABLE repos(full_name TEXT PRIMARY KEY, owner TEXT)")
             c.execute("CREATE TABLE base(name TEXT)")
             c.execute("CREATE VIEW runners AS SELECT name FROM base")  # ALTER on a view fails
@@ -110,7 +111,7 @@ class FileBacked(unittest.TestCase):
 
     def test_legacy_database_installs_ledger_cache_invalidation(self):
         os.makedirs(os.path.dirname(self.path))
-        with sqlite3.connect(self.path) as c:
+        with closing(sqlite3.connect(self.path)) as c, c:
             c.execute("CREATE TABLE repos(full_name TEXT PRIMARY KEY, owner TEXT, private INTEGER)")
             c.execute("INSERT INTO repos VALUES('alice/app','alice',1)")
         db = DB(self.path)
@@ -136,7 +137,7 @@ class FileBacked(unittest.TestCase):
         self.assertEqual(d.x("UPDATE repos SET enabled=1 WHERE full_name='none/none'"), 0)
         self.assertIsNone(d.one("SELECT * FROM repos"))
         # Connections are closed per call: a second independent connection sees committed data.
-        with sqlite3.connect(self.path) as c:
+        with closing(sqlite3.connect(self.path)) as c, c:
             self.assertEqual(c.execute("SELECT value FROM settings WHERE key='apply'").fetchone(), ("0",))
 
     def test_x_rolls_back_and_reraises(self):

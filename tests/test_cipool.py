@@ -84,8 +84,8 @@ class FakeShell:
         return ok()
 
 
-def make_engine(live=True, usage=None):
-    db = DB(":memory:")
+def make_engine(live=True, usage=None, path=":memory:"):
+    db = DB(path)
     gh_t = FakeGitHub()
     gh = GH(FakeTokens(), transport=gh_t)
     sh = FakeShell()

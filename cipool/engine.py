@@ -11,7 +11,7 @@ import json, os, queue, re, secrets, sqlite3, sys, threading, time, traceback, u
 from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
 from .machines import (Executor, LaunchRefused, NAME_RE, NO_BOUND_EXIT, NO_BOUND_MESSAGE, executor_for, launch_pending,
-                       terminate_launch, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
+                       launch_client_pids, process_alive, terminate_launch, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
                        tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run)
 from .router import Router
 from .preview import RoutingPreview
@@ -156,11 +156,14 @@ class Engine:
         launch_until: the runtime may still create this runner until then, even after the local client exits.
         never_launched: the executor was never called, so the row cannot produce a runner.
         launch_outcome: '' (unknown), LAUNCH_FAILED or LAUNCH_FAILURE_PENDING; see their definitions.
+        launch_client_pid, launch_owner_pid: the attached launch client's process and the process that started it,
+        so another process (the CLI) can tell that a client it cannot signal may still be running.
         The engine adds them itself because the shared schema is owned elsewhere; legacy rows get NULL, 0 and '',
         which keeps the earlier conservative behaviour for them."""
         present = {row["name"] for row in self.db.q("PRAGMA table_info(runners)")}
         for name, definition in (("launch_until", "REAL"), ("never_launched", "INTEGER NOT NULL DEFAULT 0"),
-                                 ("launch_outcome", "TEXT NOT NULL DEFAULT ''")):
+                                 ("launch_outcome", "TEXT NOT NULL DEFAULT ''"), ("launch_client_pid", "INTEGER"),
+                                 ("launch_owner_pid", "INTEGER")):
             if name not in present:
                 try:
                     self.db.x(f"ALTER TABLE runners ADD COLUMN {name} {definition}")
@@ -172,9 +175,31 @@ class Engine:
         # Matches the never-seen cleanup threshold: a launch that has not shown up by then is treated as failed.
         return self.cfg["spawn_grace_s"] * 2
 
-    def _extend_launch_window(self, name):
+    def _extend_launch_window(self, name, since=None):
+        """Open the launch window for `settle` seconds from `since` (default now).
+
+        A failed client passes the time it exited, not the time the tick processed it: the worker watchdog measures
+        its absence window from the same event, so both sides share one expiry."""
+        start = self.now() if since is None else since
         self.db.x("UPDATE runners SET launch_until=? WHERE name=? AND never_launched=0",
-                  (self.now() + self._launch_settle_s(), name))
+                  (start + self._launch_settle_s(), name))
+
+    def _record_launch_client(self, name):
+        """Persist the attached client's pid so a process without it (the CLI) can see it may still run."""
+        pids = launch_client_pids(name)
+        if pids:
+            self.db.x("UPDATE runners SET launch_client_pid=?, launch_owner_pid=? WHERE name=?",
+                      (pids[0], os.getpid(), name))
+
+    def _client_elsewhere(self, name):
+        """True when a launch client started by another process may still be running for `name`.
+
+        This process cannot signal or reap that client, so it cannot confirm the launch ended. A client this process
+        started is covered by launch_pending()."""
+        row = self.db.one("SELECT launch_client_pid, launch_owner_pid FROM runners WHERE name=?", (name,))
+        if not row or not row["launch_client_pid"] or row["launch_owner_pid"] == os.getpid():
+            return False
+        return process_alive(row["launch_client_pid"])
 
     def _launch_settling(self, name):
         """Seconds left in the durable launch window, or 0. Readable from any process."""
@@ -715,11 +740,13 @@ class Engine:
                 executor.late_create_s = self._launch_settle_s()
             self._extend_launch_window(name)
             attempted = True
+            # The failure event carries the client's exit time, which anchors the controller's launch window.
             executor.start(name, repo, jit,
-                           on_failure=lambda code: self.launch_failures.put((name, m["name"], code)))
+                           on_failure=lambda code: self.launch_failures.put((name, m["name"], code, self.now())))
             # The local client exiting does not prove the remote launch finished: keep the reservation for
             # a bounded window and let cleanup confirm absence on a later runtime read.
             self._extend_launch_window(name)
+            self._record_launch_client(name)
             return True
         except WriteRefused:
             # GitHub did not receive the registration request. Release the unused slot.
@@ -738,7 +765,12 @@ class Engine:
             raise
 
     def _set_launch_outcome(self, name, outcome):
-        self.db.x("UPDATE runners SET launch_outcome=? WHERE name=?", (outcome, name))
+        if outcome == LAUNCH_FAILED:
+            # Nothing was started, so nothing can still be created: close the launch window, and the next cleanup
+            # pass deregisters the runner and releases its slot.
+            self.db.x("UPDATE runners SET launch_outcome=?, launch_until=NULL WHERE name=?", (outcome, name))
+        else:
+            self.db.x("UPDATE runners SET launch_outcome=? WHERE name=?", (outcome, name))
 
     def _launch_outcome(self, name):
         row = self.db.one("SELECT launch_outcome FROM runners WHERE name=?", (name,))
@@ -798,7 +830,11 @@ class Engine:
 
         A failure reported while the runtime still lists the runner is held as LAUNCH_FAILURE_PENDING and recorded
         once, on a later tick, when the runtime confirms the runner absent without it having taken a job. A second
-        client failure is not needed to release the slot."""
+        client failure is not needed to release the slot.
+
+        Each worker's runtime is read at most once per pass and the result shared by every runner on it, so an
+        unreachable worker costs one bounded read per tick, not one per runner."""
+        reads = {}
         while True:
             try:
                 event = self.launch_failures.get_nowait()
@@ -806,17 +842,20 @@ class Engine:
                 break
             runner, machine = event[:2]
             code = event[2] if len(event) > 2 else None
+            failed_at = event[3] if len(event) > 3 else None
             if (runner, machine) in self.intentional_stops:
                 # The runner was stopped on purpose and stays reserved for deregistration retries. The worker
                 # launched and stopped it successfully, so it is not penalized for the client's exit.
                 self.intentional_stops.discard((runner, machine))
                 continue
-            self._launch_failure(runner, machine, refused=code == NO_BOUND_EXIT)
+            self._launch_failure(runner, machine, refused=code == NO_BOUND_EXIT, failed_at=failed_at, reads=reads)
         for row in self.db.q("SELECT name, machine FROM runners WHERE launch_outcome=?", (LAUNCH_FAILURE_PENDING,)):
-            self._launch_failure(row["name"], row["machine"], pending=True)
+            self._launch_failure(row["name"], row["machine"], pending=True, reads=reads)
 
-    def _launch_failure(self, runner, machine, refused=False, pending=False):
-        """Handle one client failure (`pending`: a held one, re-checked on a later tick)."""
+    def _launch_failure(self, runner, machine, refused=False, pending=False, failed_at=None, reads=None):
+        """Handle one client failure (`pending`: a held one, re-checked on a later tick).
+
+        failed_at: when the client exited. reads: per-pass cache of runtime listings, by worker."""
         row = self.db.one("""SELECT state, job_started_at, seen_at, launch_outcome, repo FROM runners
                              WHERE name=? AND machine=?""", (runner, machine))
         if row and row["launch_outcome"] == LAUNCH_FAILED:
@@ -848,7 +887,7 @@ class Engine:
             self._set_launch_outcome(runner, "")
             return
         worker = self.db.one("SELECT * FROM machines WHERE name=?", (machine,))
-        if row and worker and not refused and self._runtime_still_has(runner, worker):
+        if row and worker and not refused and self._runtime_still_has(runner, worker, reads):
             # The client exited (a dropped attach or API error), but the pod or container may still register and
             # take a job. Leave the runner reserved; the failure is recorded once the runtime confirms it absent.
             self._set_launch_outcome(runner, LAUNCH_FAILURE_PENDING)
@@ -856,8 +895,9 @@ class Engine:
         if row:
             self.db.x("UPDATE runners SET state='stopping' WHERE name=? AND machine=?", (runner, machine))
             if not pending:
-                # A held failure's client exited ticks ago; only a fresh exit restarts the launch window.
-                self._extend_launch_window(runner)
+                # A held failure's client exited ticks ago; only a fresh exit restarts the launch window. It runs from
+                # the exit itself, the moment the worker watchdog's absence window also starts.
+                self._extend_launch_window(runner, since=failed_at)
             if refused:
                 # Definitive only when the worker refused before starting anything. An empty runtime read is not proof:
                 # a container can still be created after it.
@@ -881,12 +921,20 @@ class Engine:
         self.db.raise_alert("spawn-failed", machine, f"{machine}: {detail}",
                             self.notify if self.db.is_live() else None)
 
-    def _runtime_still_has(self, runner, machine):
-        """True unless the runtime read confirms `runner` is absent. A failed read counts as present."""
-        try:
-            return runner in executor_for(machine, self.cfg["runner"], self.run).list()
-        except (RuntimeError, ValueError, TimeoutError, OSError):
-            return True
+    def _runtime_still_has(self, runner, machine, reads=None):
+        """True unless the runtime read confirms `runner` is absent. A failed read counts as present.
+
+        reads, when given, caches one listing per worker (None for a failed read) for the rest of the pass."""
+        if reads is not None and machine["name"] in reads:
+            listed = reads[machine["name"]]
+        else:
+            try:
+                listed = executor_for(machine, self.cfg["runner"], self.run).list()
+            except (RuntimeError, ValueError, TimeoutError, OSError):
+                listed = None
+            if reads is not None:
+                reads[machine["name"]] = listed
+        return listed is None or runner in listed
 
     def _stop_runner_container(self, executor, r, m):
         """Stop a runner's container and record the stop as intentional, apart from any launch failure.
@@ -967,12 +1015,19 @@ class Engine:
         # Check the runtime again after the launch settles: a client can exit after an earlier absence check.
         # The durable window covers a launch in another process or one whose client already exited.
         if end_client and launch_pending(r["name"]) and not self._launch_settling(r["name"]):
-            # The operator forced it after the window ended: end the hung client, then re-read the runtime below.
+            # The operator forced it after the window ended: end the hung client, then remove the runner by name.
             if not terminate_launch(r["name"]):
                 return False
-            if r["name"] in executor.list():
-                self._stop_runner_container(executor, r, m)
-        if launch_pending(r["name"]) or self._launch_settling(r["name"]) or r["name"] in executor.list():
+            # Shutdown may have begun while the client was being reaped.
+            if not allowed():
+                return False
+            # Not gated on list(): a pod that reached Failed is left out of the listing but still exists. The stop is
+            # idempotent (rm -f, delete --ignore-not-found), and the runtime is read again below.
+            self._stop_runner_container(executor, r, m)
+        # A client started by another process (the controller, seen from the CLI) cannot be ended or reaped from here,
+        # so the launch cannot be confirmed over: keep the slot reserved.
+        if (launch_pending(r["name"]) or self._launch_settling(r["name"]) or self._client_elsewhere(r["name"])
+                or r["name"] in executor.list()):
             return False
         self.db.x("UPDATE runners SET state='gone', ended_at=? WHERE name=?", (self.now(), r["name"]))
         self.intentional_stops.discard((r["name"], m["name"]))
@@ -1071,11 +1126,16 @@ class Engine:
             return "runner is no longer tracked"
         who = "auto_unblock" if auto else "operator"
         # A launch may still create the container or pod. While its durable window is open, refuse and let the operator
-        # retry. After the window, an operator's forced cleanup proceeds even if an attached client is hung: that client
-        # is not evidence that a runner is running. Automatic unblock stays conservative and still waits for the client.
+        # retry. After the window, an operator's forced cleanup ends a hung attached client this process started: that
+        # client is not evidence that a runner is running. A client another process started cannot be ended here, so
+        # the CLI refuses while it runs. Automatic unblock stays conservative and still waits for the client.
         settling = self._launch_settling(r["name"])
         if settling or (auto and launch_pending(r["name"])):
             return f"launch in progress in the controller; retry in about {int(settling) + 1} s"
+        if self._client_elsewhere(r["name"]):
+            # Only the process that started the client can end it. Touch nothing and keep the reservation.
+            return ("the launch client for this runner belongs to another process (the controller) and cannot be "
+                    "confirmed ended from here; the slot stays reserved. Retry once that client has exited")
         try:
             if not self._cleanup_runner(r, m, force=True, can_apply=self.db.is_live if auto else None,
                                         end_client=not auto):

@@ -79,22 +79,27 @@ def worker_lifetime_seconds(cfg):
             + cfg.get("worker_lifetime_grace_seconds", DEFAULT_WORKER_LIFETIME_GRACE_SECONDS))
 
 
-# A shell function `b` that bounds one runtime call to 30 s: coreutils `timeout` where present (not on macOS by default),
+# A shell function `b` that bounds one runtime call to 30 s: `timeout -k 5 30` where the worker's `timeout` accepts it,
 # then perl's alarm (present on macOS and Linux). There is no unbounded fallback: a launch that needs `b` first checks
 # NEED_BOUND and refuses to start when the worker has neither tool.
-BOUND = ("b() { if command -v timeout >/dev/null 2>&1; then timeout -k 5 30 \"$@\"; "
+# Only `-k SECS` and a positional duration are used, never GNU-only long options such as --foreground, which BusyBox
+# rejects. A BusyBox build without `-k` would reject the call, so `timeout` is used only after a probe run of it with
+# the same flags succeeds; otherwise `b` falls back to perl.
+TIMEOUT_WORKS = "timeout -k 5 30 true >/dev/null 2>&1"
+BOUND = (f"b() {{ if {TIMEOUT_WORKS}; then timeout -k 5 30 \"$@\"; "
          "elif command -v perl >/dev/null 2>&1; then perl -e 'my $p = fork; if (!$p) { exec @ARGV; exit 127 } "
          "$SIG{ALRM} = sub { kill 9, $p }; alarm 30; waitpid $p, 0; exit($? & 127 ? 124 : $? >> 8)' \"$@\"; "
          "else return 124; fi; }")
 # Exit status of a watchdog launch refused because the worker cannot bound its runtime calls. Nothing is started.
 NO_BOUND_EXIT = 86
-NO_BOUND_MESSAGE = ("worker has neither coreutils timeout nor perl, so the lifetime watchdog cannot bound its runtime "
-                    "calls; install one of them or turn worker_lifetime_watchdog off")
-NEED_BOUND = ("if ! command -v timeout >/dev/null 2>&1 && ! command -v perl >/dev/null 2>&1; then "
+NO_BOUND_MESSAGE = ("worker has neither a timeout that accepts -k nor perl, so the lifetime watchdog cannot bound its "
+                    "runtime calls; install coreutils timeout or perl, or turn worker_lifetime_watchdog off")
+NEED_BOUND = (f"if ! {TIMEOUT_WORKS} && ! command -v perl >/dev/null 2>&1; then "
               f"echo {shlex.quote('cipool: ' + NO_BOUND_MESSAGE)} >&2; exit {NO_BOUND_EXIT}; fi")
 # After the launch shell ends, the watchdog keeps reading the runtime this long before it stands down, so a container
 # the runtime creates after the client has exited still gets its deadline. It matches the controller's default launch
-# settle window (spawn_grace_s * 2); the engine passes its own value.
+# settle window (spawn_grace_s * 2); the engine passes its own value. Both windows start when the launch ends: the
+# controller dates a client failure from the client's exit, not from the tick that processes it.
 DEFAULT_LATE_CREATE_SECONDS = 240
 LATE_CREATE_POLL_SECONDS = 5
 
@@ -438,6 +443,24 @@ def _group_alive(pgid):
         return False
 
 
+def launch_client_pids(name):
+    """PIDs of the attached launch clients this process still runs for runner `name`."""
+    with _PENDING_LOCK:
+        return [process.pid for process in _LAUNCH_CLIENTS.get(name, ())]
+
+
+def process_alive(pid):
+    """True when process `pid` exists, including one this process may not signal. Used across processes, where the
+    caller cannot reap the client; a reused PID errs toward keeping a slot reserved."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, OverflowError, ValueError, TypeError):
+        return False
+
+
 def terminate_launch(name, wait_s=10):
     """End every attached launch client this process runs for runner `name`, and wait for each to be reaped.
 
@@ -521,7 +544,7 @@ def attached_launch(run, args, input, on_failure=None, name=None):
             time.sleep(0.2)  # the worker exits right after its refusal; a short wait lets that status be read
             status = process.poll()
             if status == NO_BOUND_EXIT:
-                raise LaunchRefused("the worker has neither coreutils timeout nor perl; nothing was started")
+                raise LaunchRefused(NO_BOUND_MESSAGE)
             raise
         try:
             code = process.wait(timeout=0.2)

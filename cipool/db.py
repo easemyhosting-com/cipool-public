@@ -1,5 +1,5 @@
 """SQLite store. One short-lived connection per call keeps threads safe (WAL mode)."""
-import fcntl, os, sqlite3, time, threading
+import fcntl, os, sqlite3, time, threading, weakref
 from contextlib import contextmanager
 
 SCHEMA = """
@@ -110,6 +110,9 @@ class DB:
         if self.path == ":memory:":
             self._mem = sqlite3.connect(":memory:", check_same_thread=False)
             self._mem.row_factory = sqlite3.Row
+            # The store owns this one long-lived connection: close it with the store (close(), or when the store is
+            # discarded) instead of leaving it to garbage collection, which warns about an unclosed database.
+            self._closer = weakref.finalize(self, self._mem.close)
         else:
             self.path = os.path.realpath(self.path)
             if default_path:
@@ -231,6 +234,11 @@ class DB:
                 yield False
             else:
                 yield True
+
+    def close(self):
+        """Close the in-memory connection. A file-backed store holds no connection between calls."""
+        if self._mem is not None:
+            self._closer()
 
     def _conn(self):
         if self._mem is not None:
