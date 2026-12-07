@@ -540,15 +540,13 @@ class EngineWiring(EngineCase):
                   (POD, "alice/app", NOW_LATER - 3600))
         failed_pod = {"metadata": {"name": POD, "labels": {"cipool": "1", "cipool.worker": "cluster-a"}},
                       "status": {"phase": "Failed"}}
-        pods, deletes = [], []
+        pods, deletes = [failed_pod], []  # the hung attach created the pod, and it failed
 
         def kubectl(cmd, input=None, timeout=60):
             self.cmds.append((cmd, input))
             if "delete" in cmd:
                 deletes.append(machines.launch_pending(POD))
                 pods.clear()
-                if len(deletes) == 1:
-                    pods.append(failed_pod)  # the hung attach creates the pod after the first stop, and it fails
                 return res(0)
             if "get" in cmd and "pods" in cmd:
                 return res(0, json.dumps({"items": pods}))
@@ -562,8 +560,8 @@ class EngineWiring(EngineCase):
             for p in machines._LAUNCH_CLIENTS.pop(POD, []):
                 p.kill()
             machines._PENDING_LAUNCHES.pop(POD, None)
-        # list() hides a Failed pod, so only the delete by name after the client is reaped removes it.
-        self.assertEqual(deletes, [True, False])
+        # The client is reaped before any delete, and list() hides a Failed pod, so only the delete by name removes it.
+        self.assertEqual(deletes, [False])
         self.assertEqual(pods, [])
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 

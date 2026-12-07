@@ -10,8 +10,8 @@ import json, os, queue, re, secrets, sqlite3, sys, threading, time, traceback, u
 
 from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
-from .machines import (Executor, LaunchRefused, NAME_RE, NO_BOUND_EXIT, NO_BOUND_MESSAGE, executor_for, launch_pending,
-                       launch_client_pids, process_alive, terminate_launch, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
+from .machines import (Executor, LaunchRefused, NAME_RE, NO_BOUND_MESSAGE, executor_for, launch_pending,
+                       launch_client_pids, launch_client_alive, process_start, terminate_launch, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
                        tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run)
 from .router import Router
 from .preview import RoutingPreview
@@ -143,6 +143,8 @@ class Engine:
         self.draining = threading.Event()
         # Launch monitor threads report outcomes here; the controller tick owns all database changes.
         self.launch_failures = queue.SimpleQueue()
+        # Events taken off launch_failures whose launch window is already persisted, awaiting the rest of their handling.
+        self._exit_events = []
         # (runner, machine) pairs whose container this controller stopped on purpose. The attached client then
         # exits nonzero, which is the expected result of the stop and not a failed launch.
         self.intentional_stops = set()
@@ -158,12 +160,13 @@ class Engine:
         launch_outcome: '' (unknown), LAUNCH_FAILED or LAUNCH_FAILURE_PENDING; see their definitions.
         launch_client_pid, launch_owner_pid: the attached launch client's process and the process that started it,
         so another process (the CLI) can tell that a client it cannot signal may still be running.
+        launch_client_start: the client's start time (machines.process_start), so a reused PID is not taken for it.
         The engine adds them itself because the shared schema is owned elsewhere; legacy rows get NULL, 0 and '',
         which keeps the earlier conservative behaviour for them."""
         present = {row["name"] for row in self.db.q("PRAGMA table_info(runners)")}
         for name, definition in (("launch_until", "REAL"), ("never_launched", "INTEGER NOT NULL DEFAULT 0"),
                                  ("launch_outcome", "TEXT NOT NULL DEFAULT ''"), ("launch_client_pid", "INTEGER"),
-                                 ("launch_owner_pid", "INTEGER")):
+                                 ("launch_owner_pid", "INTEGER"), ("launch_client_start", "TEXT")):
             if name not in present:
                 try:
                     self.db.x(f"ALTER TABLE runners ADD COLUMN {name} {definition}")
@@ -188,18 +191,20 @@ class Engine:
         """Persist the attached client's pid so a process without it (the CLI) can see it may still run."""
         pids = launch_client_pids(name)
         if pids:
-            self.db.x("UPDATE runners SET launch_client_pid=?, launch_owner_pid=? WHERE name=?",
-                      (pids[0], os.getpid(), name))
+            self.db.x("UPDATE runners SET launch_client_pid=?, launch_owner_pid=?, launch_client_start=? WHERE name=?",
+                      (pids[0], os.getpid(), process_start(pids[0]), name))
 
     def _client_elsewhere(self, name):
         """True when a launch client started by another process may still be running for `name`.
 
         This process cannot signal or reap that client, so it cannot confirm the launch ended. A client this process
-        started is covered by launch_pending()."""
-        row = self.db.one("SELECT launch_client_pid, launch_owner_pid FROM runners WHERE name=?", (name,))
+        started is covered by launch_pending(). A PID now held by a process with a different start time is a reused PID,
+        not the client."""
+        row = self.db.one("SELECT launch_client_pid, launch_owner_pid, launch_client_start FROM runners WHERE name=?",
+                          (name,))
         if not row or not row["launch_client_pid"] or row["launch_owner_pid"] == os.getpid():
             return False
-        return process_alive(row["launch_client_pid"])
+        return launch_client_alive(row["launch_client_pid"], row["launch_client_start"])
 
     def _launch_settling(self, name):
         """Seconds left in the durable launch window, or 0. Readable from any process."""
@@ -740,9 +745,11 @@ class Engine:
                 executor.late_create_s = self._launch_settle_s()
             self._extend_launch_window(name)
             attempted = True
-            # The failure event carries the client's exit time, which anchors the controller's launch window.
+            # The failure event carries the client's exit time, which anchors the controller's launch window, and
+            # whether the launch's own preflight refused before starting anything.
             executor.start(name, repo, jit,
-                           on_failure=lambda code: self.launch_failures.put((name, m["name"], code, self.now())))
+                           on_failure=lambda code, refused=False: self.launch_failures.put(
+                               (name, m["name"], code, self.now(), refused)))
             # The local client exiting does not prove the remote launch finished: keep the reservation for
             # a bounded window and let cleanup confirm absence on a later runtime read.
             self._extend_launch_window(name)
@@ -825,6 +832,28 @@ class Engine:
                 else:
                     self.db.raise_alert("cleanup-failed", r["name"], "runner cleanup needs retry", self.notify)
 
+    def _absorb_launch_exits(self):
+        """Take client-exit events off the queue and persist each fresh exit's launch window at once.
+
+        The window runs from the exit itself, whatever the runtime shows and even if it cannot be read, so cleanup never
+        acts on a window that an exit has already extended. A refusal (nothing started) and an exit this controller
+        caused on purpose extend nothing. The rest of the handling stays with _record_delayed_launch_failures."""
+        while True:
+            try:
+                event = self.launch_failures.get_nowait()
+            except queue.Empty:
+                return
+            self._exit_events.append(event)
+            runner, machine = event[:2]
+            failed_at = event[3] if len(event) > 3 and event[3] is not None else self.now()
+            if (len(event) > 4 and event[4]) or (runner, machine) in self.intentional_stops:
+                continue
+            self.db.x("""UPDATE runners SET launch_until=MAX(COALESCE(launch_until, 0), ?)
+                         WHERE name=? AND machine=? AND never_launched=0 AND state NOT IN ('gone','busy')
+                           AND job_started_at IS NULL AND launch_outcome!=?
+                           AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.repo=runners.repo AND j.runner_name=runners.name)""",
+                      (failed_at + self._launch_settle_s(), runner, machine, LAUNCH_FAILED))
+
     def _record_delayed_launch_failures(self):
         """Record asynchronous client failures on the tick thread with fixed, sanitized diagnostics.
 
@@ -833,29 +862,28 @@ class Engine:
         client failure is not needed to release the slot.
 
         Each worker's runtime is read at most once per pass and the result shared by every runner on it, so an
-        unreachable worker costs one bounded read per tick, not one per runner."""
+        unreachable worker costs one bounded read per tick, not one per runner. Every queued event is taken off the
+        queue before the first read, so no listing used for a failure predates it."""
+        self._absorb_launch_exits()
+        events, self._exit_events = self._exit_events, []
         reads = {}
-        while True:
-            try:
-                event = self.launch_failures.get_nowait()
-            except queue.Empty:
-                break
+        for event in events:
             runner, machine = event[:2]
-            code = event[2] if len(event) > 2 else None
-            failed_at = event[3] if len(event) > 3 else None
+            refused = len(event) > 4 and bool(event[4])
             if (runner, machine) in self.intentional_stops:
                 # The runner was stopped on purpose and stays reserved for deregistration retries. The worker
                 # launched and stopped it successfully, so it is not penalized for the client's exit.
                 self.intentional_stops.discard((runner, machine))
                 continue
-            self._launch_failure(runner, machine, refused=code == NO_BOUND_EXIT, failed_at=failed_at, reads=reads)
+            self._launch_failure(runner, machine, refused=refused, reads=reads)
         for row in self.db.q("SELECT name, machine FROM runners WHERE launch_outcome=?", (LAUNCH_FAILURE_PENDING,)):
             self._launch_failure(row["name"], row["machine"], pending=True, reads=reads)
 
-    def _launch_failure(self, runner, machine, refused=False, pending=False, failed_at=None, reads=None):
+    def _launch_failure(self, runner, machine, refused=False, pending=False, reads=None):
         """Handle one client failure (`pending`: a held one, re-checked on a later tick).
 
-        failed_at: when the client exited. reads: per-pass cache of runtime listings, by worker."""
+        Its launch window was already persisted from the client's exit by _absorb_launch_exits.
+        reads: per-pass cache of runtime listings, by worker."""
         row = self.db.one("""SELECT state, job_started_at, seen_at, launch_outcome, repo FROM runners
                              WHERE name=? AND machine=?""", (runner, machine))
         if row and row["launch_outcome"] == LAUNCH_FAILED:
@@ -864,13 +892,17 @@ class Engine:
             # A fresh client failure for this runner supersedes the held one. Clearing the held mark here stops the held
             # re-check later in the same tick from counting the same launch a second time.
             self._set_launch_outcome(runner, "")
-        if pending and row and (row["seen_at"] or row["job_started_at"] is not None or row["state"] == "busy"):
-            self._set_launch_outcome(runner, "")  # the runner registered after all: not a failed launch
+        assigned = row is not None and self.db.one("SELECT 1 FROM jobs WHERE runner_name=? AND repo=?",
+                                                   (runner, row["repo"])) is not None
+        if pending and row and (row["job_started_at"] is not None or row["state"] == "busy" or assigned):
+            # The runner took a job after all (including one that has already completed): not a failed launch.
+            # Registration alone is not enough: a runner can come online idle and vanish without taking a job.
+            self._set_launch_outcome(runner, "")
             return
         if pending and row and row["state"] == "gone":
             # Cleanup confirmed the runner absent before this tick re-checked it: record the held failure now, unless
             # the runner took a job after the failure was recorded (the jobs table keeps that assignment).
-            if self.db.one("SELECT 1 FROM jobs WHERE runner_name=? AND repo=?", (runner, row["repo"])) is not None:
+            if assigned:
                 self._set_launch_outcome(runner, "")
                 return
             self._set_launch_outcome(runner, LAUNCH_FAILED)
@@ -880,8 +912,7 @@ class Engine:
             # Cleanup already confirmed removal; a forced stop can still exit nonzero, which is not a launch failure.
             self._set_launch_outcome(runner, "")
             return
-        jobs = self.db.one("SELECT 1 FROM jobs WHERE runner_name=? AND repo=?", (runner, row["repo"] if row else ""))
-        if row and (row["job_started_at"] is not None or row["state"] == "busy" or jobs is not None):
+        if row and (row["job_started_at"] is not None or row["state"] == "busy" or assigned):
             # The launch already produced a runner that took a job. A client that exits afterwards is not a launch
             # failure, and penalizing the worker would back off a healthy machine.
             self._set_launch_outcome(runner, "")
@@ -894,10 +925,6 @@ class Engine:
             return
         if row:
             self.db.x("UPDATE runners SET state='stopping' WHERE name=? AND machine=?", (runner, machine))
-            if not pending:
-                # A held failure's client exited ticks ago; only a fresh exit restarts the launch window. It runs from
-                # the exit itself, the moment the worker watchdog's absence window also starts.
-                self._extend_launch_window(runner, since=failed_at)
             if refused:
                 # Definitive only when the worker refused before starting anything. An empty runtime read is not proof:
                 # a container can still be created after it.
@@ -964,6 +991,17 @@ class Engine:
         def allowed():
             return not self.draining.is_set() and (can_apply is None or can_apply())
 
+        if end_client and launch_pending(r["name"]) and not self._launch_settling(r["name"]):
+            # The operator forced it after the window ended: end and reap the hung client before any GitHub or runtime
+            # call, so a failed GitHub call below cannot leave it running. Its exit is caused on purpose and does not
+            # reopen the launch window. The forced stop below then removes the runner by name; it is not gated on
+            # list(), because a pod that reached Failed is left out of the listing but still exists.
+            self.intentional_stops.add((r["name"], m["name"]))
+            if not terminate_launch(r["name"]):
+                return False
+            # Shutdown may have begun while the client was being reaped.
+            if not allowed():
+                return False
         # An expired job must stop even when GitHub is unavailable. For unresolved launches, retain
         # the runtime read before GitHub cleanup so an ambiguous attach is not deregistered blindly.
         if force:
@@ -996,10 +1034,16 @@ class Engine:
         # and also while the durable launch window is open with no client attached (another process's launch, or a
         # failed attempt whose runtime may still create it), unless the launch failed definitively (LAUNCH_FAILED).
         # Only a launch that has not started a job and has not registered can still be creating its runner.
-        if not force and r["job_started_at"] is None and not r["seen_at"] and (
-                launch_pending(r["name"])
-                or (self._launch_settling(r["name"]) and self._launch_outcome(r["name"]) != LAUNCH_FAILED)):
-            return False
+        # A client another process started (seen through its recorded PID) is checked here too, before anything is
+        # deleted: the final check below can keep the slot, but it cannot restore a deleted registration.
+        if not force and r["job_started_at"] is None and not r["seen_at"]:
+            if launch_pending(r["name"]) or self._client_elsewhere(r["name"]):
+                return False
+            # The client has exited, and its exit was queued before its pending mark was released: persist that
+            # exit's window now, so a failure arriving during this pass is not deregistered on the old window.
+            self._absorb_launch_exits()
+            if self._launch_settling(r["name"]) and self._launch_outcome(r["name"]) != LAUNCH_FAILED:
+                return False
         if owner and (registered or r["runner_id"]):
             if not allowed():
                 return False
@@ -1014,16 +1058,6 @@ class Engine:
         # until that launch has ended; the next reap pass confirms the removal again.
         # Check the runtime again after the launch settles: a client can exit after an earlier absence check.
         # The durable window covers a launch in another process or one whose client already exited.
-        if end_client and launch_pending(r["name"]) and not self._launch_settling(r["name"]):
-            # The operator forced it after the window ended: end the hung client, then remove the runner by name.
-            if not terminate_launch(r["name"]):
-                return False
-            # Shutdown may have begun while the client was being reaped.
-            if not allowed():
-                return False
-            # Not gated on list(): a pod that reached Failed is left out of the listing but still exists. The stop is
-            # idempotent (rm -f, delete --ignore-not-found), and the runtime is read again below.
-            self._stop_runner_container(executor, r, m)
         # A client started by another process (the controller, seen from the CLI) cannot be ended or reaped from here,
         # so the launch cannot be confirmed over: keep the slot reserved.
         if (launch_pending(r["name"]) or self._launch_settling(r["name"]) or self._client_elsewhere(r["name"])
@@ -1135,7 +1169,9 @@ class Engine:
         if self._client_elsewhere(r["name"]):
             # Only the process that started the client can end it. Touch nothing and keep the reservation.
             return ("the launch client for this runner belongs to another process (the controller) and cannot be "
-                    "confirmed ended from here; the slot stays reserved. Retry once that client has exited")
+                    "confirmed ended from here; the slot stays reserved. Retry once that client has exited. If the "
+                    "controller that started it is no longer running and the client is hung, end the client's process "
+                    f"group on the controller host (kill -TERM -- -{r['launch_client_pid']}), then retry")
         try:
             if not self._cleanup_runner(r, m, force=True, can_apply=self.db.is_live if auto else None,
                                         end_client=not auto):
@@ -1202,6 +1238,8 @@ class Engine:
                     self._sync_inventory()
             self.collect()
             self.reconcile_machines()
+            # Persist the window of every client exit seen so far before unblock or reap can act on an expired one.
+            self._absorb_launch_exits()
             self.health_pass()
             if apply:
                 self.reap(apply, may_write)

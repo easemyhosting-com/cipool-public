@@ -1,6 +1,6 @@
 import signal
 """SIMULATED: subprocess, sockets and Docker/SSH are faked. Nothing touches real hosts."""
-import contextlib, json, os, shutil, subprocess, sys, tempfile, unittest
+import contextlib, json, os, shutil, subprocess, sys, tempfile, time, unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -213,8 +213,10 @@ class ExecutorPaths(unittest.TestCase):
         self.assertIn("docker run -i --rm --name r1 ", cmd)
         # The launch shell never cancels the watchdog: only the watchdog's own absence window stands it down.
         self.assertNotIn("kill $w", cmd)
-        self.assertTrue(cmd.endswith("; exit $?"))
-        self.assertIn(f"[ $q -ge {machines.DEFAULT_LATE_CREATE_SECONDS + machines.LATE_CREATE_POLL_SECONDS} ]", cmd)  # late + one poll
+        # A runtime exit of 86 is mapped to 1, so only the preflight can end a watchdog launch with NO_BOUND_EXIT.
+        self.assertTrue(cmd.endswith(f"; s=$?; [ $s -eq {machines.NO_BOUND_EXIT} ] && s=1; exit $s"))
+        # late + two polls: the first empty read counts one poll, so late + one poll elapses before stand-down.
+        self.assertIn(f"[ $q -ge {machines.DEFAULT_LATE_CREATE_SECONDS + 2 * machines.LATE_CREATE_POLL_SECONDS} ]", cmd)
         self.assertIn(machines.BOUND, cmd)
         self.assertLess(cmd.index("ps -aq"), cmd.index("docker run"))  # the run is the last foreground command
         self.assertNotIn("SECRETJIT", cmd)
@@ -704,6 +706,142 @@ class KubernetesPendingMark(unittest.TestCase):
             done.set()
             machines._PENDING_LAUNCHES.pop(name, None)
 
+
+
+class LifecycleFollowups(unittest.TestCase):
+    """SIMULATED: fake runtime and `timeout` scripts, real POSIX sh and perl. No container engine or SSH."""
+
+    def tool_dir(self, docker_script):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "docker")
+        with open(path, "w") as f:
+            f.write(docker_script)
+        os.chmod(path, 0o755)
+        return tmp
+
+    @staticmethod
+    def lines(path):
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return f.read().split()
+
+    def test_bound_fails_instead_of_running_unbounded_when_perl_cannot_fork(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with open(os.path.join(tmp, "NoFork.pm"), "w") as f:
+            f.write("package NoFork; BEGIN { *CORE::GLOBAL::fork = sub { return undef }; } 1;\n")
+        marker = os.path.join(tmp, "ran")
+        with open(os.path.join(tmp, "timeout"), "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")  # no usable timeout, so b() uses perl
+        with open(os.path.join(tmp, "docker"), "w") as f:
+            f.write(f"#!/bin/sh\n: > {marker}\n")
+        for tool in ("timeout", "docker"):
+            os.chmod(os.path.join(tmp, tool), 0o755)
+        os.symlink(shutil.which("perl"), os.path.join(tmp, "perl"))
+        env = {"PATH": tmp, "PERL5LIB": tmp, "PERL5OPT": "-MNoFork"}
+        result = subprocess.run(["/bin/sh", "-c", machines.BOUND + "; b docker ps"], env=env,
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 124)
+        self.assertFalse(os.path.exists(marker), "the runtime call never runs without its alarm")
+
+    def test_runtime_exit_86_is_not_reported_as_the_preflight_refusal(self):
+        tmp = self.tool_dir("#!/bin/sh\necho \"$1\" >> \"$FAKE_DOCKER_DIR/calls\"\n"
+                            "[ \"$1\" = run ] && exit 86\nexit 0\n")
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 60,
+                                              late_create_s=1, poll_s=1)
+        env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+        result = _launch(self, ["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20)
+        self.assertIn("run", self.lines(os.path.join(tmp, "calls")))
+        self.assertEqual(result.returncode, 1)
+
+    def test_86_is_a_refusal_only_for_a_launch_with_the_preflight(self):
+        plain = machines.LocalExecutor({"kind": "local"}, CFG, Recorder(res(machines.NO_BOUND_EXIT)))
+        with self.assertRaises(RuntimeError) as caught:
+            plain.start("r1", "o/r", "JIT")
+        self.assertNotIsInstance(caught.exception, machines.LaunchRefused)
+
+        def delayed(refusal_exit):
+            p = mock.MagicMock()
+            p.stdin = mock.MagicMock()
+            p.wait.side_effect = [subprocess.TimeoutExpired("docker", 0.2), machines.NO_BOUND_EXIT]
+            reports = []
+            with mock.patch.object(machines.subprocess, "Popen", return_value=p), \
+                    mock.patch.object(machines.threading, "Thread") as thread:
+                thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+                machines.attached_launch(machines._run, ["sh", "-c", "x"], "JIT\n", name="r-86",
+                                         on_failure=lambda code, refused=False: reports.append((code, refused)),
+                                         refusal_exit=refusal_exit)
+            return reports
+        self.assertEqual(delayed(None), [(machines.NO_BOUND_EXIT, False)])
+        self.assertEqual(delayed(machines.NO_BOUND_EXIT), [(machines.NO_BOUND_EXIT, True)])
+
+    def test_delayed_failure_is_reported_before_the_pending_mark_is_released(self):
+        p = mock.MagicMock()
+        p.stdin = mock.MagicMock()
+        p.wait.side_effect = [subprocess.TimeoutExpired("docker", 0.2), 1]
+        seen = []
+        try:
+            with mock.patch.object(machines.subprocess, "Popen", return_value=p), \
+                    mock.patch.object(machines.threading, "Thread") as thread:
+                thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+                machines.attached_launch(machines._run, ["sh", "-c", "x"], "JIT\n", name="r-order",
+                                         on_failure=lambda code: seen.append(machines.launch_pending("r-order")))
+            self.assertEqual(seen, [True])
+            self.assertFalse(machines.launch_pending("r-order"))
+        finally:
+            machines._PENDING_LAUNCHES.pop("r-order", None)
+
+    def test_watchdog_stays_one_poll_past_its_absence_window(self):
+        tmp = self.tool_dir("#!/bin/sh\necho \"$1\" >> \"$FAKE_DOCKER_DIR/calls\"\n"
+                            "[ \"$1\" = run ] && exit 1\nexit 0\n")
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 60,
+                                              late_create_s=2, poll_s=1)
+        env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+        _launch(self, ["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20)
+        calls = os.path.join(tmp, "calls")
+        deadline = time.time() + 15
+        settled = None
+        while time.time() < deadline:
+            time.sleep(1.5)
+            now = self.lines(calls)
+            if now == settled:
+                break
+            settled = now
+        # Empty reads one poll apart: stand-down needs late + two polls of count, so late + one poll of time.
+        self.assertEqual(settled.count("ps"), 4)
+        self.assertNotIn("rm", settled)
+
+    def test_deadline_is_checked_again_right_after_a_runtime_read(self):
+        # The deadline (2 s) passes while the first read (3 s) runs, and the poll is 60 s: without the re-check, removal
+        # would wait out the poll after the deadline.
+        tmp = self.tool_dir("#!/bin/sh\necho \"$1\" >> \"$FAKE_DOCKER_DIR/calls\"\n"
+                            "case \"$1\" in run) exit 1 ;; ps) sleep 3 ;; esac\nexit 0\n")
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 2,
+                                              late_create_s=600, poll_s=60)
+        env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+        _launch(self, ["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20)
+        calls = os.path.join(tmp, "calls")
+        deadline = time.time() + 12
+        while time.time() < deadline and "rm" not in self.lines(calls):
+            time.sleep(0.1)
+        self.assertIn("rm", self.lines(calls))
+
+    def test_launch_client_identity_distinguishes_a_reused_pid(self):
+        process = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        start = machines.process_start(process.pid)
+        self.assertIsNotNone(start)
+        self.assertTrue(machines.launch_client_alive(process.pid, start))
+        method = start.split(":", 1)[0]
+        self.assertFalse(machines.launch_client_alive(process.pid, method + ":another-start"), "a reused PID")
+        self.assertTrue(machines.launch_client_alive(process.pid, None), "unknown start keeps the reservation")
+        self.assertTrue(machines.launch_client_alive(process.pid, "other-method:x"), "methods are not compared")
+        process.kill()
+        process.wait()
+        self.assertFalse(machines.launch_client_alive(process.pid, start))
 
 
 if __name__ == "__main__":

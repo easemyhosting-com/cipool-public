@@ -360,6 +360,13 @@ files allow 30 seconds: `stop_grace_period: 30s` in `compose.yaml`, `TimeoutStop
 `terminationGracePeriodSeconds: 30` in the Kubernetes Deployment. A plain `docker stop` waits only 10 seconds; use
 `docker stop -t 30`. If you raise `stop_grace_s`, raise these too.
 
+Attached launch clients run in their own session. The shipped supervisors end them with the controller: systemd
+signals the whole control group, and stopping the container or pod ends every process in it. A controller run in a
+terminal is different: Ctrl-C does not reach its launch clients, which keep running. A client that then hangs keeps
+its runner's slot reserved, because neither the next controller nor `cipool unblock --force` can confirm that another
+process's client has ended. The CLI's refusal names the client's process group. End it on the controller host with
+`kill -TERM -- -PID`, then run the unblock again.
+
 The drain is covered by simulated tests (real threads, fake GitHub and shell). It has not been exercised under a
 real supervisor.
 
@@ -433,8 +440,11 @@ optional worker lifetime watchdog starts when the container launches and removes
 Because it starts at launch, it can stop a job earlier than the controller deadline if the job waited for assignment.
 Each removal is retried until the runtime confirms the container absent. After the launch command ends, the watchdog
 keeps reading the runtime and stands down only once the container has been absent for the controller's launch window
-(`spawn_grace_s` × 2), so a container the runtime creates late still gets its deadline. Both windows start when the
-launch ends. Every runtime call it makes is bounded by `timeout -k 5 30` when the worker's `timeout` accepts those flags
+(`spawn_grace_s` × 2) plus one poll interval (5 s), so a container the runtime creates late still gets its deadline.
+The two windows run on separate clocks. The watchdog's starts when the launch shell ends on the worker. The
+controller's starts when it sees its local launch client exit, and is dated from that exit; over SSH this can be later
+than the worker's view, which the extra poll is meant to cover (unverified over real SSH). Do not treat them as one
+shared expiry. Every runtime call it makes is bounded by `timeout -k 5 30` when the worker's `timeout` accepts those flags
 (coreutils does; a BusyBox build without `-k` falls back, and BusyBox is unverified), or else by `perl`; on a worker with
 neither, the launch is refused before anything starts and the worker shows an error naming the missing tools. It does not survive a controller replacement,
 so it is a partial bound, not a guarantee. It is unverified on real workers.

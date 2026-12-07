@@ -256,7 +256,7 @@ class LaunchMarkers(unittest.TestCase):
     def test_delayed_refusal_releases_its_slot_on_the_next_cleanup_pass(self):
         from cipool.machines import NO_BOUND_EXIT
         row = self.spawn_detached()
-        self.e.launch_failures.put((row["name"], "m1", NO_BOUND_EXIT, NOW))
+        self.e.launch_failures.put((row["name"], "m1", NO_BOUND_EXIT, NOW, True))
         self.e._record_delayed_launch_failures()
         self.assertIsNone(self.db.one("SELECT launch_until FROM runners")["launch_until"])
         self.e.reap(apply=True)
@@ -345,7 +345,7 @@ class LaunchMarkers(unittest.TestCase):
         self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','starting',?)",
                   (NOW,))
         self.sh.containers.add("r1")  # even if a stale listing showed it, a refusal started nothing
-        self.e.launch_failures.put(("r1", "m1", NO_BOUND_EXIT))
+        self.e.launch_failures.put(("r1", "m1", NO_BOUND_EXIT, NOW, True))
         self.e._record_delayed_launch_failures()
         self.assertEqual(self.db.one("SELECT state, launch_outcome FROM runners"),
                          {"state": "stopping", "launch_outcome": engine.LAUNCH_FAILED})
@@ -391,6 +391,178 @@ class LaunchMarkers(unittest.TestCase):
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
         # A later pass removes it and confirms absence on a subsequent read.
         self.assertTrue(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
+
+class LifecycleFollowups(unittest.TestCase):
+    """SIMULATED: fake GitHub, fake shell, fixed clock; real local `sleep` processes stand in for launch clients."""
+
+    def setUp(self):
+        self.e, self.db, self.g, self.sh = make_engine()
+        add_repo(self.db, "alice/app")
+        add_machine(self.db, "m1", slots=1)
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        with mock.patch("cipool.engine.executor_for", return_value=DetachedBackend()):
+            self.e.dispatch(apply=True)
+        self.row = self.db.one("SELECT * FROM runners")
+        self.name = self.row["name"]
+        self.settle = self.e._launch_settle_s()
+        self.assertEqual(self.row["launch_until"], NOW + self.settle)
+
+    def until(self):
+        return self.db.one("SELECT launch_until FROM runners")["launch_until"]
+
+    def test_queued_exit_extends_the_window_before_reap_acts_on_the_old_one(self):
+        # The client exited at NOW + 239; the next tick starts after the spawn-time window has ended.
+        self.db.x("UPDATE runners SET state='stopping'")  # cleanup is due on the old window
+        self.e.launch_failures.put((self.name, "m1", 1, NOW + 239, False))
+        self.e.now = lambda: NOW + 241
+        # Only the tick's own ordering is under test: inventory, GitHub and worker probes are left out.
+        with mock.patch.object(self.e, "_sync_inventory"), mock.patch.object(self.e, "collect"), \
+                mock.patch.object(self.e, "reconcile_machines"):
+            self.e.tick()
+        self.assertEqual(self.g.deleted, [], "the registration is kept for the window that runs from the exit")
+        self.assertEqual(self.until(), NOW + 239 + self.settle)
+
+    def test_exit_arriving_during_reap_is_recorded_before_deregistration(self):
+        self.db.x("UPDATE runners SET state='stopping'")
+        self.e.now = lambda: NOW + 241
+
+        def exits_now(name):
+            # The client exits just as cleanup sees it no longer pending; its event is already queued.
+            self.e.launch_failures.put((name, "m1", 1, NOW + 240.5, False))
+            return False
+        with mock.patch("cipool.engine.launch_pending", side_effect=exits_now):
+            self.e.reap(apply=True)
+        self.assertEqual(self.g.deleted, [])
+        self.assertEqual(self.until(), NOW + 240.5 + self.settle)
+
+    def test_fresh_failure_persists_its_window_even_while_the_runtime_lists_the_runner(self):
+        self.sh.containers.add(self.name)
+        self.e.now = lambda: NOW + 239
+        self.e.launch_failures.put((self.name, "m1", 1, NOW + 239, False))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"],
+                         engine.LAUNCH_FAILURE_PENDING)
+        self.assertEqual(self.until(), NOW + 239 + self.settle)
+        # The runtime recovers and reports absence: the held failure is recorded without moving the window again.
+        self.sh.containers.discard(self.name)
+        self.e.now = lambda: NOW + 300
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.until(), NOW + 239 + self.settle)
+        self.e.reap(apply=True)
+        self.assertEqual(self.g.deleted, [], "still inside the window that runs from the exit")
+
+    def test_fresh_failure_persists_its_window_when_the_runtime_cannot_be_read(self):
+        class Unreadable:
+            def list(self):
+                raise TimeoutError("unreachable")
+        self.e.launch_failures.put((self.name, "m1", 1, NOW + 200, False))
+        with mock.patch("cipool.engine.executor_for", return_value=Unreadable()):
+            self.e._record_delayed_launch_failures()
+        self.assertEqual(self.until(), NOW + 200 + self.settle)
+
+    def test_failures_are_taken_off_the_queue_before_the_runtime_is_read(self):
+        add_machine(self.db, "m2", slots=1)
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('b','m1','alice/app','starting',?)""",
+                  (NOW,))
+        listings = [set(), {"b"}]
+
+        class Listing:
+            def list(inner):
+                if len(listings) == 2:
+                    # B is created after this listing was taken, then its client drops.
+                    self.e.launch_failures.put(("b", "m1", 1, NOW, False))
+                return listings.pop(0)
+        self.e.launch_failures.put((self.name, "m1", 1, NOW, False))
+        with mock.patch("cipool.engine.executor_for", return_value=Listing()):
+            self.e._record_delayed_launch_failures()
+            self.assertEqual(self.db.one("SELECT state, launch_outcome FROM runners WHERE name='b'"),
+                             {"state": "starting", "launch_outcome": ""}, "B is not judged on a listing older than it")
+            self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT state, launch_outcome FROM runners WHERE name='b'"),
+                         {"state": "starting", "launch_outcome": engine.LAUNCH_FAILURE_PENDING})
+
+    def test_held_failure_is_not_cleared_by_registration_alone(self):
+        self.db.x("UPDATE runners SET launch_outcome=?, state='idle', seen_at=?", (engine.LAUNCH_FAILURE_PENDING, NOW))
+        self.db.x("UPDATE machines SET fail_count=0")
+        self.sh.containers.add(self.name)
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"],
+                         engine.LAUNCH_FAILURE_PENDING, "online and idle is not a job")
+        self.sh.containers.discard(self.name)
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 1)
+
+    def test_held_failure_is_cleared_by_a_completed_job(self):
+        self.db.x("UPDATE runners SET launch_outcome=?, state='idle', seen_at=?", (engine.LAUNCH_FAILURE_PENDING, NOW))
+        self.db.x("UPDATE machines SET fail_count=0")
+        self.db.x("""INSERT INTO jobs(id,run_id,repo,status,conclusion,runner_name,labels,created_at)
+                      VALUES(78,78,'alice/app','completed','success',?,'[]',?)""", (self.name, NOW))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"], "")
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 0)
+
+    def test_runtime_exit_86_follows_normal_reconciliation(self):
+        from cipool.machines import NO_BOUND_EXIT
+        self.e.launch_failures.put((self.name, "m1", NO_BOUND_EXIT, NOW + 5, False))
+        self.e._record_delayed_launch_failures()
+        row = self.db.one("SELECT state, launch_outcome, launch_until FROM runners")
+        self.assertEqual(row, {"state": "stopping", "launch_outcome": "", "launch_until": NOW + 5 + self.settle})
+        self.e.reap(apply=True)
+        self.assertEqual(self.g.deleted, [], "not a refusal: the registration waits for the window")
+
+    def foreign_client(self, start=None):
+        process = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        from cipool.machines import process_start
+        self.db.x("UPDATE runners SET state='stopping', launch_client_pid=?, launch_owner_pid=?, launch_client_start=?",
+                  (process.pid, os.getpid() + 1, start or process_start(process.pid)))
+        return process
+
+    def test_ordinary_cleanup_keeps_the_registration_while_a_foreign_client_runs(self):
+        process = self.foreign_client()
+        self.e.now = lambda: NOW + 300  # the durable window has ended
+        self.e.reap(apply=True)
+        self.assertEqual(self.g.deleted, [], "deleting it would strand a runner the client may still create")
+        process.kill()
+        process.wait()
+        self.e.reap(apply=True)
+        self.assertTrue(self.g.deleted)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
+    def test_a_reused_pid_does_not_block_unblock(self):
+        from cipool.machines import process_start
+        process = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        method = process_start(process.pid).split(":", 1)[0]
+        self.foreign_client(start=method + ":an-earlier-process")
+        self.db.x("UPDATE runners SET launch_client_pid=?", (process.pid,))
+        self.e.now = lambda: NOW + 300
+        self.assertFalse(self.e._client_elsewhere(self.name))
+        self.assertIsNone(self.e.unblock(self.name, force=True))
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
+    def test_forced_unblock_ends_the_client_before_github_and_keeps_the_slot_if_github_fails(self):
+        from cipool import machines
+        self.addCleanup(machines._PENDING_LAUNCHES.pop, self.name, None)
+        self.addCleanup(lambda: [p.kill() for p in machines._LAUNCH_CLIENTS.pop(self.name, [])])
+        machines.attached_launch(machines._run, ["sleep", "60"], "", name=self.name)
+        client = machines._LAUNCH_CLIENTS[self.name][0]
+        self.e.now = lambda: NOW + 300
+        with mock.patch.object(self.e.gh, "runners", side_effect=GHError(502)):
+            message = self.e.unblock(self.name, force=True)
+        self.assertIn("cleanup failed", message)
+        self.assertIsNotNone(client.poll(), "the client was ended before the GitHub call")
+        self.assertFalse(machines.launch_pending(self.name))
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping", "the slot stays reserved")
+        # Its exit was caused on purpose: it does not reopen the launch window, and a retry completes.
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.e._launch_settling(self.name), 0)
+        self.assertIsNone(self.e.unblock(self.name, force=True))
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
 
@@ -447,6 +619,7 @@ class ForcedUnblockAcrossProcesses(unittest.TestCase):
         # The CLI sees the durable window ended, but the controller's client still runs: it touches nothing.
         message, elsewhere = self.cli(path, name, "unblock")
         self.assertIn("belongs to another process", message)
+        self.assertIn(f"kill -TERM -- -{client.pid}", message)  # the recovery step when the controller is gone
         self.assertTrue(elsewhere)
         self.assertEqual(db.one("SELECT state, runner_id IS NOT NULL registered FROM runners"),
                          {"state": "starting", "registered": 1})
