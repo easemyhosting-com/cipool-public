@@ -138,7 +138,7 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
                 f"if [ $dl = 1 ]; then c; fi; "
                 f"if kill -0 $m 2>/dev/null; then sleep 1; continue; fi; "
                 f"if o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ]; then q=$((q+{poll})); "
-                f"[ $q -ge {late} ] && break; else q=0; fi; "
+                f"[ $q -ge {late + poll} ] && break; else q=0; fi; "
                 f"sleep {poll}; done; "
                 f"kill $p 2>/dev/null "
                 f") </dev/null >/dev/null 2>&1 &")

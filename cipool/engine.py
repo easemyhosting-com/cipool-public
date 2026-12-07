@@ -862,6 +862,10 @@ class Engine:
                 # Definitive only when the worker refused before starting anything. An empty runtime read is not proof:
                 # a container can still be created after it.
                 self._set_launch_outcome(runner, LAUNCH_FAILED)
+            elif pending:
+                # The held failure is now counted. Clear its mark so later ticks do not count it again; the launch
+                # window still holds the registration until it ends.
+                self._set_launch_outcome(runner, "")
         if worker:
             self._penalize(machine, refused)
 

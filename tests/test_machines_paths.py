@@ -214,7 +214,7 @@ class ExecutorPaths(unittest.TestCase):
         # The launch shell never cancels the watchdog: only the watchdog's own absence window stands it down.
         self.assertNotIn("kill $w", cmd)
         self.assertTrue(cmd.endswith("; exit $?"))
-        self.assertIn("[ $q -ge 240 ]", cmd)
+        self.assertIn(f"[ $q -ge {machines.DEFAULT_LATE_CREATE_SECONDS + 1} ]", cmd)  # the late window plus one poll
         self.assertIn(machines.BOUND, cmd)
         self.assertLess(cmd.index("ps -aq"), cmd.index("docker run"))  # the run is the last foreground command
         self.assertNotIn("SECRETJIT", cmd)
