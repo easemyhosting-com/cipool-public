@@ -609,10 +609,10 @@ class Engine:
         # must not keep queued demand covered, or dispatch waits on a worker that will never take the job.
         for r in self.db.q("""SELECT r.*, m.allowed FROM runners r JOIN machines m ON m.name=r.machine
                               WHERE r.state='stopping' AND r.job_started_at IS NULL AND r.deadline_at IS NULL
-                                AND r.never_launched=0
+                                AND r.never_launched=0 AND r.launch_outcome != ?
                                 AND COALESCE(r.launch_until, r.spawned_at + ?) > ?
                                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.repo=r.repo AND j.runner_name=r.name)""",
-                           (self._launch_settle_s(), self.now())):
+                           (LAUNCH_FAILED, self._launch_settle_s(), self.now())):
             covered.setdefault(r["repo"], []).append(r)
         active_by_repo = {r["repo"]: r["c"] for r in self.db.q(
             "SELECT repo, COUNT(*) c FROM runners WHERE state!='gone' GROUP BY repo")}
@@ -821,11 +821,19 @@ class Engine:
                              WHERE name=? AND machine=?""", (runner, machine))
         if row and row["launch_outcome"] == LAUNCH_FAILED:
             return  # already recorded once
+        if not pending and row and row["launch_outcome"] == LAUNCH_FAILURE_PENDING:
+            # A fresh client failure for this runner supersedes the held one. Clearing the held mark here stops the held
+            # re-check later in the same tick from counting the same launch a second time.
+            self._set_launch_outcome(runner, "")
         if pending and row and (row["seen_at"] or row["job_started_at"] is not None or row["state"] == "busy"):
             self._set_launch_outcome(runner, "")  # the runner registered after all: not a failed launch
             return
         if pending and row and row["state"] == "gone":
-            # Cleanup confirmed the runner absent before this tick re-checked it: record the held failure now.
+            # Cleanup confirmed the runner absent before this tick re-checked it: record the held failure now, unless
+            # the runner took a job after the failure was recorded (the jobs table keeps that assignment).
+            if self.db.one("SELECT 1 FROM jobs WHERE runner_name=? AND repo=?", (runner, row["repo"])) is not None:
+                self._set_launch_outcome(runner, "")
+                return
             self._set_launch_outcome(runner, LAUNCH_FAILED)
             self._penalize(machine, refused)
             return
@@ -850,8 +858,9 @@ class Engine:
             if not pending:
                 # A held failure's client exited ticks ago; only a fresh exit restarts the launch window.
                 self._extend_launch_window(runner)
-            if refused or worker:
-                # Definitive: the worker refused before starting anything, or the runtime confirms no runner.
+            if refused:
+                # Definitive only when the worker refused before starting anything. An empty runtime read is not proof:
+                # a container can still be created after it.
                 self._set_launch_outcome(runner, LAUNCH_FAILED)
         if worker:
             self._penalize(machine, refused)

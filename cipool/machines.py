@@ -82,7 +82,7 @@ def worker_lifetime_seconds(cfg):
 # A shell function `b` that bounds one runtime call to 30 s: coreutils `timeout` where present (not on macOS by default),
 # then perl's alarm (present on macOS and Linux). There is no unbounded fallback: a launch that needs `b` first checks
 # NEED_BOUND and refuses to start when the worker has neither tool.
-BOUND = ("b() { if command -v timeout >/dev/null 2>&1; then timeout -k 5 30 \"$@\"; "
+BOUND = ("b() { if command -v timeout >/dev/null 2>&1; then timeout --foreground -k 5 30 \"$@\"; "
          "elif command -v perl >/dev/null 2>&1; then perl -e 'my $p = fork; if (!$p) { exec @ARGV; exit 127 } "
          "$SIG{ALRM} = sub { kill 9, $p }; alarm 30; waitpid $p, 0; exit($? & 127 ? 124 : $? >> 8)' \"$@\"; "
          "else return 124; fi; }")
@@ -126,7 +126,7 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
     # runtime itself reports the container absent. A runtime that is down at the deadline is retried, never abandoned.
     confirm = (f"c() {{ d=1; while :; do b {engine} rm -f {target} >/dev/null 2>&1; "
                f"o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ] && return 0; "
-               f"sleep $d; [ $d -lt 60 ] && d=$((d*2)); done; }}")
+               f"sleep $d; q=0; [ $d -lt 60 ] && d=$((d*2)); done; }}")
     # The deadline (sleep $p) sets dl=1 and removes the name then; from that point it is removed again each second for as
     # long as the launch shell lives. Stand-down happens only after the launch shell has ended and the name has been
     # confirmed absent for `late` consecutive seconds, which is also after the deadline: a late create keeps being watched
@@ -430,6 +430,14 @@ def launch_pending(name):
         return _PENDING_LAUNCHES.get(name, 0) > 0
 
 
+def _group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except OSError:
+        return False
+
+
 def terminate_launch(name, wait_s=10):
     """End every attached launch client this process runs for runner `name`, and wait for each to be reaped.
 
@@ -442,11 +450,12 @@ def terminate_launch(name, wait_s=10):
         try:
             # The launch runs in its own session, so the group holds the launch command and its runtime client too.
             os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=wait_s)
-            except subprocess.TimeoutExpired:
+            deadline = time.time() + wait_s
+            while time.time() < deadline and _group_alive(process.pid):
+                time.sleep(0.05)
+            if _group_alive(process.pid):
                 os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=wait_s)
+            process.wait(timeout=wait_s)
         except (OSError, subprocess.TimeoutExpired):
             pass
     # The monitor thread releases the pending mark once it has seen the exit; give it a moment.
@@ -503,8 +512,17 @@ def attached_launch(run, args, input, on_failure=None, name=None):
             if not released:
                 _LAUNCH_CLIENTS.setdefault(name, []).append(process)
     try:
-        with process.stdin:
-            process.stdin.write(input.encode())
+        try:
+            with process.stdin:
+                process.stdin.write(input.encode())
+        except BrokenPipeError:
+            # The worker stopped reading before the payload was written. Its exit status says why: the bounding-tool
+            # preflight refused (nothing started), which is a LaunchRefused; anything else keeps the original error.
+            time.sleep(0.2)  # the worker exits right after its refusal; a short wait lets that status be read
+            status = process.poll()
+            if status == NO_BOUND_EXIT:
+                raise LaunchRefused("the worker has neither coreutils timeout nor perl; nothing was started")
+            raise
         try:
             code = process.wait(timeout=0.2)
         except subprocess.TimeoutExpired:

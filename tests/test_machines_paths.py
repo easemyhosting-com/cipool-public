@@ -437,7 +437,7 @@ class WatchdogLateCreation(unittest.TestCase):
     FAKE_DOCKER = """#!/bin/sh
 d="$FAKE_DOCKER_DIR"
 case "$1" in
-  run) sleep 4; : > "$d/created"; echo created >> "$d/log" ;;
+  run) sleep 4; echo created >> "$d/log"; : > "$d/created" ;;
   rm) if [ -e "$d/created" ]; then rm -f "$d/created"; echo removed-after-create >> "$d/log";
       else echo rm-before-create >> "$d/log"; fi ;;
   ps) [ -e "$d/created" ] && echo abc123 ;;
@@ -520,7 +520,7 @@ exit 0
 d="$FAKE_DOCKER_DIR"
 echo "$1" >> "$d/calls"
 case "$1" in
-  run) ( sleep 2; : > "$d/created"; echo created >> "$d/log" ) </dev/null >/dev/null 2>&1 &
+  run) ( sleep 2; echo created >> "$d/log"; : > "$d/created" ) </dev/null >/dev/null 2>&1 &
        exit 1 ;;
   rm) if [ -e "$d/created" ]; then rm -f "$d/created"; echo removed-after-create >> "$d/log"; fi ;;
   ps) [ -e "$d/created" ] && echo abc123 ;;

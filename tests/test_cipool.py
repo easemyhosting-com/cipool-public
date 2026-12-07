@@ -297,6 +297,10 @@ class Dispatcher(unittest.TestCase):
         self.e.reap(apply=True)
         first_reap_command = " ".join(self.sh.cmds[commands_before_reap])
         self.assertIn("docker ps", first_reap_command, "runtime state must be readable before GitHub deletion")
+        # A runtime-absent failure is not definitive: its registration stays until the launch window has ended.
+        self.assertEqual(self.g.deleted, [])
+        self.e.now = lambda: NOW + 1000
+        self.e.reap(apply=True)
         self.assertTrue(self.g.deleted)
 
     def test_machine_slots_are_shared_across_repositories(self):
