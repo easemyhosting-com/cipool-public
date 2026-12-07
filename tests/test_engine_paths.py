@@ -305,6 +305,8 @@ class LaunchMarkers(unittest.TestCase):
         self.assertTrue(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
+
+class Config(unittest.TestCase):
     def test_invalid_usage_settings_stop_startup(self):
         from cipool.engine import DEFAULTS
         bad = [("enabled", "yes"), ("uncalibrated_margin", -1), ("uncalibrated_margin", float("nan")),
