@@ -81,7 +81,9 @@ ssh -N -L 8787:127.0.0.1:8787 HOST
 
 **5. Connect GitHub.** In **Get started**:
 
-1. Create the GitHub App (step 1). GitHub returns to Get started. In the App's settings on GitHub, tick
+1. Create the GitHub App (step 1). Choose private for a single-owner installation, or public if other account
+   owners will install the shared App. Each account owner separately selects repositories during installation.
+   GitHub returns to Get started. In the App's settings on GitHub, tick
    **Enable Device Flow**.
 2. Open the install link while signed in as the account, choose **Only select repositories** and pick one private
    repository.

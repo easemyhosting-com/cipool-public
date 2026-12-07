@@ -425,7 +425,7 @@ class AppAuthTests(CLITestCase):
         with mock.patch.object(cli, "run_manifest_flow", return_value="example-app") as flow:
             code, out, _ = self.run_cli("app", "create", "--org", "example-org", "--app-name", "pool", "--port", "9999", "--no-browser")
         self.assertEqual(code, 0)
-        flow.assert_called_once_with("pool", "example-org", 9999, False)
+        flow.assert_called_once_with("pool", "example-org", 9999, False, visibility="private")
         self.assertIn("created GitHub App 'example-app'", out)
 
     def test_app_falls_back_to_default_app_auth_when_tokens_have_none(self):
