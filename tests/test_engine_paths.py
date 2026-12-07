@@ -331,6 +331,29 @@ class LaunchMarkers(unittest.TestCase):
         self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"], engine.LAUNCH_FAILED)
         self.assertTrue(self.db.one("SELECT 1 FROM alerts WHERE kind='spawn-failed' AND key='m1'"))
 
+    def test_a_fast_refusal_is_queued_before_a_failing_database_write(self):
+        # Fluffle review of 5a79bd9: the write that marks the runner stopping fails after an immediate refusal. The
+        # refusal must still be recorded, with its penalty and alert, once the database recovers.
+        from cipool import machines
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        real_x = self.db.x
+
+        def x(sql, args=()):
+            if sql.startswith("UPDATE runners SET state='stopping'"):
+                raise sqlite3.OperationalError("database is locked")
+            return real_x(sql, args)
+        with mock.patch.object(machines.LocalExecutor, "start", side_effect=machines.LaunchRefused("refused")):
+            with mock.patch.object(self.db, "x", side_effect=x):
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.e.dispatch(apply=True)
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 0)
+        self.e._record_delayed_launch_failures()  # the next pass, after the database recovers
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 1)
+        self.assertEqual(self.db.one("SELECT state, launch_outcome FROM runners"),
+                         {"state": "stopping", "launch_outcome": engine.LAUNCH_FAILED})
+        self.assertTrue(self.db.one("SELECT 1 FROM alerts WHERE kind='spawn-failed' AND key='m1'"))
+
     def test_clean_exit_before_start_returns_sets_the_window_from_the_exit(self):
         settle = self.e._launch_settle_s()
         queue_job(self.g, "alice/app", 1)
@@ -922,6 +945,33 @@ class LifecycleFollowups(unittest.TestCase):
         plan = self.e.dispatch(apply=False)
         self.assertEqual((plan[0]["action"], plan[0]["machine"]), ("spawn", "m2"))
 
+    def test_a_client_that_exits_while_dispatch_prepares_keeps_demand_covered(self):
+        # Fluffle review of 5a79bd9: the client was pending when dispatch began, then exits before dispatch checks it.
+        # Its exit (queued, not yet persisted) opens a new window, so the job must stay covered on this pass.
+        from cipool import machines
+        add_machine(self.db, "m2", slots=1)
+        self.db.x("UPDATE runners SET state='stopping'")
+        exited_at = NOW + self.settle + 0.5
+        self.e.now = lambda: NOW + self.settle + 1
+        self.e.collect()
+        self.db.x("UPDATE machines SET probe_checked_at=?", (NOW + self.settle,))
+        machines._PENDING_LAUNCHES[self.name] = 1
+        self.addCleanup(machines._PENDING_LAUNCHES.pop, self.name, None)
+
+        real_q = self.db.q
+
+        def exits_while_windows_are_read(sql, args=()):
+            if "window_open" in sql and machines._PENDING_LAUNCHES.pop(self.name, None):
+                # The monitor queues the exit, then releases the pending mark.
+                self.e.launch_failures.put((self.name, "m1", 0, exited_at, False))
+            return real_q(sql, args)
+        with mock.patch.object(self.db, "q", side_effect=exits_while_windows_are_read):
+            plan = self.e.dispatch(apply=False)
+        self.assertEqual(plan[0]["action"], "covered", "a second runner must not be launched for the same job")
+        # The next pass reads the window that the exit opened.
+        self.assertEqual(self.e.dispatch(apply=False)[0]["action"], "covered")
+        self.assertEqual(self.until(), exited_at + self.settle)
+
     def test_a_running_foreign_client_keeps_demand_covered_after_the_window(self):
         add_machine(self.db, "m2", slots=1)
         process = self.foreign_client()
@@ -1067,6 +1117,32 @@ class LaunchClientIdentity(unittest.TestCase):
         self.assertEqual(self.db.one("SELECT state, never_launched, launch_until FROM runners"),
                          {"state": "stopping", "never_launched": 1, "launch_until": None})
         self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 0, "the worker is not penalized")
+
+    def test_drain_during_the_final_admission_read_keeps_the_gate_closed(self):
+        # Fluffle review of 5a79bd9: shutdown begins while the repository row is read, after both drain checks passed.
+        from cipool import machines
+        real_record, real_one = self.e._record_launch_client, self.db.one
+        recorded = []
+
+        def record(name):
+            real_record(name)
+            recorded.append(name)
+
+        def one(sql, args=()):
+            row = real_one(sql, args)
+            if recorded and "FROM repos r JOIN owners o" in sql:
+                self.e.draining.set()
+            return row
+        with mock.patch.object(self.e, "_record_launch_client", side_effect=record), \
+                mock.patch.object(self.db, "one", side_effect=one):
+            plan = self.dispatch()
+        self.assertEqual(plan[0]["action"], "wait")
+        deadline = time.time() + 5
+        while machines.launch_pending(self.names[0]) and time.time() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.2)
+        self.assertFalse(os.path.exists(self.marker), "the launch command ran after drain began")
+        self.assertEqual(self.db.one("SELECT never_launched FROM runners")["never_launched"], 1)
 
     def test_a_clean_exit_is_recorded_at_its_own_time_and_is_not_a_failure(self):
         from cipool import machines

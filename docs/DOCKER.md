@@ -454,6 +454,7 @@ Because it starts at launch, it can stop a job earlier than the controller deadl
 Each removal is retried until the runtime confirms the container absent. After the launch command ends, the watchdog
 keeps reading the runtime and stands down only once the container has been absent for the controller's launch window
 (`spawn_grace_s` × 2) plus one poll interval (5 s), so a container the runtime creates late still gets its deadline.
+A removal restarts that absence count, so only reads taken after the deadline removal count toward stand-down.
 The two windows run on separate clocks. The watchdog's starts when the launch shell ends on the worker. The
 controller's starts when it sees its local launch client exit, and is dated from that exit; over SSH this can be later
 than the worker's view, which the extra poll is meant to cover (unverified over real SSH). Do not treat them as one

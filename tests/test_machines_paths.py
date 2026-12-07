@@ -17,17 +17,20 @@ def res(code=0, out="", err=""):
 
 
 
-def _process_states():
-    """(pid, state letter) for every process. A zombie's state is Z."""
-    if os.path.isdir("/proc"):
+def _process_states(proc="/proc"):
+    """(pid, state letter) for every process. A zombie's state is Z.
+
+    Each stat file is read as bytes: it includes the process name, which need not be valid UTF-8. Only the state field,
+    after the last ")", is decoded."""
+    if os.path.isdir(proc):
         found = []
-        for p in os.listdir("/proc"):
+        for p in os.listdir(proc):
             if not p.isdigit():
                 continue
             try:
-                with open(f"/proc/{p}/stat") as f:
-                    found.append((int(p), f.read().rsplit(")", 1)[1].split()[0]))
-            except (OSError, IndexError):
+                with open(os.path.join(proc, p, "stat"), "rb") as f:
+                    found.append((int(p), f.read().rsplit(b")", 1)[1].split()[0].decode("ascii")))
+            except (OSError, IndexError, UnicodeDecodeError):
                 pass
         return found
     lines = subprocess.run(["ps", "-A", "-o", "pid=,stat="], capture_output=True, text=True).stdout.splitlines()
@@ -80,6 +83,18 @@ def _wait_session_exit(test, sid, timeout=15):
         if time.time() > deadline:
             test.fail("the watchdog did not exit")
         time.sleep(0.1)
+
+
+def _end_tracked_client(name, process):
+    """Test cleanup for a client started by attached_launch. A live client is ended by tracked termination, which signals
+    its group only under the client's reap lock while it is unreaped. Once it has been reaped its group ID may belong to
+    another process group, so no raw group signal is sent."""
+    if not machines.terminate_launch(name, wait_s=2):
+        with machines._reap_lock(process):
+            if process.returncode is None:
+                process.kill()
+    machines._LAUNCH_CLIENTS.pop(name, None)
+    machines._PENDING_LAUNCHES.pop(name, None)
 
 
 @contextlib.contextmanager
@@ -746,15 +761,7 @@ class ForcedClientTermination(unittest.TestCase):
                                  name=name)
         process = machines._LAUNCH_CLIENTS[name][0]
 
-        def cleanup():
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            machines.terminate_launch(name, wait_s=2)
-            machines._LAUNCH_CLIENTS.pop(name, None)
-            machines._PENDING_LAUNCHES.pop(name, None)
-        self.addCleanup(cleanup)
+        self.addCleanup(_end_tracked_client, name, process)
         wall = iter([1000.0])
         stepped_back = SimpleNamespace(time=lambda: next(wall, 0.0), monotonic=time.monotonic, sleep=time.sleep)
         result = []
@@ -924,6 +931,30 @@ class SessionMembers(unittest.TestCase):
         real_getsid = os.getsid
         with mock.patch.object(os, "getsid", side_effect=lambda pid: process.pid if pid == process.pid else real_getsid(pid)):
             self.assertEqual(_session_members(process.pid), [])
+
+
+class TestHelpers(unittest.TestCase):
+    """Fluffle review of 5a79bd9: the cleanup helpers themselves."""
+
+    def test_process_states_skips_a_stat_whose_name_is_not_utf8(self):
+        with tempfile.TemporaryDirectory() as proc:
+            for pid, stat in (("11", b"11 (bad\xff\xfename) S 1 1"), ("12", b"12 (a) b) Z 1 1"), ("self", b"x")):
+                os.mkdir(os.path.join(proc, pid))
+                with open(os.path.join(proc, pid, "stat"), "wb") as f:
+                    f.write(stat)
+            self.assertEqual(sorted(_process_states(proc)), [(11, "S"), (12, "Z")])
+
+    def test_tracked_client_cleanup_sends_no_group_signal_after_the_client_was_reaped(self):
+        name = "r-cleanup-reaped"
+        process = subprocess.Popen(["true"], start_new_session=True)
+        process.wait()  # reaped: its group ID may now be someone else's
+        machines._LAUNCH_CLIENTS[name] = [process]
+        machines._PENDING_LAUNCHES[name] = 1
+        with mock.patch.object(machines.os, "killpg") as killpg, mock.patch.object(os, "killpg", killpg):
+            _end_tracked_client(name, process)
+        killpg.assert_not_called()
+        self.assertNotIn(name, machines._LAUNCH_CLIENTS)
+        self.assertNotIn(name, machines._PENDING_LAUNCHES)
 
 
 class LaunchTeardown(unittest.TestCase):
@@ -1144,6 +1175,23 @@ class LifecycleFollowups(unittest.TestCase):
         while time.time() < deadline and "rm" not in self.lines(calls):
             time.sleep(0.1)
         self.assertIn("rm", self.lines(calls))
+
+    def test_absence_count_restarts_after_the_deadline_removal(self):
+        # Fluffle review of 5a79bd9. The launch fails at once, so empty reads accumulate before the 3 s deadline. Absence
+        # read before the removal must not count: stand-down needs the whole window (late + 2 polls of count) after it.
+        tmp = self.tool_dir("#!/bin/sh\necho \"$1\" >> \"$FAKE_DOCKER_DIR/calls\"\n"
+                            "[ \"$1\" = run ] && exit 1\nexit 0\n")
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 3,
+                                              late_create_s=4, poll_s=1)
+        env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+        result = _launch(self, ["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20)
+        _wait_session_exit(self, result.sid, timeout=25)
+        calls = self.lines(os.path.join(tmp, "calls"))
+        self.assertEqual(calls.count("rm"), 1)
+        before, after = calls[:calls.index("rm")], calls[calls.index("rm") + 1:]
+        self.assertGreaterEqual(before.count("ps"), 1, "absence was already being counted before the deadline")
+        # One read confirms the removal; then the full window: 4 + 2 polls of count, one per read.
+        self.assertGreaterEqual(after.count("ps"), 1 + 6)
 
     def test_launch_client_identity_distinguishes_a_reused_pid(self):
         process = subprocess.Popen(["sleep", "30"])

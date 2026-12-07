@@ -124,7 +124,7 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
     `poll_s` seconds and stands down only after the container has been confirmed absent on consecutive reads for
     `late_create_s` + `poll_s` seconds (the extra poll covers the controller seeing the exit later than the worker
     does). A container seen in that time (a client that died while its container runs, or one
-    created late after a failed or empty launch) or a read that fails restarts that count, so the deadline stays
+    created late after a failed or empty launch), a read that fails, or a removal restarts that count, so the deadline stays
     armed while the container may exist. At the deadline it
     removes the name, and keeps removing it while the launch shell is alive and once more when it ends; after that it
     removes again only when a read finds the container present or fails. Each removal is retried with backoff until the
@@ -142,16 +142,16 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
     # long as the launch shell lives, and once more after it ends. After that, a removal runs only when a read finds the
     # container present or cannot be read (r=1): a name just confirmed absent is not removed again. Stand-down happens
     # only after the launch shell has ended and the name has been confirmed absent for `late` consecutive seconds:
-    # a late create keeps being watched through the whole window. q counts that absence; a present container or a
-    # failed read resets it. The first empty read already counts one poll, so the threshold is two polls past `late`:
-    # at least late + poll seconds elapse between the first empty read and stand-down. The deadline is checked again
+    # a late create keeps being watched through the whole window. q counts that absence; a present container, a
+    # failed read or a removal resets it, so absence read before a removal never counts toward stand-down. The first
+    # empty read already counts one poll, so the threshold is two polls past `late`: at least late + poll seconds elapse between the first empty read and stand-down. The deadline is checked again
     # right after each read, before stand-down is accepted, so a deadline that passes during a read always gets its
     # removal, and a read in flight delays that removal by at most one bounded call (35 s), well inside the grace.
     watchdog = (f"( trap '' HUP; trap 'kill $p 2>/dev/null; exit 0' TERM; {BOUND}; {confirm}; "
                 f"sleep {int(seconds)} & p=$!; q=0; dl=0; r=1; "
                 f"while :; do "
                 f"if [ $dl = 0 ] && ! kill -0 $p 2>/dev/null; then dl=1; r=1; fi; "
-                f"if [ $dl = 1 ] && [ $r = 1 ]; then c; r=0; fi; "
+                f"if [ $dl = 1 ] && [ $r = 1 ]; then c; q=0; r=0; fi; "
                 f"if kill -0 $m 2>/dev/null; then r=1; sleep 1; continue; fi; "
                 f"if o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ]; then q=$((q+{poll})); "
                 f"else q=0; r=1; fi; "
@@ -446,6 +446,12 @@ def launch_pending(name):
     """
     with _PENDING_LOCK:
         return _PENDING_LAUNCHES.get(name, 0) > 0
+
+
+def pending_launch_names():
+    """Names of the runners whose attached launch is still running in this process (see launch_pending)."""
+    with _PENDING_LOCK:
+        return {name for name, count in _PENDING_LAUNCHES.items() if count > 0}
 
 
 def _reap_lock(process):

@@ -222,6 +222,21 @@ class Atomic(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.check_rolls_back_ddl(DB(os.path.join(tmp, "cipool.db")))
 
+    def test_transaction_control_is_refused_before_anything_runs(self):
+        # Fluffle review of 5a79bd9: a COMMIT inside the batch would commit the setting before the later failure.
+        d = DB(":memory:")
+        self.addCleanup(d._mem.close)
+        for control in ("COMMIT", "  end transaction", "-- note\nROLLBACK", "/* x */ SAVEPOINT s", "release s",
+                        "BEGIN IMMEDIATE"):
+            with self.subTest(control=control):
+                with self.assertRaises(ValueError):
+                    d.atomic([("INSERT INTO settings(key,value) VALUES('leak','1')", ()), (control, ()),
+                              ("INSERT INTO no_such_table VALUES(1)", ())])
+                self.assertIsNone(d.get("leak"), "part of the batch was committed")
+        # Ordinary DDL and DML are still accepted and commit together.
+        d.atomic([("CREATE TABLE made_in_batch(x)", ()), ("INSERT INTO made_in_batch VALUES(1)", ())])
+        self.assertEqual(d.one("SELECT x FROM made_in_batch")["x"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

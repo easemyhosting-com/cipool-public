@@ -10,7 +10,7 @@ import json, os, queue, re, secrets, sqlite3, sys, threading, time, traceback, u
 
 from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
-from .machines import (Executor, LaunchRefused, NAME_RE, NO_BOUND_MESSAGE, executor_for, launch_pending,
+from .machines import (Executor, LaunchRefused, NAME_RE, NO_BOUND_MESSAGE, executor_for, launch_pending, pending_launch_names,
                        launch_client_pids, launch_client_alive, process_start, terminate_launch, TERMINATE_BOUND_S, while_client_running, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
                        tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run)
 from .router import Router
@@ -670,13 +670,17 @@ class Engine:
         # window ends at its durable launch_until, or one settle period after the spawn when none was recorded. After
         # it, an unreachable runner with no live client must not keep queued demand covered, or dispatch waits on a
         # worker that will never take the job.
+        # Pending launches are sampled before queued exits are persisted and the windows read: a client that exits after
+        # this sample opens its window from its exit, which this pass might not read, so the sample keeps it covered.
+        pending = pending_launch_names()
+        self._absorb_launch_exits()
         for r in self.db.q("""SELECT r.*, m.allowed, COALESCE(r.launch_until, r.spawned_at + ?) > ? AS window_open
                               FROM runners r JOIN machines m ON m.name=r.machine
                               WHERE r.state='stopping' AND r.job_started_at IS NULL AND r.deadline_at IS NULL
                                 AND r.never_launched=0 AND r.launch_outcome != ?
                                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.repo=r.repo AND j.runner_name=r.name)""",
                            (self._launch_settle_s(), self.now(), LAUNCH_FAILED)):
-            if (r["window_open"] or launch_pending(r["name"])
+            if (r["window_open"] or r["name"] in pending or launch_pending(r["name"])
                     or (r["launch_client_pid"] and launch_client_alive(r["launch_client_pid"], r["launch_client_start"]))):
                 covered.setdefault(r["repo"], []).append(r)
         active_by_repo = {r["repo"]: r["c"] for r in self.db.q(
@@ -786,7 +790,8 @@ class Engine:
                 # commit closes the client's stdin and the client exits without starting anything. Drain or a lost
                 # admission during that write leaves the gate closed the same way.
                 self._record_launch_client(name)
-                if self.draining.is_set() or not can_start_reserved_runner():
+                # Drain is checked again after the admission read, so a shutdown that began during it keeps the gate shut.
+                if self.draining.is_set() or not can_start_reserved_runner() or self.draining.is_set():
                     raise _AdmissionWithdrawn()
 
             # Each exit event carries the client's exit time, which anchors the controller's launch window. A failure
@@ -814,14 +819,15 @@ class Engine:
             return False
         except (GHError, RuntimeError, ValueError, TimeoutError, OSError) as error:
             if attempted:
-                self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (name,))
-                self._extend_launch_window(name)
                 # The executor was called, so a pod or container may exist even though its client failed at once. The
                 # failure is queued like a later client exit: the tick records it on the next pass, before dispatch,
                 # where a refusal (definitive: nothing started) commits LAUNCH_FAILED, the worker's penalty and its
                 # alert claim in one retryable transaction, and any other failure is held while the runtime still lists
-                # the runner. Dispatch does not penalize the worker for it.
+                # the runner. Dispatch does not penalize the worker for it. It is queued before the writes below, so a
+                # database error in them cannot lose it: its handling opens the window from the failure and records the outcome.
                 self.launch_failures.put((name, m["name"], None, self.now(), isinstance(error, LaunchRefused)))
+                self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (name,))
+                self._extend_launch_window(name)
                 raise _LaunchFailureQueued(NO_BOUND_MESSAGE if isinstance(error, LaunchRefused)
                                            else "runner launch failed") from error
             else:

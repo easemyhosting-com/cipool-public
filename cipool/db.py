@@ -1,5 +1,5 @@
 """SQLite store. One short-lived connection per call keeps threads safe (WAL mode)."""
-import fcntl, os, sqlite3, time, threading, weakref
+import fcntl, os, re, sqlite3, time, threading, weakref
 from contextlib import contextmanager
 
 SCHEMA = """
@@ -272,8 +272,19 @@ class DB:
                 if self._mem is None:
                     c.close()
 
+    # Statements that end or nest a transaction. One inside atomic() would commit part of the batch before a later failure.
+    _TRANSACTION_CONTROL = re.compile(r"(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)*(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b",
+                                      re.IGNORECASE | re.DOTALL)
+
     def atomic(self, statements):
-        """Run (sql, args) statements in one transaction: all commit or none do. Returns each one's row count."""
+        """Run (sql, args) statements in one transaction: all commit or none do. Returns each one's row count.
+
+        Transaction control (BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT, RELEASE) is refused before anything runs: atomic()
+        owns the transaction. DDL and DML are allowed and roll back together."""
+        statements = list(statements)
+        for sql, _args in statements:
+            if self._TRANSACTION_CONTROL.match(sql):
+                raise ValueError("DB.atomic does not accept transaction-control statements")
         with self._lock:
             c = self._conn()
             try:
