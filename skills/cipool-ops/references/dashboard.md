@@ -93,12 +93,15 @@ This walkthrough includes live GitHub and host operations; the Playwright e2e su
 Get the owner's approval for each GitHub or host action before performing it. A local simulated check is not evidence
 that the corresponding real-service action succeeded.
 
-Keep the production controller untouched. Create a private disposable App and repository, install only on that repository,
-and use an authenticated public HTTPS callback. Keep the callback behind the dashboard's authentication boundary and
+Keep the production controller untouched. Create a disposable App and private repository, install only on that repository,
+and use an authenticated public HTTPS callback. The dashboard manifest creates a public App. Before installing it, make it
+private in the App's GitHub settings (**Advanced** > **Make this GitHub App private**); GitHub allows this while the App
+is installed only on its owner account. If the owner approves keeping it public, limit the installation to the fixture
+repository and record that approval. Keep the callback behind the dashboard's authentication boundary and
 omit query strings from proxy logs. Verify the signed-in owner and show the relevant permission disclosure before each
 GitHub approval. App installation permissions and personal billing `Plan: read` consent are separate approvals.
 
-1. Confirm the callback returned to CIPool, App status is configured, the App remains private, and only the fixture
+1. Confirm the callback returned to CIPool, App status is configured, the App is private (or public with recorded owner approval), and only the fixture
    repository is selected. Refresh inventory and confirm the repository stays disabled.
 2. Run `cipool auth check`; record repository and billing status independently. HTTP 200 for both means access works.
    Exercise a billing timeout and recovery. To check consent cancellation or denial, start one new Device Flow, verify
