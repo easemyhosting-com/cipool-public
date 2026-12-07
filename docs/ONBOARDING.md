@@ -272,7 +272,8 @@ GHCR pull login unless the package is public ([Runner image](DOCKER.md#runner-im
 preinstalled on `ubuntu-latest` need setup steps first. Going live still needs the owner's approval.
 Recommended before the canary, on hosts that run other services: turn on `read_only_root` under `[runner]`. Then
 create a dedicated Docker network on every worker, with firewall rules that let runners reach only DNS and HTTPS
-on public addresses, and set `network` to its name. CIPool does not create either for you. Run the canary with
+on public addresses, and set `network` to its name. CIPool does not create either for you. Verify the effective
+policy with the [CLI egress probe](REFERENCE.md#worker-egress-probe). Run the canary with
 both on, because some jobs break under a read-only root ([Runner hardening](DOCKER.md#runner-hardening)).
 
 ## Troubleshooting

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from cipool import readiness
+from cipool import egress, readiness
 from cipool.appauth import AppAuth, app_manifest
 from cipool.cli import main
 from cipool.db import DB
@@ -20,6 +20,7 @@ REPO = "example-owner/sample-repo"
 WORKER = "example-worker"
 IMAGE = "example.invalid/runner@sha256:" + "a" * 64
 NOW = 50_000
+TARGET_ARGS = [f"{category}=192.0.2.{index}:443" for index, category in enumerate(egress.CATEGORIES, 1)]
 
 
 def process(out="", err="", code=0):
@@ -108,6 +109,46 @@ class ReadinessTests(unittest.TestCase):
             self.assertIn("ControlPath=none", argv)
             self.assertIn("@".join(("cipool", self.machine["host"])), argv)
         self.assertIn(IMAGE, ssh[-1][-1])
+
+    def test_egress_readiness_fails_for_reachable_prohibited_fixture(self):
+        targets = egress.targets_from_args(TARGET_ARGS)
+        base_image_checks = readiness.image_checks
+
+        def image_checks(*args):
+            for evidence in base_image_checks(*args):
+                # Isolate the effect of the egress gate after independent pull evidence passes.
+                yield evidence | {"status": "pass"} if evidence["check"] == "image_pull" else evidence
+
+        def run(argv, **kwargs):
+            if "run --rm" in argv[-1]:
+                self.assertIn('docker --host "$endpoint" run', argv[-1])
+                self.assertIn('unix:///*)', argv[-1])
+                return process(json.dumps({"ipv6": False, "outcomes": outcomes}))
+            return fake_runner(argv, **kwargs)
+
+        self.runtime.side_effect = run
+        with patch("cipool.readiness.image_checks", side_effect=image_checks):
+            for denied in (True, False):
+                with self.subTest(denied=denied):
+                    outcomes = ["connected", "blocked" if denied else "connected", *(["blocked"] * 4)]
+                    value = readiness.report(self.cfg, REPO, WORKER, self.stored_repo, self.machine,
+                                             probe_worker=True, probe_github=True, egress_targets=targets,
+                                             run=self.runtime, app=self.app, tokens=self.tokens, clock=lambda: NOW)
+                    self.assertEqual(value["ready"], denied)
+                    rows = by_name(value["checks"])
+                    self.assertEqual(rows["egress"]["status"], "pass" if denied else "fail")
+                    self.assertTrue(rows["egress"]["required"])
+                    self.assertEqual(rows["egress"]["checked_at"], NOW)
+                    self.assertEqual(rows["egress_tailnet_ipv4"]["status"], rows["egress"]["status"])
+                    self.assertNotIn("192.0.2.", json.dumps(value))
+
+    def test_no_container_on_unverified_worker_or_invalid_image(self):
+        probes = {"egress_targets": egress.targets_from_args(TARGET_ARGS)}
+        rows = self.report(probe_worker=False, **probes)
+        self.assertIn("Verify rootless", rows["egress"]["reason"])
+        self.cfg["runner"]["image"] = "latest"
+        self.assertEqual(self.report(**probes)["egress"]["status"], "unknown")
+        self.assertTrue(all("run --rm" not in call.args[0][-1] for call in self.runtime.call_args_list))
 
     def test_offline_and_stale_discovery(self):
         self.machine["kind"] = "manual"
@@ -398,6 +439,19 @@ class ReadinessCLITests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), state_before)
         self.assertEqual(run.call_args_list[1].args[0][-1], readiness.DOCKER_RUNTIME)
         self.assertEqual(len(run.call_args_list), 3)
+
+    def test_egress_opt_in_and_target_validation(self):
+        with self.assertRaisesRegex(SystemExit, "requires --probe-egress"):
+            main(self.argv + ["--egress-target", TARGET_ARGS[0]])
+        with self.assertRaisesRegex(SystemExit, "unicast IP address"):
+            main(self.argv + ["--probe-egress", "--egress-target", "tailnet=bad"])
+        value = {"ready": False, "profile": "rootless-linux-docker", "checks": []}
+        with (patch("cipool.readiness.report", return_value=value) as report,
+              contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as error):
+            main(self.argv + ["--probe-egress", "--egress-target", TARGET_ARGS[0]])
+        self.assertEqual(error.exception.code, 1)
+        self.assertTrue(report.call_args.kwargs["probe_worker"])
+        self.assertEqual(report.call_args.kwargs["egress_targets"], egress.targets_from_args(TARGET_ARGS[:1]))
 
     def test_human_report(self):
         with (patch.dict("os.environ", self.env, clear=True), contextlib.redirect_stdout(io.StringIO()) as stream,

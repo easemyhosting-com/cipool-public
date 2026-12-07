@@ -10,6 +10,7 @@ import sys
 import time
 from contextlib import closing
 
+from . import egress
 from .appauth import AppAuth, GITHUB_LOGIN, app_manifest
 from .db import default_home
 from .github import GHError, TokenProvider
@@ -167,7 +168,6 @@ case "$endpoint" in unix:///*) ;; *) exit 1 ;; esac'''
 
 DOCKER_RUNTIME = DOCKER_LOCAL_SOCKET + """
 docker info --format '{"type":{{json .OSType}},"system":{{json .OperatingSystem}},"security":{{json .SecurityOptions}}}'"""
-
 DOCKER_STORE = DOCKER_LOCAL_SOCKET + '''
 store=$(docker info --format '{{.DockerRootDir}}') || exit 1
 case "$store" in /*) ;; *) exit 1 ;; esac
@@ -219,9 +219,9 @@ def probe_rootless(executor):
     return "pass", "The Docker daemon reports rootless mode on the Linux worker."
 
 
-def worker_checks(worker, machine, executor, runner, image_ok, probe, min_free_gib, clock):
+def worker_checks(worker, machine, executor, runner, image_ok, probe, min_free_gib, clock, egress_targets=None):
     ssh = isinstance(executor, SSHExecutor)
-    eligible = connected = False
+    eligible = connected = rootless = False
     if executor is not None:
         yield result("worker_runtime_config", worker, "configured", "worker inventory and engine selection",
                      f"CIPool uses the {executor.engine} CLI for this worker. Use --probe-worker for current daemon evidence.",
@@ -249,7 +249,7 @@ def worker_checks(worker, machine, executor, runner, image_ok, probe, min_free_g
             else:
                 status, runtime_reason = "fail", "The selected runtime is Podman. Choose a Docker worker for this profile."
                 source = "worker engine selection"
-            eligible = status == "pass"
+            rootless = eligible = status == "pass"
             yield result("worker_rootless", worker, status, source, runtime_reason, clock())
         reason = "Verify the worker connection and Linux Docker backend before checking its runtime."
 
@@ -265,10 +265,30 @@ def worker_checks(worker, machine, executor, runner, image_ok, probe, min_free_g
     else:
         yield result("disk", worker, "unknown", "Docker data-root filesystem", reason)
     yield from image_checks(worker, executor if eligible else None, runner, image_ok, clock)
-    egress_config = "A runner network is configured." if runner.get("network") else "No runner network is configured."
-    yield result("egress", worker, "unknown", "runner configuration and container isolation probe (ISO-03)",
-                 f"{egress_config} The isolation probe has no result. Verify the runner network blocks host, LAN, "
-                 "tailnet, metadata and sibling traffic, including IPv6, and permits required public services.")
+    yield from egress_checks(worker, executor, runner, rootless and image_ok, clock, egress_targets)
+
+
+def egress_checks(worker, executor, runner, eligible, clock, targets):
+    if targets is None:
+        network = "A runner network is configured." if runner.get("network") else "No runner network is configured."
+        yield result("egress", worker, "unknown", egress.SOURCE,
+                     f"{network} Use --probe-egress with approved listening fixtures to check isolation.")
+        return
+    if not eligible:
+        yield result("egress", worker, "unknown", egress.SOURCE,
+                     "Verify rootless Linux Docker and configure a pinned runner image before checking egress.")
+        return
+
+    def run(argv, **kwargs):
+        shell = DOCKER_LOCAL_SOCKET + '\nunset DOCKER_CONTEXT DOCKER_HOST\ndocker --host "$endpoint" ' + argv
+        return command(executor._wrap, shell, **kwargs)
+
+    status, reason, checks = egress.checks(run, runner, targets)
+    checked_at = clock()
+    yield result("egress", worker, status, egress.SOURCE, reason, checked_at)
+    for category, family, outcome, detail in checks:
+        yield result(f"egress_{category}_ipv{family}", worker, outcome, egress.SOURCE, detail, checked_at,
+                     required=False)
 
 
 def image_checks(worker, executor, runner, image_ok, clock):
@@ -317,7 +337,7 @@ def tailscale_check(required, run, now):
 
 
 def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, probe_github=False,
-           min_free_gib=5, run=_run, clock=time.time, app=None, tokens=None):
+           min_free_gib=5, egress_targets=None, run=_run, clock=time.time, app=None, tokens=None):
     now = clock()
     app = AppAuth() if app is None else app
     tokens = TokenProvider() if tokens is None else tokens
@@ -332,7 +352,7 @@ def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, 
     checks = [image, *github_checks(repo_name, stored_repo, now, cfg["discovery_interval_s"] * 3, app, tokens, probe_github)]
     executor = worker_executor(machine, cfg, run)
     checks.extend(worker_checks(worker, machine, executor, runner, image["status"] == "configured", probe_worker,
-                                min_free_gib, clock))
+                                min_free_gib, clock, egress_targets))
     checks.append(tailscale_check(machine.get("kind") == "ssh", run, clock()))
     return {"profile": "rootless-linux-docker", "repository": repo_name, "worker": worker, "checked_at": now,
             "ready": all(row["status"] == "pass" for row in checks if row["required"]), "checks": checks}
@@ -343,10 +363,13 @@ def cli(a, load_config):
         repo = repository(a.repo)
         if a.min_free_gib <= 0:
             raise ValueError("--min-free-gib must be positive.")
+        if a.egress_target and not a.probe_egress:
+            raise ValueError("--egress-target requires --probe-egress.")
+        targets = egress.targets_from_args(a.egress_target) if a.probe_egress else None
         stored_repo, machine = read_scope(a.db, repo, a.worker)
         outcome = report(load_config(a.config), repo, a.worker, stored_repo, machine,
-                                  probe_worker=a.probe_worker, probe_github=a.probe_github,
-                                  min_free_gib=a.min_free_gib)
+                                  probe_worker=a.probe_worker or a.probe_egress, probe_github=a.probe_github,
+                                  min_free_gib=a.min_free_gib, egress_targets=targets)
     except sqlite3.Error:
         sys.exit("Readiness requires a readable controller database with the current schema.")
     except ValueError as error:

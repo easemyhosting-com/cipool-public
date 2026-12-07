@@ -101,7 +101,7 @@ Run this from the controller, using its database, App credentials and SSH config
 cipool readiness --repo OWNER/REPO --worker WORKER --probe-worker --probe-github
 ```
 
-With both probe flags omitted, the command reads controller state, checks the local App files and `gh`
+With all probe flags omitted, the command reads controller state, checks the local App files and `gh`
 credential store, and queries the local Tailscale daemon if applicable. It opens SQLite read-only.
 A discovery record is stale after three discovery intervals. Recent discovery is historical evidence.
 Use `--probe-github` to verify the current App installation, granted repository and applicable organization
@@ -120,12 +120,41 @@ Use `--min-free-gib N` to set the disk threshold for this report. The default is
 Tailscale-discovered workers require a version reported by the connected controller daemon.
 Check runner and Tailscale versions against their applicable support and advisory information.
 
+### Worker egress probe
+
+Use `--probe-egress` to include worker checks and launch one throwaway container with the
+worker's cached digest-pinned runner image, configured Docker network and non-root user. It uses the image's
+bundled Node.js 24. The probe verifies TLS to `api.github.com:443` over IPv4 and attempts a TCP connection to
+each supplied fixture. The prohibited checks send no application data. The container removes itself on exit.
+
+Supply approved, listening targets for the tailnet, LAN, metadata, a sibling container on the runner's network,
+and a worker-host service. Confirm from an allowed source that the chosen IP and port listen before testing
+from the runner network. A timeout against a stopped or wrong service cannot verify a firewall rule. For
+metadata, use the applicable service address or a controlled listener exercising the same network restriction.
+Choose ports that exercise the intended rule, including a normally permitted port when the rule is address-based.
+The following command uses documentation addresses. Substitute your approved fixture addresses and ports.
+
+```sh
+cipool readiness --repo OWNER/REPO --worker WORKER --probe-egress \
+  --egress-target tailnet=192.0.2.10:443 --egress-target lan=192.0.2.11:443 \
+  --egress-target metadata=192.0.2.12:80 --egress-target sibling=192.0.2.13:443 \
+  --egress-target host=192.0.2.14:443
+```
+
+Use one `--egress-target 'KIND=[ADDRESS]:PORT'` per category for IPv6, for example
+`--egress-target 'lan=[2001:db8::11]:443'`. Supply the IPv6 fixtures when the probe container has a
+non-loopback IPv6 interface. Supplying an IPv6 target also makes that family required. Missing required
+fixtures and connection refusals are inconclusive. A timeout or a network or policy denial counts as blocked.
+Any successful prohibited TCP connection or failed public TLS check fails egress readiness. The command
+reports the status by category and IP version without printing fixture addresses. Results cover these TCP
+attempts and this public TLS endpoint. Check other ports, protocols and services required by your canary.
+
 The report includes each check's scope, source and observation time when available. Required failed, stale or
-unknown evidence makes it exit 1. Complete passing evidence exits 0. Use `--json` for automation. The isolation
-probe (ISO-03) and fresh registry-pull evidence are still unavailable to the report, so the current report remains
-incomplete even when the available checks pass. Run the [canary checklist](ROADMAP.md#phase-1--one-owner-approved-live-canary)
-for effective isolation, pull and runtime validation. The report makes no routing, mode, permission or admission changes
-and leaves the canary approval process in place.
+unknown evidence makes it exit 1. Complete passing evidence exits 0. Use `--json` for automation. Fresh registry
+pull evidence is still unavailable to the report, so the current report remains incomplete even when the
+available checks pass. The egress probe does not pull its image or register a runner. The command makes no routing,
+mode, permission or admission changes. See the [canary checklist](ROADMAP.md#phase-1--one-owner-approved-live-canary)
+for real worker verification and approval.
 
 ## How it works
 
