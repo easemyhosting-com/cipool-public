@@ -26,6 +26,11 @@ def process(out="", err="", code=0):
     return subprocess.CompletedProcess([], code, out, err)
 
 
+def docker_info(security=("name=seccomp,profile=builtin", "name=rootless"), *,
+                daemon_type="linux", daemon_system="Sample Linux"):
+    return process(json.dumps({"type": daemon_type, "system": daemon_system, "security": security}))
+
+
 def by_name(rows):
     return {row["check"]: row for row in rows}
 
@@ -39,7 +44,7 @@ def fake_runner(argv, **kwargs):
     if cmd == "uname -s":
         return process("Linux\n")
     if "SecurityOptions" in cmd:
-        return process("28.0.0|x86_64|rootless|worker|Linux\n")
+        return docker_info()
     if "df -Pk" in cmd:
         return process("Filesystem 1024-blocks Used Available Capacity Mounted on\n"
                        "/dev/sample 20000000 3000000 17000000 15% /var/lib/docker\n")
@@ -208,26 +213,102 @@ class ReadinessTests(unittest.TestCase):
         self.assertFalse(rows["ssh_host_key"]["required"])
         self.assertEqual(rows["worker_rootless"]["status"], "pass")
 
-    def test_rootful_incompatible_runtime_and_unknown_mode(self):
-        self.machine["kind"] = "local"
-        for uname, info, status in (("Linux", process("28|x64||worker|Linux"), "fail"),
-                                    ("Darwin", process("28|x64|rootless|colima|Linux"), "fail"),
-                                    ("", process("28|x64|rootless|worker|Linux"), "unknown"),
-                                    ("Linux", process("legacy"), "unknown"),
-                                    ("Linux", process(code=1), "unknown"),
-                                    ("Linux", TimeoutError(), "unknown")):
+    def test_configured_engine_and_cached_mode_do_not_verify_rootless(self):
+        self.machine = {"kind": "local", "container_runtime": "docker", "docker_mode": "rootless",
+                        "probe_checked_at": NOW}
+        rows = self.report(probe_worker=False)
+        self.assertEqual(rows["worker_runtime_config"]["status"], "configured")
+        self.assertFalse(rows["worker_runtime_config"]["required"])
+        self.assertEqual(rows["worker_rootless"]["status"], "unknown")
+        self.assertTrue(rows["worker_rootless"]["required"])
+        self.assertIsNone(rows["worker_rootless"]["checked_at"])
+        self.assertNotEqual(rows["worker_rootless"]["source"], rows["worker_runtime_config"]["source"])
+        self.runtime.assert_not_called()
+
+    def test_rootful_and_unknown_runtime_override_cached_rootless_mode(self):
+        self.machine = {"kind": "local", "container_runtime": "docker", "docker_mode": "rootless"}
+        for info, status in ((docker_info(["name=seccomp,profile=builtin", "name=userns"]), "fail"),
+                             (docker_info(), "pass"),
+                             (docker_info(daemon_type="windows"), "fail"),
+                             (docker_info(daemon_system="Docker Desktop"), "fail"),
+                             (docker_info(daemon_type=None), "unknown"),
+                             (docker_info(daemon_type=""), "unknown"),
+                             (docker_info(daemon_system=None), "unknown"),
+                             (docker_info(daemon_system=""), "unknown"),
+                             (docker_info(security=None), "unknown"),
+                             (docker_info(security=[]), "unknown"),
+                             (docker_info(security="name=rootless"), "unknown"),
+                             (docker_info(security=["name=rootless", 9]), "unknown"),
+                             (docker_info(security=["name=rootless", "unexpected"]), "unknown"),
+                             (docker_info(security=["name=rootless", "name="]), "unknown"),
+                             (process("[]"), "unknown"),
+                             (process("legacy"), "unknown"),
+                             (process(err="private error", code=1), "unknown"),
+                             (TimeoutError("private error"), "unknown")):
             def run(argv, **kwargs):
-                if argv[-1] == "uname -s":
-                    return process(uname)
                 if "SecurityOptions" in argv[-1]:
                     if isinstance(info, Exception):
                         raise info
                     return info
                 return fake_runner(argv, **kwargs)
 
-            with self.subTest(uname=uname, info=info):
+            with self.subTest(info=info):
                 self.runtime.side_effect = run
-                self.assertEqual(self.report()["worker_rootless"]["status"], status)
+                rows = self.report()
+                mode = rows["worker_rootless"]
+                self.assertEqual(mode["status"], status)
+                self.assertTrue(mode["required"])
+                self.assertEqual(mode["checked_at"], NOW)
+                self.assertNotIn("private error", mode["reason"])
+                if status != "pass":
+                    self.assertEqual(rows["disk"]["status"], "unknown")
+                    self.assertEqual(rows["image_cached"]["status"], "unknown")
+
+    def test_non_linux_host_and_unavailable_os_evidence(self):
+        self.machine = {"kind": "local", "os": "linux"}
+        for output, status in (("Darwin", "fail"), ("", "unknown")):
+            with self.subTest(output=output):
+                self.runtime.reset_mock()
+                self.runtime.return_value = process(output)
+                self.runtime.side_effect = None
+                row = self.report()["worker_rootless"]
+                self.assertEqual(row["status"], status)
+                self.runtime.assert_called_once_with(["sh", "-c", "uname -s"], input=None, timeout=12)
+
+    def test_podman_is_outside_the_initial_profile(self):
+        self.machine = {"kind": "local", "container_runtime": "podman", "docker_mode": "rootless"}
+        row = self.report()["worker_rootless"]
+        self.assertEqual(row["status"], "fail")
+        self.assertEqual(row["source"], "worker engine selection")
+        self.assertIn("Podman", row["reason"])
+        self.runtime.assert_not_called()
+
+    def test_probe_requires_a_local_socket_before_docker_info(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = Path(tmp) / "docker"
+            docker.write_text("#!/bin/sh\n"
+                              'case "$1" in\n'
+                              '    context) printf "%s\\n" "$FIXTURE_ENDPOINT"; exit "$FIXTURE_CONTEXT_EXIT" ;;\n'
+                              '    info) printf "%s\\n" "$FIXTURE_INFO" ;;\n'
+                              'esac\n')
+            docker.chmod(0o700)
+            for settings, verified in (
+                ({}, True),
+                ({"DOCKER_HOST": "unix:///other.sock", "FIXTURE_CONTEXT_EXIT": "1"}, True),
+                ({"DOCKER_HOST": "tcp://worker.example.invalid:2376"}, False),
+                ({"FIXTURE_ENDPOINT": "ssh://worker.example.invalid"}, False),
+                ({"FIXTURE_CONTEXT_EXIT": "1"}, False),
+                ({"DOCKER_CONTEXT": "sample", "DOCKER_HOST": "tcp://worker.example.invalid:2376"}, True),
+                ({"DOCKER_CONTEXT": "sample", "DOCKER_HOST": "unix:///other.sock",
+                  "FIXTURE_ENDPOINT": "ssh://worker.example.invalid"}, False),
+            ):
+                with self.subTest(settings=settings):
+                    env = {"PATH": tmp, "FIXTURE_ENDPOINT": "unix:///run/user/1000/docker.sock",
+                           "FIXTURE_CONTEXT_EXIT": "0", "FIXTURE_INFO": docker_info().stdout} | settings
+                    proc = subprocess.run(["/bin/sh", "-c", readiness.DOCKER_RUNTIME], env=env,
+                                          capture_output=True, text=True, timeout=5)
+                    self.assertEqual(proc.returncode, 0 if verified else 1)
+                    self.assertEqual(proc.stdout.strip(), env["FIXTURE_INFO"] if verified else "")
 
     def test_disk_threshold_and_unknown_filesystem(self):
         self.assertEqual(self.report(min_free_gib=20)["disk"]["status"], "fail")
@@ -300,6 +381,23 @@ class ReadinessCLITests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), state_before)
         self.assertEqual(self.db.one("SELECT enabled FROM repos WHERE full_name=?", (REPO,))["enabled"], 0)
         self.assertEqual(self.db.one("SELECT enabled FROM machines WHERE name=?", (WORKER,))["enabled"], 0)
+
+    def test_cli_rootless_probe_preserves_controller_and_worker_state(self):
+        self.db.x("UPDATE machines SET docker_mode='rootful' WHERE name=?", (WORKER,))
+        state_before = self.path.read_bytes()
+        real_report = readiness.report
+        run = Mock(side_effect=fake_runner)
+        with (patch.dict("os.environ", self.env, clear=True), contextlib.redirect_stdout(io.StringIO()) as stream,
+              patch("cipool.readiness.tailscale_configured", return_value=False),
+              patch("cipool.readiness.report", side_effect=lambda *a, **kw: real_report(*a, run=run, **kw)),
+              self.assertRaises(SystemExit) as exit):
+            main(self.argv + ["--probe-worker", "--json"])
+        self.assertEqual(exit.exception.code, 1)
+        rows = by_name(json.loads(stream.getvalue())["checks"])
+        self.assertEqual(rows["worker_rootless"]["status"], "pass")
+        self.assertEqual(self.path.read_bytes(), state_before)
+        self.assertEqual(run.call_args_list[1].args[0][-1], readiness.DOCKER_RUNTIME)
+        self.assertEqual(len(run.call_args_list), 3)
 
     def test_human_report(self):
         with (patch.dict("os.environ", self.env, clear=True), contextlib.redirect_stdout(io.StringIO()) as stream,

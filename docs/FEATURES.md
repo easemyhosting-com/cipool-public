@@ -101,7 +101,7 @@ The CLI reports scoped readiness evidence. A shared readiness decision for the U
 | FIX-06 | Extend existing runner-config validation into one scoped readiness and live-intent decision | P0 | M | PARTIAL | API, CLI, startup with a live flag and saved live mode check readiness. Dry mode and explicit manual rollback remain accessible |
 | CTL-02 | Reuse existing checks in a readiness report, callable by the CLI | P0 | M | SIMULATED | `cipool readiness` reports App and repository access, rootless mode, egress, disk, cached image version and pull evidence, host keys, permissions, Tailscale version and the `gh` fallback. Egress and registry pull remain unknown pending evidence. Verify the selected profile on real services |
 | ISO-03 | Egress and isolation probe from a throwaway container | P0 | S | NEW | It reports tailnet, LAN, metadata and sibling reachability. Anything reachable fails readiness |
-| ISO-04 | Verify rootless admission for the initial Linux profile | P0 | S+check | PARTIAL | A rootful or unknown worker fails that canary profile. Other profiles need separate acceptance |
+| ISO-04 | Verify rootless admission for the initial Linux profile | P0 | S+check | SIMULATED | The scoped CLI report requires a fresh Linux and Docker daemon probe with verified rootless mode. A rootful daemon or unknown evidence blocks readiness. Real worker verification and shared live enforcement (FIX-06) remain open |
 
 ### F07 · Launch outcome and crash reconciliation
 *fix · P0 · Phase 0 · J-16, J-17*
