@@ -488,6 +488,21 @@ def _leader_exited(process):
         return process.poll() is not None
 
 
+def while_client_running(name, action):
+    """Call `action` under a launch client's reap lock if a client for `name` has not exited yet; return whether it ran.
+
+    A client's monitor reports its exit only after reaping it under that lock, so an exit reported after `action` ran
+    happened after it. A client that has already exited, even one whose pending mark is not yet released, is skipped."""
+    with _PENDING_LOCK:
+        clients = list(_LAUNCH_CLIENTS.get(name, ()))
+    for process in clients:
+        with _reap_lock(process):
+            if process.returncode is None and not _leader_exited(process):
+                action()
+                return True
+    return False
+
+
 def launch_client_pids(name):
     """PIDs of the attached launch clients this process still runs for runner `name`."""
     with _PENDING_LOCK:
@@ -570,8 +585,8 @@ def terminate_launch(name, wait_s=TERMINATE_WAIT_S, before_signal=None):
             try:
                 # The launch runs in its own session, so the group holds the launch command and its runtime client too.
                 os.killpg(process.pid, signal.SIGTERM)
-                deadline = time.time() + wait_s
-                while time.time() < deadline and not _leader_exited(process):
+                deadline = time.monotonic() + wait_s
+                while time.monotonic() < deadline and not _leader_exited(process):
                     time.sleep(0.05)
                 # Ends any group member still running, but only while the leader is unreaped and so still holds the
                 # group ID. Without os.waitid the exit check reaps it, and the ID may then be reused: send nothing more.

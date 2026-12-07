@@ -1,6 +1,6 @@
 import signal
 """SIMULATED: subprocess, sockets and Docker/SSH are faked. Nothing touches real hosts."""
-import contextlib, json, os, shutil, subprocess, sys, tempfile, time, unittest
+import contextlib, json, os, shlex, shutil, subprocess, sys, tempfile, time, unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -67,6 +67,12 @@ def _end_session(sid, timeout=10):
         time.sleep(0.05)
 
 
+def _end_session_or_fail(test, sid):
+    """Test cleanup: end session `sid`, and fail the test if a process in it survives (it may still use the fixture)."""
+    if not _end_session(sid):
+        test.fail(f"session {sid} still has a live process after cleanup")
+
+
 def _wait_session_exit(test, sid, timeout=15):
     """Wait, bounded, until session `sid` (a launch and the watchdog it started) has no process left."""
     deadline = time.time() + timeout
@@ -94,7 +100,7 @@ def _launch(test, args, **kwargs):
     data = kwargs.pop("input", None)
     proc = subprocess.Popen(args, start_new_session=True, stdin=subprocess.PIPE if data is not None else None,
                             text=True, env=kwargs.pop("env", None), **kwargs)
-    test.addCleanup(_end_session, proc.pid)
+    test.addCleanup(_end_session_or_fail, test, proc.pid)
     try:
         out, err = proc.communicate(data, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -649,7 +655,7 @@ exit 0
             marker = os.path.join(tmp, "docker-called")
             for d in (empty, with_timeout):
                 with open(os.path.join(d, "docker"), "w") as f:
-                    f.write(f"#!/bin/sh\n: > {marker}\n")
+                    f.write(f"#!/bin/sh\n: > {shlex.quote(marker)}\n")
                 os.chmod(os.path.join(d, "docker"), 0o755)
             with open(os.path.join(with_timeout, "timeout"), "w") as f:
                 f.write("#!/bin/sh\nshift 3; exec \"$@\"\n")
@@ -684,7 +690,7 @@ exit 0
             with open(os.path.join(old, "timeout"), "w") as f:
                 f.write("#!/bin/sh\n[ \"$1\" = -k ] && { echo usage >&2; exit 1; }\nexec \"$@\"\n")
             with open(os.path.join(old, "docker"), "w") as f:
-                f.write(f"#!/bin/sh\n: > {marker}\n")
+                f.write(f"#!/bin/sh\n: > {shlex.quote(marker)}\n")
             for tool in ("timeout", "docker"):
                 os.chmod(os.path.join(old, tool), 0o755)
             os.symlink(shutil.which("true"), os.path.join(old, "true"))
@@ -731,6 +737,35 @@ class ForcedClientTermination(unittest.TestCase):
                 p.kill()
             machines._PENDING_LAUNCHES.pop(name, None)
 
+
+    def test_sigterm_wait_is_not_stretched_by_a_wall_clock_step_back(self):
+        """The wall clock steps back right after SIGTERM; the wait for SIGKILL must still end after `wait_s`."""
+        import threading
+        name = "r-ignores-term"
+        machines.attached_launch(machines._run, ["sh", "-c", "trap '' TERM; while :; do sleep 0.05; done"], "",
+                                 name=name)
+        process = machines._LAUNCH_CLIENTS[name][0]
+
+        def cleanup():
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            machines.terminate_launch(name, wait_s=2)
+            machines._LAUNCH_CLIENTS.pop(name, None)
+            machines._PENDING_LAUNCHES.pop(name, None)
+        self.addCleanup(cleanup)
+        wall = iter([1000.0])
+        stepped_back = SimpleNamespace(time=lambda: next(wall, 0.0), monotonic=time.monotonic, sleep=time.sleep)
+        result = []
+        with mock.patch.object(machines, "time", stepped_back):
+            worker = threading.Thread(target=lambda: result.append(machines.terminate_launch(name, wait_s=0.3)),
+                                      daemon=True)
+            worker.start()
+            worker.join(5)
+        self.assertFalse(worker.is_alive(), "SIGKILL waited on the wall clock")
+        self.assertEqual(result, [True])
+        self.assertIsNotNone(process.poll())
 
     def test_terminate_launch_never_signals_a_client_already_reaped(self):
         # Its monitor reaped it before the copy of the tracked list was used: the group ID may now be someone else's.
@@ -900,7 +935,9 @@ class LaunchTeardown(unittest.TestCase):
         with open(os.path.join(tmp, "docker"), "w") as f:
             f.write("#!/bin/sh\necho \"$1\" >> \"$FAKE_DOCKER_DIR/calls\"\n[ \"$1\" = ps ] && sleep 60\nexit 1\n")
         with open(os.path.join(tmp, "timeout"), "w") as f:
-            f.write("#!/bin/sh\nshift 3\nexec perl -e 'setpgrp(0, 0); exec @ARGV' \"$@\"\n")
+            # The interpreter running the tests stands in for GNU timeout's own process group: no Perl needed.
+            f.write(f"#!/bin/sh\nshift 3\nexec {shlex.quote(sys.executable)} -c "
+                    "'import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])' \"$@\"\n")
         for tool in ("docker", "timeout"):
             os.chmod(os.path.join(tmp, tool), 0o755)
         cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 60,
@@ -993,7 +1030,7 @@ class LifecycleFollowups(unittest.TestCase):
         with open(os.path.join(tmp, "timeout"), "w") as f:
             f.write("#!/bin/sh\nexit 1\n")  # no usable timeout, so b() uses perl
         with open(os.path.join(tmp, "docker"), "w") as f:
-            f.write(f"#!/bin/sh\n: > {marker}\n")
+            f.write(f"#!/bin/sh\n: > {shlex.quote(marker)}\n")
         for tool in ("timeout", "docker"):
             os.chmod(os.path.join(tmp, tool), 0o755)
         perl = shutil.which("perl")

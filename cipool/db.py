@@ -322,6 +322,7 @@ class DB:
 
         writes: (sql, args) statements that commit in the same transaction as the alert row. A deferred notification
         is claimed in that transaction too, so a failed claim also undoes the writes and a retry never repeats them."""
+        writes = list(writes)  # read once: a generator would have no length below
         statements = [*writes, ("""INSERT INTO alerts(ts,kind,key,detail,notification_pending)
             SELECT ?,?,?,?,? WHERE NOT EXISTS (
                 SELECT 1 FROM alerts WHERE kind=? AND key=? AND resolved_at IS NULL)""",

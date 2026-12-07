@@ -1,5 +1,5 @@
 """Engine path coverage. SIMULATED: fake GitHub transport, fake shell, fixed clock. No network."""
-import contextlib, io, json, os, shutil, sqlite3, subprocess, sys, tempfile, threading, time, unittest
+import contextlib, io, json, os, shlex, shutil, sqlite3, subprocess, sys, tempfile, threading, time, unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -243,6 +243,108 @@ class LaunchMarkers(unittest.TestCase):
         self.assertFalse(any("docker rm" in c for c in later), later)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
 
+    def test_forced_unblock_leaves_a_client_that_exited_on_its_own_after_the_check(self):
+        """The client exits after the pending check but before terminate_launch reaches it, so nothing is signalled.
+        Its exit opens a fresh window, and nothing is stopped or deregistered while that window is open."""
+        import signal
+        from cipool import machines
+        row = self.spawn_detached()
+        name = row["name"]
+        end_client_on_cleanup(self, name)
+        machines.attached_launch(machines._run, ["sleep", "60"], "", name=name,
+                                 on_failure=lambda code, refused=False: self.e.launch_failures.put(
+                                     (name, "m1", code, self.e.now(), refused)))
+        self.e.now = lambda: NOW + 300  # the durable window has ended; the client is still attached
+
+        def exits_on_its_own(runner, wait_s=10, before_signal=None):
+            os.killpg(machines._LAUNCH_CLIENTS[runner][0].pid, signal.SIGKILL)  # not this call's signal
+            deadline = time.monotonic() + 5
+            while machines.launch_pending(runner) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            return not machines.launch_pending(runner)  # ended, and before_signal was never called
+        cmds_before = len(self.sh.cmds)
+        with mock.patch("cipool.engine.terminate_launch", side_effect=exits_on_its_own):
+            self.assertIsNotNone(self.e.unblock(name, force=True))
+        self.assertEqual(self.g.deleted, [], "the registration stays while the exit's window is open")
+        self.assertFalse(any("docker rm" in " ".join(c) for c in self.sh.cmds[cmds_before:]))
+        row = self.db.one("SELECT state, launch_until FROM runners")
+        self.assertEqual(row["launch_until"], NOW + 300 + self.e._launch_settle_s(), "the window runs from the exit")
+        self.assertNotIn((name, "m1"), self.e.intentional_stops)
+
+    def test_stop_marks_only_a_client_that_has_not_exited_as_intentional(self):
+        from cipool import machines
+        stopped = []
+        executor = SimpleNamespace(stop=stopped.append)
+        exited = subprocess.Popen(["true"])
+        exited.wait()
+        running = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(running.wait)
+        self.addCleanup(running.kill)
+        for name, process in (("r-exited", exited), ("r-running", running)):
+            # The client is tracked and still pending, as between its exit report and the release of its mark.
+            machines._LAUNCH_CLIENTS[name] = [process]
+            machines._PENDING_LAUNCHES[name] = 1
+            self.addCleanup(machines._LAUNCH_CLIENTS.pop, name, None)
+            self.addCleanup(machines._PENDING_LAUNCHES.pop, name, None)
+            self.assertTrue(machines.launch_pending(name))
+            self.e._stop_runner_container(executor, {"name": name}, {"name": "m1"})
+        self.assertEqual(stopped, ["r-exited", "r-running"])
+        self.assertNotIn(("r-exited", "m1"), self.e.intentional_stops, "an exit before the stop keeps its own class")
+        self.assertIn(("r-running", "m1"), self.e.intentional_stops)
+
+    def test_fast_client_failure_is_reconciled_before_the_worker_is_penalized(self):
+        """A client that fails at once while its pod or container still exists is held, not penalized by dispatch."""
+        from cipool import machines
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+
+        def created_then_failed(name, *_args, **_kwargs):
+            self.sh.containers.add(name)
+            raise RuntimeError("runner launch failed")
+        with mock.patch.object(machines.LocalExecutor, "start", autospec=True,
+                               side_effect=lambda _self, name, *a, **k: created_then_failed(name)):
+            self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "failed")
+        worker = self.db.one("SELECT fail_count, backoff_until FROM machines WHERE name='m1'")
+        self.assertEqual(worker["fail_count"], 0, "dispatch does not penalize before reconciliation")
+        self.assertLessEqual(worker["backoff_until"], NOW)
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"],
+                         engine.LAUNCH_FAILURE_PENDING)
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 0)
+
+    def test_synchronous_refusal_penalty_rolls_back_with_a_failed_alert_claim_and_is_retried(self):
+        from cipool import machines
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        broken = mock.patch.object(self.db, "atomic", side_effect=sqlite3.OperationalError("database is locked"))
+        with mock.patch.object(machines.LocalExecutor, "start", side_effect=machines.LaunchRefused("refused")):
+            with broken:
+                self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "failed")
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 0,
+                         "a failed claim commits no penalty")
+        self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"], "")
+        self.e._record_delayed_launch_failures()  # the retry
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 1)
+        self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"], engine.LAUNCH_FAILED)
+        self.assertTrue(self.db.one("SELECT 1 FROM alerts WHERE kind='spawn-failed' AND key='m1'"))
+
+    def test_clean_exit_before_start_returns_sets_the_window_from_the_exit(self):
+        settle = self.e._launch_settle_s()
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+
+        class ExitsThenReturnsLate:
+            def start(backend, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None):
+                on_exit()  # the client exits cleanly at NOW
+                self.e.now = lambda: NOW + 10  # start() returns 10 s later
+        with mock.patch("cipool.engine.executor_for", return_value=ExitsThenReturnsLate()):
+            self.e.dispatch(apply=True)
+        self.e._absorb_launch_exits()
+        self.assertEqual(self.db.one("SELECT launch_until FROM runners")["launch_until"], NOW + settle)
+
     def test_client_failure_after_a_recorded_job_does_not_penalize_the_worker(self):
         # The job completed before the queued failure was processed, so job_started_at is already cleared. The jobs table
         # still records the assignment, and that must stop the failure from counting as a launch failure.
@@ -276,6 +378,7 @@ class LaunchMarkers(unittest.TestCase):
         from cipool import machines
         with mock.patch.object(machines.LocalExecutor, "start", side_effect=machines.LaunchRefused("refused")):
             self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "failed")
+        self.e._record_delayed_launch_failures()  # the next tick records the queued failure before it reaps
         row = self.db.one("SELECT * FROM runners")
         self.assertEqual((row["state"], row["launch_outcome"]), ("stopping", engine.LAUNCH_FAILED))
         self.assertIsNone(row["launch_until"])  # nothing started, so no launch window is held
@@ -367,6 +470,7 @@ class LaunchMarkers(unittest.TestCase):
         self.e.collect()
         plan = self.e.dispatch(apply=True)
         self.assertIn("neither a timeout that accepts -k nor perl", plan[0]["reason"])
+        self.e._record_delayed_launch_failures()
         self.assertIn("neither a timeout that accepts -k nor perl",
                       self.db.one("SELECT detail FROM alerts WHERE kind='spawn-failed'")["detail"])
         self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"], engine.LAUNCH_FAILED)
@@ -966,19 +1070,24 @@ class LaunchClientIdentity(unittest.TestCase):
 
     def test_a_clean_exit_is_recorded_at_its_own_time_and_is_not_a_failure(self):
         from cipool import machines
-        # Long enough to outlast the synchronous check, so the monitor thread sees the exit.
-        self.dispatch(command="sleep 0.5")
+        # The client stays up until the test releases it, so the monitor thread sees the exit, and the exit's time
+        # (NOW + 5) differs from the dispatch time (NOW) that opened the first window.
+        release = os.path.join(self.tmp, "release")
+        self.dispatch(command=f"while [ ! -e {shlex.quote(release)} ]; do sleep 0.05; done")
         name = self.names[0]
+        self.assertTrue(machines.launch_pending(name))
+        self.e.now = lambda: NOW + 5
+        open(release, "w").close()
         deadline = time.time() + 5
         while machines.launch_pending(name) and time.time() < deadline:
             time.sleep(0.05)
         self.assertFalse(machines.launch_pending(name))
         settle = self.e._launch_settle_s()
-        # Much later, an unblock looks for the client. Its exit was at NOW, so the window runs from NOW.
+        # Much later, an unblock looks for the client. Its exit was at NOW + 5, so the window runs from then.
         self.e.now = lambda: NOW + 100
         self.assertFalse(self.e._client_elsewhere(name))
         self.assertEqual(self.db.one("SELECT launch_client_pid, launch_until FROM runners"),
-                         {"launch_client_pid": None, "launch_until": NOW + settle})
+                         {"launch_client_pid": None, "launch_until": NOW + 5 + settle})
         self.e._record_delayed_launch_failures()
         self.assertEqual(self.db.one("SELECT fail_count, backoff_until FROM machines"),
                          {"fail_count": 0, "backoff_until": 0})
@@ -1061,16 +1170,17 @@ class ForcedUnblockAcrossProcesses(unittest.TestCase):
         queue_job(g, "alice/app", 1)
         e.collect()
         names = []
+        test = self
 
         class HungClient:
             def start(self, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None):
                 names.append(name)
+                end_client_on_cleanup(test, name)  # before the client exists, so a failing dispatch still ends it
                 machines.attached_launch(machines._run, ["sleep", "60"], "", on_failure=on_failure, name=name,
                                          on_spawn=on_spawn)
         with mock.patch("cipool.engine.executor_for", return_value=HungClient()):
             e.dispatch(apply=True)
         name = names[0]
-        end_client_on_cleanup(self, name)
         client = machines._LAUNCH_CLIENTS[name][0]
         row = db.one("SELECT * FROM runners")
         self.assertEqual((row["launch_client_pid"], row["launch_owner_pid"]), (client.pid, os.getpid()))

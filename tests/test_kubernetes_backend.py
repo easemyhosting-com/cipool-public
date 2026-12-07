@@ -552,6 +552,8 @@ class EngineWiring(EngineCase):
                 at = cmd.index("delete")
                 target = cmd[at + 1:at + 3]
                 deletes.append((target, machines.launch_pending(POD)))
+                if target != ["pod", POD]:
+                    return res(1)  # an untargeted delete fails on every pass, the final reap included
                 pods[:] = [p for p in pods if target != ["pod", p["metadata"]["name"]]]
                 return res(0)
             if "get" in cmd and "pods" in cmd:
@@ -577,6 +579,8 @@ class EngineWiring(EngineCase):
         self.e.now = lambda: NOW_LATER + self.e._launch_settle_s() + 1
         self.e.reap(apply=True)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+        self.assertEqual({tuple(target) for target, _pending in deletes}, {("pod", POD)}, "every delete is by name")
+        self.assertEqual([p["metadata"]["name"] for p in pods], [other])
 
     def test_unreadable_pod_list_keeps_the_runner_reserved(self):
         self.e.reconcile_machines()

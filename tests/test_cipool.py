@@ -412,6 +412,7 @@ class Dispatcher(unittest.TestCase):
         queue_job(self.g, "alice/hi", 1)
         self.e.collect(); plan = self.e.dispatch(apply=True)
         self.assertEqual(plan[0]["action"], "failed")
+        self.e._record_delayed_launch_failures()  # the next tick records the queued failure
         self.assertGreater(self.db.one("SELECT backoff_until b FROM machines")["b"], NOW)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
         self.e.reap(apply=True)

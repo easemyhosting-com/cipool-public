@@ -196,6 +196,16 @@ class Alerts(unittest.TestCase):
         self.assertEqual(calls, [("machine_down", "m1", "again")])
 
 
+    def test_writes_given_as_a_generator_commit_and_report_the_new_alert(self):
+        self.d.x("INSERT INTO settings(key,value) VALUES('n','0')")
+        writes = (("UPDATE settings SET value=? WHERE key='n'", (str(i),)) for i in (1,))
+        calls = []
+        self.assertTrue(self.d.raise_alert("spawn-failed", "m1", "x", notifier=lambda *a: calls.append(a),
+                                           writes=writes))
+        self.assertEqual(self.d.get("n"), "1")
+        self.assertEqual(calls, [("spawn-failed", "m1", "x")])
+
+
 class Atomic(unittest.TestCase):
     def check_rolls_back_ddl(self, d):
         with self.assertRaises(sqlite3.OperationalError):
