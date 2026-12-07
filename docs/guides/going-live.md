@@ -7,7 +7,12 @@ one worker, and keep the [rollback](rollback-and-drain.md) steps at hand.
 > **Verification.** CIPool started, ran, and cleaned up real ARM64 jobs in a private canary on two K3s workers
 > and a rootless Docker worker.
 > The jobs explicitly requested their worker labels. The controller returned to dry run afterward.
-> The routing-variable, active-job drain, and hosted fallback drill below still need end-to-end verification.
+>
+> A watched canary on 2026-12-07 also confirmed the routing-variable write and rollback: the router wrote
+> `CI_RUNNER`, the rollback deleted it and read it back as absent, and the follow-up run started without a pool
+> runner. A canary job finished after its worker was drained, and no new runner started on that worker.
+> An isolated repository fixture, the network and effective-limit checks, delayed-write and restart recovery,
+> and the remaining Phase 1 acceptance items are still open.
 
 ## Before you start
 

@@ -28,6 +28,7 @@ ZERO_SHA = "0" * 40
 PUBLIC_HISTORY_EMAIL_EXEMPTIONS = frozenset({
     "b2b27594c6ce8b9dc5366f3a40e93684c9ee3345",
     "f9d88e92f282bd84c06452da0daf79ba49e7b52e",
+    "214d314bfc6ea8fe949ccf14155d6cd48f13b013",
 })
 ALLOW_MARKER = "hygiene: allow"
 

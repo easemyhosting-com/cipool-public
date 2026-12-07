@@ -46,6 +46,8 @@ Use one disposable rootless Linux worker, one private repository and one reviewe
 
 If any prerequisite is inconclusive, keep that profile in dry run. A fresh first-run walkthrough, local tests and a published-image smoke cover different evidence from a live canary.
 
+**Evidence so far (2026-12-07, partial).** A watched live canary on one rootless Docker worker confirmed the digest-pinned non-root image accepts its JIT payload through stdin, the router wrote `CI_RUNNER` and the rollback deleted and read it back as absent, an active job finished after the worker was drained with no new runner spawned, and the follow-up run started without a pool runner. The isolated repository fixture, network egress checks, effective resource-limit evidence, delayed-write and restart recovery, and the remaining items above are still open.
+
 ## Phase 2 · Dependable everyday operation
 
 Promote work when the canary or later operator evidence exposes demand. Prove two authorized repositories or accounts under contention before expanding. Validate dollar and SKU billing against actual data, management of offline capacity, backup and restore, and one outside operator’s installation before broader claims. Add targeted workflow change checks, disk admission, runner inventory, credential rotation and per-job routing in that order when they address a measured issue. Keep the controller independently operable. Name three follow-ups now: reliable alert delivery (FIX-11), exhausted-allowance policy (RTE-08), and forecast (USE-01) after current-SKU billing and coverage are trustworthy. Treat early exhaustion as operator-reported demand. Verify its frequency and cost in the billing samples.
