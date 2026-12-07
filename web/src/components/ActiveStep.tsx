@@ -17,8 +17,8 @@ const GUIDES: Record<string, { body: string; href: string; label: string; cli?: 
     href: "/activity/#preview", label: "Preview routing", cli: "cipool workflow lint .github/workflows/ci.yml",
   },
   go_live: {
-    body: "Live mode needs owner approval. Start with one canary repository and keep the rollback steps ready.",
-    href: "/settings/", label: "Open Settings", cli: "cipool mode live",
+    body: "Verify readiness for one canary repository and worker. Confirm live mode in Settings with owner approval and a rollback plan.",
+    href: "/settings/", label: "Open Settings", cli: "cipool readiness --configured",
   },
 };
 

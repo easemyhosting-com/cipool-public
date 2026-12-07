@@ -10,9 +10,10 @@ marked *planned* and tracked in the [roadmap](ROADMAP.md).
 ```mermaid
 flowchart LR
   owner([Owner's browser])
-  readiness[Operator CLI<br/>cipool readiness --probe-egress]
+  readiness[Operator CLI<br/>cipool readiness --configured / mode live]
   subgraph controller [Controller: one process, one SQLite replica]
     dash[Dashboard + JSON API<br/>loopback only]
+    gate[Live admission<br/>scope, fresh checks and saved approval]
     loops[Service loops<br/>discover 300 s · tick 15 s · router 600 s]
     db[(SQLite state)]
   end
@@ -42,6 +43,11 @@ flowchart LR
   end
   owner -- "SSH tunnel, or tailnet HTTPS + Google sign-in" --> dash
   dash --> loops
+  dash -- "Typed scope confirmation" --> gate
+  readiness --> gate
+  gate -- "Check saved approval at startup" --> loops
+  gate -- "Scope and approval state" --> db
+  gate -. "Repository and installation checks" .-> api
   loops -- "Job status, usage and timing samples" --> db
   loops -- "App installation token: runs, jobs, CI_RUNNER, JIT" --> api
   loops -- "App user token (Plan: read): personal billing" --> api
@@ -49,7 +55,7 @@ flowchart LR
   loops -- "tailscale status: peer discovery" --> ts
   loops -- "SSH as cipool, container run/ps/rm" --> login
   login --> runner
-  readiness -. "Local or strict SSH worker connection" .-> login
+  gate -. "Local or strict SSH worker connection" .-> login
   login -. "Opt-in egress check" .-> probe
   probe -. "TCP and TLS on the runner network" .-> fw
   loops -- "kubectl run --stdin, get, delete<br/>(namespace credential)" --> kapi
@@ -67,7 +73,9 @@ flowchart LR
 ```
 
 - **Controller.** One Python process (`cipool serve`) runs the dashboard and the three service loops against one
-  SQLite database. Run one replica only.
+  SQLite database. Run one replica only. One scoped readiness decision is shared by the API, CLI and startup.
+  A saved live request needs a matching recorded approval and fresh passing checks before the service loops start.
+  Set dry mode independently of the probes. See [live mode and startup](REFERENCE.md#live-mode-and-startup).
   - *Discover:* accounts, private repositories, tailnet peers.
   - *Tick:* job collection, reconciliation, dispatch and reaping.
   - *Router:* billing reads and `CI_RUNNER` decisions. Each cycle also updates the usage ledger: one row per finished

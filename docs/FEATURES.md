@@ -93,15 +93,15 @@ What operators pull is current, identified and checkable.
 
 ### F06 · Admission and readiness profile
 *fix/extend · P0 · Phase 0-1 · J-01, J-08*
-The CLI reports scoped readiness evidence. A shared readiness decision for the UI, API and CLI is planned.
+The CLI reports scoped readiness evidence. Settings, the API, CLI and startup share the live decision for one configured repository and rootless Linux Docker worker.
 **Complete when:** live mode is refused on the server unless image, runtime, isolation, workflow, credential, billing and reachability checks pass. Each result shows separately with how to fix it. The first container canary requires verified rootless Linux and the approved profile. Keep exceptions out of this acceptance path.
 
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
-| FIX-06 | Extend existing runner-config validation into one scoped readiness and live-intent decision | P0 | M | PARTIAL | API, CLI, startup with a live flag and saved live mode check readiness. Dry mode and explicit manual rollback remain accessible |
+| FIX-06 | Enforce scoped readiness and live intent | P0 | M | IMPLEMENTED · SIMULATED | API, CLI and startup require all scoped checks and explicit confirmation. Startup verifies saved approval and falls back to dry run if blocked. Registry pull evidence is still unavailable. Dry mode and manual rollback remain accessible |
 | CTL-02 | Reuse existing checks in a readiness report, callable by the CLI | P0 | M | SIMULATED | `cipool readiness` reports App and repository access, rootless mode, egress, disk, cached image version and pull evidence, host keys, permissions, Tailscale version and the `gh` fallback. The opt-in egress check reports evidence by destination and IP version. Fresh registry pull remains unknown. Verify the selected profile on real services |
 | ISO-03 | Egress and isolation probe from a throwaway container | P0 | S | SIMULATED | From the cached runner image, public TLS passes and approved tailnet, LAN, metadata, sibling and worker-host TCP endpoints are unreachable, including applicable IPv6 paths. Any reachable prohibited endpoint fails readiness. Verify on a real worker |
-| ISO-04 | Verify rootless admission for the initial Linux profile | P0 | S+check | SIMULATED | A rootful or unknown worker fails that canary profile; only a fresh rootless Linux Docker daemon probe passes. Real worker verification and shared live enforcement (FIX-06) remain open |
+| ISO-04 | Verify rootless admission for the initial Linux profile | P0 | S+check | SIMULATED | A rootful or unknown worker fails that canary profile; only a fresh rootless Linux Docker daemon probe passes. Real worker verification remains open |
 
 ### F07 · Launch outcome and crash reconciliation
 *fix · P0 · Phase 0 · J-16, J-17*

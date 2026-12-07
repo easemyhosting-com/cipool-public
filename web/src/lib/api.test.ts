@@ -1,7 +1,7 @@
 // The browser fetch is the one boundary stubbed here; payloads are real captured controller responses.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import integrations from "@/test/fixtures/integrations.json";
-import { ApiError, api } from "./api";
+import { ApiError, api, liveReadinessError } from "./api";
 
 function respond(status: number, body: unknown) {
   const fetchMock = vi.fn<typeof fetch>(async () =>
@@ -14,6 +14,18 @@ function respond(status: number, body: unknown) {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("api client", () => {
+  it("extracts only a valid readiness report from an API error", () => {
+    const report = { repository: "example/app", worker: "worker-a", checks: [] };
+    expect(liveReadinessError(new ApiError("refused", 409, { readiness: report }))).toEqual(report);
+    expect(liveReadinessError(new ApiError("refused", 409, { readiness: { repository: 1 } }))).toBeNull();
+    expect(liveReadinessError(new ApiError("refused", 409))).toBeNull();
+    // A runtime array can have named properties even though JSON arrays cannot.
+    expect(liveReadinessError(new ApiError("refused", 409, Object.assign([], { readiness: report })))).toBeNull();
+    expect(liveReadinessError(new ApiError("refused", 409, "invalid body"))).toBeNull();
+    expect(liveReadinessError(new ApiError("refused", 409, { error: "no report" }))).toBeNull();
+    expect(liveReadinessError(new Error("network failure"))).toBeNull();
+  });
+
   it("parses a valid response", async () => {
     respond(200, integrations);
     const data = await api.integrations();

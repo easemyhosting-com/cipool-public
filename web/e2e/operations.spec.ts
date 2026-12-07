@@ -158,8 +158,10 @@ test.describe("Settings (P10)", () => {
 
     // The controller enforces the same guard: a direct request with a valid header is refused, and nothing changes.
     const refused = await request.post("/api/v1/mode", { headers: { "X-CiPool": "1" }, data: { live: true } });
-    expect(refused.status()).toBe(400);
-    expect((await refused.json()).error).toMatch(/image/i);
+    expect(refused.status()).toBe(409);
+    expect((await refused.json()).readiness.checks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ check: "scope", status: "fail" }),
+    ]));
     const state = await (await request.get("/api/v1/state")).json();
     expect(state.live).toBe(false);
   });
@@ -169,14 +171,14 @@ test.describe("Settings (P10)", () => {
     // controller still has it, so even a mistaken confirm would be refused (previous test).
     await page.route("**/api/v1/state", async (route) => {
       const response = await route.fetch();
-      await route.fulfill({ response, json: { ...(await response.json()), live_blocker: "" } });
+      await route.fulfill({ response, json: { ...(await response.json()), live_blocker: "", live_confirmation: "GO LIVE example/app build-node" } });
     });
     await page.goto("/settings/");
     const goLive = page.getByRole("button", { name: "Go live…" });
     await goLive.press("Enter");
     const confirm = page.getByRole("group", { name: "Confirm live mode" });
     await expect(confirm).toContainText("Go live only with the owner's approval");
-    await expect(confirm.getByRole("button", { name: "Yes, go live" })).toBeVisible();
+    await expect(confirm.getByRole("button", { name: "Yes, go live" })).toBeDisabled();
     await expect(confirm.getByRole("button", { name: "Cancel" })).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(confirm).toHaveCount(0);

@@ -93,10 +93,10 @@ environment, with no network, SSH or Docker calls:
 
 | Method and path | Returns or does |
 |---|---|
-| `GET /api/v1/state` | Same data as `/api/state` |
+| `GET /api/v1/state` | Same data as `/api/state`, including the configured live confirmation phrase and latest refusal report if available |
 | `GET /api/v1/integrations` | One entry per connector (id, group, status, one-line summary, next action), plus a `github` block: App slug, install link, and each account's repository access, billing sign-in and next action |
 | `GET /api/v1/onboarding` | Six steps with state (`done`, `active`, `todo`, `locked`) and the dry-run acceptance checks |
-| `POST /api/v1/<action>` | Same actions and validation as `POST /api/<action>`. The new UI uses every one: `machine` (enable, slots, class, allow-list, login), `repo` (enable, priority, max slots, expected minutes, concurrent jobs), `owner` (enable, allowance, reserve, hysteresis, usage mode), `priority`, `discover`, `add-worker`, `check-machine`, `alert-resolve`, `router` (dry-run router pass: reads usage, writes nothing), `mode` (revalidates the runner config before going live), `github-app` and `github-billing`. No new endpoints or aliases were needed |
+| `POST /api/v1/<action>` | Same actions and validation as `POST /api/<action>`. The new UI uses every one: `machine` (enable, slots, class, allow-list, login), `repo` (enable, priority, max slots, expected minutes, concurrent jobs), `owner` (enable, allowance, reserve, hysteresis, usage mode), `priority`, `discover`, `add-worker`, `check-machine`, `alert-resolve`, `router` (dry-run router pass: reads usage, writes nothing), `mode` (requires typed approval and passing scoped readiness before going live, and returns the report on HTTP 409), `github-app` and `github-billing`. No new endpoints or aliases were needed |
 | `GET /api/v1/recommendations?days=N` | Read-only advice from the usage ledger (`cipool/recommend.py`), shown on the Recommendations screen |
 | `GET /github/app/callback` | Finishes App creation, then redirects to `/get-started/` on the current origin (a plain-text confirmation when the dashboard isn't built). Dashboard creation behind a proxy builds the callback from `CIPOOL_DASHBOARD_URL`; the terminal flow uses its loopback callback server. |
 | `GET /` without a build | 503, plain text: build `web/` or use the published image |
@@ -159,7 +159,7 @@ exception, as today.
 Every current dashboard action must exist in the new UI: refresh inventory, add an SSH worker, check a connection,
 change machine settings, drain and resume, create the GitHub App, authorize billing, enable a repository and set its
 priority and slot cap, prioritize and undo priority on a job, resolve alerts, preview the router, switch mode with
-runner validation, and show timings.
+scoped readiness and typed confirmation, and show timings.
 
 Each one is covered by `web/e2e` (2026-12-01) through the real handler and the simulated preview controller:
 refresh, add, check, slots, drain and resume in `operations.spec.ts` (Workers); repository enable, priority and

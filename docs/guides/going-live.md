@@ -14,6 +14,9 @@ one worker, and keep the [rollback](rollback-and-drain.md) steps at hand.
 > An isolated repository fixture, the network and effective-limit checks, delayed-write and restart recovery,
 > and the remaining Phase 1 acceptance items are still open.
 
+This version keeps live disabled while the required check for a fresh registry pull has no evidence source.
+Use the checklist to prepare the canary in dry run.
+
 ## Before you start
 
 Run the controller's `cipool` commands below inside the controller: `cip` on Docker Compose
@@ -30,9 +33,9 @@ Do not go live until every item holds:
 - [ ] A verified runner image is pinned by digest under `[runner]` (below).
 - [ ] Each worker can pull that image: a GHCR login with only `read:packages` as the worker's `cipool` login, or a
       public package.
-- [ ] For the first Linux Docker profile, run `cipool readiness --repo OWNER/REPO --worker WORKER --probe-worker`
-      and require `worker_rootless` to pass. The report checks the current daemon. The controller's live-mode
-      switch does not evaluate this report, so confirm the result before switching modes.
+- [ ] Set the approved repository, rootless Linux Docker worker and listening egress fixtures in
+      [the live profile](../REFERENCE.md#live-mode-and-startup). Run `cipool readiness --configured` and resolve every
+      required failure or unknown. Live entry and restart use these same checks.
 - [ ] Recommended on shared hosts: `read_only_root = true` and a `network` with egress firewall rules
       ([runner hardening](../DOCKER.md#runner-hardening)). Run the canary with both on.
 - [ ] The owner has approved going live.
@@ -79,9 +82,9 @@ contract and needs the owner's approval ([Runner image required for live mode](.
 
 ## Run the canary
 
-Live mode is global: the router and dispatcher act on every enabled repository and worker, not only the canary.
-First disable every other one. `cipool repos` and `cipool machines` list them, and only the canary and `WORKER`
-may read `yes` in the `use` column.
+The gate requires the approved repository and worker to be the only enabled ones. Check the `use` column in
+`cipool repos` and `cipool machines`. When every required check passes, use the owner's explicit approval
+to confirm the same scope in the CLI or Settings.
 
 ```sh
 cipool auth check
@@ -89,7 +92,8 @@ cipool repos                                  # then: cipool repo OWNER/OTHER --
 cipool machines                               # then: cipool machine OTHER --disable for each other one
 cipool machine WORKER --enable --slots 1      # one worker only
 cipool router --repo OWNER/CANARY             # dry-run preview: target must read fleet
-cipool mode live                              # or Settings → Go live…
+cipool readiness --configured
+cipool mode live --confirm-live 'GO LIVE OWNER/CANARY WORKER'   # or type the phrase in Settings
 cipool router --apply --repo OWNER/CANARY
 ```
 
@@ -134,7 +138,7 @@ group 1, whether `gh run rerun --failed` picks up a changed `CI_RUNNER`, and the
 
 | Symptom | Cause and fix |
 |---|---|
-| **Go live** is not offered | The runner configuration is invalid; Settings shows why. Check `image`, `entrypoint`, `uid` and `gid`. `[runner]` rejects unknown keys. |
+| **Go live** is unavailable or refused | Review the next action in Settings or run `cipool readiness --configured` on the controller. Check `[runner]` and `[readiness]` first. |
 | A `spawn-failed` alert names the worker | The launch failed. Common causes: the worker cannot pull the image (no GHCR login), the `network` does not exist on that worker, or an image older than this version under `read_only_root` ("Read-only file system"). |
 | The job stays queued | The repository is not enabled and verified, its variable was not written, or no compatible worker has a free slot. **Queue** shows the reason. |
 | `sudo apt-get install` fails in a job | Runners use `no-new-privileges`. Use setup actions that install into the tool cache. |

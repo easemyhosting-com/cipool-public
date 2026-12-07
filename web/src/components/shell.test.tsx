@@ -25,7 +25,7 @@ describe("ActiveStep", () => {
     ["authorize_billing", "Open GitHub App and billing setup", "/integrations/", "cipool auth login OWNER"],
     ["choose_repositories", "Choose repositories", "/repositories/", "cipool repo OWNER/REPO --enable"],
     ["review_routing", "Preview routing", "/activity/#preview", "cipool workflow lint .github/workflows/ci.yml"],
-    ["go_live", "Open Settings", "/settings/", "cipool mode live"],
+    ["go_live", "Open Settings", "/settings/", "cipool readiness --configured"],
   ])("guides the %s step", (id, label, href, cli) => {
     render(<ActiveStep step={step(id)} onChanged={() => {}} />);
     expect(screen.getByRole("link", { name: label })).toHaveAttribute("href", href);

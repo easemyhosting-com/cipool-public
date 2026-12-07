@@ -4,9 +4,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from .appauth import DashboardOnboarding
-from .machines import parse_allow_list, parse_extra_labels, valid_ssh_user, validate_runner_config
+from .machines import parse_allow_list, parse_extra_labels, valid_ssh_user
 from .router import FENCED, MANUAL_RESTORE, _atomic, record_manual_recovery
-from . import setup_status, telemetry
+from . import live, setup_status, telemetry
 
 WEB_DIST = os.path.join(os.path.dirname(__file__), "web_dist")
 LEGACY_WEB_PREFIX = "/next"                # where the dashboard lived before it became the default
@@ -122,7 +122,9 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None):
     if kind == "mode":
         if set(d) != {"live"} or type(d["live"]) is not bool:
             return "live must be true or false"
-        db.put("apply", int(d["live"]))
+        if d["live"]:
+            return "Live mode requires scoped readiness and explicit confirmation."
+        live.dry(db)
         return None
 
     models = {
@@ -202,6 +204,12 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None):
             return message
         outcome.update({"disabled": True, "recovery": "manual", "reason": result, "message": message})
         return None
+
+    # Scope cannot expand while the transition's approval is in effect. Drains, disables and restores still work.
+    expands_scope = kind in ("repo", "machine") and changes.get("enabled") and not row["enabled"]
+    changes_login = kind == "machine" and "ssh_user" in changes and changes["ssh_user"] != row["ssh_user"]
+    if (expands_scope or changes_login) and db.get("apply") == "1" and db.get(live.INTENT, "").startswith("approved:"):
+        return "Switch to dry run before changing the approved live scope."
 
     if kind == "repo" and (changes.get("enabled") or changes.get("workflow_verified")):
         if not row["private"]:
@@ -327,6 +335,8 @@ def make_handler(engine, web_root=WEB_DIST):
 
         def _state(self):
             state = engine.snapshot()
+            state["live_confirmation"] = live.confirmation(engine.cfg)
+            state["live_readiness"] = engine.last_live_readiness
             state["auth"]["billing_setup"] = onboarding.billing_status() if onboarding else {}
             return state
 
@@ -517,14 +527,21 @@ def make_handler(engine, web_root=WEB_DIST):
                     return self._send(400, '{"error":"invalid alert id"}')
                 engine.db.x("UPDATE alerts SET resolved_at=strftime('%s','now') WHERE id=? AND resolved_at IS NULL", (int(d.get("id", 0)),))
                 return self._send(200, '{"ok":true}')
+            if kind == "mode":
+                if d.get("live") is True and set(d) <= {"live", "confirmation"}:
+                    decision = live.enable(engine, d.get("confirmation"))
+                    engine.last_live_readiness = None if decision["ready"] else decision
+                    body = {"ok": True} if decision["ready"] else {"error": live.BLOCKED, "readiness": decision}
+                    return self._send(200 if decision["ready"] else 409, json.dumps(body))
+                err = apply_change(engine.db, kind, d)
+                return self._send(400 if err else 200, json.dumps({"error": err} if err else {"ok": True}))
             outcome = {}
             try:
-                if kind == "mode" and d.get("live") is True:
-                    validate_runner_config(engine.cfg["runner"])
-                err = apply_change(engine.db, kind, d, dashboard_connection=engine.machine_connection,
-                                   outcome=outcome)
-            except (ValueError, TypeError) as exc:
-                err = str(exc) if kind == "mode" else "invalid value"
+                with engine.db.operation("mode"):
+                    err = apply_change(engine.db, kind, d, dashboard_connection=engine.machine_connection,
+                                       outcome=outcome)
+            except (ValueError, TypeError):
+                err = "invalid value"
             # A committed disable whose automatic recovery was not queued is saved; `recovery: "manual"` and the
             # message tell the owner to restore CI_RUNNER and use Confirm hosted.
             self._send(400 if err else 200, json.dumps({"error": err} if err else {"ok": True, **outcome}))

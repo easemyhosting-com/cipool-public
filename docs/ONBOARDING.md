@@ -262,10 +262,11 @@ Live mode has its own gates: a verified runner image, rootless workers on shared
 a rollback drill. See [Going live](guides/going-live.md), [rollback and drain](guides/rollback-and-drain.md) and
 the [roadmap](ROADMAP.md). On a shared host, confirm the container runtime operates in rootless mode.
 See [worker runtime setup](DOCKER.md#choose-a-worker-runtime) for Podman and Docker context selection.
-The rootless runtime check in Get started is advisory.
-For the first rootless Linux Docker worker, run `cipool readiness --repo OWNER/REPO --worker WORKER --probe-worker`.
-Require a pass for `worker_rootless`. The [CLI readiness report](REFERENCE.md#readiness-report) checks the
-daemon reached by the worker login and reports the selected engine separately.
+After dry-run acceptance, configure the [live profile](REFERENCE.md#live-mode-and-startup) with one approved
+repository, worker and approved egress fixtures. Run `cipool readiness --configured` to see each required check.
+The gate verifies rootless Docker through the selected login, including for saved live mode on restart.
+Get started summarizes setup progress. Live mode requires all checks and the typed, owner-approved confirmation.
+The registry pull check currently lacks an evidence source, so this profile stays in dry run.
 The runner image is cipool's own, published by the runner-image
 workflow: pin its digest under `[runner]` with `uid = 1001` and `gid = 1001`, and give each worker's `cipool` login a
 GHCR pull login unless the package is public ([Runner image](DOCKER.md#runner-image)). Workflows that rely on tools

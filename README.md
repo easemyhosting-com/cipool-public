@@ -26,11 +26,11 @@ future open-core and SaaS evaluation.
 Current limits:
 
 - **Dry run is the verified path.** In dry run CIPool reads usage, checks workers and shows what it would do, but
-  starts no runners and writes no repository variables. It has run in dry run against real GitHub accounts and
-  real Linux workers.
-- **Live mode has passed scoped canaries.** CIPool ran and cleaned up private ARM64 GitHub Actions jobs on two
-  K3s workers and one rootless Docker worker. The [live canary guide](docs/guides/going-live.md) covers the
-  prerequisites. Hosted fallback and drain during an active job still need end-to-end verification.
+  starts no runners and writes no repository variables. Dry run has been verified on real GitHub accounts and Linux workers.
+- **The first live profile is gated.** It requires one approved private repository, one rootless Linux Docker worker,
+  fresh readiness evidence and explicit owner-approved confirmation. Registry pull evidence is still unavailable.
+  Earlier canaries ran private ARM64 jobs on two K3s workers and one rootless Docker worker.
+  Hosted fallback and drain during an active job still need end-to-end verification. [Live canary guide](docs/guides/going-live.md)
 - **Personal accounts and organizations.** Personal accounts are verified in dry run. Organization support is
   built but has been tested only against simulated GitHub, never a real organization.
 
