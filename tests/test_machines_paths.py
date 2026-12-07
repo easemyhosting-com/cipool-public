@@ -177,8 +177,8 @@ class ExecutorPaths(unittest.TestCase):
         ex.start("r1", "o/r", "SECRETJIT")
         cmd = rec.calls[0][0][2]
         self.assertTrue(cmd.startswith(machines.NEED_BOUND + "; m=$$; ( trap '' HUP;"))
-        self.assertIn("sleep 4500 & p=$!; q=0; while kill -0 $p", cmd)
-        self.assertIn("c; while kill -0 $m 2>/dev/null; do sleep 1; c; done; c ) </dev/null", cmd)
+        self.assertIn("sleep 4500 & p=$!; q=0; dl=0; while :; do", cmd)
+        self.assertIn("kill $p 2>/dev/null ) </dev/null", cmd)
         self.assertIn("docker run -i --rm --name r1 ", cmd)
         # The launch shell never cancels the watchdog: only the watchdog's own absence window stands it down.
         self.assertNotIn("kill $w", cmd)
@@ -194,7 +194,7 @@ class ExecutorPaths(unittest.TestCase):
         ex = machines.LocalExecutor({"kind": "local", "container_runtime": "podman"},
                                     {**CFG, "worker_lifetime_watchdog": True, "worker_lifetime_grace_seconds": 60}, rec)
         ex.start("r1", "o/r", "JIT")
-        self.assertIn(f"sleep {machines.MAX_JOB_SECONDS + 60} & p=$!; q=0; while", rec.calls[0][0][2])
+        self.assertIn(f"sleep {machines.MAX_JOB_SECONDS + 60} & p=$!; q=0; dl=0; while :; do", rec.calls[0][0][2])
         self.assertEqual(machines.worker_lifetime_seconds({**CFG, "worker_lifetime_watchdog": True}),
                          machines.MAX_JOB_SECONDS + 900)
         self.assertIsNone(machines.worker_lifetime_seconds(CFG))
@@ -223,7 +223,7 @@ class ExecutorPaths(unittest.TestCase):
                              {**CFG, "worker_lifetime_watchdog": True}, rec).start("r1", "o/r", "JIT")
         remote = rec.calls[0][0][-1]
         self.assertTrue(remote.startswith(machines.NEED_BOUND))
-        self.assertIn("q=0; while kill -0 $p", remote)
+        self.assertIn("p=$!; q=0; dl=0; while :; do", remote)
 
     def test_stop_paths(self):
         rec = Recorder()

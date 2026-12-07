@@ -3,7 +3,7 @@
 Executors never put secrets on a command line: the JIT config goes in through stdin
 to the runner entrypoint, so it never shows up in `ps` locally or remotely.
 """
-import json, os, re, shlex, shutil, socket, subprocess, threading, time
+import json, os, re, shlex, shutil, signal, socket, subprocess, threading, time
 
 from .capacity import PROBE, parse_sample
 
@@ -127,16 +127,20 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
     confirm = (f"c() {{ d=1; while :; do b {engine} rm -f {target} >/dev/null 2>&1; "
                f"o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ] && return 0; "
                f"sleep $d; [ $d -lt 60 ] && d=$((d*2)); done; }}")
-    # Stand-down check, used only after the launch shell has ended: q counts seconds of consecutive confirmed absence;
-    # a present container or a failed read resets it.
-    watch = (f"q=0; while kill -0 $p 2>/dev/null; do "
-             f"if ! kill -0 $m 2>/dev/null; then "
-             f"if o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ]; then q=$((q+{poll})); "
-             f"[ $q -ge {late} ] && {{ kill $p 2>/dev/null; exit 0; }}; else q=0; fi; fi; "
-             f"sleep {poll}; done")
+    # The deadline (sleep $p) sets dl=1 and removes the name then; from that point it is removed again each second for as
+    # long as the launch shell lives. Stand-down happens only after the launch shell has ended and the name has been
+    # confirmed absent for `late` consecutive seconds, which is also after the deadline: a late create keeps being watched
+    # through the whole window. q counts that absence; a present container or a failed read resets it.
     watchdog = (f"( trap '' HUP; trap 'kill $p 2>/dev/null; exit 0' TERM; {BOUND}; {confirm}; "
-                f"sleep {int(seconds)} & p=$!; {watch}; "
-                f"c; while kill -0 $m 2>/dev/null; do sleep 1; c; done; c "
+                f"sleep {int(seconds)} & p=$!; q=0; dl=0; "
+                f"while :; do "
+                f"if [ $dl = 0 ] && ! kill -0 $p 2>/dev/null; then dl=1; fi; "
+                f"if [ $dl = 1 ]; then c; fi; "
+                f"if kill -0 $m 2>/dev/null; then sleep 1; continue; fi; "
+                f"if o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ]; then q=$((q+{poll})); "
+                f"[ $q -ge {late} ] && break; else q=0; fi; "
+                f"sleep {poll}; done; "
+                f"kill $p 2>/dev/null "
                 f") </dev/null >/dev/null 2>&1 &")
     return f"{NEED_BOUND}; m=$$; {watchdog} {run_cmd}; exit $?"
 
@@ -436,11 +440,12 @@ def terminate_launch(name, wait_s=10):
         clients = list(_LAUNCH_CLIENTS.get(name, ()))
     for process in clients:
         try:
-            process.terminate()
+            # The launch runs in its own session, so the group holds the launch command and its runtime client too.
+            os.killpg(process.pid, signal.SIGTERM)
             try:
                 process.wait(timeout=wait_s)
             except subprocess.TimeoutExpired:
-                process.kill()
+                os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=wait_s)
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -487,7 +492,8 @@ def attached_launch(run, args, input, on_failure=None, name=None):
                     _PENDING_LAUNCHES.pop(name, None)
 
     try:
-        process = subprocess.Popen(args, stdin=subprocess.PIPE,
+        # Its own session, so a forced stop can signal the launch command and every process it started.
+        process = subprocess.Popen(args, stdin=subprocess.PIPE, start_new_session=True,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except BaseException:
         release()

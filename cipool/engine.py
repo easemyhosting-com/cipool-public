@@ -729,8 +729,9 @@ class Engine:
             if attempted:
                 self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (name,))
                 self._extend_launch_window(name)
-                if isinstance(error, LaunchRefused) or not self._runtime_still_has(name, m):
-                    # Definitive: nothing was started, or the runtime confirms no container after the failure.
+                if isinstance(error, LaunchRefused):
+                    # Definitive only when the executor proves nothing started. An empty runtime read is not proof: the
+                    # container can still be created after it, so the registration stays until the window ends.
                     self._set_launch_outcome(name, LAUNCH_FAILED)
             else:
                 self._mark_never_launched(name)
@@ -816,7 +817,7 @@ class Engine:
 
     def _launch_failure(self, runner, machine, refused=False, pending=False):
         """Handle one client failure (`pending`: a held one, re-checked on a later tick)."""
-        row = self.db.one("""SELECT state, job_started_at, seen_at, launch_outcome FROM runners
+        row = self.db.one("""SELECT state, job_started_at, seen_at, launch_outcome, repo FROM runners
                              WHERE name=? AND machine=?""", (runner, machine))
         if row and row["launch_outcome"] == LAUNCH_FAILED:
             return  # already recorded once
@@ -832,7 +833,8 @@ class Engine:
             # Cleanup already confirmed removal; a forced stop can still exit nonzero, which is not a launch failure.
             self._set_launch_outcome(runner, "")
             return
-        if row and (row["job_started_at"] is not None or row["state"] == "busy"):
+        jobs = self.db.one("SELECT 1 FROM jobs WHERE runner_name=? AND repo=?", (runner, row["repo"] if row else ""))
+        if row and (row["job_started_at"] is not None or row["state"] == "busy" or jobs is not None):
             # The launch already produced a runner that took a job. A client that exits afterwards is not a launch
             # failure, and penalizing the worker would back off a healthy machine.
             self._set_launch_outcome(runner, "")

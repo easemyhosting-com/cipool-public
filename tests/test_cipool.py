@@ -411,6 +411,9 @@ class Dispatcher(unittest.TestCase):
         self.assertGreater(self.db.one("SELECT backoff_until b FROM machines")["b"], NOW)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
         self.e.reap(apply=True)
+        self.assertEqual(self.g.deleted, [], "the registration waits for the launch window")
+        self.e.now = lambda: NOW + 1000  # the window has ended
+        self.e.reap(apply=True)
         self.assertTrue(self.g.deleted, "orphan GitHub runner registration must be removed")
         self.assertTrue(self.db.one("SELECT * FROM alerts WHERE kind='spawn-failed'"))
 

@@ -172,6 +172,18 @@ class LaunchMarkers(unittest.TestCase):
                 p.kill()
             machines._PENDING_LAUNCHES.pop(name, None)
 
+    def test_client_failure_after_a_recorded_job_does_not_penalize_the_worker(self):
+        # The job completed before the queued failure was processed, so job_started_at is already cleared. The jobs table
+        # still records the assignment, and that must stop the failure from counting as a launch failure.
+        row = self.spawn_detached()
+        self.db.x("UPDATE runners SET state='idle', job_started_at=NULL")
+        self.db.x("""INSERT INTO jobs(id,run_id,repo,status,conclusion,runner_name,labels,created_at)
+                      VALUES(77,77,'alice/app','completed','success',?,'[]',?)""", (row["name"], NOW - 60))
+        self.db.x("UPDATE machines SET fail_count=0, backoff_until=0 WHERE name='m1'")
+        self.e.launch_failures.put((row["name"], "m1", 1))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 0)
+
     def test_registration_survives_ordinary_cleanup_inside_the_window_without_a_client(self):
         row = self.spawn_detached()
         self.assertIsNotNone(row["runner_id"])
@@ -187,15 +199,31 @@ class LaunchMarkers(unittest.TestCase):
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
     def test_definitive_spawn_failure_is_recorded_and_deregistered_inside_the_window(self):
-        self.sh.fail_start = True
+        # Only a refusal before anything started is definitive: the executor raises LaunchRefused.
         queue_job(self.g, "alice/app", 1)
         self.e.collect()
-        self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "failed")
+        from cipool import machines
+        with mock.patch.object(machines.LocalExecutor, "start", side_effect=machines.LaunchRefused("refused")):
+            self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "failed")
         row = self.db.one("SELECT * FROM runners")
         self.assertEqual((row["state"], row["launch_outcome"]), ("stopping", engine.LAUNCH_FAILED))
         self.assertGreater(row["launch_until"], NOW)  # still inside the window
         self.e.reap(apply=True)
         self.assertTrue(self.g.deleted, "a definitive failure is deregistered promptly")
+
+    def test_runtime_absent_spawn_failure_waits_for_the_launch_window(self):
+        # An empty runtime read after a failed start is not proof that no container will be created later.
+        self.sh.fail_start = True
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "failed")
+        row = self.db.one("SELECT * FROM runners")
+        self.assertEqual(row["launch_outcome"], "")
+        self.e.reap(apply=True)
+        self.assertEqual(self.g.deleted, [], "the registration stays until the window has ended")
+        self.e.now = lambda: NOW + 1000
+        self.e.reap(apply=True)
+        self.assertTrue(self.g.deleted)
 
     def test_spawn_failure_with_an_unreadable_runtime_is_not_definitive(self):
         self.sh.fail_start = True
