@@ -1,5 +1,5 @@
 """Engine path coverage. SIMULATED: fake GitHub transport, fake shell, fixed clock. No network."""
-import io, json, os, tempfile, threading, time, unittest
+import gc, io, json, os, tempfile, threading, time, unittest, warnings
 from types import SimpleNamespace
 from unittest import mock
 
@@ -803,8 +803,14 @@ class SnapshotHealthService(unittest.TestCase):
                 return
             cycle()
 
-        with mock.patch.object(db, "raise_alert", side_effect=OSError("test")), mock.patch("sys.stderr") as stderr:
-            svc._loop("tick", run, 0)
+        # Unrelated HTTP errors from other tests can be garbage-collected during this block and write a ResourceWarning
+        # into the captured stderr (seen in CI). Collect them first and ignore them here, so the lines below are the
+        # only output the service produced.
+        gc.collect()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            with mock.patch.object(db, "raise_alert", side_effect=OSError("test")), mock.patch("sys.stderr") as stderr:
+                svc._loop("tick", run, 0)
         cycle.assert_called_once_with()
         self.assertTrue(e.loop_health["tick"]["ok"])
         written = "".join(c.args[0] for c in stderr.write.call_args_list)
