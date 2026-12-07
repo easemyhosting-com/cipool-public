@@ -1137,11 +1137,18 @@ class Router:
         return decide(owner["allowance_minutes"], used, reserve, last_target or "hosted",
                       owner["hysteresis_minutes"], online, used is not None, last_target)
 
-    def _write_allowed(self, owner, repo, github_id, target, can_apply, observation, deadline=True):
-        """Whether a write may still go out. The cycle deadline applies only to writes, not to the read before them."""
+    def _write_allowed(self, owner, repo, github_id, target, can_apply, observation, deadline=True,
+                       needs_pool=False):
+        """Whether a write may still go out. The cycle deadline applies only to writes, not to the read before them.
+
+        needs_pool marks a pool decision taken with allowance left: it holds only while a worker can still serve the
+        repository. An exhausted allowance routes to the pool without one (queued beats blocked).
+        """
         if deadline and self._deadline_passed():
             return False
         if can_apply is not None and not can_apply():
+            return False
+        if needs_pool and not self.pool_online(repo):
             return False
         if usage_ledger.month_key(observation.observed_at) != usage_ledger.month_key(self.now()):
             return False
@@ -1203,10 +1210,10 @@ class Router:
             self._drop_write_intent(repo)
         return sent
 
-    def _apply_route(self, login, repo, github_id, target, value, reason, can_apply, observation):
+    def _apply_route(self, login, repo, github_id, target, value, reason, can_apply, observation, needs_pool=False):
         def allowed(deadline=True):
             # Read the database again: an observation taken earlier in this pass may be out of date.
-            return self._write_allowed(login, repo, github_id, target, can_apply, observation, deadline)
+            return self._write_allowed(login, repo, github_id, target, can_apply, observation, deadline, needs_pool)
 
         def refused():
             # Deferred only when the deadline alone stopped the write; any other refusal means the inputs changed.
@@ -1285,7 +1292,8 @@ class Router:
             detail = reason
             if usage_known and apply:
                 changed, detail = self._apply_route(
-                    login, r["full_name"], r["github_id"], target, value, reason, can_apply, observation)
+                    login, r["full_name"], r["github_id"], target, value, reason, can_apply, observation,
+                    needs_pool=target == "fleet" and remaining > 0)
                 wrote = changed
             if apply:
                 if detail.endswith(DEFERRED):

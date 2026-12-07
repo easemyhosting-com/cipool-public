@@ -978,6 +978,33 @@ class RouterPaths(unittest.TestCase):
         self.assertEqual(self.g.jobs_[9876][0]["status"], "queued")
         self.assertTrue(self.db.one("SELECT 1 FROM alerts WHERE kind='fleet-offline' AND key='alice'"))
 
+    def test_worker_removed_from_allow_list_during_read_blocks_pool_write(self):
+        """Exact usage with allowance left picks the pool; the worker stops allowing the repo before the write."""
+        orig = self.r.gh.get_variable
+
+        def racing(login, repo):
+            value = orig(login, repo)
+            self.db.x("UPDATE machines SET allowed='bob/b1' WHERE name='m1'")
+            return value
+        with mock.patch.object(self.r.gh, "get_variable", side_effect=racing):
+            rows = self.r.run(apply=True, repo_filter="alice/a1")
+        self.assertEqual(writes(self.g), [])
+        self.assertIn("routing inputs changed before write", rows[0]["reason"])
+        self.assertEqual(rows[0]["applied"], 0)
+
+    def test_worker_removed_during_read_still_writes_pool_when_allowance_exhausted(self):
+        self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}
+        orig = self.r.gh.get_variable
+
+        def racing(login, repo):
+            value = orig(login, repo)
+            self.db.x("UPDATE machines SET allowed='bob/b1' WHERE name='m1'")
+            return value
+        with mock.patch.object(self.r.gh, "get_variable", side_effect=racing):
+            rows = self.r.run(apply=True, repo_filter="alice/a1")
+        self.assertEqual(rows[0]["applied"], 1)
+        self.assertEqual(self.g.vars["alice/a1"], fleet_value(), "queued beats blocked once the allowance is spent")
+
     def test_filtered_run_does_not_clear_owner_alert_while_a_sibling_has_no_worker(self):
         add_repo(self.db, "alice/a2")
         self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}
@@ -1025,7 +1052,7 @@ class RouterPaths(unittest.TestCase):
 
         def slow(login, repo):
             value = orig(login, repo)
-            clock[0] += 0.5 * self.r.cfg["router_interval_s"] + 1  # this read used up the cycle's write window
+            self._elapse(clock, 0.5 * self.r.cfg["router_interval_s"] + 1)  # this read used up the write window
             return value
         with mock.patch.object(self.r.gh, "get_variable", side_effect=slow):
             rows = self.r.run(apply=True, owner_filter="alice")
@@ -1112,6 +1139,11 @@ class RouterPaths(unittest.TestCase):
         self.assertIn("write deadline passed", rows["bob/b1"]["reason"])
         self.assertEqual(len(writes(self.g)), before, "no write after the deadline")
         self.assertNotIn(("alice", "alice/a1"), self.r._deferred)
+
+    def _elapse(self, clock, seconds):
+        """Time passes during a cycle; the engine's probe loop runs in its own thread and keeps workers fresh."""
+        clock[0] += seconds
+        self.db.x("UPDATE machines SET probe_checked_at=?", (clock[0],))
 
     def _next_cycle(self, clock):
         clock[0] += self.r.cfg["router_interval_s"]
@@ -1383,7 +1415,7 @@ class RouterPaths(unittest.TestCase):
         orig = self.r.gh.get_variable
 
         def slow(login, repo):
-            clock[0] += 0.5 * self.r.cfg["router_interval_s"] / 10.5
+            self._elapse(clock, 0.5 * self.r.cfg["router_interval_s"] / 10.5)
             return orig(login, repo)
         with mock.patch.object(self.r.gh, "get_variable", side_effect=slow):
             first = self.r.run(apply=True)
@@ -1404,7 +1436,7 @@ class RouterPaths(unittest.TestCase):
         orig = self.r.gh.get_variable
 
         def slow(login, repo):
-            clock[0] += 0.5 * self.r.cfg["router_interval_s"] / 2.5  # the third read ends past the deadline
+            self._elapse(clock, 0.5 * self.r.cfg["router_interval_s"] / 2.5)  # the third read ends past the deadline
             return orig(login, repo)
         written = []
         with mock.patch.object(self.r.gh, "get_variable", side_effect=slow):
@@ -1451,7 +1483,7 @@ class RouterPaths(unittest.TestCase):
         def transport(method, url, headers, body):
             if method == "PATCH" and "/actions/variables/" in url:
                 fake.calls.append((method, url.replace("https://api.github.com", "")))
-                clock[0] += 0.5 * self.r.cfg["router_interval_s"] + 1  # this PATCH uses up the write window
+                self._elapse(clock, 0.5 * self.r.cfg["router_interval_s"] + 1)  # this PATCH uses up the write window
                 return 404, {}, b'{"message": "Not Found"}'
             return fake(method, url, headers, body)
         self.r.gh.transport = transport
