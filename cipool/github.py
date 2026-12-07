@@ -252,7 +252,11 @@ class GH:
     def _credential(self, owner, purpose):
         """Return (token, rate-limit bucket, source kind), including failure kind."""
         resolve = getattr(self.tokens, "resolve", None)
-        kind, tok = resolve(owner, purpose) if resolve else (None, self.tokens.token(owner, purpose))
+        if resolve:
+            kind, tok = resolve(owner, purpose)
+        else:  # A provider without resolve(): take the kind it reports alongside its token.
+            tok = self.tokens.token(owner, purpose)
+            kind = (self.tokens.kind(owner, purpose) if hasattr(self.tokens, "kind") else "pat") if tok else None
         if not tok:
             return None, None, kind
         if kind == "app":
@@ -266,7 +270,8 @@ class GH:
         """The rate-limit bucket requests for this owner and purpose currently use, or None without a token."""
         return self._credential(owner, purpose)[1]
 
-    def request(self, owner, method, path, body=None, use_etag=False, purpose="repo", backoff=None, before_send=None):
+    def request(self, owner, method, path, body=None, use_etag=False, purpose="repo", backoff=None, before_send=None,
+                expect_kind=None):
         """`backoff="ledger"` marks bulk reads that must leave rate-limit headroom for routing and dispatch.
 
         `before_send` runs after the credential is resolved, which can take minutes while an App token renews,
@@ -278,6 +283,9 @@ class GH:
             if kind == "app-unavailable":
                 raise GHError(0, APP_UNAVAILABLE_REASON)
             raise GHError(0, "credential unavailable")
+        # The caller chose the endpoint for `expect_kind`. A different credential now would send it to the wrong API.
+        if expect_kind is not None and kind != expect_kind:
+            raise GHError(0, "GitHub credential changed while choosing the endpoint; retry")
         # Requests sent while limited risk banning the integration, so every caller of the credential waits.
         now = time.time()
         if now < self.backoff_until.get(credential, 0):
@@ -341,8 +349,9 @@ class GH:
         reason, so a missing credential reads differently from a connection failure. Both report status 0."""
         self.token_failures.pop(owner, None)
         try:
-            if purpose == "repo" and self._kind(owner) == "app":
-                s, _ = self.request(owner, "GET", "/installation/repositories?per_page=1")
+            kind = self._kind(owner) if purpose == "repo" else None
+            if kind == "app":
+                s, _ = self.request(owner, "GET", "/installation/repositories?per_page=1", expect_kind="app")
                 return s, owner
             s, d = self.request(owner, "GET", "/user", purpose=purpose)
             login = (d or {}).get("login", "")
@@ -352,14 +361,14 @@ class GH:
                 self.token_failures[owner] = APP_UNAVAILABLE_REASON
             return e.status, ""
 
-    def paged(self, owner, path, key=None, purpose="repo", use_etag=False):
+    def paged(self, owner, path, key=None, purpose="repo", use_etag=False, expect_kind=None):
         out = []
         sep = "&" if "?" in path else "?"
         for page in range(1, 101):
             query = f"{path}{sep}per_page=100"
             if page > 1:
                 query += f"&page={page}"
-            _, data = self.request(owner, "GET", query, purpose=purpose, use_etag=use_etag)
+            _, data = self.request(owner, "GET", query, purpose=purpose, use_etag=use_etag, expect_kind=expect_kind)
             items = data.get(key) if key and isinstance(data, dict) else data
             if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
                 raise GHError(0, "unexpected GitHub collection response")
@@ -371,9 +380,10 @@ class GH:
         raise GHError(0, "GitHub collection exceeds polling limit")
 
     def list_repos(self, owner):
-        if self._kind(owner) == "app":
-            return self.paged(owner, "/installation/repositories", key="repositories")
-        return self.paged(owner, "/user/repos?affiliation=owner&sort=pushed")
+        kind = self._kind(owner)
+        if kind == "app":
+            return self.paged(owner, "/installation/repositories", key="repositories", expect_kind="app")
+        return self.paged(owner, "/user/repos?affiliation=owner&sort=pushed", expect_kind=kind)
 
     def require_private_repo(self, owner, repo, github_id=None):
         """Confirm the repository is private and active and, when its GitHub ID is known, the same repository."""

@@ -164,6 +164,29 @@ class Provider(EnvCase):
         def boom(c): raise OSError
         self.assertIsNone(TokenProvider(runner=boom)._gh("demo-owner"))
 
+    def test_request_refuses_when_the_credential_kind_changes_after_the_endpoint_was_chosen(self):
+        class Flipping:
+            def __init__(self):
+                self.resolves = 0
+
+            def resolve(self, owner, purpose="repo"):
+                self.resolves += 1
+                return ("app", "app-tok") if self.resolves == 1 else ("gh", "gh-tok")
+
+            def token(self, owner, purpose="repo"):
+                return "tok"
+
+            def kind(self, owner, purpose="repo"):
+                return self.resolve(owner, purpose)[0]  # as TokenProvider.kind: the same lookup as resolve
+
+        sent = []
+        gh = GH(Flipping(), lambda *a, **k: sent.append(a) or (200, {}, b"{}"))
+        # The endpoint is chosen from one lookup (resolve #1); the request then resolves again (resolve #2).
+        self.assertEqual(gh._kind("demo-owner"), "app")
+        with self.assertRaises(GHError):
+            gh.request("demo-owner", "GET", "/installation/repositories", expect_kind="app")
+        self.assertEqual(sent, [], "no request is sent to the wrong endpoint for another credential")
+
     def test_resolve_order(self):
         gh_ok = lambda c: proc(0, "gh-tok")
         gh_no = lambda c: proc(1)

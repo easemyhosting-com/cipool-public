@@ -570,6 +570,21 @@ class RouterPaths(unittest.TestCase):
         self.assertIn("refresh inventory", self.r.confirm_hosted("alice/a1"))
         self.assertTrue(self.db.one("SELECT 1 FROM manual_recoveries WHERE repo='alice/a1'"))
 
+    def test_confirm_hosted_waits_out_a_recently_sent_ordinary_write(self):
+        self.db.x("UPDATE repos SET github_id=44 WHERE full_name='alice/a1'")
+        self.r.now = lambda: 1000.0
+        self.db.x("""INSERT INTO routing_write_intents(repo,owner,github_id,value,started_at,state)
+                     VALUES('alice/a1','alice',44,?,?,'ambiguous')""", (fleet_value(), 1000.0 - 60))
+        self.g.repos["alice/a1"] = {"id": 44}
+        self.g.vars["alice/a1"] = HOSTED
+        self.assertIn("may still reach GitHub", self.r.confirm_hosted("alice/a1"))
+        # The intent stays: confirmation did not clear it.
+        self.assertTrue(self.db.one("SELECT 1 FROM routing_write_intents WHERE repo='alice/a1'"))
+        # After the grace period the same confirmation clears it.
+        self.r.now = lambda: 1000.0 + 3600
+        self.assertIsNone(self.r.confirm_hosted("alice/a1"))
+        self.assertIsNone(self.db.one("SELECT 1 FROM routing_write_intents WHERE repo='alice/a1'"))
+
     def test_fc_confirmed_routing_write_records_no_ownership_baseline(self):
         # A read-back cannot prove that a revision is CIPool's, so no baseline is stored and recovery stays manual.
         self._hook_transport()

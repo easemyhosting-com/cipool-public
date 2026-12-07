@@ -110,7 +110,15 @@ class AppAuth:
     def present(self):
         """Whether App settings exist, even when the file or key cannot be read right now. Installation-scoped
         requests must not fall back to another identity in that state."""
-        return self._cfg is not None or os.path.exists(self.cfg_path) or bool(self.refused)
+        if self._cfg is not None or self.refused:
+            return True
+        try:
+            os.stat(self.cfg_path)
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True  # Cannot tell (for example, a directory without search permission): not "absent".
 
     def config(self):
         if self._cfg is not None:

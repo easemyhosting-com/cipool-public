@@ -81,7 +81,7 @@ def worker_lifetime_seconds(cfg):
 
 # A shell function `b` that bounds one runtime call to 30 s: coreutils `timeout` where present (not on macOS by default),
 # then perl's alarm (present on macOS and Linux), and otherwise the call unbounded.
-BOUND = ("b() { if command -v timeout >/dev/null 2>&1; then timeout 30 \"$@\"; "
+BOUND = ("b() { if command -v timeout >/dev/null 2>&1; then timeout -k 5 30 \"$@\"; "
          "elif command -v perl >/dev/null 2>&1; then perl -e 'alarm 30; exec @ARGV' \"$@\"; else \"$@\"; fi; }")
 
 

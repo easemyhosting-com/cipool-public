@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button } from "@/components/Button";
 import { Fact, FeedbackLine, INPUT, isValidNumber, ModeNote, NumberField, PAGE, useAction } from "@/components/Operations";
 import { Banner, PageHeader } from "@/components/PageHeader";
@@ -19,7 +19,7 @@ const CAPS = [
   { key: "concurrent_jobs", label: "Concurrent jobs", min: 1, max: 64, hint: "Jobs at once" },
 ] as const;
 
-function Caps({ repo, action }: { repo: Repo; action: Action }) {
+function Caps({ repo, reviewedId, action }: { repo: Repo; reviewedId: number | null; action: Action }) {
   const initial = Object.fromEntries(CAPS.map((c) => [c.key, repo[c.key] === null ? "" : String(repo[c.key])]));
   const [values, setValues] = useState<Record<string, string>>(initial);
   const valid = CAPS.every((c) => isValidNumber(values[c.key] ?? "", c.min, c.max));
@@ -33,7 +33,7 @@ function Caps({ repo, action }: { repo: Repo; action: Action }) {
       onSubmit={(e) => {
         e.preventDefault();
         if (valid && dirty) void action.run(key, `Saved priority and caps for ${repo.full_name}.`,
-          () => api.setRepo(repo.full_name, { ...changes, github_id: repo.github_id }));
+          () => api.setRepo(repo.full_name, { ...changes, github_id: reviewedId }));
       }}>
       {CAPS.map((c) => (
         <NumberField key={c.key} label={c.label} min={c.min} max={c.max} hint={c.hint} value={values[c.key] ?? ""}
@@ -51,7 +51,12 @@ function Caps({ repo, action }: { repo: Repo; action: Action }) {
   );
 }
 
-function RepoRow({ repo, fleetLabels, action }: { repo: Repo; fleetLabels: string[]; action: Action }) {
+/** The GitHub ID the operator first saw for each repository on this page. Actions send it, so a replacement that
+ * appears under the same name is refused until the page is refreshed and the operator sees it. */
+function RepoRow({ repo, fleetLabels, action, reviewedIds }: { repo: Repo; fleetLabels: string[]; action: Action;
+  reviewedIds: Map<string, number | null> }) {
+  if (!reviewedIds.has(repo.full_name)) reviewedIds.set(repo.full_name, repo.github_id);
+  const reviewedId = reviewedIds.get(repo.full_name) ?? null;
   const blocker = repoBlocker(repo);
   const canToggle = !blocker || repo.enabled === 1; // disabling is always allowed
   const target = route(repo, fleetLabels);
@@ -92,7 +97,7 @@ function RepoRow({ repo, fleetLabels, action }: { repo: Repo; fleetLabels: strin
           <Button size="sm" variant={repo.enabled ? "secondary" : "primary"} disabled={action.pending !== null}
             aria-label={`${repo.enabled ? "Disable" : "Enable"} ${repo.full_name}`}
             onClick={() => void action.run(`enable:${repo.full_name}`, `${repo.full_name} ${repo.enabled ? "disabled" : "enabled"}.`,
-              () => api.setRepo(repo.full_name, { enabled: !repo.enabled, github_id: repo.github_id }))}>
+              () => api.setRepo(repo.full_name, { enabled: !repo.enabled, github_id: reviewedId }))}>
             {repo.enabled ? "Disable" : "Enable"}
           </Button>
         ) : null}
@@ -105,7 +110,7 @@ function RepoRow({ repo, fleetLabels, action }: { repo: Repo; fleetLabels: strin
             (result) => result.recovery === "manual" && result.message
               ? `${repo.full_name} disabled. ${result.message}`
               : `${repo.full_name} disabled; hosted recovery requested.`,
-            () => api.setRepo(repo.full_name, { enabled: false, restore_hosted: true, github_id: repo.github_id }))}>
+            () => api.setRepo(repo.full_name, { enabled: false, restore_hosted: true, github_id: reviewedId }))}>
           {repo.enabled ? "Disable and restore hosted" : "Restore hosted"}
         </Button>
         {repo.recovery_pending ? (
@@ -122,7 +127,7 @@ function RepoRow({ repo, fleetLabels, action }: { repo: Repo; fleetLabels: strin
             aria-label={`${verificationAction} for ${repo.full_name}`}
             onClick={() => void action.run(`verify:${repo.full_name}`,
               repo.workflow_verified ? `Workflow verification revoked for ${repo.full_name}.` : `Workflow verified for ${repo.full_name}.`,
-              () => api.setRepo(repo.full_name, { workflow_verified: !repo.workflow_verified, github_id: repo.github_id }))}>
+              () => api.setRepo(repo.full_name, { workflow_verified: !repo.workflow_verified, github_id: reviewedId }))}>
             {verificationAction}
           </Button>
         ) : null}
@@ -131,7 +136,7 @@ function RepoRow({ repo, fleetLabels, action }: { repo: Repo; fleetLabels: strin
         <details>
           <summary className="w-fit cursor-pointer rounded-md text-[13px] font-medium">Edit priority and caps</summary>
           {/* Keyed by the identity too: a replacement repository under the same name starts with a fresh draft. */}
-          <Caps key={`${repo.github_id ?? ""}|${CAPS.map((c) => repo[c.key]).join("|")}`} repo={repo} action={action} />
+          <Caps key={`${reviewedId ?? ""}|${CAPS.map((c) => repo[c.key]).join("|")}`} repo={repo} reviewedId={reviewedId} action={action} />
         </details>
       ) : null}
     </li>
@@ -145,6 +150,7 @@ function accounts(data: FleetState) {
 }
 
 export default function RepositoriesPage() {
+  const reviewedIds = useRef(new Map<string, number | null>());
   const { data, error, loading, refresh } = usePoll(api.state);
   const action = useAction(data?.live ?? false, refresh);
   const [query, setQuery] = useState("");
@@ -188,7 +194,7 @@ export default function RepositoriesPage() {
                   </span>
                 </div>
                 <ul>
-                  {matching.slice(0, limit).map((r) => <RepoRow key={r.full_name} repo={r} fleetLabels={data.fleet_labels} action={action} />)}
+                  {matching.slice(0, limit).map((r) => <RepoRow key={r.full_name} repo={r} fleetLabels={data.fleet_labels} action={action} reviewedIds={reviewedIds.current} />)}
                 </ul>
                 {matching.length > limit ? (
                   <Button size="sm" onClick={() => setLimits((old) => ({ ...old, [login]: limit + PER_ACCOUNT }))}>

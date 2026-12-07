@@ -840,6 +840,11 @@ class Router:
             manual = self.db.one("SELECT * FROM manual_recoveries WHERE repo=? AND owner=? AND github_id IS ?",
                                  (repo, *ident))
             record = managed or intent or manual
+            if intent is not None and self.now() - intent["started_at"] < FENCE_GRACE_SECONDS:
+                # An ordinary CI_RUNNER write that was sent before a crash may still land. Clearing its intent now would
+                # leave a pool value with no record, so confirmation waits out the same grace period as a fence.
+                return (f"An ordinary CI_RUNNER write for this repository was sent recently and may still reach GitHub; "
+                        f"retry after {FENCE_GRACE_SECONDS // 60} minutes.")
             if record is None:
                 # A record for this name under another identity is not ours to confirm, and must be reviewed first.
                 other = self.db.one("""SELECT 1 FROM managed_variables WHERE repo=? AND recovery_pending=1

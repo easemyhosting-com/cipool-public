@@ -981,10 +981,11 @@ class Engine:
         if not r or not m:
             return "runner is no longer tracked"
         who = "auto_unblock" if auto else "operator"
-        # A launch may still create the container or pod. The pending map is per process, so a forced cleanup from
-        # the CLI relies on the durable window: refuse before any destructive step and let the operator retry.
+        # A launch may still create the container or pod. While its durable window is open, refuse and let the operator
+        # retry. After the window, an operator's forced cleanup proceeds even if an attached client is hung: that client
+        # is not evidence that a runner is running. Automatic unblock stays conservative and still waits for the client.
         settling = self._launch_settling(r["name"])
-        if launch_pending(r["name"]) or settling:
+        if settling or (auto and launch_pending(r["name"])):
             return f"launch in progress in the controller; retry in about {int(settling) + 1} s"
         try:
             if not self._cleanup_runner(r, m, force=True, can_apply=self.db.is_live if auto else None):

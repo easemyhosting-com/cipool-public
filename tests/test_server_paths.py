@@ -407,6 +407,19 @@ class Writes(Base):
         self.assertEqual(self.post("/api/v1/repo", payload), (200, {"ok": True}))
         self.assertEqual(self.db.one("SELECT enabled FROM repos WHERE full_name='alice/api'")["enabled"], 1)
 
+    def test_dashboard_action_with_a_reviewed_id_is_refused_after_a_replacement(self):
+        # The operator reviewed ID 7; inventory now holds ID 8 under the same name. The action must not touch it.
+        self.db.x("UPDATE repos SET github_id=8 WHERE full_name='alice/api'")
+        before = self.db.one("SELECT enabled,workflow_verified FROM repos WHERE full_name='alice/api'")
+        status, body = self.post("/api/v1/repo", {"full_name": "alice/api", "enabled": True, "workflow_verified": True,
+                                                  "github_id": 7})
+        self.assertEqual(status, 400)
+        self.assertIn("changed in inventory", body["error"])
+        self.assertEqual(self.db.one("SELECT enabled,workflow_verified FROM repos WHERE full_name='alice/api'"), before)
+        # The same reviewed identity is accepted.
+        self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "enabled": True, "workflow_verified": True,
+                                                    "github_id": 8}), (200, {"ok": True}))
+
     def test_f1_same_identity_updates_still_work(self):
         self.db.x("UPDATE repos SET github_id=7, enabled=0 WHERE full_name='alice/api'")
         self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "enabled": True}), (200, {"ok": True}))
