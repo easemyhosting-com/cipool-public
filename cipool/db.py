@@ -277,6 +277,10 @@ class DB:
         with self._lock:
             c = self._conn()
             try:
+                # Opened explicitly: the driver begins a transaction implicitly only before DML, so DDL run first (and
+                # any statement before the first DML) would otherwise commit on its own and survive the rollback.
+                if not c.in_transaction:
+                    c.execute("BEGIN")
                 counts = [c.execute(sql, args).rowcount for sql, args in statements]
                 c.commit()
                 return counts
@@ -316,14 +320,19 @@ class DB:
     def raise_alert(self, kind, key, detail, notifier=None, *, defer_notification=False, writes=()):
         """Open an alert once per key and optionally notify later. Return True for a new alert.
 
-        writes: (sql, args) statements that commit in the same transaction as the alert row."""
-        inserted = self.atomic([*writes, ("""INSERT INTO alerts(ts,kind,key,detail,notification_pending)
+        writes: (sql, args) statements that commit in the same transaction as the alert row. A deferred notification
+        is claimed in that transaction too, so a failed claim also undoes the writes and a retry never repeats them."""
+        statements = [*writes, ("""INSERT INTO alerts(ts,kind,key,detail,notification_pending)
             SELECT ?,?,?,?,? WHERE NOT EXISTS (
                 SELECT 1 FROM alerts WHERE kind=? AND key=? AND resolved_at IS NULL)""",
-                          (time.time(), kind, key, detail, int(defer_notification and notifier is None), kind, key))])[-1]
+                          (time.time(), kind, key, detail, int(defer_notification and notifier is None), kind, key))]
         if notifier:
-            should_notify = inserted or self.x("""UPDATE alerts SET notification_pending=0
-                WHERE kind=? AND key=? AND resolved_at IS NULL AND notification_pending=1""", (kind, key))
+            statements.append(("""UPDATE alerts SET notification_pending=0
+                WHERE kind=? AND key=? AND resolved_at IS NULL AND notification_pending=1""", (kind, key)))
+        counts = self.atomic(statements)
+        inserted = counts[len(writes)]
+        if notifier:
+            should_notify = inserted or counts[-1]
             if should_notify:
                 try:
                     notifier(kind, key, detail)

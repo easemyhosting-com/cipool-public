@@ -66,7 +66,7 @@ class DetachedBackend:
     def __init__(self):
         self.starts = []
 
-    def start(self, name, _repo, _jit, on_failure=None, on_spawn=None):
+    def start(self, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None):
         self.starts.append(name)
 
 
@@ -170,8 +170,8 @@ class LaunchMarkers(unittest.TestCase):
         machines.attached_launch(machines._run, ["sleep", "60"], "", name=name)
         real_terminate = machines.terminate_launch
 
-        def terminate_then_create(runner, wait_s=10):
-            ended = real_terminate(runner, wait_s)
+        def terminate_then_create(runner, wait_s=10, **kwargs):
+            ended = real_terminate(runner, wait_s, **kwargs)
             self.sh.containers.add(runner)  # the runtime finished creating it as the client died
             return ended
         self.e.now = lambda: NOW + 300
@@ -191,8 +191,8 @@ class LaunchMarkers(unittest.TestCase):
         machines.attached_launch(machines._run, ["sleep", "60"], "", name=name)
         real_terminate = machines.terminate_launch
 
-        def terminate_then(runner, wait_s=10):
-            ended = real_terminate(runner, wait_s)
+        def terminate_then(runner, wait_s=10, **kwargs):
+            ended = real_terminate(runner, wait_s, **kwargs)
             hook(runner)
             after.append(len(self.sh.cmds))
             return ended
@@ -671,26 +671,16 @@ class LifecycleFollowups(unittest.TestCase):
         self.assertEqual(self.until(), NOW + 240.5 + self.settle)
 
 
+    @contextlib.contextmanager
     def fail_penalty_once(self):
-        """Make the worker-penalty write fail once with a database error, wherever the engine issues it."""
-        failed = []
-        x, atomic = self.db.x, getattr(self.db, "atomic", None)
-
-        def check(sql):
-            if "UPDATE machines SET fail_count" in sql and not failed:
-                failed.append(sql)
-                raise sqlite3.OperationalError("database is locked")
-
-        def flaky_x(sql, *args):
-            check(sql)
-            return x(sql, *args)
-
-        def flaky_atomic(statements):
-            for sql, _ in statements:
-                check(sql)
-            return atomic(statements)
-        return _Patches(mock.patch.object(self.db, "x", side_effect=flaky_x),
-                        mock.patch.object(self.db, "atomic", create=True, side_effect=flaky_atomic))
+        """Abort the worker-penalty statement inside the real SQLite transaction while the block runs. DB.atomic is not
+        mocked, so whatever that transaction wrote before the penalty must roll back with it."""
+        self.db.script("""CREATE TRIGGER inject_penalty_failure BEFORE UPDATE OF fail_count ON machines
+                          BEGIN SELECT RAISE(ABORT, 'injected penalty failure'); END""")
+        try:
+            yield
+        finally:
+            self.db.script("DROP TRIGGER IF EXISTS inject_penalty_failure")
 
     def test_a_failed_handler_keeps_its_event_and_every_event_behind_it(self):
         self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('b','m1','alice/app','starting',?)",
@@ -699,8 +689,11 @@ class LifecycleFollowups(unittest.TestCase):
         self.e.launch_failures.put((self.name, "m1", 1, NOW + 5, False))
         self.e.launch_failures.put(("b", "m1", 1, NOW + 5, False))
         with self.fail_penalty_once():
-            with self.assertRaises(sqlite3.OperationalError):
+            with self.assertRaises(sqlite3.DatabaseError):
                 self.e._record_delayed_launch_failures()
+        self.assertEqual({r["name"]: r["state"] for r in self.db.q("SELECT name, state FROM runners")},
+                         {self.name: "starting", "b": "starting"}, "the runner transition rolled back with the penalty")
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 0)
         self.e._record_delayed_launch_failures()
         self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 2, "both exits counted once")
         self.assertEqual({r["name"]: r["state"] for r in self.db.q("SELECT name, state FROM runners")},
@@ -710,7 +703,7 @@ class LifecycleFollowups(unittest.TestCase):
         self.db.x("UPDATE runners SET state='gone', launch_outcome=?", (engine.LAUNCH_FAILURE_PENDING,))
         self.db.x("UPDATE machines SET fail_count=0")
         with self.fail_penalty_once():
-            with self.assertRaises(sqlite3.OperationalError):
+            with self.assertRaises(sqlite3.DatabaseError):
                 self.e._record_delayed_launch_failures()
         self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"],
                          engine.LAUNCH_FAILURE_PENDING, "the outcome did not commit without the penalty")
@@ -724,7 +717,7 @@ class LifecycleFollowups(unittest.TestCase):
         self.db.x("UPDATE machines SET fail_count=0")
         self.e.launch_failures.put((self.name, "m1", NO_BOUND_EXIT, NOW + 5, True))
         with self.fail_penalty_once():
-            with self.assertRaises(sqlite3.OperationalError):
+            with self.assertRaises(sqlite3.DatabaseError):
                 self.e._record_delayed_launch_failures()
         self.assertEqual(self.db.one("SELECT state, launch_outcome FROM runners"),
                          {"state": "starting", "launch_outcome": ""})
@@ -789,47 +782,206 @@ class LifecycleFollowups(unittest.TestCase):
         self.e.reap(apply=True)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
+    # --- Fluffle round on abc26b6 ------------------------------------------------------------------------------------
 
-class _Patches:
-    """Enter several patches as one context manager."""
-    def __init__(self, *patches):
-        self.stack, self.patches = contextlib.ExitStack(), patches
+    def test_a_failed_notification_claim_rolls_back_the_penalty_with_it(self):
+        # An open spawn-failed alert still owes its notification. The claim of that notification fails inside the
+        # penalty's transaction, so the retry counts the failure once and notifies once.
+        self.db.x("UPDATE machines SET fail_count=0")
+        self.db.x("""INSERT INTO alerts(ts,kind,key,detail,notification_pending)
+                     VALUES(?, 'spawn-failed', 'm1', 'm1: runner launch failed', 1)""", (NOW,))
+        sent = []
+        self.e.notify = lambda *args: sent.append(args)
+        self.e.launch_failures.put((self.name, "m1", 1, NOW + 5, False))
+        self.db.script("""CREATE TRIGGER inject_claim_failure BEFORE UPDATE OF notification_pending ON alerts
+                          BEGIN SELECT RAISE(ABORT, 'injected claim failure'); END""")
+        try:
+            with self.assertRaises(sqlite3.DatabaseError):
+                self.e._record_delayed_launch_failures()
+        finally:
+            self.db.script("DROP TRIGGER IF EXISTS inject_claim_failure")
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 0)
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 1)
+        self.assertEqual(len(sent), 1)
 
-    def __enter__(self):
-        for patch in self.patches:
-            self.stack.enter_context(patch)
-        return self
+    def test_a_demand_whose_client_still_runs_stays_covered_after_the_window(self):
+        add_machine(self.db, "m2", slots=1)
+        self.db.x("UPDATE runners SET state='stopping'")
+        self.e.now = lambda: NOW + self.settle + 1  # the window has ended, the runtime never listed the runner
+        self.e.collect()
+        self.db.x("UPDATE machines SET probe_checked_at=?", (NOW + self.settle,))
+        with mock.patch("cipool.engine.launch_pending", side_effect=lambda name: name == self.name):
+            plan = self.e.dispatch(apply=False)
+        self.assertEqual(plan[0]["action"], "covered", "a second runner must not be launched for the same job")
+        # With no live client the expired window no longer covers it.
+        plan = self.e.dispatch(apply=False)
+        self.assertEqual((plan[0]["action"], plan[0]["machine"]), ("spawn", "m2"))
 
-    def __exit__(self, *exc):
-        return self.stack.__exit__(*exc)
+    def test_a_running_foreign_client_keeps_demand_covered_after_the_window(self):
+        add_machine(self.db, "m2", slots=1)
+        process = self.foreign_client()
+        self.e.now = lambda: NOW + self.settle + 1
+        self.e.collect()
+        self.db.x("UPDATE machines SET probe_checked_at=?", (NOW + self.settle,))
+        self.assertEqual(self.e.dispatch(apply=False)[0]["action"], "covered")
+        process.kill()
+        process.wait()
+        self.assertEqual(self.e.dispatch(apply=False)[0]["action"], "spawn")
+
+    def forced_unblock_with_fence_hook(self, hook):
+        """Start a real attached client wired like _spawn, then force-unblock it after the window. `hook(client)` runs
+        right after the termination fence is written."""
+        from cipool import machines
+        end_client_on_cleanup(self, self.name)
+        machines.attached_launch(machines._run, ["sleep", "60"], "", name=self.name,
+                                 on_failure=lambda code, refused=False: self.e.launch_failures.put(
+                                     (self.name, "m1", code, self.e.now(), refused)))
+        client = machines._LAUNCH_CLIENTS[self.name][0]
+        self.db.x("UPDATE runners SET state='stopping'")
+        self.e.now = lambda: NOW + 300
+        real = self.e._extend_launch_window
+
+        def extend(name, since=None):
+            real(name, since)
+            if since is not None:
+                hook(client)
+        with mock.patch.object(self.e, "_extend_launch_window", side_effect=extend):
+            message = self.e.unblock(self.name, force=True)
+        return client, message
+
+    def test_drain_during_the_fence_write_signals_nothing_and_restores_the_window(self):
+        from cipool import machines
+        client, _message = self.forced_unblock_with_fence_hook(lambda _client: self.e.draining.set())
+        self.assertIsNone(client.poll(), "the client was signalled after drain began")
+        self.assertTrue(machines.launch_pending(self.name))
+        self.assertEqual(self.until(), NOW + self.settle, "the fence was taken down")
+        self.assertNotIn((self.name, "m1"), self.e.intentional_stops)
+        self.assertEqual(self.g.deleted, [])
+
+    def test_a_client_that_fails_on_its_own_during_the_fence_keeps_its_failure(self):
+        from cipool import machines
+
+        def fails_now(client):
+            client.kill()  # not the forced stop: the client dies while the fence is being written
+            deadline = time.time() + 5
+            while machines.launch_pending(self.name) and time.time() < deadline:
+                time.sleep(0.02)
+        self.db.x("UPDATE machines SET fail_count=0")
+        self.forced_unblock_with_fence_hook(fails_now)
+        self.assertNotIn((self.name, "m1"), self.e.intentional_stops, "no signal was sent, so nothing was intentional")
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 1, "the failure was kept")
 
 
 class LaunchClientIdentity(unittest.TestCase):
     """SIMULATED: a real local shell is the launch client; fake GitHub, fixed clock, no container engine."""
 
     def setUp(self):
-        self.e, self.db, self.g, self.sh = make_engine()
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        # File-backed, so a second connection can read what has been committed.
+        self.path = os.path.join(self.tmp, "cipool.db")
+        self.e, self.db, self.g, self.sh = make_engine(path=self.path)
         add_repo(self.db, "alice/app")
         add_machine(self.db, "m1", slots=1)
         queue_job(self.g, "alice/app", 1)
         self.e.collect()
-        self.tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.tmp, True)
         self.marker = os.path.join(self.tmp, "create-started")
         self.names = []
 
-    def dispatch(self):
+    def dispatch(self, command=None):
         from cipool import machines
         test = self
+        command = command or f': > "{test.marker}"; exec sleep 60'
 
         class Client:
-            def start(self, name, _repo, _jit, on_failure=None, on_spawn=None):
+            def start(self, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None):
                 test.names.append(name)
                 end_client_on_cleanup(test, name)
-                machines.attached_launch(machines._run, ["sh", "-c", f': > "{test.marker}"; exec sleep 60'], "",
-                                         on_failure=on_failure, name=name, on_spawn=on_spawn)
+                # on_exit is passed only when the engine supplies one.
+                machines.attached_launch(machines._run, ["sh", "-c", command], "", on_failure=on_failure, name=name,
+                                         on_spawn=on_spawn, **({"on_exit": on_exit} if on_exit else {}))
         with mock.patch("cipool.engine.executor_for", return_value=Client()):
             return self.e.dispatch(apply=True)
+
+    def committed_pid(self):
+        with contextlib.closing(sqlite3.connect(self.path)) as other:
+            return other.execute("SELECT launch_client_pid FROM runners").fetchone()[0]
+
+    def test_the_client_identity_is_durable_when_the_gate_opens(self):
+        from cipool import machines
+        at_gate = []
+        real_popen = machines.subprocess.Popen
+        test = self
+
+        class GateProbe:
+            """The client's stdin. Reads the committed PID, from a second connection, at the write that opens the gate."""
+            def __init__(self, process):
+                self.process, self.inner = process, process.stdin
+
+            def write(self, data):
+                if data.startswith(machines.GATE_OPEN):
+                    at_gate.append((test.committed_pid(), self.process.pid))
+                return self.inner.write(data)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.inner.close()
+
+            def __getattr__(self, attr):
+                return getattr(self.inner, attr)
+
+        def popen(args, *rest, **kwargs):
+            process = real_popen(args, *rest, **kwargs)
+            if list(args[:len(machines.LAUNCH_GATE)]) == list(machines.LAUNCH_GATE):
+                process.stdin = GateProbe(process)  # only the launch client; process_start's `ps` is left alone
+            return process
+        with mock.patch.object(machines.subprocess, "Popen", side_effect=popen):
+            self.dispatch()
+        self.assertEqual(len(at_gate), 1)
+        committed, pid = at_gate[0]
+        self.assertEqual(committed, pid, "the gate opened before the client identity was committed")
+
+    def test_drain_while_the_identity_is_written_keeps_the_gate_closed(self):
+        from cipool import machines
+        real = self.e._record_launch_client
+
+        def record_then_drain(name):
+            real(name)
+            self.e.draining.set()
+        with mock.patch.object(self.e, "_record_launch_client", side_effect=record_then_drain):
+            plan = self.dispatch()
+        self.assertEqual(plan[0]["action"], "wait")
+        deadline = time.time() + 5
+        while machines.launch_pending(self.names[0]) and time.time() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.2)
+        self.assertFalse(os.path.exists(self.marker), "the launch command ran after drain began")
+        self.assertEqual(self.db.one("SELECT state, never_launched, launch_until FROM runners"),
+                         {"state": "stopping", "never_launched": 1, "launch_until": None})
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 0, "the worker is not penalized")
+
+    def test_a_clean_exit_is_recorded_at_its_own_time_and_is_not_a_failure(self):
+        from cipool import machines
+        # Long enough to outlast the synchronous check, so the monitor thread sees the exit.
+        self.dispatch(command="sleep 0.5")
+        name = self.names[0]
+        deadline = time.time() + 5
+        while machines.launch_pending(name) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(machines.launch_pending(name))
+        settle = self.e._launch_settle_s()
+        # Much later, an unblock looks for the client. Its exit was at NOW, so the window runs from NOW.
+        self.e.now = lambda: NOW + 100
+        self.assertFalse(self.e._client_elsewhere(name))
+        self.assertEqual(self.db.one("SELECT launch_client_pid, launch_until FROM runners"),
+                         {"launch_client_pid": None, "launch_until": NOW + settle})
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count, backoff_until FROM machines"),
+                         {"fail_count": 0, "backoff_until": 0})
 
     def test_the_client_identity_is_committed_before_the_create_starts(self):
         from cipool import machines
@@ -911,7 +1063,7 @@ class ForcedUnblockAcrossProcesses(unittest.TestCase):
         names = []
 
         class HungClient:
-            def start(self, name, _repo, _jit, on_failure=None, on_spawn=None):
+            def start(self, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None):
                 names.append(name)
                 machines.attached_launch(machines._run, ["sleep", "60"], "", on_failure=on_failure, name=name,
                                          on_spawn=on_spawn)

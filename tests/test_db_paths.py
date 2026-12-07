@@ -196,5 +196,22 @@ class Alerts(unittest.TestCase):
         self.assertEqual(calls, [("machine_down", "m1", "again")])
 
 
+class Atomic(unittest.TestCase):
+    def check_rolls_back_ddl(self, d):
+        with self.assertRaises(sqlite3.OperationalError):
+            d.atomic([("CREATE TABLE made_in_batch(x)", ()), ("INSERT INTO no_such_table VALUES(1)", ())])
+        self.assertIsNone(d.one("SELECT name FROM sqlite_master WHERE name='made_in_batch'"),
+                          "a statement before the failure survived the rollback")
+
+    def test_a_failed_batch_rolls_back_ddl_in_memory(self):
+        d = DB(":memory:")
+        self.addCleanup(d._mem.close)
+        self.check_rolls_back_ddl(d)
+
+    def test_a_failed_batch_rolls_back_ddl_on_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.check_rolls_back_ddl(DB(os.path.join(tmp, "cipool.db")))
+
+
 if __name__ == "__main__":
     unittest.main()

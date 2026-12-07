@@ -265,7 +265,7 @@ class Dispatcher(unittest.TestCase):
         callbacks = []
 
         class AttachedBackend:
-            def start(self, _name, _repo, _jit, on_failure=None, on_spawn=None):
+            def start(self, _name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None):
                 callbacks.append(on_failure)
 
         queue_job(self.g, "alice/lo", 1)

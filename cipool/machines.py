@@ -545,20 +545,28 @@ TERMINATE_WAIT_S = 10
 TERMINATE_BOUND_S = 3 * TERMINATE_WAIT_S
 
 
-def terminate_launch(name, wait_s=TERMINATE_WAIT_S):
+def terminate_launch(name, wait_s=TERMINATE_WAIT_S, before_signal=None):
     """End every attached launch client this process runs for runner `name`, and wait for each to be reaped.
 
     SIGTERM first, then SIGKILL after `wait_s`. Returns True when no launch for `name` is still pending afterwards.
     Only an operator's forced cleanup uses it: automatic cleanup keeps waiting for the client to exit on its own.
+
+    before_signal: called once, under the client's reap lock, just before the first signal. If it returns false nothing
+    is signalled and the result is False. A client that has already exited is never signalled, so its exit (and the
+    failure its monitor reports) is not caused by this call and before_signal is not called for it.
     """
     with _PENDING_LOCK:
         clients = list(_LAUNCH_CLIENTS.get(name, ()))
+    signalled = False
     for process in clients:
         # Its monitor reaps it only under this lock, so while the lock is held an unreaped client keeps its group ID:
         # every signal below reaches this launch's group and no other. A client already reaped is not signalled.
         with _reap_lock(process):
-            if process.returncode is not None:
+            if process.returncode is not None or _leader_exited(process):
                 continue
+            if not signalled and before_signal is not None and not before_signal():
+                return False
+            signalled = True
             try:
                 # The launch runs in its own session, so the group holds the launch command and its runtime client too.
                 os.killpg(process.pid, signal.SIGTERM)
@@ -586,8 +594,11 @@ LAUNCH_GATE = ("sh", "-c", 'IFS= read -r gate && [ "$gate" = go ] && exec "$@"; 
 GATE_OPEN = b"go\n"
 
 
-def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None):
+def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None, on_exit=None):
     """Run a launch command with `input` on its stdin and leave it attached while the runner works.
+
+    on_exit: called, with no arguments, when the client exits cleanly (status 0) after it was let through the gate, so
+    the caller can record when it ended. A nonzero exit goes to on_failure instead.
 
     on_spawn: called once the client is running and tracked but before it may start anything (see LAUNCH_GATE). If it
     raises, the client is never let through and the error propagates.
@@ -674,7 +685,9 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
                 # Report the failure before releasing the pending mark: anyone who sees the mark gone can then find
                 # the exit already queued, so cleanup never acts on a stale launch window between the two.
                 try:
-                    if isinstance(exit_code, int) and exit_code != 0 and on_failure is not None:
+                    if exit_code == 0 and on_exit is not None:
+                        on_exit()
+                    elif isinstance(exit_code, int) and exit_code != 0 and on_failure is not None:
                         if refused(exit_code):
                             on_failure(exit_code, refused=True)
                         else:
@@ -711,7 +724,11 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
             finally:
                 release()
         raise
-    release()
+    try:
+        if code == 0 and on_exit is not None:
+            on_exit()
+    finally:
+        release()
     if refused(code):
         raise LaunchRefused(NO_BOUND_MESSAGE)
     if code:
@@ -753,10 +770,10 @@ class WorkerBackend:
         """Names of the CIPool runners present on the worker. Raises RuntimeError if it cannot tell."""
         raise NotImplementedError
 
-    def start(self, name, repo, jit, on_failure=None, on_spawn=None):
+    def start(self, name, repo, jit, on_failure=None, on_spawn=None, on_exit=None):
         """Start one ephemeral runner called `name` for `repo`, passing `jit` over stdin only.
 
-        on_spawn: see attached_launch."""
+        on_spawn, on_exit: see attached_launch."""
         raise NotImplementedError
 
     def stop(self, name):
@@ -864,7 +881,7 @@ class Executor(WorkerBackend):
             raise RuntimeError("Container list failed")
         return {x for x in r.stdout.split() if x}
 
-    def start(self, name, repo, jit, on_failure=None, on_spawn=None):
+    def start(self, name, repo, jit, on_failure=None, on_spawn=None, on_exit=None):
         if not NAME_RE.match(name):
             raise ValueError("bad runner name")
         c = self.cfg
@@ -900,11 +917,12 @@ class Executor(WorkerBackend):
         if lifetime is not None:
             cmd = with_lifetime_watchdog(self.engine, name, cmd, lifetime, late_create_s=self.late_create_s)
             refusal = NO_BOUND_EXIT
-        self._launch(cmd, input=jit + "\n", on_failure=on_failure, name=name, refusal_exit=refusal, on_spawn=on_spawn)
+        self._launch(cmd, input=jit + "\n", on_failure=on_failure, name=name, refusal_exit=refusal, on_spawn=on_spawn,
+                     on_exit=on_exit)
 
-    def _launch(self, cmd, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None):
+    def _launch(self, cmd, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None, on_exit=None):
         attached_launch(self.run, self._command(cmd), input, on_failure=on_failure, name=name,
-                        refusal_exit=refusal_exit, on_spawn=on_spawn)
+                        refusal_exit=refusal_exit, on_spawn=on_spawn, on_exit=on_exit)
 
     def stop(self, name):
         if NAME_RE.match(name):

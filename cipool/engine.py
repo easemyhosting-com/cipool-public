@@ -14,6 +14,11 @@ from .machines import (Executor, LaunchRefused, NAME_RE, NO_BOUND_MESSAGE, execu
                        launch_client_pids, launch_client_alive, process_start, terminate_launch, TERMINATE_BOUND_S, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
                        tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run)
 from .router import Router
+
+
+class _AdmissionWithdrawn(Exception):
+    """Admission (or the service itself) stopped while a launch client was being recorded, before its gate opened."""
+
 from .preview import RoutingPreview
 from .usage import settings as usage_settings, validate_settings as validate_usage_settings
 from . import bootstrap, capacity, health, kubernetes, recommend, usage
@@ -657,16 +662,19 @@ class Engine:
         # GitHub already assigned a job to is not an unresolved launch: completion clears its timestamps, but it
         # cannot take another job. Its worker slot stays reserved for cleanup without covering new demand. A row that
         # never reached the executor cannot produce a runner, so it keeps its slot but covers nothing.
-        # Only a launch whose window is still open can still produce a runner. The window ends at its durable
-        # launch_until, or one settle period after the spawn when none was recorded. After it, an unreachable runner
-        # must not keep queued demand covered, or dispatch waits on a worker that will never take the job.
-        for r in self.db.q("""SELECT r.*, m.allowed FROM runners r JOIN machines m ON m.name=r.machine
+        # Only a launch whose window is still open, or whose client is still running, can still produce a runner. The
+        # window ends at its durable launch_until, or one settle period after the spawn when none was recorded. After
+        # it, an unreachable runner with no live client must not keep queued demand covered, or dispatch waits on a
+        # worker that will never take the job.
+        for r in self.db.q("""SELECT r.*, m.allowed, COALESCE(r.launch_until, r.spawned_at + ?) > ? AS window_open
+                              FROM runners r JOIN machines m ON m.name=r.machine
                               WHERE r.state='stopping' AND r.job_started_at IS NULL AND r.deadline_at IS NULL
                                 AND r.never_launched=0 AND r.launch_outcome != ?
-                                AND COALESCE(r.launch_until, r.spawned_at + ?) > ?
                                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.repo=r.repo AND j.runner_name=r.name)""",
-                           (LAUNCH_FAILED, self._launch_settle_s(), self.now())):
-            covered.setdefault(r["repo"], []).append(r)
+                           (self._launch_settle_s(), self.now(), LAUNCH_FAILED)):
+            if (r["window_open"] or launch_pending(r["name"])
+                    or (r["launch_client_pid"] and launch_client_alive(r["launch_client_pid"], r["launch_client_start"]))):
+                covered.setdefault(r["repo"], []).append(r)
         active_by_repo = {r["repo"]: r["c"] for r in self.db.q(
             "SELECT repo, COUNT(*) c FROM runners WHERE state!='gone' GROUP BY repo")}
         plan = []
@@ -768,14 +776,22 @@ class Engine:
                 executor.late_create_s = self._launch_settle_s()
             self._extend_launch_window(name)
             attempted = True
-            # The failure event carries the client's exit time, which anchors the controller's launch window, and
-            # whether the launch's own preflight refused before starting anything. The client's identity is committed
-            # (on_spawn) before it may start a create: a controller that stops before that commit closes the client's
-            # stdin and the client exits without starting anything.
+            def record_then_recheck():
+                # The client's identity is committed before it may start a create: a controller that stops before that
+                # commit closes the client's stdin and the client exits without starting anything. Drain or a lost
+                # admission during that write leaves the gate closed the same way.
+                self._record_launch_client(name)
+                if self.draining.is_set() or not can_start_reserved_runner():
+                    raise _AdmissionWithdrawn()
+
+            # Each exit event carries the client's exit time, which anchors the controller's launch window. A failure
+            # also says whether the launch's own preflight refused before starting anything; a clean exit (code 0) is
+            # reported only for its time and is not a failure.
             executor.start(name, repo, jit,
                            on_failure=lambda code, refused=False: self.launch_failures.put(
                                (name, m["name"], code, self.now(), refused)),
-                           on_spawn=lambda: self._record_launch_client(name))
+                           on_spawn=record_then_recheck,
+                           on_exit=lambda: self.launch_failures.put((name, m["name"], 0, self.now(), False)))
             # The local client exiting does not prove the remote launch finished: keep the reservation for
             # a bounded window and let cleanup confirm absence on a later runtime read.
             self._extend_launch_window(name)
@@ -783,6 +799,10 @@ class Engine:
         except WriteRefused:
             # GitHub did not receive the registration request. Release the unused slot.
             self.db.x("DELETE FROM runners WHERE name=?", (name,))
+            return False
+        except _AdmissionWithdrawn:
+            # The gate stayed closed, so the client started nothing: keep the slot for cleanup, penalize nobody.
+            self._mark_never_launched(name)
             return False
         except (GHError, RuntimeError, ValueError, TimeoutError, OSError) as error:
             if attempted:
@@ -878,6 +898,7 @@ class Engine:
             event = self._unpersisted_exits[0]
             runner, machine = event[:2]
             failed_at = event[3] if len(event) > 3 and event[3] is not None else self.now()
+            # A clean exit (code 0) opens the window from its own time too; only the failure handling below skips it.
             extend = not ((len(event) > 4 and event[4]) or (runner, machine) in self.intentional_stops)
             self._persist_client_exit(runner, machine, failed_at, extend)
             self._exit_events.append(self._unpersisted_exits.pop(0))
@@ -900,7 +921,10 @@ class Engine:
             event = self._exit_events[0]
             runner, machine = event[:2]
             refused = len(event) > 4 and bool(event[4])
-            if (runner, machine) in self.intentional_stops:
+            if len(event) > 2 and event[2] == 0:
+                # A clean exit is not a failed launch. Its window and client record were persisted above.
+                self.intentional_stops.discard((runner, machine))
+            elif (runner, machine) in self.intentional_stops:
                 # The runner was stopped on purpose and stays reserved for deregistration retries. The worker
                 # launched and stopped it successfully, so it is not penalized for the client's exit.
                 self.intentional_stops.discard((runner, machine))
@@ -1010,14 +1034,19 @@ class Engine:
     def _stop_runner_container(self, executor, r, m):
         """Stop a runner's container and record the stop as intentional, apart from any launch failure.
 
-        The mark goes up before the stop so a client exit it causes is never read as a failed launch. If the
-        stop itself raises, the mark comes down: an exit after a failed stop is still unexpected."""
+        The mark goes up before the stop so a client exit it causes is never read as a failed launch. Only a client
+        this process still runs can be ended by the stop: one that has already exited queued its exit before its
+        pending mark was released, so that exit keeps its own classification. If the stop itself raises, the mark comes
+        down: an exit after a failed stop is still unexpected."""
         key = (r["name"], m["name"])
-        self.intentional_stops.add(key)
+        marked = launch_pending(r["name"])
+        if marked:
+            self.intentional_stops.add(key)
         try:
             executor.stop(r["name"])
         except BaseException:
-            self.intentional_stops.discard(key)
+            if marked:
+                self.intentional_stops.discard(key)
             raise
 
     def _cleanup_runner(self, r, m, force=False, can_apply=None, reconcile_runtime=False, end_client=False):
@@ -1048,12 +1077,29 @@ class Engine:
             # failed write below would leave only the expired window.
             previous = self.db.one("SELECT launch_until FROM runners WHERE name=?", (r["name"],))["launch_until"]
             self._extend_launch_window(r["name"], since=self.now() + TERMINATE_BOUND_S)
-            self.intentional_stops.add((r["name"], m["name"]))
-            if not terminate_launch(r["name"]):
-                # The client outlived the attempt, so a later exit is not confirmed to be this stop's: it gets the normal
-                # exit window and failure handling. It is still pending, which keeps the slot, so drop the fence.
-                self.intentional_stops.discard((r["name"], m["name"]))
+
+            def restore_window():
                 self.db.x("UPDATE runners SET launch_until=? WHERE name=?", (previous, r["name"]))
+
+            # Shutdown may have begun while the fence was being written.
+            if not allowed():
+                restore_window()
+                return False
+
+            def before_signal():
+                # Under the client's reap lock, just before the first signal: drain is checked once more, and only an
+                # exit this call causes is marked intentional. A client that already exited on its own is not signalled,
+                # so the failure its monitor reported keeps its classification.
+                if not allowed():
+                    return False
+                self.intentional_stops.add((r["name"], m["name"]))
+                return True
+            if not terminate_launch(r["name"], before_signal=before_signal):
+                # Drain stopped it before any signal, or the client outlived the attempt, so a later exit is not
+                # confirmed to be this stop's: it gets the normal exit window and failure handling. It is still pending,
+                # which keeps the slot, so drop the fence.
+                self.intentional_stops.discard((r["name"], m["name"]))
+                restore_window()
                 return False
             # Ending the client does not cancel a create request it already sent: the daemon or API server can still
             # create the runner after both reads below. Open a fresh window from the termination so the final check

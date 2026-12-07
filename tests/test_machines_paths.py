@@ -17,15 +17,31 @@ def res(code=0, out="", err=""):
 
 
 
-def _session_members(sid):
-    """PIDs of every process in session `sid`, including any that moved to their own process group (GNU `timeout`
-    does, so a bounded runtime call is not in the launch's group)."""
+def _process_states():
+    """(pid, state letter) for every process. A zombie's state is Z."""
     if os.path.isdir("/proc"):
-        pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
-    else:
-        pids = [int(p) for p in subprocess.run(["ps", "-A", "-o", "pid="], capture_output=True, text=True).stdout.split()]
+        found = []
+        for p in os.listdir("/proc"):
+            if not p.isdigit():
+                continue
+            try:
+                with open(f"/proc/{p}/stat") as f:
+                    found.append((int(p), f.read().rsplit(")", 1)[1].split()[0]))
+            except (OSError, IndexError):
+                pass
+        return found
+    lines = subprocess.run(["ps", "-A", "-o", "pid=,stat="], capture_output=True, text=True).stdout.splitlines()
+    return [(int(pid), stat[:1]) for pid, stat in (line.split(None, 1) for line in lines if line.strip())]
+
+
+def _session_members(sid):
+    """PIDs of every live process in session `sid`, including any that moved to their own process group (GNU `timeout`
+    does, so a bounded runtime call is not in the launch's group). A zombie has exited: where nothing reaps orphans (a
+    container whose PID 1 does not), an exited watchdog stays listed with its session ID, so it is not counted."""
     members = []
-    for pid in pids:
+    for pid, state in _process_states():
+        if state == "Z":
+            continue
         try:
             if os.getsid(pid) == sid:
                 members.append(pid)
@@ -727,6 +743,37 @@ class ForcedClientTermination(unittest.TestCase):
             self.assertTrue(machines.terminate_launch(name, wait_s=0.2))
         killpg.assert_not_called()
 
+    def test_before_signal_can_stop_termination_before_any_signal(self):
+        name = "r-drain-before-signal"
+        machines.attached_launch(machines._run, ["sleep", "60"], "", name=name)
+        process = machines._LAUNCH_CLIENTS[name][0]
+        self.addCleanup(machines.terminate_launch, name, 2)
+        calls = []
+        with mock.patch.object(machines.os, "killpg") as killpg:
+            self.assertFalse(machines.terminate_launch(name, wait_s=2,
+                                                       before_signal=lambda: calls.append(1) or False))
+        killpg.assert_not_called()
+        self.assertEqual(calls, [1])
+        self.assertIsNone(process.poll())
+        self.assertTrue(machines.launch_pending(name))
+
+    def test_a_client_that_exited_unreaped_is_not_signalled_and_not_claimed(self):
+        # It exited on its own (its monitor has not reaped it yet): that exit was not caused by this termination.
+        name = "r-exited-unreaped"
+        process = subprocess.Popen(["sh", "-c", "exit 3"], start_new_session=True)
+        process.cipool_reap_lock = __import__("threading").Lock()
+        machines._LAUNCH_CLIENTS[name] = [process]
+        self.addCleanup(machines._LAUNCH_CLIENTS.pop, name, None)
+        self.addCleanup(process.wait)
+        deadline = time.time() + 5
+        while not machines._leader_exited(process) and time.time() < deadline:
+            time.sleep(0.02)
+        claimed = []
+        with mock.patch.object(machines.os, "killpg") as killpg:
+            self.assertTrue(machines.terminate_launch(name, wait_s=0.2, before_signal=lambda: claimed.append(1) or True))
+        killpg.assert_not_called()
+        self.assertEqual(claimed, [])
+
 
 class LaunchGate(unittest.TestCase):
     """A real local shell is the launch client. Nothing talks to a container engine."""
@@ -770,15 +817,27 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
         process = machines._LAUNCH_CLIENTS[name][0]
 
         def end():
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            process.wait()
+            # The fixture's client is only `sleep`, so stopping it needs no group signal. Once it is reaped its group ID
+            # may belong to another process group, which must not be signalled.
+            with machines._reap_lock(process):
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
             machines._LAUNCH_CLIENTS.pop(name, None)
             machines._PENDING_LAUNCHES.pop(name, None)
         self.addCleanup(end)
         return process
+
+    def test_teardown_sends_no_group_signal_after_the_client_was_reaped(self):
+        name = "r-no-waitid-teardown"
+        with mock.patch.object(machines.os, "waitid", side_effect=AttributeError, create=True):
+            process = self.start_client(name)
+            self.assertTrue(machines.terminate_launch(name, wait_s=2))
+        self.assertIsNotNone(process.returncode)
+        # The group ID may now belong to an unrelated group: the fixture's own teardown must not signal it.
+        with mock.patch.object(machines.os, "killpg") as killpg:
+            self.doCleanups()
+        killpg.assert_not_called()
 
     def test_termination_is_not_kept_waiting_behind_the_monitor(self):
         import threading
@@ -816,6 +875,20 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
         self.assertIsNotNone(process.returncode)
         # SIGTERM ended the leader and the exit check reaped it; its group ID may be reused, so no SIGKILL follows.
         self.assertEqual(sent, [signal.SIGTERM])
+
+
+class SessionMembers(unittest.TestCase):
+    def test_a_zombie_is_not_a_live_session_member(self):
+        # Linux keeps an unreaped process's session ID readable; macOS refuses getsid for it. Model the Linux case.
+        process = subprocess.Popen(["true"], start_new_session=True)
+        self.addCleanup(process.wait)
+        deadline = time.time() + 5
+        while dict(_process_states()).get(process.pid) != "Z" and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(dict(_process_states()).get(process.pid), "Z")
+        real_getsid = os.getsid
+        with mock.patch.object(os, "getsid", side_effect=lambda pid: process.pid if pid == process.pid else real_getsid(pid)):
+            self.assertEqual(_session_members(process.pid), [])
 
 
 class LaunchTeardown(unittest.TestCase):
