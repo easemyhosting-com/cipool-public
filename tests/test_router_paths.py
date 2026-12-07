@@ -956,6 +956,20 @@ class RouterPaths(unittest.TestCase):
         self.assertEqual(self.g.jobs_[9876][0]["status"], "queued")
         self.assertTrue(self.db.one("SELECT 1 FROM alerts WHERE kind='fleet-offline' AND key='alice'"))
 
+    def test_filtered_run_does_not_clear_owner_alert_while_a_sibling_has_no_worker(self):
+        add_repo(self.db, "alice/a2")
+        self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}
+        self.db.x("UPDATE machines SET allowed='alice/a1' WHERE name='m1'")  # only a1 has a worker
+        full = {row["repo"]: row for row in self.r.run(apply=True, owner_filter="alice")}
+        self.assertEqual(full["alice/a2"]["target"], "fleet")
+        open_alert = "SELECT 1 FROM alerts WHERE kind='fleet-offline' AND key='alice' AND resolved_at IS NULL"
+        self.assertTrue(self.db.one(open_alert))
+
+        rows = self.r.run(apply=True, repo_filter="alice/a1")
+        self.assertEqual([r["repo"] for r in rows], ["alice/a1"])
+        self.assertEqual(rows[0]["target"], "fleet")
+        self.assertTrue(self.db.one(open_alert), "a filtered run must not clear an alert for a2's missing worker")
+
     def test_can_apply_false_blocks_write_before_any_github_call(self):
         rows = self.r.run(apply=True, owner_filter="alice", can_apply=lambda: False)
         self.assertEqual(writes(self.g), [])

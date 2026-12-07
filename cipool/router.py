@@ -1236,6 +1236,15 @@ class Router:
             return False, detail
         return changed, reason
 
+    def _owner_scope_offline(self, o, reserve, used):
+        """Whether any repository in the owner's full routed scope is exhausted with no eligible worker."""
+        for repo in self._routed_repos(o):
+            online = self.pool_online(repo["full_name"])
+            target, _reason = self._target(o, reserve, used, online, self._repo_last_target(o, repo))
+            if target == "fleet" and not online:
+                return True
+        return False
+
     def _route(self, o, repos, apply, reserve, can_apply, used, source, *, observation=None):
         login = o["login"]
         if observation is not None and (usage_ledger.month_key(observation.observed_at)
@@ -1259,7 +1268,8 @@ class Router:
             if exhausted_without_eligible_worker and remaining <= 0:
                 self.db.raise_alert("fleet-offline", login, f"{login}: allowance exhausted and no pool machine online",
                                     self.notify if apply else None)
-            else:
+            elif remaining > 0 or not self._owner_scope_offline(o, reserve, used):
+                # A filtered run sees only its own repositories; clear the owner alert only when no sibling is unserved.
                 self.db.resolve_alert("fleet-offline", login)
         res = []
         # Repositories the deadline deferred go first, earliest deferral first, so a fixed write budget cannot starve
