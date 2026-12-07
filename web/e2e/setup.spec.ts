@@ -80,7 +80,8 @@ test("P2: App creation reaches the controller, which refuses without App credent
   await form.getByLabel("App name").fill("cipool-e2e");
   const sent = page.waitForRequest((r) => r.url().endsWith("/api/v1/github-app") && r.method() === "POST");
   await form.getByRole("button", { name: "Create on GitHub" }).click();
-  expect((await sent).postDataJSON()).toEqual({ owner: "alice", name: "cipool-e2e", organization: false });
+  // The default visibility is private (CRED-06); the request carries it explicitly.
+  expect((await sent).postDataJSON()).toEqual({ owner: "alice", name: "cipool-e2e", organization: false, visibility: "private" });
   await expect(form.getByRole("alert")).toHaveText("GitHub App authentication is unavailable on this controller.");
 });
 
