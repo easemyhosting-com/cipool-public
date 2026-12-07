@@ -10,10 +10,11 @@ from unittest import mock
 from prometheus_client import REGISTRY
 
 from cipool.github import GHError, ts
-from cipool.router import HOSTED, Router, fleet_value, hosted_minutes
+from cipool.router import HOSTED, QuotaUsage, Router, RoutingObservation, fleet_value, hosted_minutes
 from cipool.server import apply_change
 from cipool.usage import DAY, HISTORY_LOOKBACK
-from test_cipool import NOW, add_machine, add_repo, make_engine
+from cipool.usage import CompletedScan
+from test_cipool import NOW, add_machine, add_repo, make_engine, queue_job
 
 PERIOD = datetime.datetime.fromtimestamp(NOW, datetime.timezone.utc)
 BASELINE = "2026-01-01T00:00:00Z"  # updated_at the fake GitHub reports unless a test changes it
@@ -816,6 +817,106 @@ class RouterPaths(unittest.TestCase):
         self.db.x("UPDATE machines SET capacity_checked_at=NULL")
         self.r.run(apply=True, owner_filter="alice")
         self.assertEqual(self.g.vars["alice/a1"], HOSTED)
+
+    def test_worker_reserved_for_other_repo_does_not_make_this_repo_eligible(self):
+        self.db.x("UPDATE machines SET allowed='bob/b1' WHERE name='m1'")
+        self.assertTrue(self.r.pool_online())
+        self.assertFalse(self.r.pool_online("alice/a1"))
+        rows = self.r.run(apply=True, repo_filter="alice/a1")
+        self.assertEqual(rows[0]["target"], "hosted")
+        self.assertIn("no pool machine online", rows[0]["reason"])
+        self.assertEqual(self.g.vars["alice/a1"], HOSTED)
+
+    def test_worker_allow_list_routes_each_repo_independently(self):
+        add_repo(self.db, "alice/a2")
+        self.db.x("UPDATE machines SET allowed='alice/a1' WHERE name='m1'")
+        rows = {row["repo"]: row for row in self.r.run(apply=True, owner_filter="alice")}
+        self.assertEqual(rows["alice/a1"]["target"], "fleet")
+        self.assertEqual(rows["alice/a2"]["target"], "hosted")
+        self.assertEqual(self.g.vars["alice/a1"], fleet_value())
+        self.assertEqual(self.g.vars["alice/a2"], HOSTED)
+
+    def test_disabled_draining_and_stale_workers_are_not_eligible(self):
+        self.db.x("UPDATE machines SET enabled=0 WHERE name='m1'")
+        self.assertFalse(self.r.pool_online("alice/a1"))
+        self.db.x("UPDATE machines SET enabled=1,probe_checked_at=? WHERE name='m1'", (NOW - 1000,))
+        self.assertFalse(self.r.pool_online("alice/a1"))
+
+    def test_stale_usage_estimate_requires_capacity_allowed_for_a_selected_repo(self):
+        owner = self.db.one("SELECT * FROM owners WHERE login='alice'")
+        scan = CompletedScan(NOW - 1000, ("alice/a1",), (("alice/a1", None),))
+        quota = QuotaUsage(1900, 1900, 0)
+        repo = self.db.one("SELECT * FROM repos WHERE full_name='alice/a1'")
+        self.db.x("UPDATE machines SET allowed='bob/b1' WHERE name='m1'")
+        self.assertFalse(self.r._estimate_supports_write(owner, [repo], 200, quota, scan))
+        self.db.x("UPDATE machines SET allowed='alice/a1' WHERE name='m1'")
+        self.assertTrue(self.r._estimate_supports_write(owner, [repo], 200, quota, scan))
+
+    def test_backoff_and_stale_capacity_workers_are_not_eligible(self):
+        self.db.x("UPDATE machines SET allowed='alice/a1' WHERE name='m1'")
+        self.assertTrue(self.r.pool_online("alice/a1"))
+        self.db.x("UPDATE machines SET backoff_until=? WHERE name='m1'", (NOW + 60,))
+        self.assertFalse(self.r.pool_online("alice/a1"))
+        self.db.x("UPDATE machines SET backoff_until=0 WHERE name='m1'")
+        self.r.cfg["placement"] = {"enabled": True}
+        self.db.x("UPDATE machines SET capacity_checked_at=NULL WHERE name='m1'")
+        self.assertFalse(self.r.pool_online("alice/a1"))
+        self.db.x("UPDATE machines SET capacity_checked_at=? WHERE name='m1'", (NOW,))
+        self.assertTrue(self.r.pool_online("alice/a1"))
+
+    def test_missing_required_fleet_label_is_not_eligible(self):
+        self.r.cfg["fleet_labels"] = ["self-hosted", "fleet", "approved"]
+        self.assertFalse(self.r.pool_online("alice/a1"))
+
+    def test_transient_saturation_keeps_healthy_worker_routable(self):
+        self.db.x("INSERT INTO runners(name,machine,repo,state) VALUES('busy','m1','bob/b1','busy')")
+        self.assertTrue(self.r.pool_online("alice/a1"))
+        rows = self.r.run(apply=True, repo_filter="alice/a1")
+        self.assertEqual(rows[0]["target"], "fleet")
+        self.assertEqual(self.g.vars["alice/a1"], fleet_value())
+
+    def test_stale_estimate_write_rechecks_repository_specific_capacity(self):
+        scan = CompletedScan(NOW - 1000, ("alice/a1",), (("alice/a1", None),))
+        observation = RoutingObservation(scan.cutoff, "auto", scan, 1900, 200)
+        with mock.patch.object(self.r.ledger, "is_current", return_value=True):
+            self.db.x("UPDATE machines SET allowed='bob/b1' WHERE name='m1'")
+            self.assertFalse(self.r._write_allowed("alice", "alice/a1", None, "fleet", None,
+                                                   observation, deadline=False))
+            self.db.x("UPDATE machines SET allowed='alice/a1' WHERE name='m1'")
+            self.assertTrue(self.r._write_allowed("alice", "alice/a1", None, "fleet", None,
+                                                  observation, deadline=False))
+
+    def test_unknown_usage_holds_existing_target_when_worker_is_ineligible(self):
+        self.db.x("UPDATE owners SET last_target='fleet' WHERE login='alice'")
+        self.db.x("UPDATE repos SET ci_runner=? WHERE full_name='alice/a1'", (fleet_value(),))
+        self.db.x("UPDATE machines SET allowed='bob/b1' WHERE name='m1'")
+        with mock.patch.object(self.r, "_billing", return_value=(None, "billing usage unreadable")):
+            rows = self.r.run(apply=True, repo_filter="alice/a1")
+        self.assertEqual(rows[0]["target"], "fleet")
+        self.assertIn("usage unknown: holding existing routing", rows[0]["reason"])
+        self.assertEqual(writes(self.g), [])
+
+    def test_unknown_usage_holds_each_repos_route_when_owner_targets_differ(self):
+        add_repo(self.db, "alice/a2")
+        self.db.x("UPDATE machines SET allowed='alice/a1' WHERE name='m1'")
+        self.db.x("UPDATE repos SET ci_runner=? WHERE full_name='alice/a1'", (fleet_value(),))
+        self.db.x("UPDATE repos SET ci_runner=? WHERE full_name='alice/a2'", (HOSTED,))
+        self.db.x("UPDATE owners SET last_target='hosted' WHERE login='alice'")
+        with mock.patch.object(self.r, "_billing", return_value=(None, "billing usage unreadable")):
+            rows = {row["repo"]: row for row in self.r.run(apply=True, owner_filter="alice")}
+        self.assertEqual(rows["alice/a1"]["target"], "fleet")
+        self.assertEqual(rows["alice/a2"]["target"], "hosted")
+        self.assertEqual(writes(self.g), [])
+
+    def test_exhausted_allowance_keeps_future_pool_target_and_does_not_change_queued_jobs(self):
+        self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}
+        self.db.x("UPDATE machines SET allowed='bob/b1' WHERE name='m1'")
+        queue_job(self.g, "alice/a1", 9876)
+        rows = self.r.run(apply=True, repo_filter="alice/a1")
+        self.assertEqual(rows[0]["target"], "fleet")
+        self.assertIn("allowance exhausted", rows[0]["reason"])
+        self.assertEqual(self.g.jobs_[9876][0]["status"], "queued")
+        self.assertTrue(self.db.one("SELECT 1 FROM alerts WHERE kind='fleet-offline' AND key='alice'"))
 
     def test_can_apply_false_blocks_write_before_any_github_call(self):
         rows = self.r.run(apply=True, owner_filter="alice", can_apply=lambda: False)
