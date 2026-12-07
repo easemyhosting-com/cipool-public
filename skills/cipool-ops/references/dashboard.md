@@ -133,8 +133,9 @@ Use this for an authorized canary or any check that a pooled job actually ran on
 1. Inspect the dry-run placement first and limit admission to the private canary only.
 2. Use a worker-specific label so the job proves the intended backend, then verify the running job in GitHub and the
    matching pod, container, or runner process on the worker.
-3. Return to dry run after the run, disable canary admission, and confirm the runner is gone from GitHub and from the
-   worker.
+3. After the run, keep the controller live: disable canary admission and drain the worker, then wait until no tracked
+   runners remain and the runner is gone from GitHub and from the worker. Only then switch to dry run; dry run does
+   not reap runners ([drain guide](../../../docs/guides/rollback-and-drain.md#switch-back-to-dry-run)).
 4. Restore the previous repository variable value, or remove the canary-only value if none existed before.
 5. A job with explicit pool labels proves dispatch and execution. Verify automatic routing, active-job drain, and
    hosted fallback as separate results; do not treat one as evidence for another.
