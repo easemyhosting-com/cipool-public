@@ -213,6 +213,19 @@ class AppAuth:
         self._inst_id[owner] = d["id"]
         return d["id"]
 
+    def repository_installation(self, repo):
+        """Look up the configured App's installation for one validated OWNER/REPO."""
+        return self._api("GET", f"/repos/{repo}/installation", self.jwt())
+
+    def read_installation_repository(self, installation_id, repo):
+        """Read one repository with a temporary, repository-scoped metadata token."""
+        jwt = self.jwt()
+        status, data = self._api("POST", f"/app/installations/{int(installation_id)}/access_tokens", jwt,
+                                 {"repositories": [repo.split("/")[1]], "permissions": {"metadata": "read"}})
+        if status != 201:
+            return status, None
+        return self._api("GET", f"/repos/{repo}", data["token"])
+
     def invalidate_installation(self, owner):
         self._inst_id.pop(owner, None)
         self._inst_tok.pop(owner, None)

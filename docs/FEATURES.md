@@ -93,13 +93,13 @@ What operators pull is current, identified and checkable.
 
 ### F06 · Admission and readiness profile
 *fix/extend · P0 · Phase 0-1 · J-01, J-08*
-One readiness check, shared by the UI, API and CLI, decides whether live mode is allowed.
+The CLI reports scoped readiness evidence. A shared readiness decision for the UI, API and CLI is planned.
 **Complete when:** live mode is refused on the server unless image, runtime, isolation, workflow, credential, billing and reachability checks pass. Each result shows separately with how to fix it. The first container canary requires verified rootless Linux and the approved profile. Keep exceptions out of this acceptance path.
 
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
 | FIX-06 | Extend existing runner-config validation into one scoped readiness and live-intent decision | P0 | M | PARTIAL | API, CLI, startup with a live flag and saved live mode check readiness. Dry mode and explicit manual rollback remain accessible |
-| CTL-02 | Reuse existing checks in a readiness report, callable by the CLI | P0 | M | NEW | It covers App and repository access, rootless mode, the egress probe, disk, image version and pull, host keys, permissions, Tailscale version and the `gh` fallback |
+| CTL-02 | Reuse existing checks in a readiness report, callable by the CLI | P0 | M | SIMULATED | `cipool readiness` reports App and repository access, rootless mode, egress, disk, cached image version and pull evidence, host keys, permissions, Tailscale version and the `gh` fallback. Egress and registry pull remain unknown pending evidence. Verify the selected profile on real services |
 | ISO-03 | Egress and isolation probe from a throwaway container | P0 | S | NEW | It reports tailnet, LAN, metadata and sibling reachability. Anything reachable fails readiness |
 | ISO-04 | Verify rootless admission for the initial Linux profile | P0 | S+check | PARTIAL | A rootful or unknown worker fails that canary profile. Other profiles need separate acceptance |
 
