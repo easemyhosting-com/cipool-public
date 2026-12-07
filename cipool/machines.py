@@ -83,7 +83,7 @@ def worker_lifetime_seconds(cfg):
 # then perl's alarm (present on macOS and Linux), and otherwise the call unbounded.
 BOUND = ("b() { if command -v timeout >/dev/null 2>&1; then timeout -k 5 30 \"$@\"; "
          "elif command -v perl >/dev/null 2>&1; then perl -e 'my $p = fork; if (!$p) { exec @ARGV; exit 127 } "
-         "$SIG{ALRM} = sub { kill 9, $p }; alarm 30; waitpid $p, 0; exit($? >> 8)' \"$@\"; else \"$@\"; fi; }")
+         "$SIG{ALRM} = sub { kill 9, $p }; alarm 30; waitpid $p, 0; exit($? & 127 ? 124 : $? >> 8)' \"$@\"; else \"$@\"; fi; }")
 
 
 def with_lifetime_watchdog(engine, name, run_cmd, seconds):

@@ -232,9 +232,10 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None):
                                         AND accessible=1""", (identity, row["owner"], row["github_id"])).fetchone()
                 if not eligible:
                     return "kept"
-                c.execute("DELETE FROM manual_recoveries WHERE repo=?", (identity,))
+                # Only records of the admitted identity are cleared; a record for an earlier repository of this name stays.
+                c.execute("DELETE FROM manual_recoveries WHERE repo=? AND github_id IS ?", (identity, row["github_id"]))
                 c.execute("UPDATE managed_variables SET recovery_pending=0,recovery_status='' "
-                          "WHERE repo=? AND recovery_pending=1", (identity,))
+                          "WHERE repo=? AND recovery_pending=1 AND github_id IS ?", (identity, row["github_id"]))
                 return "cleared"
             result = _atomic(db, readmit)
         if result == "fenced":

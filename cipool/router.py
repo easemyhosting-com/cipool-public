@@ -518,7 +518,9 @@ class Router:
                          VALUES(?,?,?,?,?,?,?,NULL) ON CONFLICT(repo) DO UPDATE SET owner=excluded.owner,
                          github_id=excluded.github_id,value=excluded.value,updated_at=excluded.updated_at,
                          baseline_updated_at=NULL,
-                         recovery_pending=MAX(managed_variables.recovery_pending,excluded.recovery_pending),
+                         recovery_pending=CASE WHEN managed_variables.github_id IS excluded.github_id
+                             THEN MAX(managed_variables.recovery_pending,excluded.recovery_pending)
+                             ELSE excluded.recovery_pending END,
                          recovery_status=CASE WHEN excluded.recovery_pending=1 THEN 'pending'
                                               ELSE managed_variables.recovery_status END""",
                       (repo, login, github_id, value, self.now(), requested, "pending" if requested else ""))
@@ -761,8 +763,8 @@ class Router:
                         result = client.request(owner, "PATCH", f"/repos/{repo}/actions/variables/{VARIABLE}",
                                                 {"name": VARIABLE, "value": HOSTED}, before_send=guard)
                     except GHError as error:
-                        if error.status == 0:
-                            # No HTTP answer: the PATCH may still apply. Keep the fence until the grace period ends.
+                        if error.status == 0 or error.status >= 500:
+                            # No answer or a server error: the PATCH may still apply. Keep the fence until the grace ends.
                             with _INFLIGHT_LOCK:
                                 _UNSETTLED.add(attempt)
                         else:
@@ -1157,6 +1159,8 @@ class Router:
         earlier = self.db.one("SELECT started_at FROM routing_write_intents WHERE repo=?", (repo,))
         if earlier is not None and self.now() - earlier["started_at"] < FENCE_GRACE_SECONDS:
             return False  # The earlier unsettled write may still land; this one waits for the grace period.
+        if self.db.one("SELECT 1 FROM recovery_write_fences WHERE repo=?", (repo,)) is not None:
+            return False  # A hosted recovery PATCH may still land; a pool write now would be overwritten or overwrite it.
         self._begin_write_intent(login, repo, github_id, value)
         try:
             sent = self.gh.set_variable(login, repo, value, allow=allowed)

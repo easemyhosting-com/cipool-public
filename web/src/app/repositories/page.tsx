@@ -109,7 +109,7 @@ function RepoRow({ repo, fleetLabels, action, reviewedIds }: { repo: Repo; fleet
             // The server reports when no automatic write could be queued; show its manual steps, not a generic success.
             (result) => result.recovery === "manual" && result.message
               ? `${repo.full_name} disabled. ${result.message}`
-              : `${repo.full_name} disabled; hosted recovery requested.`,
+              : `${repo.full_name} disabled. Hosted recovery is queued for manual confirmation: set CI_RUNNER to the JSON string "ubuntu-latest" in GitHub, then use Confirm hosted.`,
             () => api.setRepo(repo.full_name, { enabled: false, restore_hosted: true, github_id: reviewedId }))}>
           {repo.enabled ? "Disable and restore hosted" : "Restore hosted"}
         </Button>
