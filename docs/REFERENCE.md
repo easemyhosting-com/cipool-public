@@ -73,6 +73,7 @@ Everything in the dashboard is also in the CLI:
 | `owner NAME --allowance N --reserve N --hysteresis N` | Billing per account (dashboard API also accepts `usage_mode`: `auto` or `estimate`) |
 | `router [--apply] [--owner X] [--repo Y]` | Preview routing, or reconcile a full repo name with `--apply` while in live mode |
 | `readiness --repo OWNER/REPO --worker NAME` | Report evidence for one rootless Linux Docker worker and repository |
+| `readiness --configured` | Evaluate the configured live profile with the same required checks as a live request |
 | `queue` | Show jobs, their IDs, priority, and assigned runner when known |
 | `prioritize JOB_ID [--undo]` | Move a queued pool request up the provisioning order for up to an hour |
 | `mode live\|dry` | Global safety switch |
@@ -115,7 +116,9 @@ the worker uses. The required `worker_rootless` row passes only after a fresh pr
 a Linux Docker daemon on a local Unix socket that reports `name=rootless` in its security options. Rootful
 operation fails the check. Missing or unreadable evidence leaves it unknown. Cached heartbeat mode and
 the bootstrap setting cannot pass the check. With rootless mode verified, the report checks available space on
-the Docker data filesystem and inspects the cached digest and runner-version label.
+the Docker data filesystem and inspects the cached digest and runner-version label. These checks and the
+egress probe use the socket that passed the rootless check, so a Docker context change during the report
+cannot mix evidence from two daemons.
 Use `--min-free-gib N` to set the disk threshold for this report. The default is 5 GiB.
 Tailscale-discovered workers require a version reported by the connected controller daemon.
 Check runner and Tailscale versions against their applicable support and advisory information.
@@ -155,6 +158,47 @@ pull evidence is still unavailable to the report, so the current report remains 
 available checks pass. The egress probe does not pull its image or register a runner. The command makes no routing,
 mode, permission or admission changes. See the [canary checklist](ROADMAP.md#phase-1--one-owner-approved-live-canary)
 for real worker verification and approval.
+
+### Live mode and startup
+
+Configure one private repository and one rootless Linux Docker worker in the controller's config. Copy the
+appropriate approved listening fixtures into the private configuration. These addresses are examples.
+
+```toml
+[readiness]
+repository = "OWNER/CANARY"
+worker = "WORKER"
+egress_targets = [
+  "tailnet=192.0.2.10:443",
+  "lan=192.0.2.11:443",
+  "metadata=192.0.2.12:80",
+  "sibling=192.0.2.13:443",
+  "host=192.0.2.14:443",
+]
+```
+
+`cipool readiness --configured` uses fresh App, worker and egress probes with the default 5 GiB disk threshold.
+It also checks that the repository and its owner are enabled, the private repository is accessible and its
+workflow is marked trusted, the worker is enabled with slots and permits the repository, and other
+repositories and workers are disabled. Set `auto_enable_private = false`. The report changes no settings,
+admission or routing. Keep the controller in dry run while the required `image_pull` check has no evidence source.
+Verify billing access, the runner's supported version and stdin contract, and the rollback plan as part of
+the separate [owner approval checklist](guides/going-live.md#before-you-start).
+
+With owner approval and all required checks passing, use
+`cipool mode live --confirm-live 'GO LIVE OWNER/CANARY WORKER'` or type the same phrase in Settings.
+Both HTTP mode routes accept `{"live":true,"confirmation":"GO LIVE OWNER/CANARY WORKER"}` with the
+`X-CiPool: 1` header. HTTP 409 includes the readiness report if live mode is refused.
+Keep the scope and runner configuration identical in the CLI and running controller.
+
+`cipool serve --live --confirm-live 'GO LIVE OWNER/CANARY WORKER'` requests fresh live approval at startup.
+Ordinary startup rechecks the saved approval and its scope before the service loops start. With missing
+approval, an unavailable probe or any failed required check, it starts dry and logs the report. Dry run does not
+reap tracked runners, so drain workers before restarting or upgrading a live controller; if runners remain,
+startup opens a `live-parked-runners` alert ([manual cleanup](guides/rollback-and-drain.md#switch-back-to-dry-run)).
+`cipool serve --dry`, `cipool mode dry` and `{"live":false}` each discard saved approval without readiness checks.
+The CLI emergency dry command can run with the database alone if controller configuration cannot load.
+See [rollback](guides/rollback-and-drain.md#roll-back-a-repository) for restoring existing GitHub variables.
 
 ## How it works
 
@@ -413,7 +457,8 @@ Still to verify:
 - GitHub automatically cancels self-hosted jobs after [24 hours in the queue](https://docs.github.com/en/actions/reference/limits).
 
 After verifying the image and workflow, run `cipool auth check` and `cipool router --repo OWNER/CANARY`.
-Enable one machine and use `cipool mode live` followed by `cipool router --apply --repo OWNER/CANARY`.
+Enable one machine and check `cipool readiness --configured`. Proceed only with owner approval and passing readiness.
+Use `cipool mode live --confirm-live 'GO LIVE OWNER/CANARY WORKER'`, then `cipool router --apply --repo OWNER/CANARY`.
 Run a trusted canary and confirm the runner name in the GitHub job view. Switch back to dry and delete the
 variable to check the hosted fallback on a fresh run.
 

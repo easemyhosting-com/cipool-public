@@ -249,7 +249,7 @@ def onboarding(snapshot, cfg):
                        f"{_plural(sum(int(m['slots']) for m in enabled_workers), 'slot')}"),
         "review_routing": "Verify each enabled workflow, then preview routing",
         "go_live": "Live" if snapshot.get("live") else (
-            "Needs owner approval" if runner_ready else "Needs a verified, digest-pinned runner image"),
+            "Needs scoped readiness and owner approval" if runner_ready else "Needs a verified, digest-pinned runner image"),
     }
     steps, active_set = [], False
     for sid, title, done in checks:

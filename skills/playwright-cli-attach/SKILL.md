@@ -29,4 +29,15 @@ Use the browser surface requested by the user and follow the host's browser tool
 - Capture only the evidence needed for the result. Callback URLs, device codes, browser storage, cookies, and raw network logs can contain credentials. Report only the resulting status or callback path without its query. Remove task-generated sensitive captures from the scratch directory.
 - If the CLI attaches to the wrong profile, detach that named session and use the intended profile before retrying. Close task-created tabs or detach only the named session when done, subject to the user's request to keep it for the next step. Preserve other tabs, browser profiles, and sessions.
 
+### Device authorization without leaking codes
+
+- Confirm the signed-in account before using a device code. Use `tab-list`, select the intended tab, and take a fresh
+  `snapshot` before interacting; navigation or a tab switch invalidates old element references.
+- Treat device codes like credentials. Do not print them with `eval`, leave them in page snapshots, or paste them into
+  chat. Keep the owner in the signed-in GitHub session and have them enter the code there. If the code would need to
+  move between isolated sessions, stop and have the owner enter it directly; do not stage it in a terminal, process
+  argument, or chat.
+- After approval or denial, verify only the resulting status in the source app. Remove task-generated page and console
+  captures that may contain codes or callback state. Close only the task-created tab or named session.
+
 For the CIPool GitHub App flow and acceptance checks, read [CIPool operations](../cipool-ops/SKILL.md).
