@@ -103,7 +103,10 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds):
                 f"sleep {int(seconds)} & p=$!; "
                 f"wait $p && {{ c; while kill -0 $m 2>/dev/null; do sleep 1; c; done; c; }} "
                 f") </dev/null >/dev/null 2>&1 &")
-    absent = f"out=$({engine} ps -aq --filter {shlex.quote('name=^' + name + '$')}) && [ -z \"$out\" ]"
+    # The launch shell's own absence check is bounded like the watchdog's: a hung runtime must not keep the foreground
+    # launch attached. A timed-out check fails, so the watchdog keeps its deadline.
+    absent = (f"t=''; command -v timeout >/dev/null 2>&1 && t='timeout 30'; "
+              f"out=$($t {engine} ps -aq --filter {shlex.quote('name=^' + name + '$')}) && [ -z \"$out\" ]")
     return f"m=$$; {watchdog} w=$!; {run_cmd}; s=$?; {absent} && kill $w 2>/dev/null; exit $s"
 
 

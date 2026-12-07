@@ -8,6 +8,7 @@ import {
   OkSchema,
   OnboardingSchema,
   RecommendationsSchema,
+  RepoSaveSchema,
   TailscaleConnectSchema,
   RoutingPreviewStatusSchema,
   WorkerBootstrapSchema,
@@ -73,6 +74,8 @@ export interface MachineChanges {
 }
 
 export interface RepoChanges {
+  /** The GitHub ID the operator reviewed. The server refuses the change if inventory now holds a different repository. */
+  github_id?: number | null;
   enabled?: boolean;
   restore_hosted?: boolean;
   workflow_verified?: boolean;
@@ -110,7 +113,7 @@ export const api = {
   enableMachine: ({ name, slots }: { name: string; slots: number }) => post("machine", { name, enabled: true, slots }, OkSchema),
   /** One validated change to a worker; the controller applies all fields or none. */
   setMachine: (name: string, changes: MachineChanges) => post("machine", { name, ...changes }, OkSchema),
-  setRepo: (fullName: string, changes: RepoChanges) => post("repo", { full_name: fullName, ...changes }, OkSchema),
+  setRepo: (fullName: string, changes: RepoChanges) => post("repo", { full_name: fullName, ...changes }, RepoSaveSchema),
   /** Read-only on GitHub: verifies the repository ID and CI_RUNNER, then clears a blocked hosted recovery without re-admitting. */
   confirmHosted: (fullName: string) => post("repo-confirm-hosted", { full_name: fullName }, OkSchema),
   setOwner: (login: string, changes: OwnerChanges) => post("owner", { login, ...changes }, OkSchema),

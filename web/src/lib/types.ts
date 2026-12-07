@@ -197,8 +197,10 @@ export const RepoSchema = z.object({
   concurrent_jobs: time,
   ci_runner: text,
   workflow_verified: flag,
-  recovery_pending: flag.default(0),
-  recovery_status: z.string().default(""),
+  // An explicit null means "no recovery record"; an omitted field is treated the same way.
+  recovery_pending: flag.nullish().transform((value) => value ?? 0),
+  recovery_status: z.string().nullish().transform((value) => value ?? ""),
+  github_id: z.number().int().nullish().transform((value) => value ?? null),
 });
 export const JobSchema = z.object({
   id: z.number().int(),
@@ -302,6 +304,13 @@ export const FleetStateSchema = z.object({
 });
 
 export const OkSchema = z.object({ ok: z.literal(true) });
+/** A repository save. A disable-and-restore that could not queue automatic recovery reports the manual steps. */
+export const RepoSaveSchema = z.object({
+  ok: z.literal(true),
+  disabled: z.boolean().optional(),
+  recovery: z.string().optional(),
+  message: z.string().optional(),
+});
 /** One row of a dry-run router pass (POST /api/v1/router, which never writes to GitHub). */
 export const RouterRowSchema = z.object({
   owner: z.string(),

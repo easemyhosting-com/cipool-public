@@ -50,9 +50,13 @@ class StaticTokens:
 
 
 class FakeApp:
-    def __init__(self, configured=True, user="app-user-tok", inst="app-inst-tok", owners=()):
+    def __init__(self, configured=True, user="app-user-tok", inst="app-inst-tok", owners=(), saved=False):
         self._configured, self._user, self._inst, self._owners = configured, user, inst, list(owners)
+        self._saved = saved  # Settings exist but the key is unreadable right now (configured is False).
         self.invalidated = []
+
+    def config(self):  # Saved App settings; `configured` additionally needs a readable key.
+        return {"app_id": 42, "pem_path": "/unused"} if self._configured or self._saved else None
 
     def configured(self): return self._configured
     def user_token(self, owner): return self._user
@@ -173,6 +177,11 @@ class Provider(EnvCase):
         self.assertEqual(TokenProvider(gh_ok, FakeApp(user=None)).resolve("demo-owner", "plan"), ("gh", "gh-tok"))
         self.assertEqual(TokenProvider(gh_ok, FakeApp(user=None)).resolve("demo-owner", "user"), ("gh", "gh-tok"))
         self.assertEqual(TokenProvider(gh_ok, FakeApp(configured=False)).resolve("demo-owner"), ("gh", "gh-tok"))
+        # Saved App settings with an unreadable key fail closed for repository work, but not for user-scoped reads.
+        self.assertEqual(TokenProvider(gh_ok, FakeApp(configured=False, saved=True)).resolve("demo-owner"),
+                         ("app-unavailable", None))
+        self.assertEqual(TokenProvider(gh_ok, FakeApp(configured=False, saved=True)).resolve("demo-owner", "user"),
+                         ("gh", "gh-tok"))
         self.assertEqual(TokenProvider(gh_no).resolve("demo-owner"), ("none", None))
         tp = TokenProvider(gh_ok)
         self.assertEqual((tp.token("demo-owner"), tp.kind("demo-owner")), ("gh-tok", "gh"))

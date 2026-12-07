@@ -32,7 +32,8 @@ function Caps({ repo, action }: { repo: Repo; action: Action }) {
     <form className="grid grid-cols-2 gap-3 border-t border-line pt-3 sm:grid-cols-4"
       onSubmit={(e) => {
         e.preventDefault();
-        if (valid && dirty) void action.run(key, `Saved priority and caps for ${repo.full_name}.`, () => api.setRepo(repo.full_name, changes));
+        if (valid && dirty) void action.run(key, `Saved priority and caps for ${repo.full_name}.`,
+          () => api.setRepo(repo.full_name, { ...changes, github_id: repo.github_id }));
       }}>
       {CAPS.map((c) => (
         <NumberField key={c.key} label={c.label} min={c.min} max={c.max} hint={c.hint} value={values[c.key] ?? ""}
@@ -91,7 +92,7 @@ function RepoRow({ repo, fleetLabels, action }: { repo: Repo; fleetLabels: strin
           <Button size="sm" variant={repo.enabled ? "secondary" : "primary"} disabled={action.pending !== null}
             aria-label={`${repo.enabled ? "Disable" : "Enable"} ${repo.full_name}`}
             onClick={() => void action.run(`enable:${repo.full_name}`, `${repo.full_name} ${repo.enabled ? "disabled" : "enabled"}.`,
-              () => api.setRepo(repo.full_name, { enabled: !repo.enabled }))}>
+              () => api.setRepo(repo.full_name, { enabled: !repo.enabled, github_id: repo.github_id }))}>
             {repo.enabled ? "Disable" : "Enable"}
           </Button>
         ) : null}
@@ -99,8 +100,12 @@ function RepoRow({ repo, fleetLabels, action }: { repo: Repo; fleetLabels: strin
             CIPool has a recorded CI_RUNNER write for this repository and otherwise returns the manual steps. */}
         <Button size="sm" variant="secondary" disabled={action.pending !== null}
           aria-label={`${repo.enabled ? "Disable and restore hosted" : "Restore hosted"} for ${repo.full_name}`}
-          onClick={() => void action.run(`restore:${repo.full_name}`, `${repo.full_name} disabled; hosted recovery requested.`,
-            () => api.setRepo(repo.full_name, { enabled: false, restore_hosted: true }))}>
+          onClick={() => void action.run(`restore:${repo.full_name}`,
+            // The server reports when no automatic write could be queued; show its manual steps, not a generic success.
+            (result) => result.recovery === "manual" && result.message
+              ? `${repo.full_name} disabled. ${result.message}`
+              : `${repo.full_name} disabled; hosted recovery requested.`,
+            () => api.setRepo(repo.full_name, { enabled: false, restore_hosted: true, github_id: repo.github_id }))}>
           {repo.enabled ? "Disable and restore hosted" : "Restore hosted"}
         </Button>
         {repo.recovery_pending ? (
@@ -117,7 +122,7 @@ function RepoRow({ repo, fleetLabels, action }: { repo: Repo; fleetLabels: strin
             aria-label={`${verificationAction} for ${repo.full_name}`}
             onClick={() => void action.run(`verify:${repo.full_name}`,
               repo.workflow_verified ? `Workflow verification revoked for ${repo.full_name}.` : `Workflow verified for ${repo.full_name}.`,
-              () => api.setRepo(repo.full_name, { workflow_verified: !repo.workflow_verified }))}>
+              () => api.setRepo(repo.full_name, { workflow_verified: !repo.workflow_verified, github_id: repo.github_id }))}>
             {verificationAction}
           </Button>
         ) : null}

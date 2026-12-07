@@ -138,7 +138,8 @@ describe("Repositories page", () => {
     await userEvent.type(minutes, "15");
     await userEvent.click(save);
     await waitFor(() => expect(posts).toHaveLength(1));
-    expect(posts[0]!.body).toEqual({ full_name: "alice/api", priority: 7, max_slots: 2, expected_job_minutes: 15 });
+    // The save carries the GitHub ID the operator reviewed, so the server can refuse a replacement repository.
+    expect(posts[0]!.body).toEqual({ full_name: "alice/api", priority: 7, max_slots: 2, expected_job_minutes: 15, github_id: null });
   });
 
   it("shows the controller's reason when a change is rejected", async () => {

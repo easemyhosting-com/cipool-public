@@ -180,7 +180,9 @@ class ExecutorPaths(unittest.TestCase):
         self.assertIn("sleep 4500 & p=$!; wait $p && { c; while kill -0 $m 2>/dev/null; do sleep 1; "
                       "c; done; c; } ) </dev/null", cmd)
         self.assertIn("docker run -i --rm --name r1 ", cmd)
-        self.assertIn("out=$(docker ps -aq --filter 'name=^r1$') && [ -z \"$out\" ] && kill $w 2>/dev/null; exit $s", cmd)
+        # The launch shell's own absence check is bounded by timeout when the worker has it.
+        self.assertIn("t=''; command -v timeout >/dev/null 2>&1 && t='timeout 30'; "
+                      "out=$($t docker ps -aq --filter 'name=^r1$') && [ -z \"$out\" ] && kill $w 2>/dev/null; exit $s", cmd)
         self.assertLess(cmd.index("docker run"), cmd.rindex("ps -aq"))
         self.assertNotIn("SECRETJIT", cmd)
         self.assertEqual(rec.calls[0][1], "SECRETJIT\n")

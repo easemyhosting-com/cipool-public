@@ -594,10 +594,15 @@ class Engine:
         # GitHub already assigned a job to is not an unresolved launch: completion clears its timestamps, but it
         # cannot take another job. Its worker slot stays reserved for cleanup without covering new demand. A row that
         # never reached the executor cannot produce a runner, so it keeps its slot but covers nothing.
+        # Only a launch whose window is still open can still produce a runner. The window ends at its durable
+        # launch_until, or one settle period after the spawn when none was recorded. After it, an unreachable runner
+        # must not keep queued demand covered, or dispatch waits on a worker that will never take the job.
         for r in self.db.q("""SELECT r.*, m.allowed FROM runners r JOIN machines m ON m.name=r.machine
                               WHERE r.state='stopping' AND r.job_started_at IS NULL AND r.deadline_at IS NULL
                                 AND r.never_launched=0
-                                AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.repo=r.repo AND j.runner_name=r.name)"""):
+                                AND COALESCE(r.launch_until, r.spawned_at + ?) > ?
+                                AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.repo=r.repo AND j.runner_name=r.name)""",
+                           (self._launch_settle_s(), self.now())):
             covered.setdefault(r["repo"], []).append(r)
         active_by_repo = {r["repo"]: r["c"] for r in self.db.q(
             "SELECT repo, COUNT(*) c FROM runners WHERE state!='gone' GROUP BY repo")}
@@ -1225,8 +1230,11 @@ class Engine:
             "owners": owners,
             "repos": self.db.q("""SELECT r.full_name,r.owner,r.private,r.archived,r.enabled,r.priority,r.max_slots,
                                r.expected_job_minutes,r.concurrent_jobs,r.ci_runner,r.workflow_verified,r.accessible,
+                               r.github_id,
                                CASE WHEN v.recovery_pending=1 OR EXISTS(SELECT 1 FROM manual_recoveries m
-                                   WHERE m.repo=r.full_name) THEN 1 ELSE 0 END AS recovery_pending,
+                                   WHERE m.repo=r.full_name)
+                                   OR EXISTS(SELECT 1 FROM routing_write_intents i
+                                   WHERE i.repo=r.full_name) THEN 1 ELSE 0 END AS recovery_pending,
                                COALESCE(v.recovery_status,'') AS recovery_status
                                FROM repos r LEFT JOIN managed_variables v ON v.repo=r.full_name
                                ORDER BY r.enabled DESC, r.priority DESC, r.full_name"""),

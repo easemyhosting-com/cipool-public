@@ -234,6 +234,7 @@ class RoutingObservation:
 class Router:
     def __init__(self, db, gh, cfg, notify=None, now=None):
         self.db, self.gh, self.cfg, self.notify = db, gh, cfg, notify
+        self._deferred_notifications = []
         self.now = now or time.time
         self.ledger = usage_ledger.Ledger(db, gh, cfg, self.now)
         self._turn = 0  # Which account goes first; only a full, unfiltered cycle advances it.
@@ -314,6 +315,28 @@ class Router:
     def run(self, apply=False, owner_filter=None, repo_filter=None, can_apply=None, *, begin_preview=None,
             rotate=True):
         """rotate=False (routing previews) leaves the account rotation of scheduled cycles unchanged."""
+        try:
+            return self._run_with_preview(apply=apply, owner_filter=owner_filter, repo_filter=repo_filter,
+                                          can_apply=can_apply, begin_preview=begin_preview, rotate=rotate)
+        finally:
+            # Recovery notifications wait until the routing write window has closed, so a slow notifier cannot use it.
+            self._send_deferred_notifications()
+
+    def _defer_notify(self, kind, key, detail):
+        self._deferred_notifications.append((kind, key, detail))
+
+    def _send_deferred_notifications(self):
+        pending, self._deferred_notifications = self._deferred_notifications, []
+        for kind, key, detail in pending:
+            if self.notify is None:
+                continue
+            try:
+                self.notify(kind, key, detail)
+            except Exception:
+                pass  # A failed notification keeps its alert open; the alert itself was already recorded.
+
+    def _run_with_preview(self, apply=False, owner_filter=None, repo_filter=None, can_apply=None, *, begin_preview=None,
+                          rotate=True):
         with self.db.operation("router"):
             if begin_preview is not None and not begin_preview():
                 return []
@@ -435,7 +458,7 @@ class Router:
             "routing-write-ambiguous", repo,
             f"{repo}: a CIPool CI_RUNNER write may have reached GitHub, but {why}. CIPool does not treat the current "
             f"value as its own, so disable-and-restore cannot recover it automatically; {MANUAL_RESTORE}",
-            self.notify)
+            self._defer_notify)
 
     def _begin_write_intent(self, login, repo, github_id, value):
         """Record the intent. An earlier ambiguous record is kept in `prior` so a failed attempt cannot erase it."""
@@ -478,7 +501,7 @@ class Router:
         if _atomic(self.db, drop):
             self.db.raise_alert("hosted-recovery", repo,
                                 f"{repo}: disabled while a routing write was pending; the write was not sent, so "
-                                f"CIPool has no recorded write to restore. {MANUAL_RESTORE}", self.notify)
+                                f"CIPool has no recorded write to restore. {MANUAL_RESTORE}", self._defer_notify)
 
     def _confirm_write(self, login, repo, github_id, value):
         """Record a confirmed write and remove its intent together, honoring a restore requested while it was sent."""
@@ -670,6 +693,11 @@ class Router:
                     break
                 observed = self._bounded(recovery_deadline, self._read_variable, client, owner, repo)
                 if observed is not None and observed["value"] == HOSTED:
+                    # The variable read is not the identity proof: confirm the name still belongs to the reviewed
+                    # repository before accepting the hosted value as this recovery's result.
+                    if not self._bounded(recovery_deadline, self._same_repository, client, item):
+                        self._recovery_status(repo, identity_blocked)
+                        continue
                     self._complete_recovery(repo, HOSTED)
                     continue
                 if observed is None:
@@ -776,7 +804,7 @@ class Router:
 
     def _recovery_status(self, repo, detail):
         self.db.x("UPDATE managed_variables SET recovery_status=? WHERE repo=?", (detail, repo))
-        self.db.raise_alert("hosted-recovery", repo, detail, self.notify)
+        self.db.raise_alert("hosted-recovery", repo, detail, self._defer_notify)
 
     def confirm_hosted(self, repo):
         """Owner action after a manual fix: verify by reading GitHub that CI_RUNNER is hosted, then clear CIPool's
@@ -790,12 +818,26 @@ class Router:
                 return "A routing cycle is running. Retry when it finishes."
             if repo in self._reconcile_fences():
                 return FENCED
-            managed = self.db.one("SELECT * FROM managed_variables WHERE repo=? AND recovery_pending=1", (repo,))
-            intent = self.db.one("SELECT * FROM routing_write_intents WHERE repo=?", (repo,))
-            manual = self.db.one("SELECT * FROM manual_recoveries WHERE repo=?", (repo,))
             current = self.db.one("SELECT owner, github_id FROM repos WHERE full_name=?", (repo,))
+            if current is None:
+                return "The recorded repository identity no longer matches inventory; refresh inventory and review it."
+            # Records belong to one repository identity. A record left by an earlier repository with this name must
+            # not be selected for the current one, so every lookup is bound to the current owner and GitHub ID.
+            ident = (current["owner"], current["github_id"])
+            managed = self.db.one("""SELECT * FROM managed_variables WHERE repo=? AND owner=? AND github_id IS ?
+                                     AND recovery_pending=1""", (repo, *ident))
+            intent = self.db.one("SELECT * FROM routing_write_intents WHERE repo=? AND owner=? AND github_id IS ?",
+                                 (repo, *ident))
+            manual = self.db.one("SELECT * FROM manual_recoveries WHERE repo=? AND owner=? AND github_id IS ?",
+                                 (repo, *ident))
             record = managed or intent or manual
             if record is None:
+                # A record for this name under another identity is not ours to confirm, and must be reviewed first.
+                other = self.db.one("""SELECT 1 FROM managed_variables WHERE repo=? AND recovery_pending=1
+                                       UNION ALL SELECT 1 FROM routing_write_intents WHERE repo=?
+                                       UNION ALL SELECT 1 FROM manual_recoveries WHERE repo=?""", (repo, repo, repo))
+                if other is not None:
+                    return "The recorded repository identity no longer matches inventory; refresh inventory and review it."
                 return "This repository has no pending hosted recovery or unconfirmed CIPool write."
             if record["github_id"] is None:
                 return ("CIPool did not record this repository's GitHub ID; refresh inventory, then use "

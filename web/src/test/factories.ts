@@ -22,7 +22,7 @@ export const job = (over: Partial<Job> = {}): Job => ({
 });
 
 export const repo = (over: Partial<Repo> = {}): Repo => ({
-  full_name: "acme/api", owner: "acme", private: 1, archived: 0, accessible: 1, enabled: 1, priority: 5, max_slots: 0,
+  github_id: 1, full_name: "acme/api", owner: "acme", private: 1, archived: 0, accessible: 1, enabled: 1, priority: 5, max_slots: 0,
   expected_job_minutes: 6, concurrent_jobs: 1, ci_runner: '["self-hosted", "fleet"]', workflow_verified: 1,
   recovery_pending: 0, recovery_status: "", ...over,
 });

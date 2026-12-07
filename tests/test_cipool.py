@@ -575,6 +575,21 @@ class Safety(unittest.TestCase):
         recovery = db.one("SELECT recovery_pending,recovery_status FROM managed_variables")
         self.assertEqual(recovery, {"recovery_pending": 1, "recovery_status": "pending"})
 
+    def test_stale_dashboard_action_cannot_change_a_replacement_repository(self):
+        e, db, *_ = make_engine(); add_repo(db, "alice/a")
+        db.x("UPDATE repos SET github_id=7,enabled=1,workflow_verified=1 WHERE full_name='alice/a'")
+        # The operator reviewed ID 9 under this name, but inventory now holds ID 7 (or the reverse).
+        message = apply_change(db, "repo", {"full_name": "alice/a", "enabled": False, "restore_hosted": True,
+                                            "github_id": 9})
+        self.assertIn("changed in inventory", message)
+        self.assertIn("changed in inventory", apply_change(db, "repo", {"full_name": "alice/a", "workflow_verified": False,
+                                                                         "github_id": 9}))
+        self.assertEqual(db.one("SELECT enabled,workflow_verified FROM repos"), {"enabled": 1, "workflow_verified": 1})
+        self.assertEqual(db.q("SELECT * FROM managed_variables"), [])
+        # The same reviewed identity still changes the repository.
+        self.assertIsNone(apply_change(db, "repo", {"full_name": "alice/a", "workflow_verified": False, "github_id": 7}))
+        self.assertEqual(db.one("SELECT workflow_verified FROM repos")["workflow_verified"], 0)
+
     def test_cannot_enable_public_repo(self):
         e, db, *_ = make_engine(); add_repo(db, "alice/pub", enabled=0, private=0)
         self.assertIn("public", apply_change(db, "repo", {"full_name": "alice/pub", "enabled": True}))

@@ -78,11 +78,13 @@ NO_MANAGED_WRITE = ("Repository disabled, but CIPool has no recorded CI_RUNNER w
                     + _sentence(MANUAL_RESTORE))
 
 
-def _restore_hosted(db, identity, owner):
+def _restore_hosted(db, identity, owner, github_id):
     """Disable the repository and queue hosted recovery in one transaction.
 
-    Returns "fenced", "missing", "queued", "unknown-outcome" or "no-managed-write". The last two commit the disable
-    and record an identity-bound manual recovery that only Confirm hosted can clear; no automatic write follows.
+    The disable matches the owner and GitHub ID the operator reviewed, so a replacement repository under the same
+    name is never disabled. Returns "fenced", "missing" (no such repository or it was replaced), "queued",
+    "unknown-outcome" or "no-managed-write". The last two commit the disable and record an identity-bound manual
+    recovery that only Confirm hosted can clear; no automatic write follows.
     """
     # When no routing cycle holds the router lock, hold it so no write starts during the transaction. When a cycle
     # is running, a write it is sending records the restore request at completion (Router._confirm_write).
@@ -90,11 +92,9 @@ def _restore_hosted(db, identity, owner):
         def work(c):
             if c.execute("SELECT 1 FROM recovery_write_fences WHERE repo=?", (identity,)).fetchone():
                 return "fenced"
-            if not c.execute("UPDATE repos SET enabled=0,workflow_verified=0 WHERE full_name=?",
-                             (identity,)).rowcount:
+            if not c.execute("UPDATE repos SET enabled=0,workflow_verified=0 WHERE full_name=? AND owner=? AND github_id IS ?",
+                             (identity, owner, github_id)).rowcount:
                 return "missing"
-            current = c.execute("SELECT github_id FROM repos WHERE full_name=?", (identity,)).fetchone()
-            github_id = current["github_id"]
             if c.execute("""UPDATE managed_variables SET recovery_pending=1,recovery_status='pending'
                             WHERE repo=? AND owner=? AND github_id IS ?""",
                          (identity, owner, github_id)).rowcount:
@@ -150,13 +150,17 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None):
     row = db.one(f"SELECT * FROM {table} WHERE {key}=?", (identity,))
     if not row:
         return f"unknown {kind}"
+    # A dashboard action names the GitHub ID it reviewed. If discovery has since put a different repository under the
+    # same name, the action is stale and must not change the replacement.
+    if kind == "repo" and d.get("github_id") is not None and d.get("github_id") != row["github_id"]:
+        return "This repository changed in inventory since it was shown; refresh and review the replacement first."
 
     changes = {}
     restore_hosted = d.get("restore_hosted", False) if kind == "repo" else False
     if kind == "repo" and type(restore_hosted) is not bool:
         return "restore_hosted must be true or false"
     for field, value in d.items():
-        if field == key:
+        if field == key or (field == "github_id" and kind == "repo"):
             continue
         rule = fields.get(field, bool if field == "enabled" else None)
         if field == "restore_hosted" and kind == "repo":
@@ -185,7 +189,7 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None):
         # Restore wins over any enable or workflow_verified in the same payload: it only ever disables.
         # The disable, the recovery intent and the restore request on an in-flight routing write commit together,
         # so neither a concurrent enable nor the completion of a routing write can land between them.
-        result = _restore_hosted(db, identity, row["owner"])
+        result = _restore_hosted(db, identity, row["owner"], row["github_id"])
         if result == "fenced":
             return FENCED
         if result == "missing":
