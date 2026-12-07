@@ -23,8 +23,11 @@ Before any GitHub authorization, tell the human which person must act and point 
 ### Route jobs by contract, not by guesswork
 
 - Never let an LLM or an ad-hoc heuristic choose where a CI job runs. Route by the workflow's explicit requirements
-  and static GitHub labels: jobs that need a cluster runtime to the Kubernetes lane, jobs that need a Docker daemon
-  to the Docker lane.
+  and static GitHub labels: jobs that need a cluster runtime go to the Kubernetes lane.
+- A Docker worker runs the runner in a container; it does not give the job a Docker daemon. The built-in executor
+  exposes no Docker socket and starts no nested daemon, so keep jobs that use `services:`, `container:` or
+  `docker build` hosted ([going live](../../docs/guides/going-live.md)). Route them to a lane only after verifying
+  in-job daemon access on that lane; a static label alone does not provide it.
 - A self-hosted scale-set job uses the scale-set name as its exact `runs-on` label. Do not assume it also advertises
   `self-hosted`, an OS, or an architecture label. Confirm live labels before requiring them.
 - A single repository-wide runner variable works when every job has the same runtime needs. It cannot distinguish

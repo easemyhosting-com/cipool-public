@@ -177,6 +177,30 @@ class LiveGateTests(unittest.TestCase):
         self.assertFalse(self.db.is_live())
 
 
+    def test_parked_live_with_tracked_runners_alerts_until_live_returns(self):
+        self.assertTrue(self.decide()["ready"])
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('cipool-a',?,?,'busy',1)",
+                  (WORKER, REPO))
+        with patch.object(readiness, "report", return_value={"checks": [UNKNOWN]}):
+            self.assertFalse(live.startup(self.e)["ready"])
+        self.assertFalse(self.db.is_live())
+        alert = self.db.one("SELECT detail FROM alerts WHERE kind=? AND resolved_at IS NULL", (live.PARKED,))
+        self.assertIn("1 tracked runner", alert["detail"])
+
+        with patch.object(readiness, "report", return_value={"checks": [PASS]}):
+            self.assertTrue(live.startup(self.e, requested=True, provided=PHRASE)["ready"])
+        self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind=? AND resolved_at IS NULL", (live.PARKED,)))
+
+    def test_parked_live_without_runners_or_dry_start_raises_no_alert(self):
+        self.assertTrue(self.decide()["ready"])
+        with patch.object(readiness, "report", return_value={"checks": [UNKNOWN]}):
+            live.startup(self.e)
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('cipool-b',?,?,'busy',1)",
+                  (WORKER, REPO))
+        self.assertIsNone(live.startup(self.e))
+        self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind=?", (live.PARKED,)))
+
+
 class ConfiguredReportTests(unittest.TestCase):
     def test_configured_cli_is_read_only_and_uses_same_report(self):
         with tempfile.TemporaryDirectory() as directory:

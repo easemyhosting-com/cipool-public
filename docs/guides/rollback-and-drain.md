@@ -55,6 +55,14 @@ Select **Switch to dry run** on **Settings** (no confirmation is needed), or run
 live work: no runner starts and no variable writes. A GitHub or Docker operation already in flight may finish.
 `CI_RUNNER` keeps its last value, so repositories that the router moved to the pool stay there until you delete it.
 
+Dry run does not reap or unblock runners. Drain every worker and wait until no tracked runners remain before
+switching a live controller to dry run, restarting it, or upgrading it. On restart, a saved live mode is parked in
+dry run and returns only when the scoped readiness report passes. If runners were still tracked, the
+`live-parked-runners` alert opens. Clean up by hand: on the worker, list containers as shown in
+[Drain a worker](#drain-a-worker) and run `docker rm -f NAME` for each, then remove the matching self-hosted
+runners under the repository's **Settings** > **Actions** > **Runners** in GitHub. The runner rows stay in
+**Stopping** until the first reap after live mode returns; no new runner starts in dry run.
+
 ## Roll back a repository
 
 ```sh

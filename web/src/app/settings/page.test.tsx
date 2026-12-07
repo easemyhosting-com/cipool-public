@@ -90,6 +90,31 @@ describe("Settings page", () => {
     expect(await section("Controller mode")).not.toHaveTextContent("Set [readiness] in config.toml");
   });
 
+  it("drops a refused report once the configured scope changes", async () => {
+    withState((d) => {
+      d.live_blocker = "";
+      d.live_confirmation = PHRASE;
+    });
+    routes["/api/v1/mode"] = { status: 409, body: {
+      error: "Live mode refused.",
+      readiness: { repository: "example/app", worker: "worker-a", checks: [
+        { check: "worker_rootless", scope: "worker-a", status: "fail", reason: "Select the rootless context.", required: true },
+      ] },
+    } };
+    render(<SettingsPage />);
+    await userEvent.click(await screen.findByRole("button", { name: "Go live…" }));
+    await userEvent.type(screen.getByLabelText(/Type GO LIVE/), PHRASE);
+    // The controller restarts with a new [readiness] scope before the page refreshes after the refusal.
+    withState((d) => {
+      d.live_blocker = "";
+      d.live_confirmation = "GO LIVE example/other worker-b";
+    });
+    await userEvent.click(screen.getByRole("button", { name: "Yes, go live" }));
+    expect(await screen.findByText("Not saved: Live mode refused.")).toBeInTheDocument();
+    expect(await screen.findByLabelText(/Type GO LIVE example\/other worker-b/)).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Failed or unknown readiness checks" })).not.toBeInTheDocument();
+  });
+
   it("shows readiness failures without naming scope when scope is unavailable", async () => {
     withState((d) => {
       d.live_blocker = "";

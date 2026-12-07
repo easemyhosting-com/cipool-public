@@ -32,14 +32,16 @@ function ReadinessScopeHint() {
 function Mode({ data, action }: { data: FleetState; action: Action }) {
   const [confirming, setConfirming] = useState(false);
   const [typed, setTyped] = useState("");
-  const [failed, setFailed] = useState<FleetState["live_readiness"]>(null);
+  // A refusal belongs to the scope it was requested for; a restart with a new [readiness] scope discards it.
+  const [failed, setFailed] = useState<{ phrase: string | null; report: FleetState["live_readiness"] } | null>(null);
   const launchButton = useRef<HTMLButtonElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
   const restoreFocus = useRef(false);
   const busy = action.pending !== null;
   const phrase = data.live_confirmation;
   const showConfirmation = confirming && !data.live && !data.live_blocker && Boolean(phrase);
-  const readiness = failed ?? data.live_readiness;
+  const refused = failed !== null && failed.phrase === phrase ? failed.report : null;
+  const readiness = refused ?? data.live_readiness;
   useEffect(() => {
     if (showConfirmation) {
       cancelButton.current?.focus();
@@ -61,7 +63,7 @@ function Mode({ data, action }: { data: FleetState; action: Action }) {
       try {
         return await api.setLiveMode(typed);
       } catch (error) {
-        setFailed(liveReadinessError(error));
+        setFailed({ phrase, report: liveReadinessError(error) });
         throw error;
       }
     }, false);
@@ -127,7 +129,7 @@ function Mode({ data, action }: { data: FleetState; action: Action }) {
       )}
       {readiness && (
         <div className="flex flex-col gap-2 text-[13px]">
-          {failed && (!failed.repository || !failed.worker) && <ReadinessScopeHint />}
+          {refused && (!refused.repository || !refused.worker) && <ReadinessScopeHint />}
           <p className="font-semibold">Readiness checks{readiness.repository && readiness.worker
             ? ` for ${readiness.repository} on ${readiness.worker}` : ""}</p>
           <ul className="space-y-2" aria-label="Failed or unknown readiness checks">

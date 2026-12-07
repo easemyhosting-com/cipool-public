@@ -193,7 +193,9 @@ Keep the scope and runner configuration identical in the CLI and running control
 
 `cipool serve --live --confirm-live 'GO LIVE OWNER/CANARY WORKER'` requests fresh live approval at startup.
 Ordinary startup rechecks the saved approval and its scope before the service loops start. With missing
-approval, an unavailable probe or any failed required check, it starts dry and logs the report.
+approval, an unavailable probe or any failed required check, it starts dry and logs the report. Dry run does not
+reap tracked runners, so drain workers before restarting or upgrading a live controller; if runners remain,
+startup opens a `live-parked-runners` alert ([manual cleanup](guides/rollback-and-drain.md#switch-back-to-dry-run)).
 `cipool serve --dry`, `cipool mode dry` and `{"live":false}` each discard saved approval without readiness checks.
 The CLI emergency dry command can run with the database alone if controller configuration cannot load.
 See [rollback](guides/rollback-and-drain.md#roll-back-a-repository) for restoring existing GitHub variables.

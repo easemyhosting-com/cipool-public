@@ -141,6 +141,9 @@ def active(cfg, db):
         return False
 
 
+PARKED = "live-parked-runners"
+
+
 def save(db, live, intent):
     db.x("""INSERT INTO settings(key,value) VALUES ('apply', ?), (?, ?)
             ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (str(int(live)), INTENT, intent))
@@ -178,6 +181,7 @@ def enable(engine, provided, *, saved=None, expected=UNSET):
             if (before is not None and db.get(INTENT) == expected and not engine.draining.is_set()
                     and before == stamp(cfg, db.q) and readiness.passed(scope_checks(cfg, repo, worker, current))):
                 save(db, True, before)
+                db.resolve_alert(PARKED, "controller")
                 return decision
         return outcome(decision["repository"], decision["worker"], decision["checks"] + [
             readiness.result("scope_changed", "controller", "unknown", "controller state",
@@ -199,4 +203,17 @@ def startup(engine, *, requested=False, force_dry=False, provided=None):
         saved = db.get(INTENT, "")
         parked = f"dry:{uuid4().hex}"
         save(db, False, parked)
-    return enable(engine, provided, saved=None if requested else saved, expected=parked)
+    decision = enable(engine, provided, saved=None if requested else saved, expected=parked)
+    if saved_live and not decision.get("ready"):
+        parked_runners_alert(db)
+    return decision
+
+
+def parked_runners_alert(db):
+    """Dry run neither reaps nor unblocks, so runners left by a parked live session need the operator."""
+    tracked = db.one("SELECT COUNT(*) n FROM runners WHERE state!='gone'")["n"]
+    if tracked:
+        db.raise_alert(PARKED, "controller",
+                       f"Saved live mode started in dry run with {tracked} tracked runner(s). Dry run does not reap "
+                       "or unblock them. Remove their containers on the worker and their registrations in GitHub; "
+                       "see Roll back or drain a worker. Their rows clear on the first reap after live mode returns.")
