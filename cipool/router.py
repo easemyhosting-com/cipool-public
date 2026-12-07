@@ -1012,13 +1012,13 @@ class Router:
     def _route_estimate(self, o, selected, reserve, policy, estimate, scan, apply, can_apply, decisions,
                         billing_errors):
         login = o["login"]
-        online = any(self.pool_online(repo["full_name"]) for repo in selected)
         stale = self._stale(scan)
-        # Older totals can justify moving to the pool only when observed usage alone calls for it.
-        supports_pool = (estimate is not None and online
-                         and any(self._target(o, reserve, estimate.known, online,
-                                              self._repo_last_target(o, repo))[0] == "fleet"
-                                 for repo in selected))
+        # Older totals can justify moving to the pool only when observed usage alone calls for it. Each repository
+        # must have its own worker online for its own fleet decision; a sibling's worker does not count.
+        supports_pool = estimate is not None and any(
+            self.pool_online(repo["full_name"])
+            and self._target(o, reserve, estimate.known, True, self._repo_last_target(o, repo))[0] == "fleet"
+            for repo in selected)
         usable = None if stale and not supports_pool else estimate
         used, calibrated = self._estimated_usage(login, usable, billing_errors.get(login), apply, stale)
         observation = (RoutingObservation(scan.cutoff, o["usage_mode"] or "auto", scan,

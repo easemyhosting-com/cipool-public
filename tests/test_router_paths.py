@@ -898,6 +898,28 @@ class RouterPaths(unittest.TestCase):
             self.assertTrue(self.r._write_allowed("alice", "alice/a1", None, "fleet", None,
                                                   observation, deadline=False))
 
+    def test_stale_estimate_is_not_usable_for_a_repo_without_a_worker_when_a_sibling_has_one(self):
+        """Allowance 500, usage 250, reserve 200, hysteresis 100. A is hosted with a worker; B is on the pool with none.
+
+        A being online must not make B's fleet decision, and so the stale estimate, usable for B.
+        """
+        add_repo(self.db, "alice/a2")
+        self.db.x("""UPDATE owners SET allowance_minutes=500, reserve_minutes=200, hysteresis_minutes=100,
+                     last_target='fleet' WHERE login='alice'""")
+        self.db.x("UPDATE repos SET ci_runner=? WHERE full_name='alice/a1'", (HOSTED,))
+        self.db.x("UPDATE repos SET ci_runner=? WHERE full_name='alice/a2'", (fleet_value(),))
+        self.db.x("UPDATE machines SET allowed='alice/a1' WHERE name='m1'")  # only a1 has a worker
+        owner = self.db.one("SELECT * FROM owners WHERE login='alice'")
+        repos = [self.db.one("SELECT * FROM repos WHERE full_name=?", (name,)) for name in ("alice/a1", "alice/a2")]
+        scan = CompletedScan(NOW - 1000, ("alice/a1", "alice/a2"), (("alice/a1", None), ("alice/a2", None)))
+        decisions = {}
+        self.r._route_estimate(owner, repos, 200, None, QuotaUsage(250, 250, 0), scan, False, None, decisions, {})
+        rows = {row["repo"]: row for row in decisions["alice"]}
+        self.assertEqual(rows["alice/a1"]["target"], "hosted")
+        self.assertEqual(rows["alice/a2"]["target"], "fleet", "B holds its route rather than reporting hosted")
+        self.assertIn("usage unknown: holding existing routing", rows["alice/a2"]["reason"])
+        self.assertEqual(writes(self.g), [])
+
     def test_unknown_usage_holds_existing_target_when_worker_is_ineligible(self):
         self.db.x("UPDATE owners SET last_target='fleet' WHERE login='alice'")
         self.db.x("UPDATE repos SET ci_runner=? WHERE full_name='alice/a1'", (fleet_value(),))
