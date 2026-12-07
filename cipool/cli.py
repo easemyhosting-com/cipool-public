@@ -129,9 +129,14 @@ def cmd_decisions(e, a):
 
 
 def _change(e, kind, data):
-    err = apply_change(e.db, kind, data)
+    outcome = {}
+    err = apply_change(e.db, kind, data, outcome=outcome)
     if err:
         sys.exit("error: " + err)
+    if outcome.get("disabled"):
+        # The disable committed; only automatic recovery was not queued, so the operator must restore by hand.
+        print(f"disabled: {outcome['message']}")
+        return
     print("ok")
 
 
