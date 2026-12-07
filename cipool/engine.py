@@ -10,7 +10,8 @@ import json, os, queue, re, secrets, sqlite3, sys, threading, time, traceback, u
 
 from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
-from .machines import (Executor, NAME_RE, executor_for, launch_pending, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
+from .machines import (Executor, LaunchRefused, NAME_RE, NO_BOUND_EXIT, NO_BOUND_MESSAGE, executor_for, launch_pending,
+                       terminate_launch, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
                        tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run)
 from .router import Router
 from .preview import RoutingPreview
@@ -41,6 +42,12 @@ DEFAULTS = {
     "runner": {"image": "", "entrypoint": "", "uid": 1000, "gid": 1000, "memory": "", "cpus": ""},
 }
 ACTIVE = ("starting", "idle", "busy", "stopping", "orphan")
+# runners.launch_outcome. FAILED is a definitive launch failure: the executor reported failure and either nothing was
+# started (the launch was refused before any client or container) or a runtime read right after the failure confirmed
+# no container. Cleanup may deregister such a runner inside its launch window. FAILURE_PENDING is a client failure
+# reported while the runtime still listed the runner; it is recorded once, when the runner is later confirmed absent.
+LAUNCH_FAILED = "failed"
+LAUNCH_FAILURE_PENDING = "failure_pending"
 
 
 def load_config(path=None):
@@ -148,10 +155,12 @@ class Engine:
 
         launch_until: the runtime may still create this runner until then, even after the local client exits.
         never_launched: the executor was never called, so the row cannot produce a runner.
-        The engine adds them itself because the shared schema is owned elsewhere; legacy rows get NULL and 0,
+        launch_outcome: '' (unknown), LAUNCH_FAILED or LAUNCH_FAILURE_PENDING; see their definitions.
+        The engine adds them itself because the shared schema is owned elsewhere; legacy rows get NULL, 0 and '',
         which keeps the earlier conservative behaviour for them."""
         present = {row["name"] for row in self.db.q("PRAGMA table_info(runners)")}
-        for name, definition in (("launch_until", "REAL"), ("never_launched", "INTEGER NOT NULL DEFAULT 0")):
+        for name, definition in (("launch_until", "REAL"), ("never_launched", "INTEGER NOT NULL DEFAULT 0"),
+                                 ("launch_outcome", "TEXT NOT NULL DEFAULT ''")):
             if name not in present:
                 try:
                     self.db.x(f"ALTER TABLE runners ADD COLUMN {name} {definition}")
@@ -641,12 +650,13 @@ class Engine:
                             item.update(action="failed", reason=f"repo or registration check failed (HTTP {e.status})")
                             self.db.raise_alert("spawn-failed", repo, item["reason"], self.notify)
                         except (RuntimeError, ValueError, TimeoutError, OSError) as e:
-                            item.update(action="failed", reason="runner launch failed")
+                            detail = NO_BOUND_MESSAGE if isinstance(e, LaunchRefused) else "runner launch failed"
+                            item.update(action="failed", reason=detail)
                             m["free"] = 0
                             n = m["fail_count"] + 1
                             self.db.x("UPDATE machines SET fail_count=?, detail=?, backoff_until=? WHERE name=?",
-                                      (n, "runner launch failed", self.now() + min(300, 15 * 2 ** min(n, 5)), m["name"]))
-                            self.db.raise_alert("spawn-failed", m["name"], f"{m['name']}: runner launch failed", self.notify)
+                                      (n, detail, self.now() + min(300, 15 * 2 ** min(n, 5)), m["name"]))
+                            self.db.raise_alert("spawn-failed", m["name"], f"{m['name']}: {detail}", self.notify)
             plan.append(item)
         self.last_plan = plan
         self.plan_checked_at = self.now()
@@ -700,10 +710,13 @@ class Engine:
                 self._mark_never_launched(name)
                 return False
             executor = executor_for(m, runner_cfg, self.run)
+            if isinstance(executor, Executor):
+                # The worker-side watchdog watches for a late container as long as the controller's launch window.
+                executor.late_create_s = self._launch_settle_s()
             self._extend_launch_window(name)
             attempted = True
             executor.start(name, repo, jit,
-                           on_failure=lambda _code: self.launch_failures.put((name, m["name"])))
+                           on_failure=lambda code: self.launch_failures.put((name, m["name"], code)))
             # The local client exiting does not prove the remote launch finished: keep the reservation for
             # a bounded window and let cleanup confirm absence on a later runtime read.
             self._extend_launch_window(name)
@@ -712,13 +725,23 @@ class Engine:
             # GitHub did not receive the registration request. Release the unused slot.
             self.db.x("DELETE FROM runners WHERE name=?", (name,))
             return False
-        except (GHError, RuntimeError, ValueError, TimeoutError, OSError):
+        except (GHError, RuntimeError, ValueError, TimeoutError, OSError) as error:
             if attempted:
                 self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (name,))
                 self._extend_launch_window(name)
+                if isinstance(error, LaunchRefused) or not self._runtime_still_has(name, m):
+                    # Definitive: nothing was started, or the runtime confirms no container after the failure.
+                    self._set_launch_outcome(name, LAUNCH_FAILED)
             else:
                 self._mark_never_launched(name)
             raise
+
+    def _set_launch_outcome(self, name, outcome):
+        self.db.x("UPDATE runners SET launch_outcome=? WHERE name=?", (outcome, name))
+
+    def _launch_outcome(self, name):
+        row = self.db.one("SELECT launch_outcome FROM runners WHERE name=?", (name,))
+        return row["launch_outcome"] if row else ""
 
     def _mark_never_launched(self, name):
         self.db.x("UPDATE runners SET state='stopping', never_launched=1, launch_until=NULL WHERE name=?", (name,))
@@ -770,41 +793,78 @@ class Engine:
                     self.db.raise_alert("cleanup-failed", r["name"], "runner cleanup needs retry", self.notify)
 
     def _record_delayed_launch_failures(self):
-        """Record asynchronous client failures on the tick thread with fixed, sanitized diagnostics."""
+        """Record asynchronous client failures on the tick thread with fixed, sanitized diagnostics.
+
+        A failure reported while the runtime still lists the runner is held as LAUNCH_FAILURE_PENDING and recorded
+        once, on a later tick, when the runtime confirms the runner absent without it having taken a job. A second
+        client failure is not needed to release the slot."""
         while True:
             try:
-                runner, machine = self.launch_failures.get_nowait()
+                event = self.launch_failures.get_nowait()
             except queue.Empty:
-                return
-            row = self.db.one("SELECT state, job_started_at FROM runners WHERE name=? AND machine=?", (runner, machine))
+                break
+            runner, machine = event[:2]
+            code = event[2] if len(event) > 2 else None
             if (runner, machine) in self.intentional_stops:
                 # The runner was stopped on purpose and stays reserved for deregistration retries. The worker
                 # launched and stopped it successfully, so it is not penalized for the client's exit.
                 self.intentional_stops.discard((runner, machine))
                 continue
-            if row and row["state"] == "gone":
-                # Cleanup already confirmed removal; a forced stop can still exit nonzero, which is not a launch failure.
-                continue
-            if row and (row["job_started_at"] is not None or row["state"] == "busy"):
-                # The launch already produced a runner that took a job. A client that exits afterwards is not a launch
-                # failure, and penalizing the worker would back off a healthy machine.
-                continue
-            worker = self.db.one("SELECT * FROM machines WHERE name=?", (machine,))
-            if row and worker and self._runtime_still_has(runner, worker):
-                # The client exited (a dropped attach or API error), but the pod or container may still register
-                # and take a job. Leave the runner reserved and untouched; stale-runner cleanup handles it later.
-                continue
-            if row:
-                self.db.x("UPDATE runners SET state='stopping' WHERE name=? AND machine=?", (runner, machine))
+            self._launch_failure(runner, machine, refused=code == NO_BOUND_EXIT)
+        for row in self.db.q("SELECT name, machine FROM runners WHERE launch_outcome=?", (LAUNCH_FAILURE_PENDING,)):
+            self._launch_failure(row["name"], row["machine"], pending=True)
+
+    def _launch_failure(self, runner, machine, refused=False, pending=False):
+        """Handle one client failure (`pending`: a held one, re-checked on a later tick)."""
+        row = self.db.one("""SELECT state, job_started_at, seen_at, launch_outcome FROM runners
+                             WHERE name=? AND machine=?""", (runner, machine))
+        if row and row["launch_outcome"] == LAUNCH_FAILED:
+            return  # already recorded once
+        if pending and row and (row["seen_at"] or row["job_started_at"] is not None or row["state"] == "busy"):
+            self._set_launch_outcome(runner, "")  # the runner registered after all: not a failed launch
+            return
+        if pending and row and row["state"] == "gone":
+            # Cleanup confirmed the runner absent before this tick re-checked it: record the held failure now.
+            self._set_launch_outcome(runner, LAUNCH_FAILED)
+            self._penalize(machine, refused)
+            return
+        if row and row["state"] == "gone":
+            # Cleanup already confirmed removal; a forced stop can still exit nonzero, which is not a launch failure.
+            self._set_launch_outcome(runner, "")
+            return
+        if row and (row["job_started_at"] is not None or row["state"] == "busy"):
+            # The launch already produced a runner that took a job. A client that exits afterwards is not a launch
+            # failure, and penalizing the worker would back off a healthy machine.
+            self._set_launch_outcome(runner, "")
+            return
+        worker = self.db.one("SELECT * FROM machines WHERE name=?", (machine,))
+        if row and worker and not refused and self._runtime_still_has(runner, worker):
+            # The client exited (a dropped attach or API error), but the pod or container may still register and
+            # take a job. Leave the runner reserved; the failure is recorded once the runtime confirms it absent.
+            self._set_launch_outcome(runner, LAUNCH_FAILURE_PENDING)
+            return
+        if row:
+            self.db.x("UPDATE runners SET state='stopping' WHERE name=? AND machine=?", (runner, machine))
+            if not pending:
+                # A held failure's client exited ticks ago; only a fresh exit restarts the launch window.
                 self._extend_launch_window(runner)
-            if not worker:
-                continue
-            failures = worker["fail_count"] + 1
-            until = self.now() + min(300, 15 * 2 ** min(failures, 5))
-            self.db.x("UPDATE machines SET fail_count=?, detail=?, backoff_until=? WHERE name=?",
-                      (failures, "runner launch failed", until, machine))
-            self.db.raise_alert("spawn-failed", machine, f"{machine}: runner launch failed",
-                                self.notify if self.db.is_live() else None)
+            if refused or worker:
+                # Definitive: the worker refused before starting anything, or the runtime confirms no runner.
+                self._set_launch_outcome(runner, LAUNCH_FAILED)
+        if worker:
+            self._penalize(machine, refused)
+
+    def _penalize(self, machine, refused=False):
+        worker = self.db.one("SELECT fail_count FROM machines WHERE name=?", (machine,))
+        if not worker:
+            return
+        detail = NO_BOUND_MESSAGE if refused else "runner launch failed"
+        failures = worker["fail_count"] + 1
+        until = self.now() + min(300, 15 * 2 ** min(failures, 5))
+        self.db.x("UPDATE machines SET fail_count=?, detail=?, backoff_until=? WHERE name=?",
+                  (failures, detail, until, machine))
+        self.db.raise_alert("spawn-failed", machine, f"{machine}: {detail}",
+                            self.notify if self.db.is_live() else None)
 
     def _runtime_still_has(self, runner, machine):
         """True unless the runtime read confirms `runner` is absent. A failed read counts as present."""
@@ -826,11 +886,13 @@ class Engine:
             self.intentional_stops.discard(key)
             raise
 
-    def _cleanup_runner(self, r, m, force=False, can_apply=None, reconcile_runtime=False):
+    def _cleanup_runner(self, r, m, force=False, can_apply=None, reconcile_runtime=False, end_client=False):
         """Deregister a runner and remove its container. Returns False when busy or cleanup is blocked.
 
         force (stuck runners): remove the container first, so the job on it ends before deregistration. If
         deregistration then fails, the row stays 'stopping' and a later pass retries.
+        end_client (an operator's forced unblock only): terminate and reap an attached launch client this process
+        still tracks, then read the runtime again before releasing the slot.
         """
         repo = r["repo"]
         owner = repo.split("/")[0] if repo else None
@@ -866,10 +928,14 @@ class Engine:
                     self.db.x("UPDATE runners SET state='busy', seen_at=? WHERE name=?",
                               (self.now(), r["name"]))
                     return False
-        # An attached launch in this process may still start its pod or container, and deleting its JIT registration
-        # first would leave that runner unable to take a job. Ordinary cleanup waits until the client has returned.
+        # A launch may still start its pod or container, and deleting its JIT registration first would leave that
+        # runner unable to take a job. Ordinary cleanup waits while an attached client in this process is running,
+        # and also while the durable launch window is open with no client attached (another process's launch, or a
+        # failed attempt whose runtime may still create it), unless the launch failed definitively (LAUNCH_FAILED).
         # Only a launch that has not started a job and has not registered can still be creating its runner.
-        if not force and launch_pending(r["name"]) and r["job_started_at"] is None and not r["seen_at"]:
+        if not force and r["job_started_at"] is None and not r["seen_at"] and (
+                launch_pending(r["name"])
+                or (self._launch_settling(r["name"]) and self._launch_outcome(r["name"]) != LAUNCH_FAILED)):
             return False
         if owner and (registered or r["runner_id"]):
             if not allowed():
@@ -885,6 +951,12 @@ class Engine:
         # until that launch has ended; the next reap pass confirms the removal again.
         # Check the runtime again after the launch settles: a client can exit after an earlier absence check.
         # The durable window covers a launch in another process or one whose client already exited.
+        if end_client and launch_pending(r["name"]) and not self._launch_settling(r["name"]):
+            # The operator forced it after the window ended: end the hung client, then re-read the runtime below.
+            if not terminate_launch(r["name"]):
+                return False
+            if r["name"] in executor.list():
+                self._stop_runner_container(executor, r, m)
         if launch_pending(r["name"]) or self._launch_settling(r["name"]) or r["name"] in executor.list():
             return False
         self.db.x("UPDATE runners SET state='gone', ended_at=? WHERE name=?", (self.now(), r["name"]))
@@ -990,7 +1062,8 @@ class Engine:
         if settling or (auto and launch_pending(r["name"])):
             return f"launch in progress in the controller; retry in about {int(settling) + 1} s"
         try:
-            if not self._cleanup_runner(r, m, force=True, can_apply=self.db.is_live if auto else None):
+            if not self._cleanup_runner(r, m, force=True, can_apply=self.db.is_live if auto else None,
+                                        end_client=not auto):
                 return "Cleanup paused and will be retried"
         except (GHError, RuntimeError, ValueError, TimeoutError, OSError) as error:
             detail = f"HTTP {error.status}" if isinstance(error, GHError) else "container removal failed"

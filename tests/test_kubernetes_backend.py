@@ -497,6 +497,40 @@ class EngineWiring(EngineCase):
         self.e.reap(apply=True)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
+    def test_one_attach_failure_then_pod_disappearance_releases_the_slot_and_records_once(self):
+        """SIMULATED: kubectl reports one failure while the pod exists; the pod later disappears with no second event."""
+        self.e.reconcile_machines()
+        self.e.collect()
+        self.e.dispatch(apply=True)
+        name = self.db.one("SELECT name FROM runners")["name"]
+        pods = [{"metadata": {"name": name, "labels": {"cipool": "1", "cipool.worker": "cluster-a"}},
+                 "status": {"phase": "Running"}}]
+
+        def kubectl(cmd, input=None, timeout=60):
+            self.cmds.append((cmd, input))
+            if "get" in cmd and "pods" in cmd:
+                return res(0, json.dumps({"items": pods}))
+            return self.kubectl(cmd, input, timeout)
+        self.e.run = kubectl
+        self.e.launch_failures.put((name, "cluster-a"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "starting")
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 0)
+        pods.clear()  # the pod is gone; kubectl reports nothing more
+        self.e.now = lambda: NOW_LATER
+        for _ in range(2):  # the live tick's order: reconcile the runtime, reap, then record client failures
+            self.e.reconcile_machines()
+            self.e.reap(apply=True)
+            self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 1)
+        # The slot is released (the worker itself is in backoff for the recorded failure).
+        self.assertIsNone(self.db.one("SELECT 1 FROM runners WHERE state!='gone'"))
+        # A late second report for the same launch is not counted again.
+        self.e.launch_failures.put((name, "cluster-a"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 1)
+
     def test_unreadable_pod_list_keeps_the_runner_reserved(self):
         self.e.reconcile_machines()
         self.e.collect()

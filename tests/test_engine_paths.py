@@ -120,45 +120,163 @@ class LaunchMarkers(unittest.TestCase):
         self.assertIsNone(later.unblock(row["name"], force=True))
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
+    def test_operator_forced_unblock_ends_a_hung_client_after_the_window(self):
+        """A real local `sleep` stands in for an attached launch client that never returns."""
+        from cipool import machines
+        row = self.spawn_detached()
+        name = row["name"]
+        try:
+            machines.attached_launch(machines._run, ["sleep", "60"], "", name=name)
+            client = machines._LAUNCH_CLIENTS[name][0]
+            self.e.now = lambda: NOW + 300  # the durable window has ended; the client is still attached
+            item = {"name": name, "machine": "m1", "reason": "test"}
+            # Automatic cleanup keeps its conservative wait and leaves the client alone.
+            self.assertIn("launch in progress", self.e._unblock(item, auto=True))
+            self.assertIsNone(client.poll())
+            self.assertEqual(self.g.deleted, [])
+            # The operator's forced unblock terminates and reaps the client, re-reads the runtime, then releases.
+            cmds_before = len(self.sh.cmds)
+            self.assertIsNone(self.e.unblock(name, force=True))
+            self.assertIsNotNone(client.poll())
+            self.assertFalse(machines.launch_pending(name))
+            self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+            self.assertTrue(self.g.deleted)
+            reads = [c for c in self.sh.cmds[cmds_before:] if "docker ps" in " ".join(c)]
+            self.assertTrue(reads, "the runtime is read again after the client is reaped")
+        finally:
+            for p in machines._LAUNCH_CLIENTS.pop(name, []):
+                p.kill()
+            machines._PENDING_LAUNCHES.pop(name, None)
+
+    def test_operator_forced_unblock_stops_a_container_found_after_reaping_the_client(self):
+        from cipool import machines
+        row = self.spawn_detached()
+        name = row["name"]
+        original = self.e.run
+        try:
+            machines.attached_launch(machines._run, ["sleep", "60"], "", name=name)
+            real_terminate = machines.terminate_launch
+
+            def terminate_then_create(runner, wait_s=10):
+                ended = real_terminate(runner, wait_s)
+                self.sh.containers.add(runner)  # the runtime finished creating it as the client died
+                return ended
+            self.e.now = lambda: NOW + 300
+            with mock.patch("cipool.engine.terminate_launch", side_effect=terminate_then_create):
+                self.assertIsNone(self.e.unblock(name, force=True))
+            self.assertNotIn(name, self.sh.containers)
+            self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+        finally:
+            self.e.run = original
+            for p in machines._LAUNCH_CLIENTS.pop(name, []):
+                p.kill()
+            machines._PENDING_LAUNCHES.pop(name, None)
+
+    def test_registration_survives_ordinary_cleanup_inside_the_window_without_a_client(self):
+        row = self.spawn_detached()
+        self.assertIsNotNone(row["runner_id"])
+        # A failed attempt whose outcome is not definitive: no client attached, the window still open.
+        self.db.x("UPDATE runners SET state='stopping'")
+        self.e.now = lambda: NOW + 10
+        self.e.reap(apply=True)
+        self.assertEqual(self.g.deleted, [])
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+        self.e.now = lambda: NOW + 300
+        self.e.reap(apply=True)
+        self.assertTrue(self.g.deleted)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
+    def test_definitive_spawn_failure_is_recorded_and_deregistered_inside_the_window(self):
+        self.sh.fail_start = True
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "failed")
+        row = self.db.one("SELECT * FROM runners")
+        self.assertEqual((row["state"], row["launch_outcome"]), ("stopping", engine.LAUNCH_FAILED))
+        self.assertGreater(row["launch_until"], NOW)  # still inside the window
+        self.e.reap(apply=True)
+        self.assertTrue(self.g.deleted, "a definitive failure is deregistered promptly")
+
+    def test_spawn_failure_with_an_unreadable_runtime_is_not_definitive(self):
+        self.sh.fail_start = True
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        original = self.e.run
+        self.e.run = lambda cmd, **kw: (SimpleNamespace(returncode=1, stdout="", stderr="")
+                                        if "docker ps" in " ".join(cmd) else original(cmd, **kw))
+        self.e.dispatch(apply=True)
+        self.e.run = original
+        self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"], "")
+        self.e.reap(apply=True)
+        self.assertEqual(self.g.deleted, [], "the runtime may still create it; wait for the window")
+
+    def test_refused_watchdog_launch_is_definitive_and_names_the_missing_tools(self):
+        from cipool.machines import NO_BOUND_EXIT
+        original = self.e.run
+        self.e.run = lambda cmd, **kw: (SimpleNamespace(returncode=NO_BOUND_EXIT, stdout="", stderr="")
+                                        if "docker run" in " ".join(cmd) else original(cmd, **kw))
+        self.e.cfg["runner"]["worker_lifetime_watchdog"] = True
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        plan = self.e.dispatch(apply=True)
+        self.assertIn("neither coreutils timeout nor perl", plan[0]["reason"])
+        self.assertIn("neither coreutils timeout nor perl",
+                      self.db.one("SELECT detail FROM alerts WHERE kind='spawn-failed'")["detail"])
+        self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"], engine.LAUNCH_FAILED)
+
+    def test_delayed_refusal_is_reported_with_the_missing_tools(self):
+        from cipool.machines import NO_BOUND_EXIT
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','starting',?)",
+                  (NOW,))
+        self.sh.containers.add("r1")  # even if a stale listing showed it, a refusal started nothing
+        self.e.launch_failures.put(("r1", "m1", NO_BOUND_EXIT))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT state, launch_outcome FROM runners"),
+                         {"state": "stopping", "launch_outcome": engine.LAUNCH_FAILED})
+        self.assertIn("neither coreutils timeout nor perl",
+                      self.db.one("SELECT detail FROM machines WHERE name='m1'")["detail"])
+
     def test_engine_adds_the_launch_columns_to_an_older_database(self):
         import sqlite3
         if sqlite3.sqlite_version_info < (3, 35, 0):
             self.skipTest("ALTER TABLE DROP COLUMN needs SQLite 3.35 or newer")
         self.db.x("ALTER TABLE runners DROP COLUMN launch_until")
         self.db.x("ALTER TABLE runners DROP COLUMN never_launched")
+        self.db.x("ALTER TABLE runners DROP COLUMN launch_outcome")
         Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW)
         Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW)  # idempotent
         self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('old','m1','alice/app','starting',?)", (NOW,))
-        self.assertEqual(self.db.one("SELECT launch_until, never_launched FROM runners"),
-                         {"launch_until": None, "never_launched": 0})
+        self.assertEqual(self.db.one("SELECT launch_until, never_launched, launch_outcome FROM runners"),
+                         {"launch_until": None, "never_launched": 0, "launch_outcome": ""})
 
     def test_client_exit_is_not_launch_completion_for_cleanup(self):
         row = self.spawn_detached()
         name, machine = row["name"], self.db.one("SELECT * FROM machines WHERE name='m1'")
+        # Inside the window, with no client attached, ordinary cleanup leaves GitHub and the runtime alone: the
+        # launch may still create the runner, and deleting its registration would strand it.
+        cmds_before = len(self.sh.cmds)
+        self.assertFalse(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
+        self.assertEqual(self.g.deleted, [])
+        self.assertEqual(self.sh.cmds[cmds_before:], [])
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+        # After the window, the remote launch creates the container just after the stop saw none.
+        self.e.now = lambda: NOW + 300
         original = self.e.run
 
         def late_create(command, **kwargs):
             result = original(command, **kwargs)
             if "docker rm" in " ".join(command):
-                self.sh.containers.add(name)  # the remote launch creates it just after the stop saw none
+                self.sh.containers.add(name)
             return result
         self.e.run = late_create
         self.assertFalse(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
         self.e.run = original
-        self.assertIn(name, self.sh.containers)
-        # A later listing shows the container: cleanup removes it but does not release inside the window.
-        self.assertFalse(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
+        self.assertTrue(self.g.deleted)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
-        # An empty listing inside the window is not confirmation either.
-        self.assertEqual(self.sh.containers, set())
-        self.assertFalse(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
-        # After the window, an empty listing on a subsequent read confirms absence.
-        self.e.now = lambda: NOW + 300
+        # A later pass removes it and confirms absence on a subsequent read.
         self.assertTrue(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
-
-class Config(unittest.TestCase):
     def test_invalid_usage_settings_stop_startup(self):
         from cipool.engine import DEFAULTS
         bad = [("enabled", "yes"), ("uncalibrated_margin", -1), ("uncalibrated_margin", float("nan")),

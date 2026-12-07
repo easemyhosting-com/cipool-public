@@ -176,14 +176,16 @@ class ExecutorPaths(unittest.TestCase):
         ex = machines.LocalExecutor({"kind": "local"}, {**CFG, "max_job_seconds": 3600, "worker_lifetime_watchdog": True}, rec)
         ex.start("r1", "o/r", "SECRETJIT")
         cmd = rec.calls[0][0][2]
-        self.assertTrue(cmd.startswith("m=$$; ( trap '' HUP;"))
-        self.assertIn("sleep 4500 & p=$!; wait $p && { c; while kill -0 $m 2>/dev/null; do sleep 1; "
-                      "c; done; c; } ) </dev/null", cmd)
+        self.assertTrue(cmd.startswith(machines.NEED_BOUND + "; m=$$; ( trap '' HUP;"))
+        self.assertIn("sleep 4500 & p=$!; q=0; while kill -0 $p", cmd)
+        self.assertIn("c; while kill -0 $m 2>/dev/null; do sleep 1; c; done; c ) </dev/null", cmd)
         self.assertIn("docker run -i --rm --name r1 ", cmd)
-        # The launch shell's own absence check is bounded by timeout when the worker has it.
-        self.assertIn("out=$(b docker ps -aq --filter 'name=^r1$') && [ -z \"$out\" ] && kill $w 2>/dev/null; exit $s", cmd)
+        # The launch shell never cancels the watchdog: only the watchdog's own absence window stands it down.
+        self.assertNotIn("kill $w", cmd)
+        self.assertTrue(cmd.endswith("; exit $?"))
+        self.assertIn("[ $q -ge 240 ]", cmd)
         self.assertIn(machines.BOUND, cmd)
-        self.assertLess(cmd.index("docker run"), cmd.rindex("ps -aq"))
+        self.assertLess(cmd.index("ps -aq"), cmd.index("docker run"))  # the run is the last foreground command
         self.assertNotIn("SECRETJIT", cmd)
         self.assertEqual(rec.calls[0][1], "SECRETJIT\n")
 
@@ -192,7 +194,7 @@ class ExecutorPaths(unittest.TestCase):
         ex = machines.LocalExecutor({"kind": "local", "container_runtime": "podman"},
                                     {**CFG, "worker_lifetime_watchdog": True, "worker_lifetime_grace_seconds": 60}, rec)
         ex.start("r1", "o/r", "JIT")
-        self.assertIn(f"sleep {machines.MAX_JOB_SECONDS + 60} & p=$!; wait $p && {{ c; while", rec.calls[0][0][2])
+        self.assertIn(f"sleep {machines.MAX_JOB_SECONDS + 60} & p=$!; q=0; while", rec.calls[0][0][2])
         self.assertEqual(machines.worker_lifetime_seconds({**CFG, "worker_lifetime_watchdog": True}),
                          machines.MAX_JOB_SECONDS + 900)
         self.assertIsNone(machines.worker_lifetime_seconds(CFG))
@@ -220,8 +222,8 @@ class ExecutorPaths(unittest.TestCase):
         machines.SSHExecutor({"name": "w", "kind": "ssh", "host": "w.example.test"},
                              {**CFG, "worker_lifetime_watchdog": True}, rec).start("r1", "o/r", "JIT")
         remote = rec.calls[0][0][-1]
-        self.assertIn("wait $p && { c; while", remote)
-        self.assertIn("kill $w", remote)
+        self.assertTrue(remote.startswith(machines.NEED_BOUND))
+        self.assertIn("q=0; while kill -0 $p", remote)
 
     def test_stop_paths(self):
         rec = Recorder()
@@ -404,7 +406,7 @@ class WatchdogLateCreation(unittest.TestCase):
     FAKE_DOCKER = """#!/bin/sh
 d="$FAKE_DOCKER_DIR"
 case "$1" in
-  run) sleep 2; : > "$d/created"; echo created >> "$d/log" ;;
+  run) sleep 4; : > "$d/created"; echo created >> "$d/log" ;;
   rm) if [ -e "$d/created" ]; then rm -f "$d/created"; echo removed-after-create >> "$d/log";
       else echo rm-before-create >> "$d/log"; fi ;;
   ps) [ -e "$d/created" ] && echo abc123 ;;
@@ -419,7 +421,8 @@ exit 0
             with open(script, "w") as f:
                 f.write(self.FAKE_DOCKER)
             os.chmod(script, 0o755)
-            cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 1)
+            # The deadline is checked every poll_s seconds, so it fires within a second here.
+            cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 1, poll_s=1)
             env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
             subprocess.run(["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -467,7 +470,7 @@ exit 0
             open(os.path.join(tmp, "calls"), "w").close()
             # The launch shell exits at once (run_cmd is `true` after the container exists), so the retries must
             # come from the watchdog itself, not from the launch loop.
-            cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 1)
+            cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 1, poll_s=1)
             env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
             subprocess.run(["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -480,9 +483,121 @@ exit 0
             self.assertTrue(os.path.exists(os.path.join(tmp, "log")))
             self.assertFalse(os.path.exists(os.path.join(tmp, "created")))
 
+    LATE_DOCKER = """#!/bin/sh
+d="$FAKE_DOCKER_DIR"
+echo "$1" >> "$d/calls"
+case "$1" in
+  run) ( sleep 2; : > "$d/created"; echo created >> "$d/log" ) </dev/null >/dev/null 2>&1 &
+       exit 1 ;;
+  rm) if [ -e "$d/created" ]; then rm -f "$d/created"; echo removed-after-create >> "$d/log"; fi ;;
+  ps) [ -e "$d/created" ] && echo abc123 ;;
+esac
+exit 0
+"""
+
+    def run_wrapper(self, tmp, script, seconds, late_create_s, run_cmd="docker run -i --name r1 img"):
+        path = os.path.join(tmp, "docker")
+        with open(path, "w") as f:
+            f.write(script)
+        os.chmod(path, 0o755)
+        cmd = machines.with_lifetime_watchdog("docker", "r1", run_cmd, seconds, late_create_s=late_create_s, poll_s=1)
+        env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+        return subprocess.run(["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    @staticmethod
+    def lines(path):
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return f.read().split()
+
+    def test_container_created_after_a_failed_launch_and_empty_ps_still_gets_its_deadline(self):
+        """The launch returns nonzero with no container; ps is empty; the runtime then creates it late."""
+        import tempfile, time
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self.run_wrapper(tmp, self.LATE_DOCKER, seconds=5, late_create_s=8)
+            self.assertEqual(result.returncode, 1)  # the launch exit status is passed through
+            log = os.path.join(tmp, "log")
+            deadline = time.time() + 15
+            while time.time() < deadline and "removed-after-create" not in self.lines(log):
+                time.sleep(0.1)
+            self.assertEqual(self.lines(log), ["created", "removed-after-create"])
+            self.assertFalse(os.path.exists(os.path.join(tmp, "created")))
+
+    def test_watchdog_stands_down_after_the_absence_window_without_removing_anything(self):
+        import tempfile, time
+        quiet = self.LATE_DOCKER.replace("( sleep 2;", "( sleep 60;")  # the container never appears in time
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_wrapper(tmp, quiet, seconds=30, late_create_s=2)
+            calls = os.path.join(tmp, "calls")
+            time.sleep(5)
+            settled = self.lines(calls)
+            time.sleep(2.5)
+            self.assertEqual(self.lines(calls), settled, "the watchdog stopped reading the runtime")
+            self.assertNotIn("rm", settled)
+            self.assertIn("ps", settled)
+
+    def test_watchdog_launch_refuses_without_timeout_or_perl(self):
+        """Both branches of the generated guard: no bounding tool refuses before anything starts; one tool proceeds."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = os.path.join(tmp, "empty")
+            with_timeout = os.path.join(tmp, "with-timeout")
+            os.mkdir(empty)
+            os.mkdir(with_timeout)
+            marker = os.path.join(tmp, "docker-called")
+            for d in (empty, with_timeout):
+                with open(os.path.join(d, "docker"), "w") as f:
+                    f.write(f"#!/bin/sh\n: > {marker}\n")
+                os.chmod(os.path.join(d, "docker"), 0o755)
+            with open(os.path.join(with_timeout, "timeout"), "w") as f:
+                f.write("#!/bin/sh\nshift 3; exec \"$@\"\n")
+            os.chmod(os.path.join(with_timeout, "timeout"), 0o755)
+            cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 60)
+            refused = subprocess.run(["/bin/sh", "-c", cmd], input="JIT\n", text=True, env={"PATH": empty},
+                                     capture_output=True, timeout=10)
+            self.assertEqual(refused.returncode, machines.NO_BOUND_EXIT)
+            self.assertIn("neither coreutils timeout nor perl", refused.stderr)
+            self.assertFalse(os.path.exists(marker), "nothing is started without a bounding tool")
+            allowed = subprocess.run(["/bin/sh", "-c", machines.NEED_BOUND + "; echo started"], text=True,
+                                     env={"PATH": with_timeout}, capture_output=True, timeout=10)
+            self.assertEqual((allowed.returncode, allowed.stdout.strip()), (0, "started"))
+            # b() itself never falls back to an unbounded call.
+            unbounded = subprocess.run(["/bin/sh", "-c", machines.BOUND + "; b docker ps"],
+                                       env={"PATH": empty}, capture_output=True, timeout=10)
+            self.assertEqual(unbounded.returncode, 124)
+            self.assertFalse(os.path.exists(marker))
+
+    def test_refused_launch_raises_a_clear_error(self):
+        rec = Recorder(res(machines.NO_BOUND_EXIT))
+        ex = machines.LocalExecutor({"kind": "local"}, {**CFG, "worker_lifetime_watchdog": True}, rec)
+        with self.assertRaisesRegex(machines.LaunchRefused, "neither coreutils timeout nor perl"):
+            ex.start("r1", "o/r", "JIT")
+
     def test_watchdog_stays_off_by_default(self):
         self.assertIsNone(machines.worker_lifetime_seconds({"max_job_seconds": 60}))
         self.assertIsNone(machines.worker_lifetime_seconds({"worker_lifetime_watchdog": False}))
+
+
+class ForcedClientTermination(unittest.TestCase):
+    """A real local `sleep` stands in for a hung launch client. Nothing talks to a container engine."""
+
+    def test_terminate_launch_ends_and_reaps_the_tracked_client(self):
+        name = "r-hung"
+        try:
+            machines.attached_launch(machines._run, ["sleep", "60"], "", name=name)
+            self.assertTrue(machines.launch_pending(name))
+            process = machines._LAUNCH_CLIENTS[name][0]
+            self.assertTrue(machines.terminate_launch(name, wait_s=5))
+            self.assertIsNotNone(process.poll())  # reaped, not left a zombie
+            self.assertFalse(machines.launch_pending(name))
+            self.assertNotIn(name, machines._LAUNCH_CLIENTS)
+            self.assertTrue(machines.terminate_launch(name))  # nothing left to end
+        finally:
+            for p in machines._LAUNCH_CLIENTS.pop(name, []):
+                p.kill()
+            machines._PENDING_LAUNCHES.pop(name, None)
 
 
 class KubernetesPendingMark(unittest.TestCase):

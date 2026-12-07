@@ -431,8 +431,12 @@ There are two clocks. The controller deadline starts when GitHub records the job
 optional worker lifetime watchdog starts when the container launches and removes it after `max_job_seconds` plus
 `worker_lifetime_grace_seconds` (900 by default). It is off by default (`worker_lifetime_watchdog = true` enables it).
 Because it starts at launch, it can stop a job earlier than the controller deadline if the job waited for assignment.
-It also does not survive a controller replacement and is not retried after a failed removal, so it is a partial bound,
-not a guarantee. It is unverified on real workers.
+Each removal is retried until the runtime confirms the container absent. After the launch command ends, the watchdog
+keeps reading the runtime and stands down only once the container has been absent for the controller's launch window
+(`spawn_grace_s` × 2), so a container the runtime creates late still gets its deadline. Every runtime call it makes is
+bounded by coreutils `timeout` or, failing that, `perl`; on a worker with neither, the launch is refused before
+anything starts and the worker shows an error naming the missing tools. It does not survive a controller replacement,
+so it is a partial bound, not a guarantee. It is unverified on real workers.
 
 To check what you are pinning: `docker buildx imagetools inspect ghcr.io/OWNER/cipool-runner@sha256:DIGEST`
 (platforms, provenance, SBOM) and `gh attestation verify

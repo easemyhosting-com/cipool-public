@@ -80,39 +80,65 @@ def worker_lifetime_seconds(cfg):
 
 
 # A shell function `b` that bounds one runtime call to 30 s: coreutils `timeout` where present (not on macOS by default),
-# then perl's alarm (present on macOS and Linux), and otherwise the call unbounded.
+# then perl's alarm (present on macOS and Linux). There is no unbounded fallback: a launch that needs `b` first checks
+# NEED_BOUND and refuses to start when the worker has neither tool.
 BOUND = ("b() { if command -v timeout >/dev/null 2>&1; then timeout -k 5 30 \"$@\"; "
          "elif command -v perl >/dev/null 2>&1; then perl -e 'my $p = fork; if (!$p) { exec @ARGV; exit 127 } "
-         "$SIG{ALRM} = sub { kill 9, $p }; alarm 30; waitpid $p, 0; exit($? & 127 ? 124 : $? >> 8)' \"$@\"; else \"$@\"; fi; }")
+         "$SIG{ALRM} = sub { kill 9, $p }; alarm 30; waitpid $p, 0; exit($? & 127 ? 124 : $? >> 8)' \"$@\"; "
+         "else return 124; fi; }")
+# Exit status of a watchdog launch refused because the worker cannot bound its runtime calls. Nothing is started.
+NO_BOUND_EXIT = 86
+NO_BOUND_MESSAGE = ("worker has neither coreutils timeout nor perl, so the lifetime watchdog cannot bound its runtime "
+                    "calls; install one of them or turn worker_lifetime_watchdog off")
+NEED_BOUND = ("if ! command -v timeout >/dev/null 2>&1 && ! command -v perl >/dev/null 2>&1; then "
+              f"echo {shlex.quote('cipool: ' + NO_BOUND_MESSAGE)} >&2; exit {NO_BOUND_EXIT}; fi")
+# After the launch shell ends, the watchdog keeps reading the runtime this long before it stands down, so a container
+# the runtime creates after the client has exited still gets its deadline. It matches the controller's default launch
+# settle window (spawn_grace_s * 2); the engine passes its own value.
+DEFAULT_LATE_CREATE_SECONDS = 240
+LATE_CREATE_POLL_SECONDS = 5
 
 
-def with_lifetime_watchdog(engine, name, run_cmd, seconds):
+class LaunchRefused(RuntimeError):
+    """The worker refused the launch before starting anything, for a reason the operator can fix."""
+
+
+def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT_LATE_CREATE_SECONDS,
+                           poll_s=LATE_CREATE_POLL_SECONDS):
     """Wrap `run_cmd` in POSIX sh so the worker removes container `name` after `seconds`, without GitHub.
 
+    The wrapper first refuses (exit NO_BOUND_EXIT, nothing started) when the worker has neither `timeout` nor `perl`:
+    without one, every runtime call the watchdog makes would be unbounded.
+
     The watchdog ignores SIGHUP so it outlives a dropped SSH session, and keeps off the launch's stdin (the JIT
-    payload). When the run returns and the container is gone, the shell cancels the watchdog so it cannot remove a
-    later container with the same name. If the container is still there (only the client died), the watchdog stays.
-    After the deadline the watchdog keeps removing the name for as long as the launch shell is alive, and once more
-    when it ends, so a container created late (a slow image pull) is still removed instead of escaping the timer.
-    Each removal is retried with backoff until the runtime confirms the container absent, so a runtime that is
-    briefly unavailable at the deadline does not end the watchdog without a confirmed removal.
+    payload). The launch shell never cancels it. Once the launch shell has ended, the watchdog reads the runtime every
+    `poll_s` seconds and stands down only after the container has been confirmed absent on consecutive reads for
+    `late_create_s` seconds. A container seen in that time (a client that died while its container runs, or one
+    created late after a failed or empty launch) or a read that fails restarts that count, so the deadline stays
+    armed while the container may exist. At the deadline it
+    removes the name, and keeps removing it while the launch shell is alive and once more when it ends. Each removal
+    is retried with backoff until the runtime confirms the container absent.
     """
     target = shlex.quote(name)
     pattern = shlex.quote("name=^" + name + "$")
+    late, poll = int(late_create_s), max(1, int(poll_s))
     # One bounded removal attempt plus a bounded absence read, retried with backoff (1 s doubling to 60 s) until the
-    # runtime itself reports the container absent. A runtime that is down at the deadline is retried, never
-    # abandoned. `timeout` bounds each call when the worker has it.
+    # runtime itself reports the container absent. A runtime that is down at the deadline is retried, never abandoned.
     confirm = (f"c() {{ d=1; while :; do b {engine} rm -f {target} >/dev/null 2>&1; "
                f"o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ] && return 0; "
                f"sleep $d; [ $d -lt 60 ] && d=$((d*2)); done; }}")
+    # Stand-down check, used only after the launch shell has ended: q counts seconds of consecutive confirmed absence;
+    # a present container or a failed read resets it.
+    watch = (f"q=0; while kill -0 $p 2>/dev/null; do "
+             f"if ! kill -0 $m 2>/dev/null; then "
+             f"if o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ]; then q=$((q+{poll})); "
+             f"[ $q -ge {late} ] && {{ kill $p 2>/dev/null; exit 0; }}; else q=0; fi; fi; "
+             f"sleep {poll}; done")
     watchdog = (f"( trap '' HUP; trap 'kill $p 2>/dev/null; exit 0' TERM; {BOUND}; {confirm}; "
-                f"sleep {int(seconds)} & p=$!; "
-                f"wait $p && {{ c; while kill -0 $m 2>/dev/null; do sleep 1; c; done; c; }} "
+                f"sleep {int(seconds)} & p=$!; {watch}; "
+                f"c; while kill -0 $m 2>/dev/null; do sleep 1; c; done; c "
                 f") </dev/null >/dev/null 2>&1 &")
-    # The launch shell's own absence check is bounded like the watchdog's: a hung runtime must not keep the foreground
-    # launch attached. A timed-out check fails, so the watchdog keeps its deadline.
-    absent = (f"{BOUND}; out=$(b {engine} ps -aq --filter {shlex.quote('name=^' + name + '$')}) && [ -z \"$out\" ]")
-    return f"m=$$; {watchdog} w=$!; {run_cmd}; s=$?; {absent} && kill $w 2>/dev/null; exit $s"
+    return f"{NEED_BOUND}; m=$$; {watchdog} {run_cmd}; exit $?"
 
 
 def validate_runner_config(cfg):
@@ -377,6 +403,8 @@ def prune_stale_nodes(db, listed, now, stale_after_s):
 
 _PENDING_LOCK = threading.Lock()
 _PENDING_LAUNCHES = {}
+# Attached launch clients still running in this process, by runner name, so an operator's forced cleanup can end them.
+_LAUNCH_CLIENTS = {}
 
 
 def _mark_pending(name, delta):
@@ -398,10 +426,37 @@ def launch_pending(name):
         return _PENDING_LAUNCHES.get(name, 0) > 0
 
 
+def terminate_launch(name, wait_s=10):
+    """End every attached launch client this process runs for runner `name`, and wait for each to be reaped.
+
+    SIGTERM first, then SIGKILL after `wait_s`. Returns True when no launch for `name` is still pending afterwards.
+    Only an operator's forced cleanup uses it: automatic cleanup keeps waiting for the client to exit on its own.
+    """
+    with _PENDING_LOCK:
+        clients = list(_LAUNCH_CLIENTS.get(name, ()))
+    for process in clients:
+        try:
+            process.terminate()
+            try:
+                process.wait(timeout=wait_s)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=wait_s)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    # The monitor thread releases the pending mark once it has seen the exit; give it a moment.
+    deadline = time.monotonic() + wait_s
+    while launch_pending(name) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not launch_pending(name)
+
+
 def attached_launch(run, args, input, on_failure=None, name=None):
     """Run a launch command with `input` on its stdin and leave it attached while the runner works."""
     if run is not _run:
         result = run(args, input=input, timeout=30)
+        if result.returncode == NO_BOUND_EXIT:
+            raise LaunchRefused(NO_BOUND_MESSAGE)
         if result.returncode != 0:
             raise RuntimeError("runner launch failed")
         return
@@ -412,12 +467,19 @@ def attached_launch(run, args, input, on_failure=None, name=None):
         _mark_pending(name, 1)
     released = False
 
+    process = None
+
     def release():
         # The pending mark ends only when the client has exited. Releasing it exactly once is enough.
         nonlocal released
         with _PENDING_LOCK:
             if name is not None and not released:
                 released = True
+                tracked = _LAUNCH_CLIENTS.get(name, [])
+                if process in tracked:
+                    tracked.remove(process)
+                if not tracked:
+                    _LAUNCH_CLIENTS.pop(name, None)
                 count = _PENDING_LAUNCHES.get(name, 0) - 1
                 if count > 0:
                     _PENDING_LAUNCHES[name] = count
@@ -430,6 +492,10 @@ def attached_launch(run, args, input, on_failure=None, name=None):
     except BaseException:
         release()
         raise
+    if name is not None:
+        with _PENDING_LOCK:
+            if not released:
+                _LAUNCH_CLIENTS.setdefault(name, []).append(process)
     try:
         with process.stdin:
             process.stdin.write(input.encode())
@@ -472,6 +538,8 @@ def attached_launch(run, args, input, on_failure=None, name=None):
                 release()
         raise
     release()
+    if code == NO_BOUND_EXIT:
+        raise LaunchRefused(NO_BOUND_MESSAGE)
     if code:
         raise RuntimeError("runner launch failed")
 
@@ -540,6 +608,9 @@ def _ssh_failure_detail(stderr):
 
 class Executor(WorkerBackend):
     """Docker-compatible workers reached locally or over SSH."""
+    # How long the lifetime watchdog keeps watching for a late container after the launch shell ends. The engine sets
+    # it to its own launch settle window.
+    late_create_s = DEFAULT_LATE_CREATE_SECONDS
 
     def __init__(self, machine, runner_cfg, run=_run):
         super().__init__(machine, runner_cfg, run)
@@ -650,7 +721,7 @@ class Executor(WorkerBackend):
         cmd = " ".join(shlex.quote(p) for p in parts)
         lifetime = worker_lifetime_seconds(c)
         if lifetime is not None:
-            cmd = with_lifetime_watchdog(self.engine, name, cmd, lifetime)
+            cmd = with_lifetime_watchdog(self.engine, name, cmd, lifetime, late_create_s=self.late_create_s)
         self._launch(cmd, input=jit + "\n", on_failure=on_failure, name=name)
 
     def _launch(self, cmd, input, on_failure=None, name=None):
