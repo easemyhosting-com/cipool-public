@@ -134,15 +134,19 @@ class LaunchMarkers(unittest.TestCase):
             self.assertIn("launch in progress", self.e._unblock(item, auto=True))
             self.assertIsNone(client.poll())
             self.assertEqual(self.g.deleted, [])
-            # The operator's forced unblock terminates and reaps the client, re-reads the runtime, then releases.
+            # The operator's forced unblock terminates and reaps the client, deregisters it and re-reads the runtime,
+            # but keeps the slot for a fresh window: a create the client already sent can still land.
             cmds_before = len(self.sh.cmds)
-            self.assertIsNone(self.e.unblock(name, force=True))
+            self.assertIn("slot stays reserved", self.e.unblock(name, force=True))
             self.assertIsNotNone(client.poll())
             self.assertFalse(machines.launch_pending(name))
-            self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+            self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
             self.assertTrue(self.g.deleted)
+            self.e.now = lambda: NOW + 300 + self.e._launch_settle_s() + 1
+            self.e.reap(apply=True)
+            self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
             reads = [c for c in self.sh.cmds[cmds_before:] if "docker ps" in " ".join(c)]
-            self.assertTrue(reads, "the runtime is read again after the client is reaped")
+            self.assertTrue(reads, "the runtime is read again after the client is reaped, before release")
         finally:
             for p in machines._LAUNCH_CLIENTS.pop(name, []):
                 p.kill()
@@ -163,9 +167,9 @@ class LaunchMarkers(unittest.TestCase):
                 return ended
             self.e.now = lambda: NOW + 300
             with mock.patch("cipool.engine.terminate_launch", side_effect=terminate_then_create):
-                self.assertIsNone(self.e.unblock(name, force=True))
+                self.assertIn("slot stays reserved", self.e.unblock(name, force=True))
             self.assertNotIn(name, self.sh.containers)
-            self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+            self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
         finally:
             self.e.run = original
             for p in machines._LAUNCH_CLIENTS.pop(name, []):
@@ -201,14 +205,42 @@ class LaunchMarkers(unittest.TestCase):
         # A pod that reached Failed is left out of list() but still exists; the stop after the client is reaped must
         # not depend on the listing.
         name, result, later = self._forced_unblock_with_terminate_hook(lambda _runner: None)
-        self.assertIsNone(result)
+        self.assertIn("slot stays reserved", result)
         self.assertNotIn(name, self.sh.containers)
         self.assertTrue(any("docker rm" in c and name in c for c in later), later)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+
+    def test_operator_forced_unblock_keeps_the_slot_for_a_create_that_lands_after_cleanup(self):
+        """Ending the client does not cancel a create it already sent. Here the runtime creates the runner after the
+        client is reaped and after both cleanup reads; the slot must stay reserved and a later reap must remove it."""
+        from cipool import machines
+        row = self.spawn_detached()
+        name = row["name"]
+        self.e.now = lambda: NOW + 300  # the durable window has ended; the client is still attached
+        settle = self.e._launch_settle_s()
+        machines.attached_launch(machines._run, ["sleep", "60"], "", name=name)
+        self.addCleanup(machines._PENDING_LAUNCHES.pop, name, None)
+        self.addCleanup(lambda: [p.kill() for p in machines._LAUNCH_CLIENTS.pop(name, [])])
+        self.assertIsNotNone(self.e.unblock(name, force=True))
+        self.assertFalse(machines.launch_pending(name))
+        # The create request lands now, after termination and after both runtime reads saw nothing.
+        self.sh.containers.add(name)
+        row = self.db.one("SELECT state, launch_until FROM runners")
+        self.assertEqual(row["state"], "stopping", "the slot stays reserved while the late create can land")
+        self.assertEqual(row["launch_until"], NOW + 300 + settle)
+        self.assertIsNone(self.db.one("SELECT 1 FROM machines m WHERE slots>(SELECT COUNT(*) FROM runners "
+                                      "WHERE machine=m.name AND state!='gone')"), "no free slot during the window")
+        # Ordinary reap during the window touches nothing; once it ends, the late runner is removed before release.
+        self.e.reap(apply=True)
+        self.assertIn(name, self.sh.containers)
+        self.e.now = lambda: NOW + 300 + settle + 1
+        self.e.reap(apply=True)
+        self.assertNotIn(name, self.sh.containers)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
     def test_operator_forced_unblock_rechecks_the_drain_guard_before_the_second_stop(self):
         name, result, later = self._forced_unblock_with_terminate_hook(lambda _runner: self.e.draining.set())
-        self.assertEqual(result, "Cleanup paused and will be retried")
+        self.assertIn("slot stays reserved", result)
         self.assertFalse(any("docker rm" in c for c in later), later)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
 
@@ -559,9 +591,12 @@ class LifecycleFollowups(unittest.TestCase):
         self.assertIsNotNone(client.poll(), "the client was ended before the GitHub call")
         self.assertFalse(machines.launch_pending(self.name))
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping", "the slot stays reserved")
-        # Its exit was caused on purpose: it does not reopen the launch window, and a retry completes.
+        # Ending the client opened one fresh window from the termination, for a create it had already sent. Its exit
+        # was caused on purpose: it is not a failed launch and does not extend that window. A retry after it completes.
         self.e._record_delayed_launch_failures()
-        self.assertEqual(self.e._launch_settling(self.name), 0)
+        self.assertEqual(self.until(), NOW + 300 + self.settle)
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 0)
+        self.e.now = lambda: NOW + 300 + self.settle + 1
         self.assertIsNone(self.e.unblock(self.name, force=True))
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 

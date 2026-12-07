@@ -555,7 +555,7 @@ class EngineWiring(EngineCase):
         self.e.now = lambda: NOW_LATER
         try:
             machines.attached_launch(machines._run, ["sleep", "60"], "", name=POD)
-            self.assertIsNone(self.e.unblock(POD, force=True))
+            self.assertIn("slot stays reserved", self.e.unblock(POD, force=True))
         finally:
             for p in machines._LAUNCH_CLIENTS.pop(POD, []):
                 p.kill()
@@ -563,6 +563,10 @@ class EngineWiring(EngineCase):
         # The client is reaped before any delete, and list() hides a Failed pod, so only the delete by name removes it.
         self.assertEqual(deletes, [False])
         self.assertEqual(pods, [])
+        # A create the ended attach already sent can still land: the slot stays reserved for a fresh window.
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+        self.e.now = lambda: NOW_LATER + self.e._launch_settle_s() + 1
+        self.e.reap(apply=True)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
     def test_unreadable_pod_list_keeps_the_runner_reserved(self):

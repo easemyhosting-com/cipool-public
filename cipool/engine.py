@@ -994,11 +994,15 @@ class Engine:
         if end_client and launch_pending(r["name"]) and not self._launch_settling(r["name"]):
             # The operator forced it after the window ended: end and reap the hung client before any GitHub or runtime
             # call, so a failed GitHub call below cannot leave it running. Its exit is caused on purpose and does not
-            # reopen the launch window. The forced stop below then removes the runner by name; it is not gated on
+            # count as a failed launch. The forced stop below then removes the runner by name; it is not gated on
             # list(), because a pod that reached Failed is left out of the listing but still exists.
             self.intentional_stops.add((r["name"], m["name"]))
             if not terminate_launch(r["name"]):
                 return False
+            # Ending the client does not cancel a create request it already sent: the daemon or API server can still
+            # create the runner after both reads below. Open a fresh window from the termination so the final check
+            # keeps the slot reserved, and a later reap pass removes a late runner before releasing it.
+            self._extend_launch_window(r["name"])
             # Shutdown may have begun while the client was being reaped.
             if not allowed():
                 return False
@@ -1175,6 +1179,10 @@ class Engine:
         try:
             if not self._cleanup_runner(r, m, force=True, can_apply=self.db.is_live if auto else None,
                                         end_client=not auto):
+                settling = self._launch_settling(r["name"])
+                if settling and not auto:
+                    return (f"launch client ended; the runtime may still create the runner, so the slot stays reserved "
+                            f"for about {int(settling) + 1} s and cleanup finishes on a later pass")
                 return "Cleanup paused and will be retried"
         except (GHError, RuntimeError, ValueError, TimeoutError, OSError) as error:
             detail = f"HTTP {error.status}" if isinstance(error, GHError) else "container removal failed"

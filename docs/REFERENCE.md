@@ -85,7 +85,7 @@ Everything in the dashboard is also in the CLI:
 | `stats [--days N]` | Queue and run times, hosted vs pool |
 | `recommend [--owner X] [--days N]` | Advice only: which jobs are small enough for the pool, which should stay hosted, and the hosted minutes and USD moving them would save (default: this month to date) |
 | `health` | Read-only worker health: last heartbeat age, load, RAM, failed probes in the last hour, stuck runners and why |
-| `unblock RUNNER [--force]` | Remove a stuck runner's container and deregister it; refuses a runner not classified stuck unless `--force`, and refuses (keeping the slot) while the controller's launch client for that runner is still running |
+| `unblock RUNNER [--force]` | Remove a stuck runner's container and deregister it; refuses a runner not classified stuck unless `--force`, and refuses (keeping the slot) while the controller's launch client for that runner is still running. When the controller ends a hung client itself, the slot stays reserved for one more launch window, and the next reap pass finishes cleanup |
 | `settings get\|set\|unset KEY [VALUE] [--machine NAME]` | Health settings (below); `--machine` reads or writes that worker's override |
 
 `cipool worker bootstrap --os linux|macos [--from CIDRS]` prints the worker bootstrap script (the controller key path comes from
