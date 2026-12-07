@@ -39,8 +39,8 @@ When this dashboard is behind an HTTPS reverse proxy, configure `CIPOOL_DASHBOAR
 creating the App. GitHub must return to that same origin. Keep the callback behind authentication and ensure proxy
 request logs omit query strings.
 
-From a terminal instead: `cipool app create` (add `--org NAME` for an organization-owned App, and `--no-browser`
-on a headless host with port 8788 forwarded).
+From a terminal instead: `cipool app create` (add `--visibility public` when other account owners will install it,
+`--org NAME` for an organization-owned App, and `--no-browser` on a headless host with port 8788 forwarded).
 
 ## Install it on each account
 

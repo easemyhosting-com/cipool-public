@@ -1,8 +1,8 @@
 # GitHub App setup
 
-For self-hosting, create and own a public GitHub App from your CIPool controller. The same App can be installed on
-the GitHub accounts you manage. Keep its private key in your protected controller configuration; never share it with
-unrelated operators.
+For self-hosting, create and own a GitHub App from your CIPool controller. It is private by default, so only its owner
+account can install it. To install the same App on other GitHub accounts you manage, create it as public. Keep its
+private key in your protected controller configuration; never share it with unrelated operators.
 
 ## Why an App, and what it can and cannot do
 
@@ -63,7 +63,8 @@ repeat creation after fixing the origin. This setting is for dashboard creation 
 
 1. **Create it.** On a machine with a browser (or forward port 8788 from your service host: `ssh -L 8788:127.0.0.1:8788 ci-host`):
 
-       cipool app create                 # add --org NAME to own it under an organisation
+       cipool app create                 # single owner (private, the default); add --org NAME to own it under an organisation
+       cipool app create --visibility public   # several accounts: other account owners can install it
 
    Sign in to GitHub as the owner account, click *Continue to GitHub*, then *Create GitHub App*.
    cipool stores the credentials in `~/.config/cipool/app/` with owner-only permissions.
@@ -78,6 +79,8 @@ repeat creation after fixing the origin. This setting is for dashboard creation 
    for each account:
 
        cipool app install                # prints the install link
+
+   Accounts other than the owner can only install a public App (see step 1).
 
    Choose *Only select repositories* or *All repositories*. Private repos only are used by cipool either way. The
    account owner reviews the installation permission request; the dashboard repeats the permission and repository
