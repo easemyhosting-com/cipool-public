@@ -107,6 +107,19 @@ class AppAuth:
     def cfg_path(self):
         return os.path.join(self.dir, "app.json")
 
+    def present(self):
+        """Whether App settings exist, even when the file or key cannot be read right now. Installation-scoped
+        requests must not fall back to another identity in that state."""
+        if self._cfg is not None or self.refused:
+            return True
+        try:
+            os.lstat(self.cfg_path)  # a dangling symlink is still an App settings entry
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True  # Cannot tell (for example, a directory without search permission): not "absent".
+
     def config(self):
         if self._cfg is not None:
             # Recheck the file on every use: permissions loosened after loading must stop the App too.

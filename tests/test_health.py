@@ -6,6 +6,7 @@ from test_cipool import NOW, FakeShell, add_machine, add_repo, make_engine
 from test_cli import CLITestCase
 from cipool import health
 from cipool.engine import Engine
+from cipool.machines import _mark_pending, launch_pending
 
 REPO = "alice/app"
 HOUR = 3600
@@ -368,6 +369,22 @@ class AutoUnblock(unittest.TestCase):
         e.run = base
         self.assertTrue(e._cleanup_runner(db.one("SELECT * FROM runners WHERE name='cipool-stuck'"), machine))
         self.assertEqual(len(gh.deleted), 1)
+        self.assertEqual(db.one("SELECT state FROM runners WHERE name='cipool-stuck'")["state"], "gone")
+
+    def test_cleanup_keeps_runner_reserved_while_its_launch_is_pending(self):
+        e, db, gh, sh = self.setup("reap", live=True)
+        gh.runners_[REPO] = []
+        machine = db.one("SELECT * FROM machines WHERE name='worker-a'")
+        row = db.one("SELECT * FROM runners WHERE name='cipool-stuck'")
+        _mark_pending("cipool-stuck", 1)
+        try:
+            self.assertTrue(launch_pending("cipool-stuck"))
+            self.assertFalse(e._cleanup_runner(row, machine))
+            self.assertEqual(db.one("SELECT state FROM runners WHERE name='cipool-stuck'")["state"], "stopping")
+        finally:
+            _mark_pending("cipool-stuck", -1)
+        self.assertFalse(launch_pending("cipool-stuck"))
+        self.assertTrue(e._cleanup_runner(row, machine))
         self.assertEqual(db.one("SELECT state FROM runners WHERE name='cipool-stuck'")["state"], "gone")
 
     def test_failed_cleanup_keeps_the_row_and_records_it(self):

@@ -302,6 +302,21 @@ class ChangeCommandTests(CLITestCase):
         self.assertEqual(out, "")
 
 
+class ConfirmHostedTests(CLITestCase):
+    def test_confirm_hosted_success(self):
+        self.on_engine = lambda e: setattr(e.router, "confirm_hosted", mock.Mock(return_value=None))
+        code, out, _ = self.run_cli("confirm-hosted", "acct-one/app")
+        self.assertEqual(code, 0)
+        self.engines[0].router.confirm_hosted.assert_called_once_with("acct-one/app")
+        self.assertEqual(out.strip(), "Hosted recovery confirmed.")
+
+    def test_confirm_hosted_error_exits_with_message(self):
+        self.on_engine = lambda e: setattr(e.router, "confirm_hosted", mock.Mock(return_value="not hosted yet"))
+        code, out, _ = self.run_cli("confirm-hosted", "acct-one/app")
+        self.assertEqual(code, "not hosted yet")
+        self.assertEqual(out, "")
+
+
 class RouterDiscoverTests(CLITestCase):
     ROWS = [{"repo": "acct-one/app", "target": "pool", "used": 10.6, "reserve": 200.2, "remaining": None,
              "applied": False, "reason": "x" * 100}]

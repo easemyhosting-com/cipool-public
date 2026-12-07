@@ -17,7 +17,7 @@ def valid_ssh_user(value):
 
 
 RUNNER_KEYS = ("image", "entrypoint", "uid", "gid", "memory", "cpus", "pids_limit", "read_only_root", "tmpfs_size",
-               "network", "max_job_seconds")
+               "network", "max_job_seconds", "worker_lifetime_watchdog", "worker_lifetime_grace_seconds")
 # A Docker network name the operator created on every Docker worker. No ':' (refuses container:<id>).
 NETWORK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
 TMPFS_SIZE_RE = re.compile(r"([1-9][0-9]{0,5})([kmg])")
@@ -29,6 +29,10 @@ MAX_JOB_SECONDS = 5 * 24 * 60 * 60
 # cache), the listener's logs, HOME, and the directory the decoded JIT config is written to through symlinks.
 RUNNER_SCRATCH = ("/home/runner/_work", "/home/runner/_diag", "/home/runner/_home", "/home/runner/.cipool")
 RUNNER_HOME_DIR = "/home/runner/_home"
+# The worker removes its own container this long after max_job_seconds, even if the controller never saw the job
+# start or can no longer reach GitHub. The slack covers the wait for a job and the runner's startup.
+DEFAULT_WORKER_LIFETIME_GRACE_SECONDS = 900
+MAX_WORKER_LIFETIME_GRACE_SECONDS = 24 * 60 * 60
 
 
 def tmpfs_size(cfg):
@@ -59,6 +63,56 @@ def validate_hardening(cfg):
     deadline = cfg.get("max_job_seconds", MAX_JOB_SECONDS)
     if type(deadline) is not int or not 1 <= deadline <= MAX_JOB_SECONDS:
         raise ValueError(f"[runner] max_job_seconds must be a whole number from 1 to {MAX_JOB_SECONDS}")
+    if type(cfg.get("worker_lifetime_watchdog", False)) is not bool:
+        raise ValueError("[runner] worker_lifetime_watchdog must be true or false")
+    grace = cfg.get("worker_lifetime_grace_seconds", DEFAULT_WORKER_LIFETIME_GRACE_SECONDS)
+    if type(grace) is not int or not 0 <= grace <= MAX_WORKER_LIFETIME_GRACE_SECONDS:
+        raise ValueError("[runner] worker_lifetime_grace_seconds must be a whole number from 0 to "
+                         f"{MAX_WORKER_LIFETIME_GRACE_SECONDS}")
+
+
+def worker_lifetime_seconds(cfg):
+    """Seconds after launch at which the worker removes the container itself, or None when the watchdog is off."""
+    if not cfg.get("worker_lifetime_watchdog", False):
+        return None
+    return (cfg.get("max_job_seconds", MAX_JOB_SECONDS)
+            + cfg.get("worker_lifetime_grace_seconds", DEFAULT_WORKER_LIFETIME_GRACE_SECONDS))
+
+
+# A shell function `b` that bounds one runtime call to 30 s: coreutils `timeout` where present (not on macOS by default),
+# then perl's alarm (present on macOS and Linux), and otherwise the call unbounded.
+BOUND = ("b() { if command -v timeout >/dev/null 2>&1; then timeout -k 5 30 \"$@\"; "
+         "elif command -v perl >/dev/null 2>&1; then perl -e 'my $p = fork; if (!$p) { exec @ARGV; exit 127 } "
+         "$SIG{ALRM} = sub { kill 9, $p }; alarm 30; waitpid $p, 0; exit($? & 127 ? 124 : $? >> 8)' \"$@\"; else \"$@\"; fi; }")
+
+
+def with_lifetime_watchdog(engine, name, run_cmd, seconds):
+    """Wrap `run_cmd` in POSIX sh so the worker removes container `name` after `seconds`, without GitHub.
+
+    The watchdog ignores SIGHUP so it outlives a dropped SSH session, and keeps off the launch's stdin (the JIT
+    payload). When the run returns and the container is gone, the shell cancels the watchdog so it cannot remove a
+    later container with the same name. If the container is still there (only the client died), the watchdog stays.
+    After the deadline the watchdog keeps removing the name for as long as the launch shell is alive, and once more
+    when it ends, so a container created late (a slow image pull) is still removed instead of escaping the timer.
+    Each removal is retried with backoff until the runtime confirms the container absent, so a runtime that is
+    briefly unavailable at the deadline does not end the watchdog without a confirmed removal.
+    """
+    target = shlex.quote(name)
+    pattern = shlex.quote("name=^" + name + "$")
+    # One bounded removal attempt plus a bounded absence read, retried with backoff (1 s doubling to 60 s) until the
+    # runtime itself reports the container absent. A runtime that is down at the deadline is retried, never
+    # abandoned. `timeout` bounds each call when the worker has it.
+    confirm = (f"c() {{ d=1; while :; do b {engine} rm -f {target} >/dev/null 2>&1; "
+               f"o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ] && return 0; "
+               f"sleep $d; [ $d -lt 60 ] && d=$((d*2)); done; }}")
+    watchdog = (f"( trap '' HUP; trap 'kill $p 2>/dev/null; exit 0' TERM; {BOUND}; {confirm}; "
+                f"sleep {int(seconds)} & p=$!; "
+                f"wait $p && {{ c; while kill -0 $m 2>/dev/null; do sleep 1; c; done; c; }} "
+                f") </dev/null >/dev/null 2>&1 &")
+    # The launch shell's own absence check is bounded like the watchdog's: a hung runtime must not keep the foreground
+    # launch attached. A timed-out check fails, so the watchdog keeps its deadline.
+    absent = (f"{BOUND}; out=$(b {engine} ps -aq --filter {shlex.quote('name=^' + name + '$')}) && [ -z \"$out\" ]")
+    return f"m=$$; {watchdog} w=$!; {run_cmd}; s=$?; {absent} && kill $w 2>/dev/null; exit $s"
 
 
 def validate_runner_config(cfg):
@@ -321,7 +375,30 @@ def prune_stale_nodes(db, listed, now, stale_after_s):
     return pruned
 
 
-def attached_launch(run, args, input):
+_PENDING_LOCK = threading.Lock()
+_PENDING_LAUNCHES = {}
+
+
+def _mark_pending(name, delta):
+    with _PENDING_LOCK:
+        count = _PENDING_LAUNCHES.get(name, 0) + delta
+        if count > 0:
+            _PENDING_LAUNCHES[name] = count
+        else:
+            _PENDING_LAUNCHES.pop(name, None)
+
+
+def launch_pending(name):
+    """True while an attached launch for runner `name` is still running in this process.
+
+    The launch client may not have created the container yet, so an absent container does not prove that
+    the launch has ended. Cleanup must not mark the runner gone while this is true.
+    """
+    with _PENDING_LOCK:
+        return _PENDING_LAUNCHES.get(name, 0) > 0
+
+
+def attached_launch(run, args, input, on_failure=None, name=None):
     """Run a launch command with `input` on its stdin and leave it attached while the runner works."""
     if run is not _run:
         result = run(args, input=input, timeout=30)
@@ -331,20 +408,70 @@ def attached_launch(run, args, input):
 
     # Keep the attached client (docker, kubectl, and any SSH connection) alive
     # while the job runs. Never capture the runner's output or place its input in argv.
-    process = subprocess.Popen(args, stdin=subprocess.PIPE,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if name is not None:
+        _mark_pending(name, 1)
+    released = False
+
+    def release():
+        # The pending mark ends only when the client has exited. Releasing it exactly once is enough.
+        nonlocal released
+        with _PENDING_LOCK:
+            if name is not None and not released:
+                released = True
+                count = _PENDING_LAUNCHES.get(name, 0) - 1
+                if count > 0:
+                    _PENDING_LAUNCHES[name] = count
+                else:
+                    _PENDING_LAUNCHES.pop(name, None)
+
+    try:
+        process = subprocess.Popen(args, stdin=subprocess.PIPE,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except BaseException:
+        release()
+        raise
     try:
         with process.stdin:
             process.stdin.write(input.encode())
         try:
             code = process.wait(timeout=0.2)
         except subprocess.TimeoutExpired:
-            threading.Thread(target=process.wait, daemon=True).start()
+            def watch_exit():
+                try:
+                    exit_code = process.wait()
+                except Exception:
+                    exit_code = None
+                finally:
+                    release()
+                if isinstance(exit_code, int) and exit_code != 0 and on_failure is not None:
+                    on_failure(exit_code)
+
+            threading.Thread(target=watch_exit, daemon=True).start()
             return
     except BaseException:
+        # Stop the client, then keep the pending mark until it has actually exited.
         process.terminate()
-        threading.Thread(target=process.wait, daemon=True).start()
+
+        def wait_then_release():
+            try:
+                process.wait()
+            finally:
+                release()
+
+        try:
+            threading.Thread(target=wait_then_release, daemon=True).start()
+        except BaseException:
+            # No thread to wait for the client: wait here, so the mark never ends while it may still run.
+            try:
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            finally:
+                release()
         raise
+    release()
     if code:
         raise RuntimeError("runner launch failed")
 
@@ -384,7 +511,7 @@ class WorkerBackend:
         """Names of the CIPool runners present on the worker. Raises RuntimeError if it cannot tell."""
         raise NotImplementedError
 
-    def start(self, name, repo, jit):
+    def start(self, name, repo, jit, on_failure=None):
         """Start one ephemeral runner called `name` for `repo`, passing `jit` over stdin only."""
         raise NotImplementedError
 
@@ -490,7 +617,7 @@ class Executor(WorkerBackend):
             raise RuntimeError("Container list failed")
         return {x for x in r.stdout.split() if x}
 
-    def start(self, name, repo, jit):
+    def start(self, name, repo, jit, on_failure=None):
         if not NAME_RE.match(name):
             raise ValueError("bad runner name")
         c = self.cfg
@@ -521,10 +648,13 @@ class Executor(WorkerBackend):
             parts += ["--network", c["network"]]
         parts += ["--entrypoint", c["entrypoint"], c["image"]]
         cmd = " ".join(shlex.quote(p) for p in parts)
-        self._launch(cmd, input=jit + "\n")
+        lifetime = worker_lifetime_seconds(c)
+        if lifetime is not None:
+            cmd = with_lifetime_watchdog(self.engine, name, cmd, lifetime)
+        self._launch(cmd, input=jit + "\n", on_failure=on_failure, name=name)
 
-    def _launch(self, cmd, input):
-        attached_launch(self.run, self._command(cmd), input)
+    def _launch(self, cmd, input, on_failure=None, name=None):
+        attached_launch(self.run, self._command(cmd), input, on_failure=on_failure, name=name)
 
     def stop(self, name):
         if NAME_RE.match(name):

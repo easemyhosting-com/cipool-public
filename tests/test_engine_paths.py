@@ -1,5 +1,5 @@
 """Engine path coverage. SIMULATED: fake GitHub transport, fake shell, fixed clock. No network."""
-import io, json, os, tempfile, threading, unittest
+import io, json, os, tempfile, threading, time, unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -45,6 +45,117 @@ def engine_with(shell=None, live=True, **cfg):
 
 def docker_runs(sh):
     return [c for c in sh.cmds if "docker run" in " ".join(c)]
+
+
+class DetachedBackend:
+    """A backend whose client exits at once (success) while the remote launch may still be running."""
+    def __init__(self):
+        self.starts = []
+
+    def start(self, name, _repo, _jit, on_failure=None):
+        self.starts.append(name)
+
+
+class LaunchMarkers(unittest.TestCase):
+    """SIMULATED: durable launch markers (F-E, F-F, F-I). Fake GitHub, fake shell, fixed clock."""
+
+    def setUp(self):
+        self.e, self.db, self.g, self.sh = make_engine()
+        add_repo(self.db, "alice/app")
+        add_machine(self.db, "m1", slots=1)
+
+    def spawn_detached(self):
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        backend = DetachedBackend()
+        with mock.patch("cipool.engine.executor_for", return_value=backend):
+            self.e.dispatch(apply=True)
+        return self.db.one("SELECT * FROM runners")
+
+    def test_never_launched_stopping_row_keeps_its_slot_but_covers_no_demand(self):
+        from cipool.machines import machine_labels
+        add_machine(self.db, "m2", slots=1)
+        labels = json.dumps(machine_labels(self.db.one("SELECT * FROM machines WHERE name='m1'")))
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels,never_launched)
+                     VALUES('ghost','m1','alice/app','stopping',?,?,1)""", (NOW, labels))
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        plan = self.e.dispatch(apply=False)
+        self.assertEqual((plan[0]["action"], plan[0]["machine"]), ("spawn", "m2"))
+        free = {m["name"]: m["free"] for m in self.e._free_machines()}
+        self.assertEqual(free, {"m1": 0, "m2": 1})  # m1's slot stays reserved for cleanup
+        # A stopping row that did reach the executor still covers the job it might have produced.
+        self.db.x("UPDATE runners SET never_launched=0")
+        plan = self.e.dispatch(apply=False)
+        self.assertEqual(plan[0]["action"], "covered")
+
+    def test_refused_final_check_marks_the_row_never_launched(self):
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        real = self.e.gh.jit_config
+
+        def jit_then_restrict(*args, **kwargs):
+            result = real(*args, **kwargs)
+            self.db.x("UPDATE machines SET allowed='someone-else' WHERE name='m1'")
+            return result
+        self.e.gh.jit_config = jit_then_restrict
+        self.e.dispatch(apply=True)
+        row = self.db.one("SELECT state, never_launched, launch_until FROM runners")
+        self.assertEqual(row, {"state": "stopping", "never_launched": 1, "launch_until": None})
+        self.assertEqual(docker_runs(self.sh), [])
+
+    def test_unblock_from_another_process_refuses_while_the_launch_window_is_open(self):
+        row = self.spawn_detached()
+        self.assertEqual(row["launch_until"], NOW + 240)
+        # A second engine on the same database models the CLI: it has no view of the controller's pending map.
+        cli = Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW + 10)
+        cmds_before = len(self.sh.cmds)
+        message = cli.unblock(row["name"], force=True)
+        self.assertIn("launch in progress", message)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "starting")
+        self.assertEqual(self.g.deleted, [])
+        self.assertFalse(any("docker rm" in " ".join(c) for c in self.sh.cmds[cmds_before:]))
+        # After the window the forced cleanup proceeds and confirms removal.
+        later = Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW + 300)
+        self.assertIsNone(later.unblock(row["name"], force=True))
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
+    def test_engine_adds_the_launch_columns_to_an_older_database(self):
+        import sqlite3
+        if sqlite3.sqlite_version_info < (3, 35, 0):
+            self.skipTest("ALTER TABLE DROP COLUMN needs SQLite 3.35 or newer")
+        self.db.x("ALTER TABLE runners DROP COLUMN launch_until")
+        self.db.x("ALTER TABLE runners DROP COLUMN never_launched")
+        Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW)
+        Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW)  # idempotent
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('old','m1','alice/app','starting',?)", (NOW,))
+        self.assertEqual(self.db.one("SELECT launch_until, never_launched FROM runners"),
+                         {"launch_until": None, "never_launched": 0})
+
+    def test_client_exit_is_not_launch_completion_for_cleanup(self):
+        row = self.spawn_detached()
+        name, machine = row["name"], self.db.one("SELECT * FROM machines WHERE name='m1'")
+        original = self.e.run
+
+        def late_create(command, **kwargs):
+            result = original(command, **kwargs)
+            if "docker rm" in " ".join(command):
+                self.sh.containers.add(name)  # the remote launch creates it just after the stop saw none
+            return result
+        self.e.run = late_create
+        self.assertFalse(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
+        self.e.run = original
+        self.assertIn(name, self.sh.containers)
+        # A later listing shows the container: cleanup removes it but does not release inside the window.
+        self.assertFalse(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+        # An empty listing inside the window is not confirmation either.
+        self.assertEqual(self.sh.containers, set())
+        self.assertFalse(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
+        # After the window, an empty listing on a subsequent read confirms absence.
+        self.e.now = lambda: NOW + 300
+        self.assertTrue(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
 
 class Config(unittest.TestCase):
@@ -135,6 +246,48 @@ class Discovery(unittest.TestCase):
                          {"enabled": 0, "accessible": 1})
         # a failed token check must not mark that owner's repos inaccessible
         self.assertEqual(db.one("SELECT accessible FROM repos WHERE full_name='carol/kept'")["accessible"], 1)
+
+
+class TokenFailureReasons(unittest.TestCase):
+    """SIMULATED: a fake token source and GitHub transport drive the real GH.check_token and Engine._discover."""
+
+    def discover_note(self, kind, transport):
+        from cipool.github import GH
+        e, db, g, _ = make_engine()
+
+        class Tokens:
+            refused = {}
+
+            def accounts(self): return ["dana"]
+            def kind(self, owner, purpose="repo"): return kind
+            def resolve(self, owner, purpose="repo"): return (kind, None if kind == "app-unavailable" else "tok")
+            def token(self, owner, purpose="repo"): return self.resolve(owner, purpose)[1]
+
+        e.gh = GH(Tokens(), transport)
+        e.discover()
+        return db.one("SELECT token_ok, token_note FROM owners WHERE login='dana'")
+
+    def test_missing_app_credential_and_connection_failure_show_different_reasons(self):
+        def down(method, url, headers, body):
+            raise GHError(0, "GitHub connection failed")
+
+        sent = []
+
+        def never(method, url, headers, body):
+            sent.append(url)
+            raise AssertionError("no request may be sent without a credential")
+
+        app = self.discover_note("app-unavailable", never)
+        net = self.discover_note("pat", down)
+        self.assertEqual(sent, [])  # no fallback to a gh login or any other credential
+        self.assertEqual(app["token_ok"], 0)
+        self.assertEqual(net, {"token_ok": 0, "token_note": "token check HTTP 0"})
+        self.assertIn("GitHub App credential unavailable", app["token_note"])
+        self.assertNotEqual(app["token_note"], net["token_note"])
+        # The note is the fixed App message and nothing else: no token, key or path.
+        self.assertEqual(app["token_note"],
+                         "token check failed: GitHub App credential unavailable; "
+                         "verify the App installation and permissions")
 
 
 class Collection(unittest.TestCase):
@@ -243,6 +396,255 @@ class SpawnAndReap(unittest.TestCase):
         self.e.reap(apply=True, can_apply=lambda: False)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
 
+    def test_expired_busy_runner_is_force_cleaned_at_persisted_deadline(self):
+        self.e.cfg["runner"]["max_job_seconds"] = 60
+        deadline = NOW + 60
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                      VALUES('r1','m1','alice/app','busy',?,?,?)""", (NOW - 10, NOW, deadline))
+        self.e.now = lambda: deadline
+        self.g.runners_["alice/app"] = [{"name": "r1", "id": 5, "busy": True, "status": "online"}]
+        self.sh.containers.add("r1")
+        self.e.reap(apply=True)
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "gone")
+        self.assertNotIn("r1", self.sh.containers)
+        self.assertIn("/repos/alice/app/actions/runners/5", self.g.deleted)
+
+    def test_expired_runner_is_stopped_before_unavailable_github_lookup(self):
+        deadline = NOW + 60
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                      VALUES('r1','m1','alice/app','busy',?,?,?)""", (NOW - 10, NOW, deadline))
+        self.e.now = lambda: deadline
+        self.sh.containers.add("r1")
+
+        def unavailable(*args):
+            raise GHError(503, "unavailable")
+
+        self.e.gh.runners = unavailable
+        self.e.reap(apply=True)
+        self.assertNotIn("r1", self.sh.containers)
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "stopping")
+
+    def test_expired_offline_runner_does_not_cover_another_queued_job(self):
+        add_machine(self.db, "offline", online=0)
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                      VALUES('old','offline','alice/app','stopping',?,?,?)""", (NOW - 200, NOW - 100, NOW - 1))
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        plan = self.e.dispatch(apply=False)
+        self.assertEqual(plan[0]["action"], "spawn")
+        self.assertEqual(plan[0]["machine"], "m1")
+
+    def test_completed_runner_on_unavailable_worker_does_not_cover_queued_job(self):
+        add_machine(self.db, "offline", online=0)
+        # Its job completed, so collection cleared both timestamps; reconciliation then marked it stopping.
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels)
+                      VALUES('done','offline','alice/app','stopping',?,'["self-hosted","fleet"]')""", (NOW - 200,))
+        self.db.x("""INSERT INTO jobs(id,run_id,repo,status,conclusion,runner_name,labels,created_at)
+                      VALUES(50,50,'alice/app','completed','success','done','["self-hosted","fleet"]',?)""", (NOW - 300,))
+        # A launch that never received a job is still unresolved and keeps covering demand.
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels)
+                      VALUES('pending','offline','alice/app','stopping',?,'["self-hosted","fleet"]')""", (NOW - 200,))
+        queue_job(self.g, "alice/app", 1, created=NOW - 60)
+        queue_job(self.g, "alice/app", 2, created=NOW - 30)
+        self.e.collect()
+        plan = {p["job_id"]: p for p in self.e.dispatch(apply=False)}
+        self.assertEqual([p["action"] for p in plan.values()].count("covered"), 1)
+        spawned = [p for p in plan.values() if p["action"] == "spawn"]
+        self.assertEqual([p["machine"] for p in spawned], ["m1"])
+
+    def test_runner_timing_updates_are_scoped_to_the_repository(self):
+        self.e.cfg["runner"]["max_job_seconds"] = 60
+        add_repo(self.db, "bob/lib")
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                      VALUES('r1','m1','alice/app','busy',?,?,?)""", (NOW - 20, NOW - 10, NOW + 50))
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r2','m1','alice/app','busy',?)",
+                  (NOW - 20,))
+        started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - 5))
+        self.g.runs_["bob/lib"] = [{"id": 7, "status": "in_progress", "name": "CI", "event": "push",
+                                    "head_repository": {"full_name": "bob/lib"}}]
+        # Another repository reports runners with the same names: one finished, one started.
+        self.g.jobs_[7] = [
+            {"id": 71, "name": "a", "status": "completed", "conclusion": "success", "labels": [],
+             "runner_name": "r1", "created_at": started, "started_at": started, "completed_at": started,
+             "html_url": "u"},
+            {"id": 72, "name": "b", "status": "in_progress", "labels": [], "runner_name": "r2",
+             "created_at": started, "started_at": started, "html_url": "u"}]
+        self.e.collect()
+        self.assertEqual(self.db.one("SELECT job_started_at, deadline_at FROM runners WHERE name='r1'"),
+                         {"job_started_at": NOW - 10, "deadline_at": NOW + 50})
+        self.assertEqual(self.db.one("SELECT job_started_at, deadline_at FROM runners WHERE name='r2'"),
+                         {"job_started_at": None, "deadline_at": None})
+
+    def test_expired_runner_on_unreachable_worker_is_explicitly_blocked(self):
+        add_machine(self.db, "offline", online=0)
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,deadline_at)
+                      VALUES('r1','offline','alice/app','busy',?,?)""", (NOW - 10, NOW - 1))
+        self.e.reap(apply=True)
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "stopping")
+        alert = self.db.one("SELECT detail FROM alerts WHERE kind='job-deadline' AND key='r1'")
+        self.assertIn("cleanup is unconfirmed", alert["detail"])
+
+    def test_expired_alert_clears_when_cleanup_confirms_after_job_finished(self):
+        add_machine(self.db, "offline", online=0)
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                      VALUES('r1','offline','alice/app','busy',?,?,?)""", (NOW - 10, NOW - 9, NOW - 1))
+        self.e.reap(apply=True)
+        self.assertIsNotNone(self.db.one("SELECT 1 FROM alerts WHERE kind='job-deadline' AND key='r1' AND resolved_at IS NULL"))
+        # The job finished while the worker was unreachable: its deadline is cleared, and access returns.
+        self.db.x("UPDATE runners SET deadline_at=NULL WHERE name='r1'")
+        self.db.x("UPDATE machines SET online=1 WHERE name='offline'")
+        self.e.reap(apply=True)
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "gone")
+        self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind='job-deadline' AND key='r1' AND resolved_at IS NULL"))
+
+    def test_forced_stop_exit_after_confirmed_removal_does_not_back_off_worker(self):
+        self.db.x("UPDATE machines SET fail_count=0, backoff_until=0 WHERE name='m1'")
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('gone1','m1','alice/app','gone',?)", (NOW,))
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('pending1','m1','alice/app','starting',?)", (NOW,))
+        # docker rm -f kills the attached docker run, so its monitor reports a nonzero exit after removal.
+        self.e.launch_failures.put(("gone1", "m1"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='gone1'")["state"], "gone")
+        self.assertEqual(self.db.one("SELECT fail_count, backoff_until FROM machines WHERE name='m1'"),
+                         {"fail_count": 0, "backoff_until": 0})
+        self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind='spawn-failed' AND key='m1'"))
+        # An unresolved launch still stops the runner and backs the worker off.
+        self.e.launch_failures.put(("pending1", "m1"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='pending1'")["state"], "stopping")
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 1)
+
+    def test_cleanup_does_not_mark_gone_when_container_appears_after_stop_saw_none(self):
+        """Order matters: pending is read first, then the runtime. A client that exits between them has already
+        created its container, so the later runtime read sees it."""
+        from cipool.machines import _mark_pending, launch_pending
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','stopping',?)", (NOW,))
+        _mark_pending("r1", 1)
+        original_run = self.e.run
+
+        def run(command, **kwargs):
+            result = original_run(command, **kwargs)
+            if "docker rm" in " ".join(command):
+                # The stop found no container. Now the launch creates it and its client exits.
+                self.sh.containers.add("r1")
+                _mark_pending("r1", -1)
+            return result
+
+        self.e.run = run
+        try:
+            m = self.db.one("SELECT * FROM machines WHERE name='m1'")
+            row = self.db.one("SELECT * FROM runners WHERE name='r1'")
+            # While the launch client is attached, cleanup makes no runtime or GitHub call at all.
+            commands = len(self.sh.cmds)
+            self.assertFalse(self.e._cleanup_runner(row, m))
+            self.assertEqual(len(self.sh.cmds), commands, "no runtime command while the launch is attached")
+            self.assertTrue(launch_pending("r1"))
+            # The client returns. Its container appears while the next pass's stop runs: that pass must not confirm.
+            _mark_pending("r1", -1)
+
+            def late_container(command, **kwargs):
+                result = original_run(command, **kwargs)
+                if "docker rm" in " ".join(command):
+                    self.sh.containers.add("r1")
+                return result
+            self.e.run = late_container
+            self.assertFalse(self.e._cleanup_runner(row, m))
+            self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "stopping")
+            # A later pass removes the container, then confirms it is gone.
+            self.e.run = original_run
+            self.assertTrue(self.e._cleanup_runner(self.db.one("SELECT * FROM runners WHERE name='r1'"), m))
+            self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "gone")
+        finally:
+            from cipool import machines
+            machines._PENDING_LAUNCHES.pop("r1", None)
+
+    def test_forced_stop_exit_while_deregistration_is_blocked_does_not_penalize_the_worker(self):
+        self.db.x("UPDATE machines SET fail_count=0, backoff_until=0 WHERE name='m1'")
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                      VALUES('r1','m1','alice/app','busy',?,?,?)""", (NOW - 100, NOW - 90, NOW - 1))
+        self.sh.containers.add("r1")
+
+        def runners(owner, repo):
+            raise GHError(502, "bad gateway")
+
+        self.e.gh.runners = runners
+        self.e.reap(apply=True)
+        self.assertNotIn("r1", self.sh.containers)  # the forced stop succeeded
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "stopping")  # still reserved
+        # The stopped client now exits nonzero.
+        self.e.launch_failures.put(("r1", "m1"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count, backoff_until FROM machines WHERE name='m1'"),
+                         {"fail_count": 0, "backoff_until": 0})
+        self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind='spawn-failed' AND key='m1'"))
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "stopping")
+        # An exit with no stop before it is still a launch failure.
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r2','m1','alice/app','starting',?)", (NOW,))
+        self.e.launch_failures.put(("r2", "m1"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 1)
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r2'")["state"], "stopping")
+        self.assertIsNotNone(self.db.one("SELECT 1 FROM alerts WHERE kind='spawn-failed' AND key='m1'"))
+
+    def test_failed_stop_does_not_hide_a_later_client_exit(self):
+        self.db.x("UPDATE machines SET fail_count=0, backoff_until=0 WHERE name='m1'")
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','stopping',?)", (NOW,))
+        original_run = self.e.run
+        self.e.run = lambda command, **kw: (SimpleNamespace(returncode=1, stdout="r1", stderr="busy")
+                                            if "docker rm" in " ".join(command) or "docker ps" in " ".join(command)
+                                            else original_run(command, **kw))
+        m = self.db.one("SELECT * FROM machines WHERE name='m1'")
+        with self.assertRaises(RuntimeError):
+            self.e._cleanup_runner(self.db.one("SELECT * FROM runners WHERE name='r1'"), m)
+        self.assertNotIn(("r1", "m1"), self.e.intentional_stops)
+        self.e.run = original_run  # the runtime now shows the container absent
+        self.e.launch_failures.put(("r1", "m1"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 1)
+
+    def test_job_started_before_repo_disable_still_sets_runner_deadline(self):
+        self.e.cfg["runner"]["max_job_seconds"] = 60
+        self.db.x("UPDATE repos SET enabled=0 WHERE full_name='alice/app'")
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','busy',?)", (NOW - 20,))
+        started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - 10))
+        self.g.runs_["alice/app"] = [{"id": 9, "status": "in_progress", "name": "CI", "event": "push",
+                                      "head_repository": {"full_name": "alice/app"}}]
+        self.g.jobs_[9] = [{"id": 9, "name": "job9", "status": "in_progress", "labels": [], "runner_name": "r1",
+                            "created_at": started, "started_at": started, "html_url": "u"}]
+        self.e.collect()
+        row = self.db.one("SELECT job_started_at, deadline_at FROM runners WHERE name='r1'")
+        self.assertEqual(row["deadline_at"], NOW - 10 + 60)
+        self.assertEqual(row["job_started_at"], NOW - 10)
+        # Admission stays closed: the disabled repo's queued work is not dispatched.
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        self.assertEqual(self.e.dispatch(apply=False), [])
+
+    def test_persisted_deadline_survives_database_reopen(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "state.sqlite")
+            db = DB(path)
+            db.x("INSERT INTO machines(name,kind,host,enabled,slots,online) VALUES('m1','local','m1',1,1,1)")
+            db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                    VALUES('r1','m1','alice/app','busy',?,?,?)""", (NOW - 10, NOW, NOW + 60))
+            db = DB(path)
+            row = db.one("SELECT state,job_started_at,deadline_at FROM runners WHERE name='r1'")
+            self.assertEqual(row["state"], "busy")
+            self.assertEqual(row["deadline_at"], NOW + 60)
+            db.put("apply", "1")
+            restarted = Engine(db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW + 60)
+            restarted.reap(apply=True)
+            self.assertEqual(db.one("SELECT state FROM runners WHERE name='r1'")["state"], "gone")
+
+    def test_normal_drain_leaves_unexpired_job_running(self):
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at,deadline_at)
+                      VALUES('r1','m1','alice/app','busy',?,?,?)""", (NOW - 30, NOW - 10, NOW + 50))
+        self.e.now = lambda: NOW + 10
+        self.e.draining.set()
+        self.e.reap(apply=True)
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='r1'")["state"], "busy")
+        self.assertEqual(self.sh.cmds, [])
+
     def test_reap_admits_no_cleanup_write_when_shutdown_starts_during_runner_lookup(self):
         self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','stopping',?)", (NOW,))
 
@@ -252,9 +654,34 @@ class SpawnAndReap(unittest.TestCase):
 
         self.e.gh.runners = runners
         self.e.reap(apply=True)
+        # A read-only runtime listing may happen before the runners callback sets draining; the cleanup writes
+        # (GitHub deregistration and container removal) must not.
         self.assertEqual(self.g.deleted, [])
-        self.assertEqual(self.sh.cmds, [])
+        self.assertEqual([c for c in self.sh.cmds if "rm" in " ".join(c).split()], [])
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+
+    def test_reap_rechecks_github_after_runtime_reconciliation(self):
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('r1','m1','alice/app','stopping',?)", (NOW,))
+        original_run = self.e.run
+        runtime_seen = []
+
+        def run(command, **kwargs):
+            result = original_run(command, **kwargs)
+            if "docker ps" in " ".join(command):
+                runtime_seen.append(True)
+            return result
+
+        self.e.run = run
+
+        def runners(owner, repo):
+            busy = bool(runtime_seen)
+            return [{"name": "r1", "id": 5, "busy": busy}]
+
+        self.e.gh.runners = runners
+        self.e.reap(apply=True)
+        self.assertTrue(runtime_seen)
+        self.assertEqual(self.g.deleted, [])
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "busy")
 
     def test_reap_paths(self):
         rows = [("young", "m1", "starting", NOW - 10, None),

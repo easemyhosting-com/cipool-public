@@ -6,11 +6,11 @@ labels, the dispatcher mints a just-in-time (JIT) ephemeral runner for THAT repo
 it as a container on a machine with a free slot. Priority decides whose job gets the next
 free slot. Runners connect outbound to GitHub; there is no webhook and no public endpoint.
 """
-import json, os, re, secrets, sys, threading, time, traceback, urllib.request
+import json, os, queue, re, secrets, sqlite3, sys, threading, time, traceback, urllib.request
 
 from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
-from .machines import (Executor, NAME_RE, executor_for, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
+from .machines import (Executor, NAME_RE, executor_for, launch_pending, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
                        tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run)
 from .router import Router
 from .preview import RoutingPreview
@@ -133,7 +133,44 @@ class Engine:
         self.loop_health = {}
         # Set when the service starts stopping: no new GitHub, container or dashboard change starts after it.
         self.draining = threading.Event()
+        # Launch monitor threads report outcomes here; the controller tick owns all database changes.
+        self.launch_failures = queue.SimpleQueue()
+        # (runner, machine) pairs whose container this controller stopped on purpose. The attached client then
+        # exits nonzero, which is the expected result of the stop and not a failed launch.
+        self.intentional_stops = set()
         self.routing_preview = RoutingPreview(self)
+        self._ensure_launch_columns()
+
+    # --- durable launch markers ---------------------------------------------
+    def _ensure_launch_columns(self):
+        """Add the runner columns that make a launch visible to other processes (the CLI, a second controller).
+
+        launch_until: the runtime may still create this runner until then, even after the local client exits.
+        never_launched: the executor was never called, so the row cannot produce a runner.
+        The engine adds them itself because the shared schema is owned elsewhere; legacy rows get NULL and 0,
+        which keeps the earlier conservative behaviour for them."""
+        present = {row["name"] for row in self.db.q("PRAGMA table_info(runners)")}
+        for name, definition in (("launch_until", "REAL"), ("never_launched", "INTEGER NOT NULL DEFAULT 0")):
+            if name not in present:
+                try:
+                    self.db.x(f"ALTER TABLE runners ADD COLUMN {name} {definition}")
+                except sqlite3.OperationalError as error:
+                    if "duplicate column" not in str(error).lower():
+                        raise  # another process added it first
+
+    def _launch_settle_s(self):
+        # Matches the never-seen cleanup threshold: a launch that has not shown up by then is treated as failed.
+        return self.cfg["spawn_grace_s"] * 2
+
+    def _extend_launch_window(self, name):
+        self.db.x("UPDATE runners SET launch_until=? WHERE name=? AND never_launched=0",
+                  (self.now() + self._launch_settle_s(), name))
+
+    def _launch_settling(self, name):
+        """Seconds left in the durable launch window, or 0. Readable from any process."""
+        row = self.db.one("SELECT launch_until FROM runners WHERE name=?", (name,))
+        until = row["launch_until"] if row else None
+        return max(0, until - self.now()) if until is not None else 0
 
     # --- notifications ------------------------------------------------------
     def notify(self, kind, key, detail):
@@ -199,7 +236,9 @@ class Engine:
                                        (login,))["account_type"] == "organization"
             status, _ = self.gh.check_token(login)
             refused = getattr(self.gh.tokens, "refused", {}).get(login)
+            app_reason = getattr(self.gh, "token_failures", {}).get(login)
             note = "" if status == 200 else (f"token file refused: {refused}" if refused
+                                             else f"token check failed: {app_reason}" if app_reason
                                              else f"token check HTTP {status}")
             self.db.x("UPDATE owners SET token_ok=?, token_note=?, token_kind=? WHERE login=?",
                       (1 if status == 200 else 0, note, self._token_kind(login) if status == 200 else "", login))
@@ -253,6 +292,17 @@ class Engine:
                             WHERE r.enabled=1 AND r.private=1 AND r.archived=0 AND r.accessible=1
                               AND o.enabled=1 AND o.token_ok=1""")
 
+    def _collection_repos(self):
+        """Admitted repos, plus repos with tracked runners that were disabled after placement. A job that GitHub
+        started before disablement still needs its lifecycle recorded, or its runner never gets a deadline."""
+        admitted = self._repos()
+        names = {r["full_name"] for r in admitted}
+        tracked = self.db.q("""SELECT r.* FROM repos r JOIN owners o ON o.login=r.owner
+                               WHERE r.accessible=1 AND o.token_ok=1
+                                 AND r.full_name IN (SELECT repo FROM runners
+                                                     WHERE state IN ('starting','idle','busy','stopping'))""")
+        return admitted + [r for r in tracked if r["full_name"] not in names]
+
     def _upsert_job(self, repo, run, j):
         head = (run.get("head_repository") or {}).get("full_name")
         trusted = run.get("event") in ("push", "workflow_dispatch") and isinstance(head, str) and head.lower() == repo.lower()
@@ -269,9 +319,19 @@ class Engine:
                   json.dumps([x.lower() for x in j.get("labels", [])]), j.get("status"), j.get("conclusion"),
                   j.get("runner_name"), fork, ts(j.get("created_at")), ts(j.get("started_at")),
                   ts(j.get("completed_at")), j.get("html_url"), self.now(), "event" in run))
+        if j.get("runner_name") and j.get("status") == "completed":
+            self.db.x("UPDATE runners SET job_started_at=NULL,deadline_at=NULL WHERE name=? AND repo=?",
+                      (j["runner_name"], repo))
+        elif j.get("runner_name") and j.get("started_at"):
+            started = ts(j["started_at"])
+            if started is not None:
+                deadline = started + self.cfg["runner"].get("max_job_seconds", 5 * 24 * 60 * 60)
+                self.db.x("""UPDATE runners SET job_started_at=COALESCE(job_started_at,?),
+                            deadline_at=COALESCE(deadline_at,?) WHERE name=? AND repo=?""",
+                          (started, deadline, j["runner_name"], repo))
 
     def collect(self):
-        for r in self._repos():
+        for r in self._collection_repos():
             repo, owner = r["full_name"], r["owner"]
             poll_started = self.now()
             self.db.x("UPDATE repos SET jobs_checked_at=NULL WHERE full_name=?", (repo,))
@@ -530,6 +590,20 @@ class Engine:
                   AND m.enabled=1 AND m.online=1 AND m.backoff_until<=?""", (self.now(),)):
             if machine_allows(r, r["repo"]):
                 covered.setdefault(r["repo"], []).append(r)
+        # A failed or ambiguous launch remains reserved across workers until reap confirms its state. A runner that
+        # GitHub already assigned a job to is not an unresolved launch: completion clears its timestamps, but it
+        # cannot take another job. Its worker slot stays reserved for cleanup without covering new demand. A row that
+        # never reached the executor cannot produce a runner, so it keeps its slot but covers nothing.
+        # Only a launch whose window is still open can still produce a runner. The window ends at its durable
+        # launch_until, or one settle period after the spawn when none was recorded. After it, an unreachable runner
+        # must not keep queued demand covered, or dispatch waits on a worker that will never take the job.
+        for r in self.db.q("""SELECT r.*, m.allowed FROM runners r JOIN machines m ON m.name=r.machine
+                              WHERE r.state='stopping' AND r.job_started_at IS NULL AND r.deadline_at IS NULL
+                                AND r.never_launched=0
+                                AND COALESCE(r.launch_until, r.spawned_at + ?) > ?
+                                AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.repo=r.repo AND j.runner_name=r.name)""",
+                           (self._launch_settle_s(), self.now())):
+            covered.setdefault(r["repo"], []).append(r)
         active_by_repo = {r["repo"]: r["c"] for r in self.db.q(
             "SELECT repo, COUNT(*) c FROM runners WHERE state!='gone' GROUP BY repo")}
         plan = []
@@ -541,7 +615,7 @@ class Engine:
                           if j["label_set"] <= set(json.loads(runner["labels"] or "[]"))), None)
             if match:
                 matches.remove(match)
-                item.update(action="covered", reason="a runner for this repo is already starting or idle")
+                item.update(action="covered", reason="a runner for this repo is already starting, stopping, or idle")
             elif j["max_slots"] and active_by_repo.get(repo, 0) >= j["max_slots"]:
                 item.update(action="wait", reason=f"repo cap of {j['max_slots']} slots reached")
             else:
@@ -607,8 +681,12 @@ class Engine:
                 SELECT COUNT(*) FROM runners WHERE machine=machines.name AND state!='gone'
             )""",
                              (name, repo, self.now(), json.dumps(labels), m["name"]))
+        if reserved:
+            # Durable launch marker, written before any GitHub or runtime call so another process sees it.
+            self._extend_launch_window(name)
         if not reserved:
             return False
+        attempted = False
         try:
             jit, rid = self.gh.jit_config(owner, repo, name, labels, allow=can_start_reserved_runner)
             self.db.x("UPDATE runners SET runner_id=? WHERE name=?", (rid, name))
@@ -617,17 +695,32 @@ class Engine:
                 cpu, memory = self.placement_budget[:2]
                 runner_cfg.update(cpus=cpu, memory=f"{memory}m")
             if not can_start_reserved_runner():
-                self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (name,))
+                # The executor is never called: keep the slot for cleanup, but this row cannot produce a runner.
+                self._mark_never_launched(name)
                 return False
-            executor_for(m, runner_cfg, self.run).start(name, repo, jit)
+            executor = executor_for(m, runner_cfg, self.run)
+            self._extend_launch_window(name)
+            attempted = True
+            executor.start(name, repo, jit,
+                           on_failure=lambda _code: self.launch_failures.put((name, m["name"])))
+            # The local client exiting does not prove the remote launch finished: keep the reservation for
+            # a bounded window and let cleanup confirm absence on a later runtime read.
+            self._extend_launch_window(name)
             return True
         except WriteRefused:
             # GitHub did not receive the registration request. Release the unused slot.
             self.db.x("DELETE FROM runners WHERE name=?", (name,))
             return False
         except (GHError, RuntimeError, ValueError, TimeoutError, OSError):
-            self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (name,))
+            if attempted:
+                self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (name,))
+                self._extend_launch_window(name)
+            else:
+                self._mark_never_launched(name)
             raise
+
+    def _mark_never_launched(self, name):
+        self.db.x("UPDATE runners SET state='stopping', never_launched=1, launch_until=NULL WHERE name=?", (name,))
 
     def reap(self, apply=False, can_apply=None):
         """Retry cleanup while keeping the slot reserved until both sides are confirmed."""
@@ -635,28 +728,104 @@ class Engine:
             return
         queued_repos = {j["repo"] for j in self.demand()}
         rows = self.db.q("""SELECT r.*, m.allowed FROM runners r LEFT JOIN machines m ON m.name=r.machine
-                            WHERE r.state IN ('starting','idle','stopping')""")
+                            WHERE r.state IN ('starting','idle','busy','stopping')""")
         for r in rows:
             if can_apply is not None and not can_apply():
                 return
             age = self.now() - r["spawned_at"]
+            expired = r["deadline_at"] is not None and self.now() >= r["deadline_at"]
             never_seen = not r["seen_at"] and age > self.cfg["spawn_grace_s"] * 2
             idle_out = r["state"] == "idle" and age > self.cfg["idle_timeout_s"] and r["repo"] not in queued_repos
             # A worker's allow-list changed after this runner was placed: stop it before it takes a job.
             # A runner GitHub reports busy is kept below and finishes its job.
             revoked = (r["state"] in ("starting", "idle") and r["allowed"] is not None
                        and not machine_allows(r, r["repo"]))
-            if r["state"] != "stopping" and not (never_seen or idle_out or revoked):
+            if r["state"] != "stopping" and not (expired or never_seen or idle_out or revoked):
                 continue
             m = self.db.one("SELECT * FROM machines WHERE name=?", (r["machine"],))
             if not m or not m["online"]:
+                if expired:
+                    self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (r["name"],))
+                    self.db.raise_alert("job-deadline", r["name"],
+                                        "maximum job lifetime expired; worker is unreachable, so container cleanup is unconfirmed; restore worker access and retry cleanup",
+                                        self.notify)
                 continue
             try:
-                self._cleanup_runner(r, m, can_apply=can_apply)
+                cleaned = self._cleanup_runner(r, m, force=expired, can_apply=can_apply,
+                                               reconcile_runtime=r["state"] == "stopping")
+                if cleaned:
+                    # Confirmed removal clears the alert even when the job finished before access returned.
+                    self.db.resolve_alert("job-deadline", r["name"])
+                elif expired:
+                    self.db.raise_alert("job-deadline", r["name"],
+                                        "maximum job lifetime expired; cleanup was not confirmed; keep the slot reserved and retry when worker and GitHub access are available",
+                                        self.notify)
             except (GHError, RuntimeError, ValueError, TimeoutError, OSError):
-                self.db.raise_alert("cleanup-failed", r["name"], "runner cleanup needs retry", self.notify)
+                if expired:
+                    self.db.raise_alert("job-deadline", r["name"],
+                                        "maximum job lifetime expired; cleanup could not be confirmed; restore worker and GitHub access, then retry cleanup",
+                                        self.notify)
+                else:
+                    self.db.raise_alert("cleanup-failed", r["name"], "runner cleanup needs retry", self.notify)
 
-    def _cleanup_runner(self, r, m, force=False, can_apply=None):
+    def _record_delayed_launch_failures(self):
+        """Record asynchronous client failures on the tick thread with fixed, sanitized diagnostics."""
+        while True:
+            try:
+                runner, machine = self.launch_failures.get_nowait()
+            except queue.Empty:
+                return
+            row = self.db.one("SELECT state, job_started_at FROM runners WHERE name=? AND machine=?", (runner, machine))
+            if (runner, machine) in self.intentional_stops:
+                # The runner was stopped on purpose and stays reserved for deregistration retries. The worker
+                # launched and stopped it successfully, so it is not penalized for the client's exit.
+                self.intentional_stops.discard((runner, machine))
+                continue
+            if row and row["state"] == "gone":
+                # Cleanup already confirmed removal; a forced stop can still exit nonzero, which is not a launch failure.
+                continue
+            if row and (row["job_started_at"] is not None or row["state"] == "busy"):
+                # The launch already produced a runner that took a job. A client that exits afterwards is not a launch
+                # failure, and penalizing the worker would back off a healthy machine.
+                continue
+            worker = self.db.one("SELECT * FROM machines WHERE name=?", (machine,))
+            if row and worker and self._runtime_still_has(runner, worker):
+                # The client exited (a dropped attach or API error), but the pod or container may still register
+                # and take a job. Leave the runner reserved and untouched; stale-runner cleanup handles it later.
+                continue
+            if row:
+                self.db.x("UPDATE runners SET state='stopping' WHERE name=? AND machine=?", (runner, machine))
+                self._extend_launch_window(runner)
+            if not worker:
+                continue
+            failures = worker["fail_count"] + 1
+            until = self.now() + min(300, 15 * 2 ** min(failures, 5))
+            self.db.x("UPDATE machines SET fail_count=?, detail=?, backoff_until=? WHERE name=?",
+                      (failures, "runner launch failed", until, machine))
+            self.db.raise_alert("spawn-failed", machine, f"{machine}: runner launch failed",
+                                self.notify if self.db.is_live() else None)
+
+    def _runtime_still_has(self, runner, machine):
+        """True unless the runtime read confirms `runner` is absent. A failed read counts as present."""
+        try:
+            return runner in executor_for(machine, self.cfg["runner"], self.run).list()
+        except (RuntimeError, ValueError, TimeoutError, OSError):
+            return True
+
+    def _stop_runner_container(self, executor, r, m):
+        """Stop a runner's container and record the stop as intentional, apart from any launch failure.
+
+        The mark goes up before the stop so a client exit it causes is never read as a failed launch. If the
+        stop itself raises, the mark comes down: an exit after a failed stop is still unexpected."""
+        key = (r["name"], m["name"])
+        self.intentional_stops.add(key)
+        try:
+            executor.stop(r["name"])
+        except BaseException:
+            self.intentional_stops.discard(key)
+            raise
+
+    def _cleanup_runner(self, r, m, force=False, can_apply=None, reconcile_runtime=False):
         """Deregister a runner and remove its container. Returns False when busy or cleanup is blocked.
 
         force (stuck runners): remove the container first, so the job on it ends before deregistration. If
@@ -664,21 +833,43 @@ class Engine:
         """
         repo = r["repo"]
         owner = repo.split("/")[0] if repo else None
+        executor = executor_for(m, self.cfg["runner"], self.run)
+        self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (r["name"],))
+        def allowed():
+            return not self.draining.is_set() and (can_apply is None or can_apply())
+
+        # An expired job must stop even when GitHub is unavailable. For unresolved launches, retain
+        # the runtime read before GitHub cleanup so an ambiguous attach is not deregistered blindly.
+        if force:
+            if not allowed():
+                return False
+            self._stop_runner_container(executor, r, m)
         registered = None
         if owner:
             registered = next((item for item in self.gh.runners(owner, repo) if item["name"] == r["name"]), None)
             if registered and registered.get("busy") and not force:
                 self.db.x("UPDATE runners SET state='busy', seen_at=? WHERE name=?", (self.now(), r["name"]))
                 return False
-        self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (r["name"],))
-        def allowed():
-            return not self.draining.is_set() and (can_apply is None or can_apply())
-
-        executor = executor_for(m, self.cfg["runner"], self.run)
-        if force:
+        # For ordinary cleanup, confirm the runner is no longer busy before asking the
+        # worker runtime to reconcile an ambiguous launch. Shutdown may begin during lookup.
+        if not force and reconcile_runtime:
             if not allowed():
                 return False
-            executor.stop(r["name"])
+            executor.list()
+            # Runtime reconciliation can take time. Re-read GitHub afterward so a job
+            # assigned during that read is kept instead of deregistered as idle.
+            if owner:
+                registered = next((item for item in self.gh.runners(owner, repo)
+                                   if item["name"] == r["name"]), None)
+                if registered and registered.get("busy"):
+                    self.db.x("UPDATE runners SET state='busy', seen_at=? WHERE name=?",
+                              (self.now(), r["name"]))
+                    return False
+        # An attached launch in this process may still start its pod or container, and deleting its JIT registration
+        # first would leave that runner unable to take a job. Ordinary cleanup waits until the client has returned.
+        # Only a launch that has not started a job and has not registered can still be creating its runner.
+        if not force and launch_pending(r["name"]) and r["job_started_at"] is None and not r["seen_at"]:
+            return False
         if owner and (registered or r["runner_id"]):
             if not allowed():
                 return False
@@ -688,9 +879,18 @@ class Engine:
         if not force:
             if not allowed():
                 return False
-            executor.stop(r["name"])
+            self._stop_runner_container(executor, r, m)
+        # A launch still running can create this container after the stop saw it absent. Keep the slot reserved
+        # until that launch has ended; the next reap pass confirms the removal again.
+        # Check the runtime again after the launch settles: a client can exit after an earlier absence check.
+        # The durable window covers a launch in another process or one whose client already exited.
+        if launch_pending(r["name"]) or self._launch_settling(r["name"]) or r["name"] in executor.list():
+            return False
         self.db.x("UPDATE runners SET state='gone', ended_at=? WHERE name=?", (self.now(), r["name"]))
+        self.intentional_stops.discard((r["name"], m["name"]))
         self.db.resolve_alert("cleanup-failed", r["name"])
+        # Confirmed removal closes the deadline alert on every path, including an operator's manual cleanup.
+        self.db.resolve_alert("job-deadline", r["name"])
         return True
 
     # --- worker health ---------------------------------------------------------
@@ -782,6 +982,12 @@ class Engine:
         if not r or not m:
             return "runner is no longer tracked"
         who = "auto_unblock" if auto else "operator"
+        # A launch may still create the container or pod. While its durable window is open, refuse and let the operator
+        # retry. After the window, an operator's forced cleanup proceeds even if an attached client is hung: that client
+        # is not evidence that a runner is running. Automatic unblock stays conservative and still waits for the client.
+        settling = self._launch_settling(r["name"])
+        if settling or (auto and launch_pending(r["name"])):
+            return f"launch in progress in the controller; retry in about {int(settling) + 1} s"
         try:
             if not self._cleanup_runner(r, m, force=True, can_apply=self.db.is_live if auto else None):
                 return "Cleanup paused and will be retried"
@@ -850,6 +1056,8 @@ class Engine:
             self.health_pass()
             if apply:
                 self.reap(apply, may_write)
+            # Record after reaping: the next tick must reconcile GitHub and runtime state before cleanup.
+            self._record_delayed_launch_failures()
             self.dispatch(apply, may_write)
             self.check_stuck()
 
@@ -1030,8 +1238,18 @@ class Engine:
             "now": now, "live": self.db.is_live(), "version": "0.0.1", "health": self.health(),
             "live_blocker": self.live_blocker,
             "owners": owners,
-            "repos": self.db.q("""SELECT full_name,owner,private,archived,enabled,priority,max_slots,expected_job_minutes,concurrent_jobs,
-                               ci_runner,workflow_verified,accessible FROM repos ORDER BY enabled DESC, priority DESC, full_name"""),
+            "repos": self.db.q("""SELECT r.full_name,r.owner,r.private,r.archived,r.enabled,r.priority,r.max_slots,
+                               r.expected_job_minutes,r.concurrent_jobs,r.ci_runner,r.workflow_verified,r.accessible,
+                               r.github_id,
+                               CASE WHEN (v.recovery_pending=1 AND v.github_id IS r.github_id)
+                                   OR EXISTS(SELECT 1 FROM manual_recoveries m
+                                   WHERE m.repo=r.full_name AND m.github_id IS r.github_id)
+                                   OR EXISTS(SELECT 1 FROM routing_write_intents i
+                                   WHERE i.repo=r.full_name AND i.github_id IS r.github_id) THEN 1 ELSE 0 END
+                                   AS recovery_pending,
+                               COALESCE(v.recovery_status,'') AS recovery_status
+                               FROM repos r LEFT JOIN managed_variables v ON v.repo=r.full_name
+                               ORDER BY r.enabled DESC, r.priority DESC, r.full_name"""),
             "machines": machines, "queue": jobs, "recent": done, "plan": self.last_plan,
             "plan_checked_at": self.plan_checked_at,
             "freshness_s": max(30, self.cfg["loop_interval_s"] * 3),

@@ -171,6 +171,58 @@ class ExecutorPaths(unittest.TestCase):
         self.assertIn("--memory 2g", cmd[2])
         self.assertIn("--cpus 2", cmd[2])
 
+    def test_start_wraps_run_in_worker_lifetime_watchdog(self):
+        rec = Recorder()
+        ex = machines.LocalExecutor({"kind": "local"}, {**CFG, "max_job_seconds": 3600, "worker_lifetime_watchdog": True}, rec)
+        ex.start("r1", "o/r", "SECRETJIT")
+        cmd = rec.calls[0][0][2]
+        self.assertTrue(cmd.startswith("m=$$; ( trap '' HUP;"))
+        self.assertIn("sleep 4500 & p=$!; wait $p && { c; while kill -0 $m 2>/dev/null; do sleep 1; "
+                      "c; done; c; } ) </dev/null", cmd)
+        self.assertIn("docker run -i --rm --name r1 ", cmd)
+        # The launch shell's own absence check is bounded by timeout when the worker has it.
+        self.assertIn("out=$(b docker ps -aq --filter 'name=^r1$') && [ -z \"$out\" ] && kill $w 2>/dev/null; exit $s", cmd)
+        self.assertIn(machines.BOUND, cmd)
+        self.assertLess(cmd.index("docker run"), cmd.rindex("ps -aq"))
+        self.assertNotIn("SECRETJIT", cmd)
+        self.assertEqual(rec.calls[0][1], "SECRETJIT\n")
+
+    def test_worker_lifetime_defaults_grace_and_podman(self):
+        rec = Recorder()
+        ex = machines.LocalExecutor({"kind": "local", "container_runtime": "podman"},
+                                    {**CFG, "worker_lifetime_watchdog": True, "worker_lifetime_grace_seconds": 60}, rec)
+        ex.start("r1", "o/r", "JIT")
+        self.assertIn(f"sleep {machines.MAX_JOB_SECONDS + 60} & p=$!; wait $p && {{ c; while", rec.calls[0][0][2])
+        self.assertEqual(machines.worker_lifetime_seconds({**CFG, "worker_lifetime_watchdog": True}),
+                         machines.MAX_JOB_SECONDS + 900)
+        self.assertIsNone(machines.worker_lifetime_seconds(CFG))
+
+    def test_worker_lifetime_watchdog_disabled_leaves_plain_run(self):
+        rec = Recorder()
+        ex = machines.LocalExecutor({"kind": "local"}, {**CFG, "worker_lifetime_watchdog": False}, rec)
+        ex.start("r1", "o/r", "JIT")
+        cmd = rec.calls[0][0][2]
+        self.assertTrue(cmd.startswith("docker run -i --rm --name r1 "))
+        self.assertNotIn("sleep", cmd)
+        self.assertNotIn("rm -f", cmd)
+        self.assertIsNone(machines.worker_lifetime_seconds({"worker_lifetime_watchdog": False}))
+
+    def test_worker_lifetime_config_validation(self):
+        for bad in ({"worker_lifetime_watchdog": "no"}, {"worker_lifetime_grace_seconds": -1},
+                    {"worker_lifetime_grace_seconds": "900"}, {"worker_lifetime_grace_seconds": True},
+                    {"worker_lifetime_grace_seconds": machines.MAX_WORKER_LIFETIME_GRACE_SECONDS + 1}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "worker_lifetime"):
+                machines.validate_runner_config({**CFG, **bad})
+        machines.validate_runner_config({**CFG, "worker_lifetime_watchdog": False, "worker_lifetime_grace_seconds": 0})
+
+    def test_ssh_launch_carries_watchdog_to_worker(self):
+        rec = Recorder()
+        machines.SSHExecutor({"name": "w", "kind": "ssh", "host": "w.example.test"},
+                             {**CFG, "worker_lifetime_watchdog": True}, rec).start("r1", "o/r", "JIT")
+        remote = rec.calls[0][0][-1]
+        self.assertIn("wait $p && { c; while", remote)
+        self.assertIn("kill $w", remote)
+
     def test_stop_paths(self):
         rec = Recorder()
         machines.LocalExecutor({"kind": "local"}, CFG, rec).stop("bad name;")
@@ -220,7 +272,17 @@ class RealLaunch(unittest.TestCase):
     def test_still_running_is_reaped_in_background(self):
         p = self.launch(self.proc(subprocess.TimeoutExpired("x", 0.2)))
         p.terminate.assert_not_called()
-        self.thread.assert_called_once_with(target=p.wait, daemon=True)
+        self.thread.assert_called_once_with(target=mock.ANY, daemon=True)
+
+    def test_delayed_failure_is_reported_by_monitor(self):
+        p = self.proc([subprocess.TimeoutExpired("docker", 0.2), 127])
+        failed = []
+        with mock.patch.object(machines.subprocess, "Popen", return_value=p), \
+                mock.patch.object(machines.threading, "Thread") as thread:
+            thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+            machines.LocalExecutor({"kind": "local"}, CFG)._launch(
+                "docker run x", "JIT\n", on_failure=failed.append)
+        self.assertEqual(failed, [127])
 
     def test_write_error_terminates(self):
         p = self.proc([0])
@@ -228,7 +290,11 @@ class RealLaunch(unittest.TestCase):
         with self.assertRaises(BrokenPipeError):
             self.launch(p)
         p.terminate.assert_called_once()
-        self.thread.assert_called_once_with(target=p.wait, daemon=True)
+        self.thread.assert_called_once()
+        self.assertTrue(self.thread.call_args.kwargs["daemon"])
+        # The waiter holds the pending mark until the client has exited.
+        self.thread.call_args.kwargs["target"]()
+        p.wait.assert_called_once()
 
 
 class Labels(unittest.TestCase):
@@ -252,6 +318,212 @@ class Labels(unittest.TestCase):
         self.assertEqual(machines.machine_labels({"name": "Box", "arch": "x64",
                                                   "extra_labels": "linux,gpu,ubuntu-latest,a b,GPU"}),
                          ["self-hosted", "fleet", "x64", "linux", "m-box", "gpu"])
+
+
+
+class PendingMarks(unittest.TestCase):
+    """SIMULATED: a fake client process and fake threads. The pending mark must outlive the client."""
+
+    def proc(self, wait):
+        p = mock.MagicMock()
+        p.stdin = mock.MagicMock()
+        p.wait.side_effect = wait
+        return p
+
+    def tearDown(self):
+        machines._PENDING_LAUNCHES.clear()
+
+    def test_failed_stdin_write_keeps_mark_until_the_waiter_sees_the_client_exit(self):
+        seen = []
+        p = self.proc(lambda *a, **k: seen.append(machines.launch_pending("r-write")) or 0)
+        p.stdin.write.side_effect = BrokenPipeError
+        with mock.patch.object(machines.subprocess, "Popen", return_value=p), \
+                mock.patch.object(machines.threading, "Thread") as thread:
+            with self.assertRaises(BrokenPipeError):
+                machines.attached_launch(machines._run, ["docker", "run"], "JIT\n", name="r-write")
+        p.terminate.assert_called_once()
+        self.assertTrue(machines.launch_pending("r-write"))  # terminate() alone does not end the client
+        thread.call_args.kwargs["target"]()  # the waiter returns from wait()
+        self.assertEqual(seen, [True])  # still marked while wait() was running
+        self.assertFalse(machines.launch_pending("r-write"))
+
+    def test_monitor_start_failure_releases_once_after_the_client_exits(self):
+        machines._mark_pending("r-mon", 1)  # another launch of the same name: a double release would show here
+        p = self.proc([subprocess.TimeoutExpired("docker", 0.2), 0, 0])
+        started = []
+
+        def thread(target, daemon):
+            started.append(target)
+            t = mock.MagicMock()
+            t.start.side_effect = RuntimeError("cannot start thread") if len(started) == 1 else None
+            return t
+
+        with mock.patch.object(machines.subprocess, "Popen", return_value=p), \
+                mock.patch.object(machines.threading, "Thread", side_effect=thread):
+            with self.assertRaisesRegex(RuntimeError, "cannot start"):
+                machines.attached_launch(machines._run, ["docker", "run"], "JIT\n", name="r-mon")
+        p.terminate.assert_called_once()
+        self.assertEqual(len(started), 2)
+        self.assertEqual(machines._PENDING_LAUNCHES["r-mon"], 2)  # held until the waiter has seen the exit
+        started[1]()
+        self.assertEqual(machines._PENDING_LAUNCHES["r-mon"], 1)  # released exactly once
+        started[1]()
+        self.assertEqual(machines._PENDING_LAUNCHES["r-mon"], 1)
+
+    def test_no_thread_at_all_waits_for_the_client_before_releasing(self):
+        machines._mark_pending("r-nt", 1)
+        order = []
+        p = self.proc(None)
+        calls = []
+
+        def wait(timeout=None):
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired("docker", 0.2)
+            order.append(("wait", machines._PENDING_LAUNCHES["r-nt"]))
+            return 0
+
+        p.wait.side_effect = wait
+        with mock.patch.object(machines.subprocess, "Popen", return_value=p), \
+                mock.patch.object(machines.threading, "Thread", side_effect=RuntimeError("no threads")):
+            with self.assertRaisesRegex(RuntimeError, "no threads"):
+                machines.attached_launch(machines._run, ["docker", "run"], "JIT\n", name="r-nt")
+        self.assertEqual(order, [("wait", 2)])  # still marked while it waited
+        self.assertEqual(machines._PENDING_LAUNCHES["r-nt"], 1)  # then released once
+
+    def test_start_failure_of_popen_releases_immediately(self):
+        with mock.patch.object(machines.subprocess, "Popen", side_effect=OSError("no sh")):
+            with self.assertRaises(OSError):
+                machines.attached_launch(machines._run, ["docker", "run"], "JIT\n", name="r-popen")
+        self.assertFalse(machines.launch_pending("r-popen"))
+
+
+class WatchdogLateCreation(unittest.TestCase):
+    """SIMULATED: a fake `docker` script on PATH; nothing talks to a real engine. Real POSIX sh runs the wrapper."""
+
+    FAKE_DOCKER = """#!/bin/sh
+d="$FAKE_DOCKER_DIR"
+case "$1" in
+  run) sleep 2; : > "$d/created"; echo created >> "$d/log" ;;
+  rm) if [ -e "$d/created" ]; then rm -f "$d/created"; echo removed-after-create >> "$d/log";
+      else echo rm-before-create >> "$d/log"; fi ;;
+  ps) [ -e "$d/created" ] && echo abc123 ;;
+esac
+exit 0
+"""
+
+    def test_container_created_after_the_deadline_is_still_removed(self):
+        import tempfile, time
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "docker")
+            with open(script, "w") as f:
+                f.write(self.FAKE_DOCKER)
+            os.chmod(script, 0o755)
+            cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 1)
+            env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+            subprocess.run(["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            log = os.path.join(tmp, "log")
+            def read():
+                if not os.path.exists(log):
+                    return []
+                with open(log) as f:
+                    return f.read().split()
+
+            deadline = time.time() + 10
+            while time.time() < deadline and "removed-after-create" not in read():
+                time.sleep(0.1)
+            lines = read()
+            self.assertIn("rm-before-create", lines)  # the timer fired while the pull was still running
+            self.assertIn("created", lines)
+            # and the late container did not escape it
+            self.assertLess(lines.index("created"), lines.index("removed-after-create"))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "created")))
+
+
+    FLAKY_DOCKER = """#!/bin/sh
+d="$FAKE_DOCKER_DIR"
+case "$1" in
+  run) sleep 2; : > "$d/created" ;;
+  rm) echo rm >> "$d/calls"
+      n=$(wc -l < "$d/calls")
+      if [ "$n" -le 2 ]; then exit 1; fi
+      rm -f "$d/created"; echo removed >> "$d/log" ;;
+  ps) n=$(wc -l < "$d/calls")
+      if [ "$n" -le 2 ]; then exit 1; fi
+      [ -e "$d/created" ] && echo abc123 ;;
+esac
+exit 0
+"""
+
+    def test_watchdog_retries_until_the_runtime_confirms_removal(self):
+        """SIMULATED runtime that is unavailable for the first two removals, then recovers."""
+        import tempfile, time
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "docker")
+            with open(script, "w") as f:
+                f.write(self.FLAKY_DOCKER)
+            os.chmod(script, 0o755)
+            open(os.path.join(tmp, "calls"), "w").close()
+            # The launch shell exits at once (run_cmd is `true` after the container exists), so the retries must
+            # come from the watchdog itself, not from the launch loop.
+            cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 1)
+            env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+            subprocess.run(["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.time() + 20
+            while time.time() < deadline and not os.path.exists(os.path.join(tmp, "log")):
+                time.sleep(0.1)
+            with open(os.path.join(tmp, "calls")) as f:
+                attempts = len(f.read().split())
+            self.assertGreaterEqual(attempts, 3)  # two failures, then the confirmed removal
+            self.assertTrue(os.path.exists(os.path.join(tmp, "log")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "created")))
+
+    def test_watchdog_stays_off_by_default(self):
+        self.assertIsNone(machines.worker_lifetime_seconds({"max_job_seconds": 60}))
+        self.assertIsNone(machines.worker_lifetime_seconds({"worker_lifetime_watchdog": False}))
+
+
+class KubernetesPendingMark(unittest.TestCase):
+    """SIMULATED: a fake kubectl client process. No cluster is contacted."""
+
+    def test_launch_registers_a_mark_by_runner_name_until_the_client_exits(self):
+        import io, threading, time
+        from cipool import kubernetes as k8s
+        name = "cipool-cluster-a-0123456789abcdef"
+        done = threading.Event()
+
+        class Client:
+            def __init__(self):
+                self.stdin = io.BytesIO()
+
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    raise subprocess.TimeoutExpired("kubectl", timeout)
+                done.wait(10)
+                return 0
+
+        spec = k8s.validate_worker("cluster-a", {"kubeconfig": "/etc/cipool/kubeconfig", "context": "runners",
+                                                 "namespace": "cipool-runners", "slots": 2,
+                                                 "requests": {"cpu": "1", "memory": "2Gi"},
+                                                 "limits": {"memory": "4Gi"}, "arch": "arm64"})
+        worker = {"name": "cluster-a", "kind": "kubernetes", "backend": json.dumps(spec)}
+        backend = machines.executor_for(worker, CFG, machines._run)
+        try:
+            with mock.patch.object(machines.subprocess, "Popen", return_value=Client()) as popen:
+                backend.start(name, "o/r", "SYNTHETICJIT")
+            self.assertNotIn("SYNTHETICJIT", " ".join(popen.call_args.args[0]))
+            self.assertTrue(machines.launch_pending(name))  # the attached client is alive
+            done.set()
+            deadline = time.time() + 5
+            while machines.launch_pending(name) and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(machines.launch_pending(name))  # released after the client exited
+        finally:
+            done.set()
+            machines._PENDING_LAUNCHES.pop(name, None)
+
 
 
 if __name__ == "__main__":

@@ -600,3 +600,12 @@ class ManifestFlow(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PresentSettings(unittest.TestCase):
+    def test_dangling_settings_symlink_counts_as_present_and_missing_settings_do_not(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = AppAuth(directory=d)
+            self.assertFalse(a.present())  # nothing saved: a personal login may serve repository work
+            os.symlink(os.path.join(d, "missing-target.json"), a.cfg_path)
+            self.assertTrue(a.present(), "a dangling link is saved settings; repository work must not fall back")
