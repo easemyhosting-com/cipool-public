@@ -13,6 +13,7 @@ JIT = "eyJzZWNyZXQiOiJkby1ub3QtbGVhayJ9" + "Q" * 40 + "=="
 WORKER = {"kubeconfig": "/etc/cipool/kubeconfig", "context": "runners", "namespace": "cipool-runners",
           "slots": 2, "requests": {"cpu": "1", "memory": "2Gi"}, "limits": {"memory": "4Gi"}, "arch": "arm64"}
 POD = "cipool-cluster-a-0123456789abcdef"
+NOW_LATER = 1_900_000_000  # far past any launch window; test_cipool.NOW is earlier
 
 
 def res(code=0, out="", err=""):
@@ -460,6 +461,51 @@ class EngineWiring(EngineCase):
         remains = False
         self.e.reap(apply=True)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
+    def test_attach_exit_after_input_keeps_the_runner_while_the_pod_exists(self):
+        """SIMULATED: kubectl exits nonzero after the JIT input was written, but the pod may still register."""
+        self.e.reconcile_machines()
+        self.e.collect()
+        self.e.dispatch(apply=True)
+        name = self.db.one("SELECT name FROM runners")["name"]
+        self.assertEqual(name[:10], "cipool-clu")
+        pods = [{"metadata": {"name": name, "labels": {"cipool": "1", "cipool.worker": "cluster-a"}},
+                 "status": {"phase": "Running"}}]
+
+        def kubectl(cmd, input=None, timeout=60):
+            self.cmds.append((cmd, input))
+            if "get" in cmd and "pods" in cmd:
+                return res(0, json.dumps({"items": pods}))
+            return self.kubectl(cmd, input, timeout)
+        self.e.run = kubectl
+        self.cmds.clear()
+        self.e.launch_failures.put((name, "cluster-a"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "starting")
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 0)
+        self.e.reap(apply=True)
+        self.assertFalse(any("delete" in cmd for cmd, _ in self.cmds), "the pod could still register")
+        self.assertEqual(self.gh_t.deleted, [])
+        self.assertEqual(self.e._free_machines()[0]["free"], WORKER["slots"] - 1)  # the slot stays reserved
+        # Once the pod is confirmed absent, the failure is recorded and cleanup may release the slot.
+        pods.clear()
+        self.e.launch_failures.put((name, "cluster-a"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 1)
+        self.e.now = lambda: NOW_LATER
+        self.e.reap(apply=True)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
+    def test_unreadable_pod_list_keeps_the_runner_reserved(self):
+        self.e.reconcile_machines()
+        self.e.collect()
+        self.e.dispatch(apply=True)
+        name = self.db.one("SELECT name FROM runners")["name"]
+        self.e.run = lambda cmd, input=None, timeout=60: res(1) if "get" in cmd else res(0)
+        self.e.launch_failures.put((name, "cluster-a"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "starting")
 
     def test_snapshot_names_the_namespace_without_the_stored_config(self):
         from test_cipool import add_machine

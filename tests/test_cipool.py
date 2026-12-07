@@ -552,6 +552,10 @@ class Dispatcher(unittest.TestCase):
         self.e.reconcile_machines()
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
         self.e.reap(apply=True)
+        # The launch window keeps the slot until a later read confirms the runtime stays empty.
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+        self.e.now = lambda: NOW + 300
+        self.e.reap(apply=True)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
 

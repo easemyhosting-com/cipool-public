@@ -87,11 +87,21 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds):
     later container with the same name. If the container is still there (only the client died), the watchdog stays.
     After the deadline the watchdog keeps removing the name for as long as the launch shell is alive, and once more
     when it ends, so a container created late (a slow image pull) is still removed instead of escaping the timer.
+    Each removal is retried with backoff until the runtime confirms the container absent, so a runtime that is
+    briefly unavailable at the deadline does not end the watchdog without a confirmed removal.
     """
     target = shlex.quote(name)
-    remove = f"{engine} rm -f {target}"
-    watchdog = (f"( trap '' HUP; trap 'kill $p 2>/dev/null; exit 0' TERM; sleep {int(seconds)} & p=$!; "
-                f"wait $p && {{ {remove}; while kill -0 $m 2>/dev/null; do sleep 1; {remove}; done; {remove}; }} "
+    pattern = shlex.quote("name=^" + name + "$")
+    # One bounded removal attempt plus a bounded absence read, retried with backoff (1 s doubling to 60 s) until the
+    # runtime itself reports the container absent. A runtime that is down at the deadline is retried, never
+    # abandoned. `timeout` bounds each call when the worker has it.
+    confirm = (f"c() {{ d=1; while :; do $t {engine} rm -f {target} >/dev/null 2>&1; "
+               f"o=$($t {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ] && return 0; "
+               f"sleep $d; [ $d -lt 60 ] && d=$((d*2)); done; }}")
+    watchdog = (f"( trap '' HUP; trap 'kill $p 2>/dev/null; exit 0' TERM; t=''; "
+                f"command -v timeout >/dev/null 2>&1 && t='timeout 30'; {confirm}; "
+                f"sleep {int(seconds)} & p=$!; "
+                f"wait $p && {{ c; while kill -0 $m 2>/dev/null; do sleep 1; c; done; c; }} "
                 f") </dev/null >/dev/null 2>&1 &")
     absent = f"out=$({engine} ps -aq --filter {shlex.quote('name=^' + name + '$')}) && [ -z \"$out\" ]"
     return f"m=$$; {watchdog} w=$!; {run_cmd}; s=$?; {absent} && kill $w 2>/dev/null; exit $s"

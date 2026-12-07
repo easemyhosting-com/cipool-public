@@ -177,11 +177,11 @@ class ExecutorPaths(unittest.TestCase):
         ex.start("r1", "o/r", "SECRETJIT")
         cmd = rec.calls[0][0][2]
         self.assertTrue(cmd.startswith("m=$$; ( trap '' HUP;"))
-        self.assertIn("sleep 4500 & p=$!; wait $p && { docker rm -f r1; while kill -0 $m 2>/dev/null; do sleep 1; "
-                      "docker rm -f r1; done; docker rm -f r1; } ) </dev/null", cmd)
+        self.assertIn("sleep 4500 & p=$!; wait $p && { c; while kill -0 $m 2>/dev/null; do sleep 1; "
+                      "c; done; c; } ) </dev/null", cmd)
         self.assertIn("docker run -i --rm --name r1 ", cmd)
         self.assertIn("out=$(docker ps -aq --filter 'name=^r1$') && [ -z \"$out\" ] && kill $w 2>/dev/null; exit $s", cmd)
-        self.assertLess(cmd.index("docker run"), cmd.index("ps -aq"))
+        self.assertLess(cmd.index("docker run"), cmd.rindex("ps -aq"))
         self.assertNotIn("SECRETJIT", cmd)
         self.assertEqual(rec.calls[0][1], "SECRETJIT\n")
 
@@ -190,7 +190,7 @@ class ExecutorPaths(unittest.TestCase):
         ex = machines.LocalExecutor({"kind": "local", "container_runtime": "podman"},
                                     {**CFG, "worker_lifetime_watchdog": True, "worker_lifetime_grace_seconds": 60}, rec)
         ex.start("r1", "o/r", "JIT")
-        self.assertIn(f"sleep {machines.MAX_JOB_SECONDS + 60} & p=$!; wait $p && {{ podman rm -f r1;", rec.calls[0][0][2])
+        self.assertIn(f"sleep {machines.MAX_JOB_SECONDS + 60} & p=$!; wait $p && {{ c; while", rec.calls[0][0][2])
         self.assertEqual(machines.worker_lifetime_seconds({**CFG, "worker_lifetime_watchdog": True}),
                          machines.MAX_JOB_SECONDS + 900)
         self.assertIsNone(machines.worker_lifetime_seconds(CFG))
@@ -218,7 +218,7 @@ class ExecutorPaths(unittest.TestCase):
         machines.SSHExecutor({"name": "w", "kind": "ssh", "host": "w.example.test"},
                              {**CFG, "worker_lifetime_watchdog": True}, rec).start("r1", "o/r", "JIT")
         remote = rec.calls[0][0][-1]
-        self.assertIn("wait $p && { docker rm -f r1;", remote)
+        self.assertIn("wait $p && { c; while", remote)
         self.assertIn("kill $w", remote)
 
     def test_stop_paths(self):
@@ -437,6 +437,50 @@ exit 0
             # and the late container did not escape it
             self.assertLess(lines.index("created"), lines.index("removed-after-create"))
             self.assertFalse(os.path.exists(os.path.join(tmp, "created")))
+
+
+    FLAKY_DOCKER = """#!/bin/sh
+d="$FAKE_DOCKER_DIR"
+case "$1" in
+  run) sleep 2; : > "$d/created" ;;
+  rm) echo rm >> "$d/calls"
+      n=$(wc -l < "$d/calls")
+      if [ "$n" -le 2 ]; then exit 1; fi
+      rm -f "$d/created"; echo removed >> "$d/log" ;;
+  ps) n=$(wc -l < "$d/calls")
+      if [ "$n" -le 2 ]; then exit 1; fi
+      [ -e "$d/created" ] && echo abc123 ;;
+esac
+exit 0
+"""
+
+    def test_watchdog_retries_until_the_runtime_confirms_removal(self):
+        """SIMULATED runtime that is unavailable for the first two removals, then recovers."""
+        import tempfile, time
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "docker")
+            with open(script, "w") as f:
+                f.write(self.FLAKY_DOCKER)
+            os.chmod(script, 0o755)
+            open(os.path.join(tmp, "calls"), "w").close()
+            # The launch shell exits at once (run_cmd is `true` after the container exists), so the retries must
+            # come from the watchdog itself, not from the launch loop.
+            cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 1)
+            env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+            subprocess.run(["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=20,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.time() + 20
+            while time.time() < deadline and not os.path.exists(os.path.join(tmp, "log")):
+                time.sleep(0.1)
+            with open(os.path.join(tmp, "calls")) as f:
+                attempts = len(f.read().split())
+            self.assertGreaterEqual(attempts, 3)  # two failures, then the confirmed removal
+            self.assertTrue(os.path.exists(os.path.join(tmp, "log")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "created")))
+
+    def test_watchdog_stays_off_by_default(self):
+        self.assertIsNone(machines.worker_lifetime_seconds({"max_job_seconds": 60}))
+        self.assertIsNone(machines.worker_lifetime_seconds({"worker_lifetime_watchdog": False}))
 
 
 class KubernetesPendingMark(unittest.TestCase):

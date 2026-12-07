@@ -47,6 +47,114 @@ def docker_runs(sh):
     return [c for c in sh.cmds if "docker run" in " ".join(c)]
 
 
+class DetachedBackend:
+    """A backend whose client exits at once (success) while the remote launch may still be running."""
+    def __init__(self):
+        self.starts = []
+
+    def start(self, name, _repo, _jit, on_failure=None):
+        self.starts.append(name)
+
+
+class LaunchMarkers(unittest.TestCase):
+    """SIMULATED: durable launch markers (F-E, F-F, F-I). Fake GitHub, fake shell, fixed clock."""
+
+    def setUp(self):
+        self.e, self.db, self.g, self.sh = make_engine()
+        add_repo(self.db, "alice/app")
+        add_machine(self.db, "m1", slots=1)
+
+    def spawn_detached(self):
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        backend = DetachedBackend()
+        with mock.patch("cipool.engine.executor_for", return_value=backend):
+            self.e.dispatch(apply=True)
+        return self.db.one("SELECT * FROM runners")
+
+    def test_never_launched_stopping_row_keeps_its_slot_but_covers_no_demand(self):
+        from cipool.machines import machine_labels
+        add_machine(self.db, "m2", slots=1)
+        labels = json.dumps(machine_labels(self.db.one("SELECT * FROM machines WHERE name='m1'")))
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels,never_launched)
+                     VALUES('ghost','m1','alice/app','stopping',?,?,1)""", (NOW, labels))
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        plan = self.e.dispatch(apply=False)
+        self.assertEqual((plan[0]["action"], plan[0]["machine"]), ("spawn", "m2"))
+        free = {m["name"]: m["free"] for m in self.e._free_machines()}
+        self.assertEqual(free, {"m1": 0, "m2": 1})  # m1's slot stays reserved for cleanup
+        # A stopping row that did reach the executor still covers the job it might have produced.
+        self.db.x("UPDATE runners SET never_launched=0")
+        plan = self.e.dispatch(apply=False)
+        self.assertEqual(plan[0]["action"], "covered")
+
+    def test_refused_final_check_marks_the_row_never_launched(self):
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        real = self.e.gh.jit_config
+
+        def jit_then_restrict(*args, **kwargs):
+            result = real(*args, **kwargs)
+            self.db.x("UPDATE machines SET allowed='someone-else' WHERE name='m1'")
+            return result
+        self.e.gh.jit_config = jit_then_restrict
+        self.e.dispatch(apply=True)
+        row = self.db.one("SELECT state, never_launched, launch_until FROM runners")
+        self.assertEqual(row, {"state": "stopping", "never_launched": 1, "launch_until": None})
+        self.assertEqual(docker_runs(self.sh), [])
+
+    def test_unblock_from_another_process_refuses_while_the_launch_window_is_open(self):
+        row = self.spawn_detached()
+        self.assertEqual(row["launch_until"], NOW + 240)
+        # A second engine on the same database models the CLI: it has no view of the controller's pending map.
+        cli = Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW + 10)
+        cmds_before = len(self.sh.cmds)
+        message = cli.unblock(row["name"], force=True)
+        self.assertIn("launch in progress", message)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "starting")
+        self.assertEqual(self.g.deleted, [])
+        self.assertFalse(any("docker rm" in " ".join(c) for c in self.sh.cmds[cmds_before:]))
+        # After the window the forced cleanup proceeds and confirms removal.
+        later = Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW + 300)
+        self.assertIsNone(later.unblock(row["name"], force=True))
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
+    def test_engine_adds_the_launch_columns_to_an_older_database(self):
+        self.db.x("ALTER TABLE runners DROP COLUMN launch_until")
+        self.db.x("ALTER TABLE runners DROP COLUMN never_launched")
+        Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW)
+        Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW)  # idempotent
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('old','m1','alice/app','starting',?)", (NOW,))
+        self.assertEqual(self.db.one("SELECT launch_until, never_launched FROM runners"),
+                         {"launch_until": None, "never_launched": 0})
+
+    def test_client_exit_is_not_launch_completion_for_cleanup(self):
+        row = self.spawn_detached()
+        name, machine = row["name"], self.db.one("SELECT * FROM machines WHERE name='m1'")
+        original = self.e.run
+
+        def late_create(command, **kwargs):
+            result = original(command, **kwargs)
+            if "docker rm" in " ".join(command):
+                self.sh.containers.add(name)  # the remote launch creates it just after the stop saw none
+            return result
+        self.e.run = late_create
+        self.assertFalse(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
+        self.e.run = original
+        self.assertIn(name, self.sh.containers)
+        # A later listing shows the container: cleanup removes it but does not release inside the window.
+        self.assertFalse(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+        # An empty listing inside the window is not confirmation either.
+        self.assertEqual(self.sh.containers, set())
+        self.assertFalse(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
+        # After the window, an empty listing on a subsequent read confirms absence.
+        self.e.now = lambda: NOW + 300
+        self.assertTrue(self.e._cleanup_runner(self.db.one("SELECT * FROM runners"), machine))
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
+
 class Config(unittest.TestCase):
     def test_invalid_usage_settings_stop_startup(self):
         from cipool.engine import DEFAULTS
@@ -473,6 +581,7 @@ class SpawnAndReap(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.e._cleanup_runner(self.db.one("SELECT * FROM runners WHERE name='r1'"), m)
         self.assertNotIn(("r1", "m1"), self.e.intentional_stops)
+        self.e.run = original_run  # the runtime now shows the container absent
         self.e.launch_failures.put(("r1", "m1"))
         self.e._record_delayed_launch_failures()
         self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='m1'")["fail_count"], 1)
