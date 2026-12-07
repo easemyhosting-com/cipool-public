@@ -261,6 +261,44 @@ class Dispatcher(unittest.TestCase):
         self.e.collect(); plan = self.e.dispatch(apply=True)
         self.assertEqual(plan[0]["machine"], "home")
 
+    def test_delayed_launch_failure_is_queued_and_backed_off(self):
+        callbacks = []
+
+        class AttachedBackend:
+            def start(self, _name, _repo, _jit, on_failure=None):
+                callbacks.append(on_failure)
+
+        queue_job(self.g, "alice/lo", 1)
+        self.e.collect()
+        with patch("cipool.engine.executor_for", return_value=AttachedBackend()):
+            plan = self.e.dispatch(apply=True)
+        self.assertEqual(plan[0]["action"], "spawn")
+        self.assertEqual(len(callbacks), 1)
+        runner = self.db.one("SELECT name,state FROM runners")
+        self.assertEqual(runner["state"], "starting")
+
+        callbacks[0](127)
+        self.e._record_delayed_launch_failures()
+        failed_runner = self.db.one("SELECT state FROM runners WHERE name=?", (runner["name"],))
+        machine = self.db.one("SELECT fail_count,detail,backoff_until FROM machines WHERE name='home'")
+        alert = self.db.one("SELECT detail FROM alerts WHERE kind='spawn-failed' AND key='home'")
+        self.assertEqual(failed_runner["state"], "stopping")
+        self.assertEqual((machine["fail_count"], machine["detail"]), (1, "runner launch failed"))
+        self.assertEqual(machine["backoff_until"], NOW + 30)
+        self.assertEqual(alert["detail"], "home: runner launch failed")
+
+        add_machine(self.db, "backup", slots=2)
+        self.e.collect()
+        follow_up = self.e.dispatch(apply=True)
+        self.assertEqual(follow_up[0]["action"], "covered")
+        self.assertEqual(self.g.jit_n, 1, "do not register a duplicate until cleanup reconciles the failed launch")
+
+        commands_before_reap = len(self.sh.cmds)
+        self.e.reap(apply=True)
+        first_reap_command = " ".join(self.sh.cmds[commands_before_reap])
+        self.assertIn("docker ps", first_reap_command, "runtime state must be readable before GitHub deletion")
+        self.assertTrue(self.g.deleted)
+
     def test_machine_slots_are_shared_across_repositories(self):
         self.db.x("UPDATE machines SET slots=2")
         queue_job(self.g, "alice/hi", 1)
@@ -514,13 +552,56 @@ class Dispatcher(unittest.TestCase):
         self.e.reconcile_machines()
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
         self.e.reap(apply=True)
+        # The launch window keeps the slot until a later read confirms the runtime stays empty.
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+        self.e.now = lambda: NOW + 300
+        self.e.reap(apply=True)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
 
 class Safety(unittest.TestCase):
+    def test_disable_and_restore_persists_intent_only_for_managed_write(self):
+        e, db, *_ = make_engine(); add_repo(db, "alice/a")
+        db.x("UPDATE repos SET github_id=7,ci_runner='pool' WHERE full_name='alice/a'")
+        message = apply_change(db, "repo", {"full_name": "alice/a", "enabled": False,
+                                              "restore_hosted": True})
+        self.assertIn("no recorded CI_RUNNER write", message)
+        self.assertIn('"ubuntu-latest"', message)
+        self.assertEqual(db.one("SELECT enabled,workflow_verified FROM repos"),
+                         {"enabled": 0, "workflow_verified": 0})
+        self.assertEqual(db.q("SELECT * FROM managed_variables"), [])
+        db.x("INSERT INTO managed_variables(repo,owner,github_id,value,updated_at) VALUES('alice/a','alice',7,'pool',1)")
+        self.assertIsNone(apply_change(db, "repo", {"full_name": "alice/a", "restore_hosted": True}))
+        recovery = db.one("SELECT recovery_pending,recovery_status FROM managed_variables")
+        self.assertEqual(recovery, {"recovery_pending": 1, "recovery_status": "pending"})
+
+    def test_stale_dashboard_action_cannot_change_a_replacement_repository(self):
+        e, db, *_ = make_engine(); add_repo(db, "alice/a")
+        db.x("UPDATE repos SET github_id=7,enabled=1,workflow_verified=1 WHERE full_name='alice/a'")
+        # The operator reviewed ID 9 under this name, but inventory now holds ID 7 (or the reverse).
+        message = apply_change(db, "repo", {"full_name": "alice/a", "enabled": False, "restore_hosted": True,
+                                            "github_id": 9})
+        self.assertIn("changed in inventory", message)
+        self.assertIn("changed in inventory", apply_change(db, "repo", {"full_name": "alice/a", "workflow_verified": False,
+                                                                         "github_id": 9}))
+        self.assertEqual(db.one("SELECT enabled,workflow_verified FROM repos"), {"enabled": 1, "workflow_verified": 1})
+        self.assertEqual(db.q("SELECT * FROM managed_variables"), [])
+        # The same reviewed identity still changes the repository.
+        self.assertIsNone(apply_change(db, "repo", {"full_name": "alice/a", "workflow_verified": False, "github_id": 7}))
+        self.assertEqual(db.one("SELECT workflow_verified FROM repos")["workflow_verified"], 0)
+
     def test_cannot_enable_public_repo(self):
         e, db, *_ = make_engine(); add_repo(db, "alice/pub", enabled=0, private=0)
         self.assertIn("public", apply_change(db, "repo", {"full_name": "alice/pub", "enabled": True}))
+
+    def test_readmission_waits_while_a_routing_cycle_holds_the_lock(self):
+        e, db, *_ = make_engine(); add_repo(db, "alice/p", enabled=0, private=1)
+        with db.operation("router"):
+            message = apply_change(db, "repo", {"full_name": "alice/p", "enabled": True})
+        self.assertIn("routing cycle is running", message)
+        self.assertEqual(db.one("SELECT enabled FROM repos")["enabled"], 0)
+        self.assertIsNone(apply_change(db, "repo", {"full_name": "alice/p", "enabled": True}))
+        self.assertEqual(db.one("SELECT enabled FROM repos")["enabled"], 1)
 
     def test_discovery_disables_repo_that_turned_public(self):
         e, db, *_ = make_engine(); add_repo(db, "alice/x", enabled=1, private=0)

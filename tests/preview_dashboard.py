@@ -133,6 +133,8 @@ def main():
         fixture, memory, github, _ = make_engine(live=False)
         memory._mem.close()
         fixture.db = DB(str(Path(folder) / "fixture.db"))
+        # The engine migrated the in-memory database when it was built; the file database needs the same launch columns.
+        fixture._ensure_launch_columns()
         fixture.router.db = fixture.router.ledger.db = fixture.db
         now = time.time()
         fixture.now = fixture.router.now = fixture.router.ledger.now = lambda: now

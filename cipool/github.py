@@ -50,9 +50,10 @@ class TokenProvider:
     """Resolves a token per owner and purpose.
 
     purpose "repo": variables, runs, runners, JIT registration (installation token preferred)
-    purpose "plan": a personal account's billing usage (needs its own user token: App user token preferred).
+    purpose "plan": a personal account's billing usage (needs its own user token: App user token preferred;
+                     gh remains an explicit user-scoped read fallback).
                     Organizations read billing with the "repo" credential instead (GH.org_billing_usage).
-    purpose "user": acting as the account itself, e.g. accepting collaborator invites
+    purpose "user": acting as the account itself, e.g. accepting collaborator invites (gh is allowed)
     A PAT in env/file always wins. `app` is an optional cipool.appauth.AppAuth.
     """
 
@@ -148,10 +149,20 @@ class TokenProvider:
             t = self._gh(owner)
             if t:
                 return "gh", t
-        if self.app and self.app.configured():
+        app_configured = bool(self.app and self.app.configured())
+        # App settings saved but unreadable right now (for example during key rotation) are not a reason to fall back
+        # to a personal login for installation-scoped repository work.
+        if purpose == "repo" and not app_configured and self.app and self.app.present():
+            return "app-unavailable", None
+        if app_configured:
             t = self.app.user_token(owner) if purpose in ("plan", "user") else self.app.installation_token(owner)
             if t:
                 return "app", t
+            # Account-scoped usage reads and invitation actions intentionally retain their
+            # gh identity path. All installation-scoped controller operations must stay
+            # within the configured App identity, including reads used for routing decisions.
+            if purpose == "repo":
+                return "app-unavailable", None
         t = self._gh(owner)
         if t:
             return "gh", t
@@ -162,6 +173,9 @@ class TokenProvider:
 
     def kind(self, owner, purpose="repo"):
         return self.resolve(owner, purpose)[0]
+
+
+APP_UNAVAILABLE_REASON = "GitHub App credential unavailable; verify the App installation and permissions"
 
 
 class GHError(Exception):
@@ -233,34 +247,45 @@ class GH:
         self.rate = {}           # owner -> {"remaining": int, "reset": epoch}, for display
         self.limits = {}         # rate-limit bucket -> {"remaining", "limit", "reset"}
         self.backoff_until = {}  # rate-limit bucket -> epoch
+        self.token_failures = {}  # owner -> fixed reason from the last failed check_token (never a token or path)
 
     def _credential(self, owner, purpose):
-        """Return (token, rate-limit bucket), or (None, None) without a token."""
+        """Return (token, rate-limit bucket, source kind), including failure kind."""
         resolve = getattr(self.tokens, "resolve", None)
-        kind, tok = resolve(owner, purpose) if resolve else (None, self.tokens.token(owner, purpose))
+        if resolve:
+            kind, tok = resolve(owner, purpose)
+        else:  # A provider without resolve(): take the kind it reports alongside its token.
+            tok = self.tokens.token(owner, purpose)
+            kind = (self.tokens.kind(owner, purpose) if hasattr(self.tokens, "kind") else "pat") if tok else None
         if not tok:
-            return None, None
+            return None, None, kind
         if kind == "app":
             # App tokens are reissued (installation tokens hourly), but GitHub's limit belongs to the
             # installation or the signed-in user, so a fresh token must inherit the pause and headroom.
-            return tok, (owner.casefold(), "app-installation" if purpose == "repo" else "app-user")
+            return tok, (owner.casefold(), "app-installation" if purpose == "repo" else "app-user"), kind
         # One token (such as a PAT) can serve several purposes and shares one limit. Keep only a digest.
-        return tok, (owner, hashlib.sha256(tok.encode()).hexdigest()[:16])
+        return tok, (owner, hashlib.sha256(tok.encode()).hexdigest()[:16]), kind
 
     def bucket(self, owner, purpose="repo"):
         """The rate-limit bucket requests for this owner and purpose currently use, or None without a token."""
         return self._credential(owner, purpose)[1]
 
-    def request(self, owner, method, path, body=None, use_etag=False, purpose="repo", backoff=None, before_send=None):
+    def request(self, owner, method, path, body=None, use_etag=False, purpose="repo", backoff=None, before_send=None,
+                expect_kind=None):
         """`backoff="ledger"` marks bulk reads that must leave rate-limit headroom for routing and dispatch.
 
         `before_send` runs after the credential is resolved, which can take minutes while an App token renews,
         and just before the request goes out; when it returns False nothing is sent and WriteRefused is raised.
         """
         url = _api_url(API + path if path.startswith("/") and not path.startswith("//") else path)
-        tok, credential = self._credential(owner, purpose)
+        tok, credential, kind = self._credential(owner, purpose)
         if not tok:
+            if kind == "app-unavailable":
+                raise GHError(0, APP_UNAVAILABLE_REASON)
             raise GHError(0, "credential unavailable")
+        # The caller chose the endpoint for `expect_kind`. A different credential now would send it to the wrong API.
+        if expect_kind is not None and kind != expect_kind:
+            raise GHError(0, "GitHub credential changed while choosing the endpoint; retry")
         # Requests sent while limited risk banning the integration, so every caller of the credential waits.
         now = time.time()
         if now < self.backoff_until.get(credential, 0):
@@ -318,25 +343,32 @@ class GH:
         return k(owner, purpose) if k else "pat"
 
     def check_token(self, owner, purpose="repo"):
-        """Status code only; the body is never returned."""
+        """Status code only; the body is never returned.
+
+        When the configured GitHub App has no installation token, `token_failures[owner]` keeps the fixed App
+        reason, so a missing credential reads differently from a connection failure. Both report status 0."""
+        self.token_failures.pop(owner, None)
         try:
-            if purpose == "repo" and self._kind(owner) == "app":
-                s, _ = self.request(owner, "GET", "/installation/repositories?per_page=1")
+            kind = self._kind(owner) if purpose == "repo" else None
+            if kind == "app":
+                s, _ = self.request(owner, "GET", "/installation/repositories?per_page=1", expect_kind="app")
                 return s, owner
             s, d = self.request(owner, "GET", "/user", purpose=purpose)
             login = (d or {}).get("login", "")
             return (s, login) if login.casefold() == owner.casefold() else (0, "")
         except GHError as e:
+            if e.status == 0 and e.args and e.args[0] == f"HTTP 0 {APP_UNAVAILABLE_REASON}":
+                self.token_failures[owner] = APP_UNAVAILABLE_REASON
             return e.status, ""
 
-    def paged(self, owner, path, key=None, purpose="repo", use_etag=False):
+    def paged(self, owner, path, key=None, purpose="repo", use_etag=False, expect_kind=None):
         out = []
         sep = "&" if "?" in path else "?"
         for page in range(1, 101):
             query = f"{path}{sep}per_page=100"
             if page > 1:
                 query += f"&page={page}"
-            _, data = self.request(owner, "GET", query, purpose=purpose, use_etag=use_etag)
+            _, data = self.request(owner, "GET", query, purpose=purpose, use_etag=use_etag, expect_kind=expect_kind)
             items = data.get(key) if key and isinstance(data, dict) else data
             if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
                 raise GHError(0, "unexpected GitHub collection response")
@@ -348,9 +380,10 @@ class GH:
         raise GHError(0, "GitHub collection exceeds polling limit")
 
     def list_repos(self, owner):
-        if self._kind(owner) == "app":
-            return self.paged(owner, "/installation/repositories", key="repositories")
-        return self.paged(owner, "/user/repos?affiliation=owner&sort=pushed")
+        kind = self._kind(owner)
+        if kind == "app":
+            return self.paged(owner, "/installation/repositories", key="repositories", expect_kind="app")
+        return self.paged(owner, "/user/repos?affiliation=owner&sort=pushed", expect_kind=kind)
 
     def require_private_repo(self, owner, repo, github_id=None):
         """Confirm the repository is private and active and, when its GitHub ID is known, the same repository."""
@@ -386,7 +419,7 @@ class GH:
                 return None
             raise
 
-    def set_variable(self, owner, repo, value, name="CI_RUNNER", allow=None):
+    def set_variable(self, owner, repo, value, name="CI_RUNNER", allow=None, *, create=True):
         """Write the variable. `allow` is rechecked before each request; returns False when it refuses one."""
         if allow is not None and not allow():
             return False
@@ -397,6 +430,8 @@ class GH:
             except GHError as e:
                 if e.status != 404:
                     raise
+                if not create:
+                    return False
                 # The PATCH can take a full request timeout; the repository may have been disabled meanwhile.
                 self.request(owner, "POST", f"/repos/{repo}/actions/variables", body, before_send=allow)
         except WriteRefused:

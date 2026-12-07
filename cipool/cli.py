@@ -95,6 +95,13 @@ def cmd_prioritize(e, a):
     print("priority restored" if a.undo else "provisioning prioritized for up to one hour")
 
 
+def cmd_confirm_hosted(e, a):
+    err = e.router.confirm_hosted(a.name)
+    if err:
+        sys.exit(err)
+    print("Hosted recovery confirmed.")
+
+
 def _machine_runtime(machine):
     return machine.get("container_runtime") or ("kubernetes" if machine["kind"] == "kubernetes" else "unknown")
 
@@ -122,9 +129,14 @@ def cmd_decisions(e, a):
 
 
 def _change(e, kind, data):
-    err = apply_change(e.db, kind, data)
+    outcome = {}
+    err = apply_change(e.db, kind, data, outcome=outcome)
     if err:
         sys.exit("error: " + err)
+    if outcome.get("disabled"):
+        # The disable committed; only automatic recovery was not queued, so the operator must restore by hand.
+        print(f"disabled: {outcome['message']}")
+        return
     print("ok")
 
 
@@ -514,6 +526,8 @@ def main(argv=None):
     trust.add_argument("--verify-workflow", action="store_true", help="confirm pool labels are limited to trusted jobs")
     trust.add_argument("--revoke-workflow", action="store_true")
     x.set_defaults(fn=cmd_repo)
+    ch = sub.add_parser("confirm-hosted", help="after manually restoring CI_RUNNER to hosted, verify it and clear recovery")
+    ch.add_argument("name", help="owner/repo"); ch.set_defaults(fn=cmd_confirm_hosted)
     m = sub.add_parser("machine", help="enable/disable a machine, set slots"); m.add_argument("name")
     m.add_argument("--enable", action="store_true"); m.add_argument("--disable", action="store_true")
     m.add_argument("--slots", type=int); m.add_argument("--class", dest="cls", choices=["always_on", "opportunistic"])

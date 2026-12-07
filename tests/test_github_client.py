@@ -50,9 +50,16 @@ class StaticTokens:
 
 
 class FakeApp:
-    def __init__(self, configured=True, user="app-user-tok", inst="app-inst-tok", owners=()):
+    def __init__(self, configured=True, user="app-user-tok", inst="app-inst-tok", owners=(), saved=False):
         self._configured, self._user, self._inst, self._owners = configured, user, inst, list(owners)
+        self._saved = saved  # Settings exist but the key is unreadable right now (configured is False).
         self.invalidated = []
+
+    def config(self):  # Saved App settings; `configured` additionally needs a readable key.
+        return {"app_id": 42, "pem_path": "/unused"} if self._configured or self._saved else None
+
+    def present(self):
+        return self._configured or self._saved
 
     def configured(self): return self._configured
     def user_token(self, owner): return self._user
@@ -157,6 +164,29 @@ class Provider(EnvCase):
         def boom(c): raise OSError
         self.assertIsNone(TokenProvider(runner=boom)._gh("demo-owner"))
 
+    def test_request_refuses_when_the_credential_kind_changes_after_the_endpoint_was_chosen(self):
+        class Flipping:
+            def __init__(self):
+                self.resolves = 0
+
+            def resolve(self, owner, purpose="repo"):
+                self.resolves += 1
+                return ("app", "app-tok") if self.resolves == 1 else ("gh", "gh-tok")
+
+            def token(self, owner, purpose="repo"):
+                return "tok"
+
+            def kind(self, owner, purpose="repo"):
+                return self.resolve(owner, purpose)[0]  # as TokenProvider.kind: the same lookup as resolve
+
+        sent = []
+        gh = GH(Flipping(), lambda *a, **k: sent.append(a) or (200, {}, b"{}"))
+        # The endpoint is chosen from one lookup (resolve #1); the request then resolves again (resolve #2).
+        self.assertEqual(gh._kind("demo-owner"), "app")
+        with self.assertRaises(GHError):
+            gh.request("demo-owner", "GET", "/installation/repositories", expect_kind="app")
+        self.assertEqual(sent, [], "no request is sent to the wrong endpoint for another credential")
+
     def test_resolve_order(self):
         gh_ok = lambda c: proc(0, "gh-tok")
         gh_no = lambda c: proc(1)
@@ -167,12 +197,33 @@ class Provider(EnvCase):
         self.assertEqual(TokenProvider(gh_no, FakeApp()).resolve("demo-owner", "user"), ("app", "app-user-tok"))
         self.assertEqual(TokenProvider(gh_ok, FakeApp()).resolve("demo-owner", "plan"), ("app", "app-user-tok"))
         self.assertEqual(TokenProvider(gh_ok, FakeApp()).resolve("demo-owner", "repo"), ("app", "app-inst-tok"))
-        # App present but returns nothing, or not configured: fall back to gh, then none
-        self.assertEqual(TokenProvider(gh_ok, FakeApp(inst=None)).resolve("demo-owner"), ("gh", "gh-tok"))
+        # Installation-scoped calls fail closed if the configured App cannot resolve a token.
+        self.assertEqual(TokenProvider(gh_ok, FakeApp(inst=None)).resolve("demo-owner"), ("app-unavailable", None))
+        # Explicit user-scoped read/invitation flows preserve their documented gh identity.
+        self.assertEqual(TokenProvider(gh_ok, FakeApp(user=None)).resolve("demo-owner", "plan"), ("gh", "gh-tok"))
+        self.assertEqual(TokenProvider(gh_ok, FakeApp(user=None)).resolve("demo-owner", "user"), ("gh", "gh-tok"))
         self.assertEqual(TokenProvider(gh_ok, FakeApp(configured=False)).resolve("demo-owner"), ("gh", "gh-tok"))
+        # Saved App settings with an unreadable key fail closed for repository work, but not for user-scoped reads.
+        self.assertEqual(TokenProvider(gh_ok, FakeApp(configured=False, saved=True)).resolve("demo-owner"),
+                         ("app-unavailable", None))
+        self.assertEqual(TokenProvider(gh_ok, FakeApp(configured=False, saved=True)).resolve("demo-owner", "user"),
+                         ("gh", "gh-tok"))
         self.assertEqual(TokenProvider(gh_no).resolve("demo-owner"), ("none", None))
         tp = TokenProvider(gh_ok)
         self.assertEqual((tp.token("demo-owner"), tp.kind("demo-owner")), ("gh-tok", "gh"))
+
+    def test_app_resolution_failure_blocks_request_time_gh_fallback(self):
+        commands, transport = [], Transport()
+        provider = TokenProvider(runner=lambda cmd: commands.append(cmd) or proc(0, "gh-token"),
+                                 app=FakeApp(inst=None))
+        with patch.dict(os.environ, {"CIPOOL_TOKEN_DIR": "/nonexistent-cipool-tokens"}):
+            gh = GH(provider, transport)
+            for path in ("/repos/demo/repo/actions/variables/CI_RUNNER", "/repos/demo/repo/actions/runners"):
+                with self.assertRaises(GHError) as error:
+                    gh.request("demo-owner", "GET", path)
+                self.assertIn("GitHub App credential unavailable", str(error.exception))
+            self.assertEqual(commands, [])
+            self.assertEqual(transport.calls, [])
 
 
 class UrllibTransport(unittest.TestCase):
@@ -493,6 +544,31 @@ class Helpers(unittest.TestCase):
         self.assertEqual(self.gh((200, None)).check_token("demo-owner"), (0, ""))
         self.assertEqual(self.gh((401, {})).check_token("demo-owner"), (401, ""))
 
+    def test_check_token_keeps_the_app_reason_apart_from_a_connection_failure(self):
+        class AppTokens:
+            def resolve(self, owner, purpose="repo"): return "app-unavailable", None
+            def token(self, owner, purpose="repo"): return None
+            def kind(self, owner, purpose="repo"): return "app-unavailable"
+
+        sent = []
+        app = GH(AppTokens(), lambda *a: sent.append(a))
+        self.assertEqual(app.check_token("demo-owner"), (0, ""))
+        self.assertEqual(sent, [])  # nothing is sent and no other credential is tried
+        self.assertEqual(app.token_failures, {"demo-owner": gh_mod.APP_UNAVAILABLE_REASON})
+        self.assertNotIn("tok", app.token_failures["demo-owner"])
+
+        def down(*args):
+            raise GHError(0, "GitHub connection failed")
+
+        net = GH(StaticTokens(), down)
+        self.assertEqual(net.check_token("demo-owner"), (0, ""))
+        self.assertEqual(net.token_failures, {})  # a connection failure carries no App reason
+        # A later success clears an earlier reason.
+        app.tokens = StaticTokens(kind="app")
+        app.transport = Transport().push(200, {"repositories": []})
+        self.assertEqual(app.check_token("demo-owner"), (200, "demo-owner"))
+        self.assertEqual(app.token_failures, {})
+
     def test_paged_walks_pages_and_stops_on_short_page(self):
         full = [{"i": n} for n in range(100)]
         gh = self.gh((200, {"runners": full, "total_count": 101}), (200, {"runners": [{"i": 100}], "total_count": 101}))
@@ -582,6 +658,11 @@ class Helpers(unittest.TestCase):
         with self.assertRaises(GHError):
             self.gh((422, {})).set_variable("o", "o/r", "x")
         self.assertEqual(len(self.t.calls), 1)
+
+    def test_set_variable_can_refuse_creation_for_recovery(self):
+        gh = self.gh((404, {}))
+        self.assertFalse(gh.set_variable("o", "o/r", "hosted", create=False))
+        self.assertEqual(self.urls(), [("PATCH", "/repos/o/r/actions/variables/CI_RUNNER")])
 
     def _renewing(self, *responses, disable_on=1):
         """GH whose token resolution disables the repository on the `disable_on`-th resolve, as a slow App renewal could."""

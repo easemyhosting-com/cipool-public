@@ -1,10 +1,11 @@
 """Dashboard + JSON API. Binds to the Tailscale IP by default (never 0.0.0.0)."""
-import ipaddress, json, os, threading
+import ipaddress, json, os, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from .appauth import DashboardOnboarding
 from .machines import parse_allow_list, parse_extra_labels, valid_ssh_user, validate_runner_config
+from .router import FENCED, MANUAL_RESTORE, _atomic, record_manual_recovery
 from . import setup_status, telemetry
 
 WEB_DIST = os.path.join(os.path.dirname(__file__), "web_dist")
@@ -67,8 +68,57 @@ class _normalized:
         return ",".join(self.parse(value))
 
 
-def apply_change(db, kind, d, *, dashboard_connection=None):
-    """Validate a whole change before committing it."""
+def _sentence(text):
+    return f"{text[0].upper()}{text[1:]}."
+
+
+UNKNOWN_OUTCOME = ("Repository disabled, but an earlier CIPool CI_RUNNER write has an unknown outcome, so CIPool "
+                   "cannot restore it automatically. " + _sentence(MANUAL_RESTORE))
+NO_MANAGED_WRITE = ("Repository disabled, but CIPool has no recorded CI_RUNNER write to restore safely. "
+                    + _sentence(MANUAL_RESTORE))
+
+
+def _restore_hosted(db, identity, owner, github_id):
+    """Disable the repository and queue hosted recovery in one transaction.
+
+    The disable matches the owner and GitHub ID the operator reviewed, so a replacement repository under the same
+    name is never disabled. Returns "fenced", "missing" (no such repository or it was replaced), "queued",
+    "unknown-outcome" or "no-managed-write". The last two commit the disable and record an identity-bound manual
+    recovery that only Confirm hosted can clear; no automatic write follows.
+    """
+    # When no routing cycle holds the router lock, hold it so no write starts during the transaction. When a cycle
+    # is running, a write it is sending records the restore request at completion (Router._confirm_write).
+    with db.operation("router", blocking=False) as idle:
+        def work(c):
+            if c.execute("SELECT 1 FROM recovery_write_fences WHERE repo=?", (identity,)).fetchone():
+                return "fenced"
+            if not c.execute("UPDATE repos SET enabled=0,workflow_verified=0 WHERE full_name=? AND owner=? AND github_id IS ?",
+                             (identity, owner, github_id)).rowcount:
+                return "missing"
+            if c.execute("""UPDATE managed_variables SET recovery_pending=1,recovery_status='pending'
+                            WHERE repo=? AND owner=? AND github_id IS ?""",
+                         (identity, owner, github_id)).rowcount:
+                return "queued"
+            in_flight = c.execute("""UPDATE routing_write_intents SET restore_requested=1
+                                     WHERE repo=? AND owner=? AND state='sending' AND github_id IS ?""",
+                                  (identity, owner, github_id)).rowcount
+            if in_flight and not idle:
+                return "queued"  # The in-flight write's completion marks recovery pending or records it as manual.
+            unknown = c.execute("SELECT 1 FROM routing_write_intents WHERE repo=?", (identity,)).fetchone()
+            reason = "unknown-outcome" if unknown else "no-managed-write"
+            record_manual_recovery(c, identity, owner, github_id, time.time(),
+                                   "manual: " + (UNKNOWN_OUTCOME if unknown else NO_MANAGED_WRITE))
+            return reason
+        return _atomic(db, work)
+
+
+def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None):
+    """Validate a whole change before committing it.
+
+    Returns None when saved, or an error message. A disable-and-restore that disabled the repository but could not
+    queue automatic recovery is saved: with an `outcome` dict, it is filled with {"disabled": True,
+    "recovery": "manual", "reason": ..., "message": ...} and None is returned; without one, the message is returned.
+    """
     if kind == "mode":
         if set(d) != {"live"} or type(d["live"]) is not bool:
             return "live must be true or false"
@@ -100,12 +150,22 @@ def apply_change(db, kind, d, *, dashboard_connection=None):
     row = db.one(f"SELECT * FROM {table} WHERE {key}=?", (identity,))
     if not row:
         return f"unknown {kind}"
+    # A dashboard action names the GitHub ID it reviewed (null when the row had none). If discovery has since put a
+    # different repository under the same name, the action is stale and must not change the replacement. Callers that
+    # do not send a snapshot ID omit the field.
+    if kind == "repo" and "github_id" in d and d["github_id"] != row["github_id"]:
+        return "This repository changed in inventory since it was shown; refresh and review the replacement first."
 
     changes = {}
+    restore_hosted = d.get("restore_hosted", False) if kind == "repo" else False
+    if kind == "repo" and type(restore_hosted) is not bool:
+        return "restore_hosted must be true or false"
     for field, value in d.items():
-        if field == key:
+        if field == key or (field == "github_id" and kind == "repo"):
             continue
         rule = fields.get(field, bool if field == "enabled" else None)
+        if field == "restore_hosted" and kind == "repo":
+            continue
         if rule is bool:
             if type(value) is not bool:
                 return f"{field} must be true or false"
@@ -126,17 +186,70 @@ def apply_change(db, kind, d, *, dashboard_connection=None):
         elif value not in rule:
             return f"invalid {field}"
         changes[field] = value
+    if kind == "repo" and restore_hosted:
+        # Restore wins over any enable or workflow_verified in the same payload: it only ever disables.
+        # The disable, the recovery intent and the restore request on an in-flight routing write commit together,
+        # so neither a concurrent enable nor the completion of a routing write can land between them.
+        result = _restore_hosted(db, identity, row["owner"], row["github_id"])
+        if result == "fenced":
+            return FENCED
+        if result == "missing":
+            return f"unknown {kind}"
+        if result == "queued":
+            return None
+        message = UNKNOWN_OUTCOME if result == "unknown-outcome" else NO_MANAGED_WRITE
+        if outcome is None:
+            return message
+        outcome.update({"disabled": True, "recovery": "manual", "reason": result, "message": message})
+        return None
+
     if kind == "repo" and (changes.get("enabled") or changes.get("workflow_verified")):
         if not row["private"]:
             return "public repos are never allowed on the pool"
         if row["archived"]:
             return "archived repos cannot be enabled"
-        updated = db.x(
-            f"UPDATE repos SET {', '.join(f'{field}=?' for field in changes)} "
-            "WHERE full_name=? AND private=1 AND archived=0 AND accessible=1",
-            (*changes.values(), identity),
-        )
-        return None if updated else "Restore GitHub access to this repository, then refresh inventory."
+        # Once the owner has re-admitted the repository (it is eligible for routing again), an earlier hosted-restore
+        # intent is withdrawn in the same transaction; otherwise recovery would later write hosted to an admitted
+        # repository. A change that leaves it ineligible (for example verifying the workflow without enabling it)
+        # keeps recovery pending. Re-admission takes the router operation lock and refuses while a recovery PATCH
+        # may still be in flight (its fence is set). It does not wait for a running cycle: the owner retries.
+        with db.operation("router", blocking=False) as acquired:
+            if not acquired:
+                return "A routing cycle is running. Retry the change when it finishes."
+
+            def readmit(c):
+                if c.execute("SELECT 1 FROM recovery_write_fences WHERE repo=?", (identity,)).fetchone():
+                    return "fenced"
+                # Bind the approval to the repository the owner reviewed: discovery may replace the row under the
+                # same name between the read above and this update.
+                if not c.execute(
+                        f"UPDATE repos SET {', '.join(f'{field}=?' for field in changes)} "
+                        "WHERE full_name=? AND owner=? AND github_id IS ? AND private=1 AND archived=0 AND accessible=1",
+                        (*changes.values(), identity, row["owner"], row["github_id"])).rowcount:
+                    return "unchanged"
+                eligible = c.execute("""SELECT 1 FROM repos WHERE full_name=? AND owner=? AND github_id IS ?
+                                        AND enabled=1 AND workflow_verified=1 AND private=1 AND archived=0
+                                        AND accessible=1""", (identity, row["owner"], row["github_id"])).fetchone()
+                if not eligible:
+                    return "kept"
+                # Only records of the admitted identity are cleared; a record for an earlier repository of this name stays.
+                c.execute("DELETE FROM manual_recoveries WHERE repo=? AND github_id IS ?", (identity, row["github_id"]))
+                c.execute("UPDATE managed_variables SET recovery_pending=0,recovery_status='' "
+                          "WHERE repo=? AND recovery_pending=1 AND github_id IS ?", (identity, row["github_id"]))
+                return "cleared"
+            result = _atomic(db, readmit)
+        if result == "fenced":
+            return FENCED
+        if result == "kept":
+            return None
+        if result == "unchanged":
+            current = db.one("SELECT owner, github_id FROM repos WHERE full_name=?", (identity,))
+            if current is not None and (current["owner"], current["github_id"]) != (row["owner"], row["github_id"]):
+                return ("This repository was replaced in GitHub after you reviewed it (different repository ID or "
+                        "owner). Review the replacement, then enable it again.")
+            return "Restore GitHub access to this repository, then refresh inventory."
+        db.resolve_alert("hosted-recovery", identity)
+        return None
 
     if kind == "machine" and "enabled" in changes and (changes["enabled"] or row["enabled"]):
         if dashboard_connection is not None and not (row["enabled"] or row["ever_enabled"]):
@@ -155,6 +268,10 @@ def apply_change(db, kind, d, *, dashboard_connection=None):
             )
             if not updated:
                 return "slots cannot be lower than the number of active runners"
+        elif kind == "repo" and "github_id" in d:
+            # The write is bound to the GitHub ID the operator reviewed, not only the name (checked above).
+            db.x(f"UPDATE {table} SET {assignments} WHERE {key}=? AND github_id IS ?",
+                 (*changes.values(), identity, d["github_id"]))
         else:
             db.x(f"UPDATE {table} SET {assignments} WHERE {key}=?", (*changes.values(), identity))
     return None
@@ -331,7 +448,8 @@ def make_handler(engine, web_root=WEB_DIST):
             except (ValueError, TimeoutError):
                 return self._send(400, '{"error":"expected a JSON object"}')
             routes = {"repo", "machine", "owner", "mode", "discover", "router", "alert-resolve", "priority",
-                      "check-machine", "add-worker", "github-app", "github-billing", "tailscale-connect"}
+                      "check-machine", "add-worker", "github-app", "github-billing", "tailscale-connect",
+                      "repo-confirm-hosted"}
             prefix, _, kind = self.path.rpartition("/")
             if self.path != "/api/v1/router-preview" and (prefix not in ("/api", "/api/v1") or kind not in routes):
                 return self._send(404, '{"error":"not found"}')
@@ -376,6 +494,11 @@ def make_handler(engine, web_root=WEB_DIST):
                 if rows is None:
                     return self._preview_unavailable()
                 return self._send(200, json.dumps(rows))
+            if kind == "repo-confirm-hosted":
+                # Read-only check of a manual hosted restore; clears recovery without re-admitting the repository.
+                err = engine.router.confirm_hosted(d.get("full_name"), expected=d.get("github_id"),
+                                                   check_expected="github_id" in d)
+                return self._send(400 if err else 200, json.dumps({"error": err} if err else {"ok": True}))
             if kind == "tailscale-connect":
                 return self._send(200, json.dumps(engine.connect_tailscale()))
             if kind == "check-machine":
@@ -394,13 +517,17 @@ def make_handler(engine, web_root=WEB_DIST):
                     return self._send(400, '{"error":"invalid alert id"}')
                 engine.db.x("UPDATE alerts SET resolved_at=strftime('%s','now') WHERE id=? AND resolved_at IS NULL", (int(d.get("id", 0)),))
                 return self._send(200, '{"ok":true}')
+            outcome = {}
             try:
                 if kind == "mode" and d.get("live") is True:
                     validate_runner_config(engine.cfg["runner"])
-                err = apply_change(engine.db, kind, d, dashboard_connection=engine.machine_connection)
+                err = apply_change(engine.db, kind, d, dashboard_connection=engine.machine_connection,
+                                   outcome=outcome)
             except (ValueError, TypeError) as exc:
                 err = str(exc) if kind == "mode" else "invalid value"
-            self._send(400 if err else 200, json.dumps({"error": err} if err else {"ok": True}))
+            # A committed disable whose automatic recovery was not queued is saved; `recovery: "manual"` and the
+            # message tell the owner to restore CI_RUNNER and use Confirm hosted.
+            self._send(400 if err else 200, json.dumps({"error": err} if err else {"ok": True, **outcome}))
     return H
 
 

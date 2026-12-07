@@ -64,7 +64,9 @@ class DockerMode(unittest.TestCase):
         worker = db.one("SELECT * FROM machines WHERE name='worker-a'")
         self.assertEqual((worker["container_runtime"], worker["docker_mode"], worker["arch"]),
                          ("podman", "rootless", "x64"))
-        executor = LocalExecutor(worker, e.cfg["runner"] | {"read_only_root": True}, run)
+        # The lifetime watchdog wraps the launch; it has its own tests in test_machines_paths.py.
+        executor = LocalExecutor(worker, e.cfg["runner"] | {"read_only_root": True, "worker_lifetime_watchdog": False},
+                                 run)
         executor.start("cipool-fixture", "alice/example", "SYNTHETIC")
         executor.stop("cipool-fixture")
         maintain(db, e.cfg, run, apply=True)

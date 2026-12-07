@@ -1,6 +1,6 @@
 # CIPool user journeys
 
-**Current and planned journeys, 2026-12-05.** Baseline: public `main` at `487ee6f`. Epics (F01-F25) and child items are in [FEATURES.md](FEATURES.md), and the order of work is in [ROADMAP.md](ROADMAP.md).
+**Current and planned journeys, 2026-12-05.** Baseline: public `main` at `b2b2759`. Epics (F01-F25) and child items are in [FEATURES.md](FEATURES.md), and the order of work is in [ROADMAP.md](ROADMAP.md).
 
 Use J-01 to J-03 and J-07 for first run, J-08 for the canary, and J-21/J-23 for exit and rollback. The remaining IDs are scenarios to test when their parent feature is scheduled.
 
@@ -151,14 +151,14 @@ See queue and run time on matched hosted and pool samples, and a monthly savings
 
 ### J-16 · A worker keeps failing to start runners (Operator)
 A launch fails: a bad pull, a name clash, a full disk. CIPool sees the exit within one tick, backs the worker off, and raises one alert with a redacted error. Jobs go elsewhere.
-**Today:** *Broken.* A delayed client exit can be lost after the initial 0.2-second wait. Re-registration cadence and repeated launch-failure alerts need end-to-end tests. FIX-12 currently covers local stuck-runner alerts.
+**Today:** *Simulated.* A delayed attach-client failure is recorded within a controller tick with a fixed diagnostic and capped worker backoff. The failed runner reserves the repository from duplicate placement until cleanup can read worker runtime state and GitHub runner state. Synthetic tests cover this path; real worker and GitHub behavior remains unverified. FIX-12 covers local stuck-runner alerts.
 **Complete when:** a delayed failure is detected, retries are bounded, and one alert appears per failure streak.
 **Epics:** F07
 
 ### J-17 · Something is stuck (Operator)
 Report a long-waiting job with its wait reason. Track runner deadlines separately. Apply a backend limit only for the verified profile and show any unresolved stop.
-**Today:** *Partial.* Stuck runners raise one deduplicated local alert by default without automatic recovery. Simulated health passes verify that behavior. Default stuck-runner alerts are not sent to ntfy. The Docker deadline remains open, as do real-service alert-delivery checks.
-**Complete when:** a deadline holds on every backend and every stuck runner produces an alert.
+**Today:** *Partial.* Stuck runners raise one deduplicated local alert by default without automatic recovery. Simulated health passes verify that behavior. The controller persists deadlines from GitHub’s recorded start and cleans up expired runners. Docker and Podman use that job-start deadline; Kubernetes also retains a pod-creation deadline that can include startup. If a worker is unreachable or cleanup fails, the slot stays reserved and a deadline alert gives the recovery step. Shutdown drain remains separate. Runtime behavior is simulated; real Docker/Podman host enforcement and alert delivery remain unverified.
+**Complete when:** each backend's documented deadline clock is enforced and every stuck runner produces an alert. Kubernetes's creation-relative pod cap remains distinct from the GitHub job-start deadline.
 **Epics:** F07, F08
 
 ### J-18 · Every worker is down (Operator)
@@ -181,7 +181,7 @@ The watchdog exits on a stuck loop so the configured supervisor can restart the 
 
 ### J-21 · A repository leaves the pool (Operator)
 Choose “disable and restore hosted” to stop new provisioning and request recovery in one action. In live mode CIPool restores and reads back the variable when the same private repo is writable through the approved App and the observed value matches a recorded CIPool write. Dry mode reports the next step without writing. Public, archived, transferred or inaccessible repos and ownership conflicts show blocked recovery and owner steps. Review already queued jobs separately.
-**Today:** *Gap confirmed.* Leaving the normal routing set can leave a stale variable. Manual hosted recovery exists.
+**Today:** *Simulated, merged with tracked follow-ups.* Explicit recovery intent and identity checks are implemented and covered with a fake GitHub client. Automatic recovery is off because no ownership baseline can be proven; recovery is a manual confirmation. Fluffle reviews of 2026-12-07 found launch-lifecycle cases still open. Recovery uses only the GitHub App credential, and a possibly sent PATCH sets a fence that blocks re-admission, disable-and-restore and Confirm hosted until the next cycle settles it. Real disposable fixture verification of App permissions, restart/late-write timing, and read-back remains required. A blocked recovery alert directs the owner to verify the exact repository and set its existing `CI_RUNNER` to the JSON string `"ubuntu-latest"` (including the quote characters) in GitHub, then refresh discovery. If CIPool has no recorded write, or the outcome of its write is unknown, the disable action returns 200 with `disabled` true, `recovery` "manual", a reason and a message, and records a manual recovery without claiming an automatic restore. After the manual restore, **Confirm hosted** (dashboard button, CLI `confirm-hosted`, `POST /api/v1/repo-confirm-hosted`) reads GitHub, rechecks identity when it commits, clears the record, and does not re-admit the repository.
 **Complete when:** an authorized restore is read back, and each blocked or ambiguous case preserves external ownership and tells the operator what to do next.
 **Epics:** F13
 
@@ -249,8 +249,8 @@ This is optional and separate from setup. The plan lists only enabled private re
 
 ### J-30 · A usage token stops working, or an owner won't sign in (Operator)
 Routing holds on a calibrated estimate, or estimate mode is used. The UI separates calibrated, incomplete, stale and unavailable estimates. If the selected App credential fails, live controller operations surface the failure and keep the approved identity boundary.
-**Today:** *Simulated.* The silent `gh` fallback exists.
-**Complete when:** missing or revoked consent shows the data and credential states independently and no silent identity change occurs.
+**Today:** *Simulated.* Installation-scoped requests fail closed with an App diagnostic when token resolution fails, including reads used for live decisions. User-scoped billing reads and invitation actions retain the documented `gh` credential path. Real App installation and permission behavior remains unverified.
+**Complete when:** missing or revoked consent shows the data and credential states independently and no silent identity change occurs in the supported real App installation.
 **Epics:** F12, F15
 
 ---
