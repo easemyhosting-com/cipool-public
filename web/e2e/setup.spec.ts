@@ -74,8 +74,9 @@ test("P2: App creation reaches the controller, which refuses without App credent
   await expect(expandedPermissions).toHaveAttribute("aria-expanded", "true");
   await expect(form.getByRole("region", { name: "GitHub App permission details" })).toContainText("Administration (repository)");
   await expect(form.getByRole("region", { name: "GitHub App permission details" })).toContainText("Plan: read");
-  // Exact match: the visibility choice's label also mentions "App owner", which a substring match would catch too.
-  await form.getByLabel("App owner", { exact: true }).fill("alice");
+  // Anchored: the owner field's name starts with "App owner" (its helper text follows), and the visibility choice's
+  // label mentions "App owner" later in its text, so an unanchored match finds two fields.
+  await form.getByLabel(/^App owner/).fill("alice");
   await form.getByLabel("App name").fill("cipool-e2e");
   const sent = page.waitForRequest((r) => r.url().endsWith("/api/v1/github-app") && r.method() === "POST");
   await form.getByRole("button", { name: "Create on GitHub" }).click();
