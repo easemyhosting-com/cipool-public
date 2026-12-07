@@ -111,7 +111,8 @@ class ManifestAndFiles(unittest.TestCase):
         self.assertFalse(m["hook_attributes"]["active"])
         self.assertEqual(m["default_permissions"]["administration"], "write")
         self.assertNotIn("contents", m["default_permissions"]); self.assertNotIn("pull_requests", m["default_permissions"])
-        self.assertTrue(m["public"])
+        self.assertFalse(m["public"])
+        self.assertTrue(app_manifest("cipool", "http://127.0.0.1:1/callback", public=True)["public"])
 
     def test_conversion_ok_and_error(self):
         h = FakeHTTP(); h.on("POST", "/app-manifests/CODE/conversions", 201, {"id": 1, "slug": "s", "pem": "P", "client_id": "c", "client_secret": "x"})
