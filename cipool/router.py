@@ -592,10 +592,18 @@ class Router:
             raise GHError(status or 0, "unexpected variable response")
         return {"value": data["value"], "updated_at": data.get("updated_at")}
 
-    def _complete_recovery(self, repo, value):
-        self.db.x("DELETE FROM managed_variables WHERE repo=?", (repo,))
-        self.db.x("UPDATE repos SET ci_runner=? WHERE full_name=?", (value, repo))
-        self.db.resolve_alert("hosted-recovery", repo)
+    def _complete_recovery(self, repo, value, owner, github_id):
+        """Finish a recovery for the repository identity that was verified. A replacement under the same name keeps
+        its cached value and its alert: the recovery record and the repository update both match the identity."""
+        def finish(c):
+            if not c.execute("UPDATE repos SET ci_runner=? WHERE full_name=? AND owner=? AND github_id IS ?",
+                             (value, repo, owner, github_id)).rowcount:
+                return False
+            c.execute("DELETE FROM managed_variables WHERE repo=? AND owner=? AND github_id IS ?",
+                      (repo, owner, github_id))
+            return True
+        if _atomic(self.db, finish):
+            self.db.resolve_alert("hosted-recovery", repo)
 
     def _open_fence(self, repo, attempt):
         with _INFLIGHT_LOCK:
@@ -698,7 +706,7 @@ class Router:
                     if not self._bounded(recovery_deadline, self._same_repository, client, item):
                         self._recovery_status(repo, identity_blocked)
                         continue
-                    self._complete_recovery(repo, HOSTED)
+                    self._complete_recovery(repo, HOSTED, item["owner"], item["github_id"])
                     continue
                 if observed is None:
                     self._recovery_status(repo, missing_blocked)
@@ -752,7 +760,7 @@ class Router:
                     self._bounded(recovery_deadline, send, gate=gate)
                 except WriteRefused:
                     if conflict == ["hosted"]:
-                        self._complete_recovery(repo, HOSTED)
+                        self._complete_recovery(repo, HOSTED, item["owner"], item["github_id"])
                     elif conflict:
                         self._recovery_status(repo, conflict[0])
                     elif not may_recover():
@@ -792,7 +800,7 @@ class Router:
                 if written is None or written["value"] != HOSTED:
                     self._recovery_status(repo, "blocked: hosted restore read-back did not match; " + MANUAL_RESTORE)
                     continue
-                self._complete_recovery(repo, HOSTED)
+                self._complete_recovery(repo, HOSTED, item["owner"], item["github_id"])
             except _BudgetExhausted:
                 break
             except RateLimited:

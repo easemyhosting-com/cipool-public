@@ -121,6 +121,9 @@ class LaunchMarkers(unittest.TestCase):
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
     def test_engine_adds_the_launch_columns_to_an_older_database(self):
+        import sqlite3
+        if sqlite3.sqlite_version_info < (3, 35, 0):
+            self.skipTest("ALTER TABLE DROP COLUMN needs SQLite 3.35 or newer")
         self.db.x("ALTER TABLE runners DROP COLUMN launch_until")
         self.db.x("ALTER TABLE runners DROP COLUMN never_launched")
         Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW)

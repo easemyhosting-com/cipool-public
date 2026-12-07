@@ -107,6 +107,11 @@ class AppAuth:
     def cfg_path(self):
         return os.path.join(self.dir, "app.json")
 
+    def present(self):
+        """Whether App settings exist, even when the file or key cannot be read right now. Installation-scoped
+        requests must not fall back to another identity in that state."""
+        return self._cfg is not None or os.path.exists(self.cfg_path) or bool(self.refused)
+
     def config(self):
         if self._cfg is not None:
             # Recheck the file on every use: permissions loosened after loading must stop the App too.

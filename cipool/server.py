@@ -150,9 +150,10 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None):
     row = db.one(f"SELECT * FROM {table} WHERE {key}=?", (identity,))
     if not row:
         return f"unknown {kind}"
-    # A dashboard action names the GitHub ID it reviewed. If discovery has since put a different repository under the
-    # same name, the action is stale and must not change the replacement.
-    if kind == "repo" and d.get("github_id") is not None and d.get("github_id") != row["github_id"]:
+    # A dashboard action names the GitHub ID it reviewed (null when the row had none). If discovery has since put a
+    # different repository under the same name, the action is stale and must not change the replacement. Callers that
+    # do not send a snapshot ID omit the field.
+    if kind == "repo" and "github_id" in d and d["github_id"] != row["github_id"]:
         return "This repository changed in inventory since it was shown; refresh and review the replacement first."
 
     changes = {}

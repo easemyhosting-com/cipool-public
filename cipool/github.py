@@ -152,7 +152,7 @@ class TokenProvider:
         app_configured = bool(self.app and self.app.configured())
         # App settings saved but unreadable right now (for example during key rotation) are not a reason to fall back
         # to a personal login for installation-scoped repository work.
-        if purpose == "repo" and not app_configured and self.app and self.app.config():
+        if purpose == "repo" and not app_configured and self.app and self.app.present():
             return "app-unavailable", None
         if app_configured:
             t = self.app.user_token(owner) if purpose in ("plan", "user") else self.app.installation_token(owner)

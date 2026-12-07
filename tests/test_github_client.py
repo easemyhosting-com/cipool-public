@@ -58,6 +58,9 @@ class FakeApp:
     def config(self):  # Saved App settings; `configured` additionally needs a readable key.
         return {"app_id": 42, "pem_path": "/unused"} if self._configured or self._saved else None
 
+    def present(self):
+        return self._configured or self._saved
+
     def configured(self): return self._configured
     def user_token(self, owner): return self._user
     def installation_token(self, owner): return self._inst
