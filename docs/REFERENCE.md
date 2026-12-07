@@ -110,8 +110,12 @@ token for that repository. Check personal billing consent separately. A local `g
 its presence does not verify GitHub access. App-backed repository calls fail closed when the App is unavailable.
 
 `--probe-worker` opens a fresh strict SSH connection for SSH workers, using the controller's aliases and ports.
-Verify the host fingerprint out of band before pinning it. The command checks Linux and the Docker daemon's
-rootless mode, available space on the Docker data filesystem, and the cached digest and runner-version label.
+Verify the host fingerprint out of band before pinning it. The `worker_runtime_config` row describes which CLI
+the worker uses. The required `worker_rootless` row passes only after a fresh probe confirms a Linux host and
+a Linux Docker daemon on a local Unix socket that reports `name=rootless` in its security options. Rootful
+operation fails the check. Missing or unreadable evidence leaves it unknown. Cached heartbeat mode and
+the bootstrap setting cannot pass the check. With rootless mode verified, the report checks available space on
+the Docker data filesystem and inspects the cached digest and runner-version label.
 Use `--min-free-gib N` to set the disk threshold for this report. The default is 5 GiB.
 Tailscale-discovered workers require a version reported by the connected controller daemon.
 Check runner and Tailscale versions against their applicable support and advisory information.

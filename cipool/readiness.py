@@ -158,12 +158,17 @@ def worker_executor(machine, cfg, run):
     return executor_for(machine, cfg["runner"], lambda argv, **kw: worker_run(run, argv, **kw))
 
 
-DOCKER_STORE = '''if [ -n "${DOCKER_CONTEXT:-}" ] || [ -z "${DOCKER_HOST:-}" ]; then
+DOCKER_LOCAL_SOCKET = '''if [ -n "${DOCKER_CONTEXT:-}" ] || [ -z "${DOCKER_HOST:-}" ]; then
     endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}') || exit 1
 else
     endpoint=$DOCKER_HOST
 fi
-case "$endpoint" in unix:///*) ;; *) exit 1 ;; esac
+case "$endpoint" in unix:///*) ;; *) exit 1 ;; esac'''
+
+DOCKER_RUNTIME = DOCKER_LOCAL_SOCKET + """
+docker info --format '{"type":{{json .OSType}},"system":{{json .OperatingSystem}},"security":{{json .SecurityOptions}}}'"""
+
+DOCKER_STORE = DOCKER_LOCAL_SOCKET + '''
 store=$(docker info --format '{{.DockerRootDir}}') || exit 1
 case "$store" in /*) ;; *) exit 1 ;; esac
 LC_ALL=C df -Pk "$store"'''
@@ -184,9 +189,43 @@ def disk_check(executor, worker, now, min_free_gib):
                   ("" if sufficient else " Free space on the Docker data filesystem and rerun the probe."), now)
 
 
+def probe_rootless(executor):
+    """Use the selected Docker CLI and its current daemon, independent of inventory history."""
+    host_os = stdout(command(executor._wrap, "uname -s", timeout=12))
+    if not host_os:
+        return "unknown", "Check that the worker login can report its operating system with uname -s."
+    if host_os != "Linux":
+        return "fail", "This profile requires a Linux worker host."
+
+    response = command(executor._wrap, DOCKER_RUNTIME, timeout=25)
+    unknown = ("unknown", "Check that the Docker CLI uses a local Unix socket and reports daemon security options.")
+    try:
+        info = json.loads(stdout(response))
+    except ValueError:
+        return unknown
+    if not isinstance(info, dict):
+        return unknown
+    daemon_type, daemon_system, security = (info.get(key) for key in ("type", "system", "security"))
+    if not isinstance(daemon_type, str) or not daemon_type or not isinstance(daemon_system, str) or not daemon_system:
+        return unknown
+    if daemon_type != "linux" or daemon_system == "Docker Desktop":
+        return "fail", "This profile requires a native Linux Docker daemon."
+    if not isinstance(security, list) or not security or any(
+            not isinstance(option, str) or not option.startswith("name=") or option == "name="
+            for option in security):
+        return unknown
+    if "name=rootless" not in security:
+        return "fail", "The Docker daemon reports rootful operation. Select its rootless context for the worker login."
+    return "pass", "The Docker daemon reports rootless mode on the Linux worker."
+
+
 def worker_checks(worker, machine, executor, runner, image_ok, probe, min_free_gib, clock):
     ssh = isinstance(executor, SSHExecutor)
     eligible = connected = False
+    if executor is not None:
+        yield result("worker_runtime_config", worker, "configured", "worker inventory and engine selection",
+                     f"CIPool uses the {executor.engine} CLI for this worker. Use --probe-worker for current daemon evidence.",
+                     required=False)
     if executor is None:
         reason = "Select a registered container worker in the current inventory. The profile requires rootless Linux Docker."
     elif not probe:
@@ -204,19 +243,14 @@ def worker_checks(worker, machine, executor, runner, image_ok, probe, min_free_g
         else:
             connected = True
         if connected:
-            os_name = stdout(command(executor._wrap, "uname -s", timeout=12))
-            try:
-                ok, detail = executor.ping()
-            except PROBE_ERRORS:
-                ok, detail = False, ""
-            match = re.fullmatch(r"[^|]+\|[^|]+\|(rootless)?", detail) if ok else None
-            local_linux_docker = os_name == "Linux" and executor.runtime == "docker"
-            eligible = local_linux_docker and match is not None
-            rootless = bool(eligible and match[1] == "rootless")
-            status = "pass" if rootless else "fail" if match and os_name else "unknown"
-            yield result("worker_rootless", worker, status, "worker OS and container engine info",
-                         "The Linux Docker engine reports rootless mode." if rootless else
-                         "Verify the worker login reaches a rootless Docker daemon on Linux.", clock())
+            if executor.engine == "docker":
+                status, runtime_reason = probe_rootless(executor)
+                source = "worker OS and Docker daemon security options"
+            else:
+                status, runtime_reason = "fail", "The selected runtime is Podman. Choose a Docker worker for this profile."
+                source = "worker engine selection"
+            eligible = status == "pass"
+            yield result("worker_rootless", worker, status, source, runtime_reason, clock())
         reason = "Verify the worker connection and Linux Docker backend before checking its runtime."
 
     if not connected:

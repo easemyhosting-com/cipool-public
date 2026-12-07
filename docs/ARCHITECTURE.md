@@ -276,7 +276,9 @@ sequenceDiagram
   ServiceAccount in the namespace, so the namespace must hold no Secrets and no ServiceAccounts beyond `default` (no RBAC) and the launcher's own `cipool-pod-launcher`. The example namespace enforces Pod Security
   `restricted`, caps the pod count and denies ingress. A cluster-wide admission policy also refuses token-mounting pods in labelled runner namespaces.
 - **Opt-in, not yet verified on a real host:** rootless Docker on Linux workers (`CIPOOL_ROOTLESS=1` in the
-  bootstrap; the `cipool` login gets its own daemon and no `docker` group).
+  bootstrap; the `cipool` login gets its own daemon and no `docker` group). The first Linux Docker profile's
+  [CLI readiness report](REFERENCE.md#readiness-report) requires a fresh daemon check through the selected
+  worker login and local Unix socket.
 - **Opt-in runner hardening, checked locally only:** `[runner] read_only_root` makes the runner's root filesystem
   read-only (pods get `readOnlyRootFilesystem`), with writes limited to size-capped tmpfs or `emptyDir` mounts.
   `[runner] network` attaches Docker runners to a network the operator created. The egress limit itself is the

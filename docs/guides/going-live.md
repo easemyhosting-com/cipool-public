@@ -30,9 +30,9 @@ Do not go live until every item holds:
 - [ ] A verified runner image is pinned by digest under `[runner]` (below).
 - [ ] Each worker can pull that image: a GHCR login with only `read:packages` as the worker's `cipool` login, or a
       public package.
-- [ ] Workers on hosts that run other services use rootless Docker: the `docker` column of `cipool machines` reads
-      `rootless`. This item is required here even though the controller does not enforce it: the setup checklist
-      reports it, but live mode can be switched on without it, so check it yourself.
+- [ ] For the first Linux Docker profile, run `cipool readiness --repo OWNER/REPO --worker WORKER --probe-worker`
+      and require `worker_rootless` to pass. The report checks the current daemon. The controller's live-mode
+      switch does not evaluate this report, so confirm the result before switching modes.
 - [ ] Recommended on shared hosts: `read_only_root = true` and a `network` with egress firewall rules
       ([runner hardening](../DOCKER.md#runner-hardening)). Run the canary with both on.
 - [ ] The owner has approved going live.
