@@ -28,7 +28,9 @@ cannot be limited per repo, and give no short-lived tokens.
 - Choose the App's visibility when you create it. **Private** (the default) means only the owning account can install
   it, which fits a single-owner setup. **Public** lets other account owners install the shared App. Visibility only
   controls who can install; each account owner still chooses which repositories to share. Without the private key
-  nobody can act as the App, so a stranger who installs a public App gains nothing and gives you nothing.
+  nobody can act as the App, so installing a public App never discloses its private key. Installing does grant the
+  controller that holds the key access to the repositories the installer selects, through installation tokens, so
+  install only an App whose operator you trust.
 - For a self-hosted CIPool controller, create an App owned by the operator (personal account or organization) and keep
   its private key on that controller in the protected App directory. Do not distribute `app.pem`, `client_secret`, or
   other App credentials to users of a shared maintainer-owned App. A public App can be installed by many accounts, but
