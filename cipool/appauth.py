@@ -113,7 +113,7 @@ class AppAuth:
         if self._cfg is not None or self.refused:
             return True
         try:
-            os.stat(self.cfg_path)
+            os.lstat(self.cfg_path)  # a dangling symlink is still an App settings entry
             return True
         except FileNotFoundError:
             return False

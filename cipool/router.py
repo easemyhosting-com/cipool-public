@@ -623,9 +623,10 @@ class Router:
         for fence in self.db.q("SELECT * FROM recovery_write_fences"):
             # A request sent by a process that has since exited may still reach GitHub for a while, so its fence
             # holds for the grace period after it opened. The same process's own finished requests clear at once.
-            orphan_in_grace = (fence["process"] != _process_token()
-                               and self.now() - fence["opened_at"] < FENCE_GRACE_SECONDS)
-            if orphan_in_grace or _fence_in_flight(fence):
+            # A fence older than the grace period is stale whatever its PID says: a request runs for less than the
+            # grace, and a reused PID must not keep a repository blocked forever.
+            young = self.now() - fence["opened_at"] < FENCE_GRACE_SECONDS
+            if young and (fence["process"] != _process_token() or _fence_in_flight(fence)):
                 unsettled.add(fence["repo"])
             else:
                 self.db.x("DELETE FROM recovery_write_fences WHERE repo=? AND attempt=?",
@@ -1128,10 +1129,16 @@ class Router:
     def _send_routing_write(self, login, repo, github_id, value, allowed):
         """Persist the write intent, send the write, and classify its outcome. True only for a confirmed write.
 
+        A write for a repository whose earlier unsettled intent is still inside the grace period is not sent: that
+        earlier write may still land, and a second one could leave the repository with the older value.
+
         A refusal or an HTTP 4xx rejection means nothing changed, so the intent is dropped. A lost connection or a
         5xx response may or may not have applied, so the intent is kept as ambiguous. Any other exception leaves
         the intent 'sending' for the next cycle to reconcile.
         """
+        earlier = self.db.one("SELECT started_at FROM routing_write_intents WHERE repo=?", (repo,))
+        if earlier is not None and self.now() - earlier["started_at"] < FENCE_GRACE_SECONDS:
+            return False  # The earlier unsettled write may still land; this one waits for the grace period.
         self._begin_write_intent(login, repo, github_id, value)
         try:
             sent = self.gh.set_variable(login, repo, value, allow=allowed)

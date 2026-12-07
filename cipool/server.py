@@ -267,6 +267,10 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None):
             )
             if not updated:
                 return "slots cannot be lower than the number of active runners"
+        elif kind == "repo" and "github_id" in d:
+            # The write is bound to the GitHub ID the operator reviewed, not only the name (checked above).
+            db.x(f"UPDATE {table} SET {assignments} WHERE {key}=? AND github_id IS ?",
+                 (*changes.values(), identity, d["github_id"]))
         else:
             db.x(f"UPDATE {table} SET {assignments} WHERE {key}=?", (*changes.values(), identity))
     return None

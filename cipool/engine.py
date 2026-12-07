@@ -867,7 +867,8 @@ class Engine:
                     return False
         # An attached launch in this process may still start its pod or container, and deleting its JIT registration
         # first would leave that runner unable to take a job. Ordinary cleanup waits until the client has returned.
-        if not force and launch_pending(r["name"]):
+        # Only a launch that has not started a job and has not registered can still be creating its runner.
+        if not force and launch_pending(r["name"]) and r["job_started_at"] is None and not r["seen_at"]:
             return False
         if owner and (registered or r["runner_id"]):
             if not allowed():
