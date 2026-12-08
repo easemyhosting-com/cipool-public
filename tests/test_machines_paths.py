@@ -365,10 +365,10 @@ class ExecutorPaths(unittest.TestCase):
         ex.start("r1", "o/r", "SECRETJIT")
         cmd = rec.calls[0][0][2]
         # The watchdog body is passed to `sh -c` as one quoted argument, under perl's setpgrp where perl works.
-        self.assertTrue(cmd.startswith(machines.NEED_BOUND + "; m=$$; { if perl -e 1 >/dev/null 2>&1; then exec perl "
+        self.assertTrue(cmd.startswith(machines.NEED_BOUND + "; " + machines.NEED_CLOCK + "; m=$$; { if perl -e 1 >/dev/null 2>&1; then exec perl "
                                                              "-e 'setpgrp(0, 0); exec @ARGV' sh -c 'm=$1; trap '"))
-        self.assertIn("sleep 4500 & p=$!; q=0; dl=0; r=1; while :; do", cmd)
-        self.assertIn("[ -n \"$p\" ] && kill $p 2>/dev/null' cipool-watchdog \"$m\"; fi; } </dev/null", cmd)
+        self.assertIn("e=$(( $(date +%s) + 4500 )); q=0; dl=0; r=1; while :; do", cmd)
+        self.assertIn("sleep 5; done' cipool-watchdog \"$m\"; fi; } </dev/null", cmd)
         self.assertIn("docker run -i --rm --name r1 ", cmd)
         # The launch shell never cancels the watchdog: only the watchdog's own absence window stands it down.
         self.assertNotIn("kill $w", cmd)
@@ -386,7 +386,7 @@ class ExecutorPaths(unittest.TestCase):
         ex = machines.LocalExecutor({"kind": "local", "container_runtime": "podman"},
                                     {**CFG, "worker_lifetime_watchdog": True, "worker_lifetime_grace_seconds": 60}, rec)
         ex.start("r1", "o/r", "JIT")
-        self.assertIn(f"sleep {machines.MAX_JOB_SECONDS + 60} & p=$!; q=0; dl=0; r=1; while :; do", rec.calls[0][0][2])
+        self.assertIn(f"e=$(( $(date +%s) + {machines.MAX_JOB_SECONDS + 60} )); q=0; dl=0; r=1; while :; do", rec.calls[0][0][2])
         self.assertEqual(machines.worker_lifetime_seconds({**CFG, "worker_lifetime_watchdog": True}),
                          machines.MAX_JOB_SECONDS + 900)
         self.assertIsNone(machines.worker_lifetime_seconds(CFG))
@@ -415,7 +415,7 @@ class ExecutorPaths(unittest.TestCase):
                              {**CFG, "worker_lifetime_watchdog": True}, rec).start("r1", "o/r", "JIT")
         remote = rec.calls[0][0][-1]
         self.assertTrue(remote.startswith(machines.NEED_BOUND))
-        self.assertIn("p=$!; q=0; dl=0; r=1; while :; do", remote)
+        self.assertIn("q=0; dl=0; r=1; while :; do", remote)
 
     def test_stop_paths(self):
         rec = Recorder()
@@ -1408,31 +1408,43 @@ class LifecycleFollowups(unittest.TestCase):
     # defines it; the fake `sh` below defines it again for a watchdog started as a fresh `sh -c`.
     KILL_LOG = ("kill() { [ \"$1\" = -0 ] || echo \"kill $*\" >> \"$FAKE_DOCKER_DIR/kills\"; command kill \"$@\"; }")
 
-    def test_watchdog_never_signals_its_timer_pid_after_the_timer_has_gone(self):
-        # CodeRabbit on bd52b0e: once `kill -0` reports the timer gone its PID may be reused, so the stand-down must not
-        # send `kill` to it.
+    def test_the_deadline_does_not_depend_on_a_child_pid_that_can_be_reused(self):
+        # CodeRabbit on 29b4be0: the deadline was a `sleep` child probed with `kill -0`. Once the shell reaped it, the OS
+        # could give its PID to another process, the probe kept succeeding and the deadline never fired. A `sleep` for
+        # the deadline that never ends stands in for that reused PID: the probe sees it alive for as long as it runs.
         tmp = self.tool_dir("#!/bin/sh\necho \"$1\" >> \"$FAKE_DOCKER_DIR/calls\"\n"
                             "[ \"$1\" = run ] && exit 1\nexit 0\n")
         with open(os.path.join(tmp, "sleep"), "w") as f:
-            # Records the timer's PID (the only `sleep 2`); exec keeps that PID.
-            f.write("#!/bin/sh\n[ \"$1\" = 2 ] && echo $$ > \"$FAKE_DOCKER_DIR/timer\"\nexec /bin/sleep \"$@\"\n")
+            f.write("#!/bin/sh\n[ \"$1\" = 2 ] && exec /bin/sleep 600\nexec /bin/sleep \"$@\"\n")
         with open(os.path.join(tmp, "sh"), "w") as f:
             f.write("#!/bin/sh\n[ \"$1\" = -c ] || exec /bin/sh \"$@\"\nbody=$2; shift 2\n"
                     f"exec /bin/sh -c {shlex.quote(self.KILL_LOG)}'; '\"$body\" \"$@\"\n")
         for tool in ("sleep", "sh"):
             os.chmod(os.path.join(tmp, tool), 0o755)
         cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 2,
-                                              late_create_s=1, poll_s=1)
+                                              late_create_s=30, poll_s=1)
         env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
-        result = _launch(self, ["/bin/sh", "-c", self.KILL_LOG + "; " + cmd], input="JIT\n", text=True, env=env,
-                         timeout=20)
-        _wait_session_exit(self, result.sid, timeout=20)
-        self.assertIn("rm", self.lines(os.path.join(tmp, "calls")), "the deadline passed before stand-down")
-        with open(os.path.join(tmp, "timer")) as f:
-            timer = f.read().strip()
-        kills = os.path.join(tmp, "kills")
-        sent = open(kills).read().splitlines() if os.path.exists(kills) else []
-        self.assertNotIn(f"kill {timer}", sent, "a signal went to the PID of a timer that had already exited")
+        _launch(self, ["/bin/sh", "-c", self.KILL_LOG + "; " + cmd], input="JIT\n", text=True, env=env, timeout=20)
+        calls = os.path.join(tmp, "calls")
+        deadline = time.monotonic() + 12
+        while "rm" not in self.lines(calls) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIn("rm", self.lines(calls), "the deadline waited on a child PID instead of the clock")
+        # With no timer child there is nothing to cancel: the watchdog never signals any PID.
+        self.assertEqual(self.lines(os.path.join(tmp, "kills")), [])
+
+    def test_a_worker_whose_date_cannot_print_epoch_seconds_is_refused_before_anything_starts(self):
+        tmp = self.tool_dir("#!/bin/sh\necho \"$1\" >> \"$FAKE_DOCKER_DIR/calls\"\nexit 0\n")
+        with open(os.path.join(tmp, "date"), "w") as f:
+            f.write("#!/bin/sh\necho '%s'\n")  # a date without %s support prints the format back
+        os.chmod(os.path.join(tmp, "date"), 0o755)
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 60)
+        env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+        refused = subprocess.run(["/bin/sh", "-c", cmd], input="JIT\n", text=True, env=env, capture_output=True,
+                                 timeout=10)
+        self.assertEqual(refused.returncode, machines.NO_BOUND_EXIT)
+        self.assertIn("cannot print epoch seconds", refused.stderr)
+        self.assertEqual(self.lines(os.path.join(tmp, "calls")), [], "nothing is started")
 
     def test_a_forced_stop_of_the_launch_group_leaves_the_watchdog_armed(self):
         # Fluffle on bd52b0e: terminate_launch signals the launch client's process group. The watchdog must not be in
@@ -1473,6 +1485,46 @@ class LifecycleFollowups(unittest.TestCase):
         while "removed" not in self.lines(log) and time.monotonic() < deadline:
             time.sleep(0.1)
         self.assertIn("removed", self.lines(log), "the late container got no deadline after the forced stop")
+
+    def test_without_perl_a_forced_stop_of_the_launch_group_also_ends_the_watchdog(self):
+        # CodeRabbit on 29b4be0: a worker with a usable `timeout -k` but no perl passes the preflight, but nothing can move
+        # its watchdog out of the launch's process group, so terminate_launch's group signal ends it too and a late
+        # container then depends on controller cleanup. This pins that documented limit (docs/DOCKER.md).
+        tmp = self.tool_dir("#!/bin/sh\nd=\"$FAKE_DOCKER_DIR\"\necho \"$1\" >> \"$d/calls\"\ncase \"$1\" in\n"
+                            "  run) exec sleep 60 ;;\n"
+                            "  rm) if [ -e \"$d/created\" ]; then rm -f \"$d/created\"; echo removed >> \"$d/log\"; fi ;;\n"
+                            "  ps) [ -e \"$d/created\" ] && echo abc123 ;;\nesac\nexit 0\n")
+        with open(os.path.join(tmp, "timeout"), "w") as f:
+            f.write("#!/bin/sh\nshift 3; exec \"$@\"\n")  # accepts -k; runs the call in the caller's group
+        os.chmod(os.path.join(tmp, "timeout"), 0o755)
+        for tool in ("sh", "date", "sleep", "rm", "true"):
+            os.symlink(shutil.which(tool, path="/usr/bin:/bin"), os.path.join(tmp, tool))
+        env = {"PATH": tmp, "FAKE_DOCKER_DIR": tmp}
+        self.assertNotEqual(subprocess.run(["sh", "-c", "command -v perl"], env=env).returncode, 0, "perl is hidden")
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 2,
+                                              late_create_s=30, poll_s=1)
+        process = subprocess.Popen([os.path.join(tmp, "sh"), "-c", cmd], stdin=subprocess.PIPE, start_new_session=True,
+                                   env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(process.wait, 10)  # reaped only after the session scan below
+        self.addCleanup(_end_session_or_fail, self, process.pid)
+        process.stdin.write(b"JIT\n")
+        process.stdin.close()
+        calls = os.path.join(tmp, "calls")
+        deadline = time.monotonic() + 10
+        while "run" not in self.lines(calls) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIn("run", self.lines(calls))
+        members = _session_members(process.pid)
+        self.assertTrue(members and all(os.getpgid(pid) == process.pid for pid in members),
+                        "without perl the watchdog shares the launch's process group")
+        os.killpg(process.pid, signal.SIGTERM)
+        time.sleep(0.3)
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+        open(os.path.join(tmp, "created"), "w").close()  # the create the client already sent lands after the stop
+        time.sleep(4)  # past the 2 s deadline
+        self.assertEqual(_session_members(process.pid), [], "the forced stop ended the watchdog with the launch")
+        self.assertNotIn("removed", self.lines(os.path.join(tmp, "log")), "no worker-side deadline is left")
 
     def test_launch_client_identity_distinguishes_a_reused_pid(self):
         process = subprocess.Popen(["sleep", "30"])

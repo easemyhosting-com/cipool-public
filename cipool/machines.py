@@ -99,6 +99,11 @@ NO_BOUND_MESSAGE = ("worker has neither a timeout that accepts -k nor perl, so t
                     "runtime calls; install coreutils timeout or perl, or turn worker_lifetime_watchdog off")
 NEED_BOUND = (f"if ! {TIMEOUT_WORKS} && ! command -v perl >/dev/null 2>&1; then "
               f"echo {shlex.quote('cipool: ' + NO_BOUND_MESSAGE)} >&2; exit {NO_BOUND_EXIT}; fi")
+# The watchdog's deadline is an epoch second from `date +%s` (GNU, BSD and BusyBox date all print it). A worker whose
+# date cannot is refused the same way, before anything starts: its watchdog could never reach the deadline.
+NO_CLOCK_MESSAGE = "worker date cannot print epoch seconds (date +%s), so the lifetime watchdog cannot keep its deadline"
+NEED_CLOCK = (f"case $(date +%s 2>/dev/null) in ''|*[!0-9]*) "
+              f"echo {shlex.quote('cipool: ' + NO_CLOCK_MESSAGE)} >&2; exit {NO_BOUND_EXIT};; esac")
 # After the launch shell ends, the watchdog keeps reading the runtime this long before it stands down, so a container
 # the runtime creates after the client has exited still gets its deadline. It matches the controller's default launch
 # settle window (spawn_grace_s * 2); the engine passes its own value. The two windows run on different clocks: the
@@ -138,29 +143,31 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
     confirm = (f"c() {{ d=1; while :; do b {engine} rm -f {target} >/dev/null 2>&1; "
                f"o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ] && return 0; "
                f"sleep $d; q=0; [ $d -lt 60 ] && d=$((d*2)); done; }}")
-    # The deadline (sleep $p) sets dl=1 and removes the name then; from that point it is removed again each second for as
-    # long as the launch shell lives, and once more after it ends. After that, a removal runs only when a read finds the
-    # container present or cannot be read (r=1): a name just confirmed absent is not removed again. Stand-down happens
-    # only after the launch shell has ended and the name has been confirmed absent for `late` consecutive seconds:
-    # a late create keeps being watched through the whole window. q counts that absence; a present container, a
-    # failed read or a removal resets it, so absence read before a removal never counts toward stand-down. The first
-    # empty read already counts one poll, so the threshold is two polls past `late`: at least late + poll seconds elapse between the first empty read and stand-down. The deadline is checked again
-    # right after each read, before stand-down is accepted, so a deadline that passes during a read always gets its
-    # removal, and a read in flight delays that removal by at most one bounded call (35 s), well inside the grace.
-    # The first time `kill -0` finds the timer gone, its PID is dropped (p=): the shell may already have reaped it, and
-    # a reused PID must never be signalled. Only a timer still running is killed at stand-down or on SIGTERM.
-    body = (f"m=$1; trap '' HUP; trap '[ -n \"$p\" ] && kill $p 2>/dev/null; exit 0' TERM; {BOUND}; {confirm}; "
-            f"sleep {int(seconds)} & p=$!; q=0; dl=0; r=1; "
+    # The deadline (epoch second e) sets dl=1 and removes the name then; from that point it is removed again each second
+    # for as long as the launch shell lives, and once more after it ends. After that, a removal runs only when a read
+    # finds the container present or cannot be read (r=1): a name just confirmed absent is not removed again.
+    # Stand-down happens only after the launch shell has ended and the name has been confirmed absent for `late`
+    # consecutive seconds: a late create keeps being watched through the whole window. q counts that absence; a present
+    # container, a failed read or a removal resets it, so absence read before a removal never counts toward stand-down.
+    # The first empty read already counts one poll, so the threshold is two polls past `late`: at least late + poll
+    # seconds elapse between the first empty read and stand-down. The deadline is checked again right after each read,
+    # before stand-down is accepted, so a deadline that passes during a read always gets its removal, and a read in
+    # flight delays that removal by at most one bounded call (35 s), well inside the grace.
+    # The deadline is a clock reading, not a timer child: a timer's completion could only be seen by probing its PID,
+    # which the shell may already have reaped and the OS given to another process, so the deadline would be missed. A
+    # wall-clock step moves the deadline by the size of the step; the grace (15 minutes by default) absorbs small ones.
+    # A clock that cannot be read counts as the deadline (t=e), so a broken `date` removes early rather than never.
+    body = (f"m=$1; trap '' HUP; trap 'exit 0' TERM; {BOUND}; {confirm}; "
+            f"e=$(( $(date +%s) + {int(seconds)} )); q=0; dl=0; r=1; "
             f"while :; do "
-            f"if [ $dl = 0 ] && ! kill -0 $p 2>/dev/null; then dl=1; r=1; p=; fi; "
+            f"t=$(date +%s) || t=$e; if [ $dl = 0 ] && [ \"$t\" -ge $e ]; then dl=1; r=1; fi; "
             f"if [ $dl = 1 ] && [ $r = 1 ]; then c; q=0; r=0; fi; "
             f"if kill -0 $m 2>/dev/null; then r=1; sleep 1; continue; fi; "
             f"if o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ]; then q=$((q+{poll})); "
             f"else q=0; r=1; fi; "
-            f"if [ $dl = 0 ] && ! kill -0 $p 2>/dev/null; then dl=1; r=1; p=; continue; fi; "
+            f"t=$(date +%s) || t=$e; if [ $dl = 0 ] && [ \"$t\" -ge $e ]; then dl=1; r=1; continue; fi; "
             f"[ $q -ge {late + 2 * poll} ] && break; "
-            f"sleep {poll}; done; "
-            f"[ -n \"$p\" ] && kill $p 2>/dev/null")
+            f"sleep {poll}; done")
     # The watchdog runs in its own process group where perl can put it there, so a forced stop that signals the launch
     # client's group (terminate_launch) ends the launch but not the watchdog: a container created late still gets its
     # deadline, and the watchdog stands down only after its absence window. It stays in the launch's session. Without a
@@ -168,7 +175,8 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
     watchdog_cmd = f"sh -c {shlex.quote(body)} cipool-watchdog \"$m\""
     watchdog = (f"{{ if perl -e 1 >/dev/null 2>&1; then exec perl -e 'setpgrp(0, 0); exec @ARGV' {watchdog_cmd}; "
                 f"else exec {watchdog_cmd}; fi; }} </dev/null >/dev/null 2>&1 &")
-    return f"{NEED_BOUND}; m=$$; {watchdog} {run_cmd}; s=$?; [ $s -eq {NO_BOUND_EXIT} ] && s=1; exit $s"
+    return (f"{NEED_BOUND}; {NEED_CLOCK}; m=$$; {watchdog} {run_cmd}; s=$?; [ $s -eq {NO_BOUND_EXIT} ] && s=1; "
+            f"exit $s")
 
 
 def validate_runner_config(cfg):
