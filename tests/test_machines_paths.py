@@ -114,10 +114,42 @@ def _end_session_or_fail(test, sid):
 def _wait_session_exit(test, sid, timeout=15):
     """Wait, bounded, until session `sid` (a launch and the watchdog it started) has no process left."""
     deadline = time.monotonic() + timeout
-    while _session_members(sid):
+    # Each scan gets only the time left, so a stalled `ps` cannot hold the caller past its deadline.
+    while _session_members(sid, timeout=max(0.1, deadline - time.monotonic())):
         if time.monotonic() > deadline:
             test.fail("the watchdog did not exit")
         time.sleep(0.1)
+
+
+def _member_alive(pid, start):
+    """True while `pid` is a live process (not a zombie) that started at `start` (machines.process_start)."""
+    return dict(_process_states()).get(pid, "Z") != "Z" and machines.process_start(pid) == start
+
+
+def _kill_member(pid, start):
+    """Test cleanup: SIGKILL the process `pid` only if it is still the one that started at `start`. Where Linux pidfd
+    exists, identity is checked after the handle is taken and the signal goes through it, so a reused PID is never
+    signalled; elsewhere it is checked again just before the signal."""
+    pidfd_open = getattr(os, "pidfd_open", None)
+    fd = None
+    if pidfd_open is not None:
+        try:
+            fd = pidfd_open(pid)
+        except OSError as error:
+            if error.errno == errno.ESRCH:
+                return
+    try:
+        if not _member_alive(pid, start):
+            return
+        if fd is not None:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _end_tracked_client(name, process, timeout=10):
@@ -816,10 +848,12 @@ class ForcedClientTermination(unittest.TestCase):
 
     def test_terminate_launch_ends_and_reaps_the_tracked_client(self):
         name = "r-hung"
+        # Registered before the launch: if the client starts but is not marked pending, the assertion below fails and
+        # this cleanup still ends it.
+        self.addCleanup(lambda: [_end_tracked_client(name, p) for p in list(machines._LAUNCH_CLIENTS.get(name, ()))])
         machines.attached_launch(machines._run, ["sleep", "60"], "", name=name)
         self.assertTrue(machines.launch_pending(name))
         process = machines._LAUNCH_CLIENTS[name][0]
-        self.addCleanup(_end_tracked_client, name, process)
         self.assertTrue(machines.terminate_launch(name, wait_s=5))
         self.assertIsNotNone(process.poll())  # reaped, not left a zombie
         self.assertFalse(machines.launch_pending(name))
@@ -1035,7 +1069,6 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
         pid_file = os.path.join(tmp, "member")
         member = f"trap '' TERM; echo $$ > {shlex.quote(pid_file)}; exec sleep 60"
         process = subprocess.Popen(["sh", "-c", f"sh -c {shlex.quote(member)} & wait"], start_new_session=True)
-        self.addCleanup(_end_session_or_fail, self, process.pid)
         process.cipool_reap_lock = __import__("threading").Lock()
         machines._LAUNCH_CLIENTS[name] = [process]
         self.addCleanup(machines._LAUNCH_CLIENTS.pop, name, None)
@@ -1045,15 +1078,21 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
             time.sleep(0.02)
         with open(pid_file) as f:
             member_pid = int(f.read())
+        # CodeRabbit and Fluffle on 29b4be0: the leader is reaped before teardown (by terminate_launch, or by the
+        # cleanup above), so its session ID can be reused and a sweep of that session could kill unrelated processes.
+        # The only other process is this member, so it is held by its own identity (PID and start time) instead.
+        member_start = machines.process_start(member_pid)
+        self.assertIsNotNone(member_start)
+        self.addCleanup(_kill_member, member_pid, member_start)
         with mock.patch.object(machines.os, "waitid", side_effect=AttributeError, create=True):
             self.assertTrue(machines.terminate_launch(name, wait_s=1))
         self.assertIsNotNone(process.returncode)
         # Zombie-aware (Fluffle review of 6f734f6): where nothing reaps orphans, the killed member can stay a zombie,
         # which has exited. Only a live member counts as a survivor.
         deadline = time.monotonic() + 5
-        while member_pid in _session_members(process.pid) and time.monotonic() < deadline:
+        while _member_alive(member_pid, member_start) and time.monotonic() < deadline:
             time.sleep(0.02)
-        self.assertNotIn(member_pid, _session_members(process.pid), "a member of the launch outlived the forced stop")
+        self.assertFalse(_member_alive(member_pid, member_start), "a member of the launch outlived the forced stop")
 
     def test_the_group_signals_are_sent_while_the_leader_is_unreaped(self):
         name = "r-no-waitid-kill"
@@ -1086,7 +1125,10 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
         real_killpg, real_run = os.killpg, subprocess.run
 
         def record(pgid, sig):
-            sent.append((sig, time.monotonic()))
+            # Whether the client still ran (it ignored SIGTERM), read without reaping it and without the stalled ps.
+            state = real_run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True, timeout=5)
+            alive = state.returncode == 0 and not state.stdout.strip().startswith("Z")
+            sent.append((sig, time.monotonic(), alive))
             return real_killpg(pgid, sig)
 
         def hung_ps(cmd, *args, **kwargs):
@@ -1094,19 +1136,30 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
                 time.sleep(kwargs["timeout"])
                 raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
             return real_run(cmd, *args, **kwargs)
-        process = subprocess.Popen(["sh", "-c", "trap '' TERM; exec sleep 60"], start_new_session=True)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ready = os.path.join(tmp, "trap-installed")
+        # The ignored disposition survives exec, so `sleep` itself ignores SIGTERM.
+        process = subprocess.Popen(["sh", "-c", f"trap '' TERM; : > {shlex.quote(ready)}; exec sleep 60"],
+                                   start_new_session=True)
         process.cipool_reap_lock = __import__("threading").Lock()
         machines._LAUNCH_CLIENTS[name] = [process]
         self.addCleanup(machines._LAUNCH_CLIENTS.pop, name, None)
         self.addCleanup(process.wait)
         self.addCleanup(lambda: process.returncode is None and process.kill())
-        time.sleep(0.2)  # the trap is installed before SIGTERM arrives
+        # CodeRabbit on 29b4be0: a fixed 0.2 s sleep let a busy host deliver SIGTERM before the trap, and the test then
+        # measured a client that died at once. Wait, bounded, for the child to say the trap is installed.
+        deadline = time.monotonic() + 5
+        while not os.path.exists(ready) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(ready), "the client did not install its TERM trap")
         wait_s = 0.5
         with mock.patch.object(machines.os, "waitid", side_effect=AttributeError, create=True), \
                 mock.patch.object(machines.os, "killpg", side_effect=record), \
                 mock.patch.object(machines.subprocess, "run", side_effect=hung_ps):
             self.assertTrue(machines.terminate_launch(name, wait_s=wait_s))
-        self.assertEqual([sig for sig, _ in sent], [signal.SIGTERM, signal.SIGKILL])
+        self.assertEqual([sig for sig, _, _ in sent], [signal.SIGTERM, signal.SIGKILL])
+        self.assertTrue(sent[1][2], "the client ignored SIGTERM, so SIGKILL was what ended it")
         self.assertLess(sent[1][1] - sent[0][1], wait_s + 0.5, "the exit probe outlasted the SIGTERM wait")
 
 
@@ -1188,6 +1241,18 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(calls[0], 2, "the scan is bounded by the caller's budget")
         self.assertLessEqual(calls[1], 3)
 
+    def test_waiting_for_a_session_to_empty_bounds_each_scan_by_the_time_left(self):
+        # CodeRabbit on 29b4be0: the first scan used its own 10 s ps timeout, so a stalled ps held a 1 s wait for 10 s.
+        def stalled_ps(cmd, **kwargs):
+            time.sleep(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        started = time.monotonic()
+        with mock.patch.object(subprocess, "run", side_effect=stalled_ps), \
+                mock.patch.object(os.path, "isdir", return_value=False):  # no /proc, as on macOS
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _wait_session_exit(self, 1, timeout=1)
+        self.assertLess(time.monotonic() - started, 3, "a scan outlasted the caller's deadline")
+
     def test_a_refused_process_handle_falls_back_to_the_membership_recheck(self):
         # CodeRabbit on bd52b0e: pidfd_open failing with ENOSYS (or EPERM) does not mean the process exited.
         member = subprocess.Popen(["sleep", "60"], start_new_session=True)
@@ -1207,8 +1272,18 @@ class TestHelpers(unittest.TestCase):
         # given the same PID could have been scanned and killed.
         result = _launch(self, ["sh", "-c", "exit 3"], timeout=20)
         self.assertEqual(result.returncode, 3)
-        self.assertTrue(machines.process_alive(result.sid), "the session leader was reaped before cleanup scanned it")
-        self.doCleanups()
+        # CodeRabbit on 29b4be0: checked inside each scan, not only before and after teardown, which would also pass if
+        # teardown reaped the anchor right before scanning.
+        unreaped_during_scan = []
+        real_members = _session_members
+
+        def scan(sid, timeout=10):
+            unreaped_during_scan.append(machines.process_alive(result.sid))
+            return real_members(sid, timeout=timeout)
+        with mock.patch(f"{__name__}._session_members", side_effect=scan):
+            self.doCleanups()
+        self.assertTrue(unreaped_during_scan, "cleanup scanned the session")
+        self.assertTrue(all(unreaped_during_scan), "the session leader was reaped before cleanup scanned it")
         self.assertFalse(machines.process_alive(result.sid), "cleanup reaps the session leader after its scan")
 
     def test_session_cleanup_does_not_signal_a_pid_that_left_the_session(self):

@@ -150,17 +150,32 @@ class LaunchMarkers(unittest.TestCase):
         self.assertEqual(self.g.deleted, [])
         # The operator's forced unblock terminates and reaps the client, deregisters it and re-reads the runtime,
         # but keeps the slot for a fresh window: a create the client already sent can still land.
+        # CodeRabbit on 29b4be0: each phase is checked on its own slice, so the later reap cannot supply a command the
+        # unblock should have sent.
         cmds_before = len(self.sh.cmds)
         self.assertIn("slot stays reserved", self.e.unblock(name, force=True))
         self.assertIsNotNone(client.poll())
         self.assertFalse(machines.launch_pending(name))
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
         self.assertTrue(self.g.deleted)
+        unblocked = [" ".join(c) for c in self.sh.cmds[cmds_before:]]
+        # After the client is reaped the runner is removed by name, not gated on a listing (a Failed pod is left out of
+        # one), and the slot stays reserved for a fresh window instead of being released on that removal.
+        self.assertTrue(any("docker rm -f " + name in c for c in unblocked), "the runner is removed after the reap")
+        after_unblock = len(self.sh.cmds)
         self.e.now = lambda: NOW + 300 + self.e._launch_settle_s() + 1
-        self.e.reap(apply=True)
+        released = []
+        real_x = self.db.x
+
+        def note_release(sql, args=()):
+            if "state='gone'" in sql:
+                released.append(len(self.sh.cmds))
+            return real_x(sql, args)
+        with mock.patch.object(self.db, "x", side_effect=note_release):
+            self.e.reap(apply=True)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
-        reads = [c for c in self.sh.cmds[cmds_before:] if "docker ps" in " ".join(c)]
-        self.assertTrue(reads, "the runtime is read again after the client is reaped, before release")
+        reads = [c for c in self.sh.cmds[after_unblock:released[0]] if "docker ps" in " ".join(c)]
+        self.assertTrue(reads, "the runtime is read again after the window, before the slot is released")
 
     def test_operator_forced_unblock_stops_a_container_found_after_reaping_the_client(self):
         from cipool import machines
