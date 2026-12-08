@@ -1646,7 +1646,13 @@ class LifecycleFollowups(unittest.TestCase):
             time.sleep(0.05)
         self.assertIn("run", self.lines(calls))
         members = _session_members(process.pid)
-        self.assertTrue(members and all(os.getpgid(pid) == process.pid for pid in members),
+
+        def shares_the_group(pid):
+            try:
+                return os.getpgid(pid) == process.pid
+            except ProcessLookupError:  # exited between the scan and the check: the poll process is gone, not a mismatch
+                return True
+        self.assertTrue(members and all(shares_the_group(pid) for pid in members),
                         "without perl the watchdog shares the launch's process group")
         os.killpg(process.pid, signal.SIGTERM)
         time.sleep(0.3)

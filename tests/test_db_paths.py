@@ -337,11 +337,22 @@ class Atomic(unittest.TestCase):
             ("WITH k(key) AS (VALUES ('n')) UPDATE settings SET value='1' WHERE key IN (SELECT key FROM k)", ()),
             ("WITH \"select\"(key) AS (SELECT 'none') UPDATE settings SET value='2' "
              "WHERE key IN (SELECT key FROM \"select\")", ()),
-            ("WITH k AS MATERIALIZED (SELECT 'm' AS key), j AS (SELECT 1) DELETE FROM settings "
+            ("WITH k AS (SELECT 'm' AS key), j AS (SELECT 1) DELETE FROM settings "
              "WHERE key IN (SELECT key FROM k)", ()),
             ("CREATE TABLE after_write(x)", ())])
         self.assertEqual(counts, [1, 0, 1, -1])
         self.assertEqual((d.get("n"), d.get("m")), ("1", None))
+
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 35, 0), "AS MATERIALIZED needs SQLite 3.35 or newer")
+    def test_with_materialization_hint_still_reports_the_rows_it_changed(self):
+        # Fluffle review of 834e3d3: the materialization hint is a 3.35 feature, so it stays out of the portable test.
+        d = DB(":memory:")
+        self.addCleanup(d._mem.close)
+        d.x("INSERT INTO settings(key,value) VALUES('m','0'), ('n','0')")
+        counts = d.atomic([("WITH k AS MATERIALIZED (SELECT 'm' AS key) DELETE FROM settings "
+                            "WHERE key IN (SELECT key FROM k)", ())])
+        self.assertEqual(counts, [1])
+        self.assertIsNone(d.get("m"))
 
 
 if __name__ == "__main__":

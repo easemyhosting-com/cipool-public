@@ -516,6 +516,45 @@ class EngineWiring(EngineCase):
         self.e._record_delayed_launch_failures()
         self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='cluster-a'")["fail_count"], 0)
 
+    def test_a_refused_retry_keeps_an_earlier_unconfirmed_stop_marked(self):
+        """SIMULATED kubectl. Fluffle review of 834e3d3: the first deletion was accepted but unconfirmed, so its mark
+        stays. A retry refused with a definite error must not remove that earlier mark, or the exit the first deletion
+        causes is penalized as an unexpected client exit."""
+        import subprocess
+        from test_cipool import NOW
+        self.db.x("UPDATE machines SET online=1, fail_count=0, backoff_until=0")
+        self.db.x("INSERT INTO runners(name, machine, repo, state, spawned_at) VALUES(?, 'cluster-a', ?, 'stopping', ?)",
+                  (POD, "alice/app", NOW - 60))
+        client = subprocess.Popen(["sleep", "30"])  # the attached kubectl client, still running
+        self.addCleanup(client.wait)
+        self.addCleanup(client.kill)
+        machines._LAUNCH_CLIENTS[POD] = [client]
+        machines._PENDING_LAUNCHES[POD] = 1
+        self.addCleanup(machines._LAUNCH_CLIENTS.pop, POD, None)
+        self.addCleanup(machines._PENDING_LAUNCHES.pop, POD, None)
+        refuse = [False]
+
+        def kubectl(cmd, input=None, timeout=60):
+            self.cmds.append((cmd, input))
+            if "delete" in cmd:
+                if refuse[0]:
+                    return res(1, err="Error from server (Forbidden): pods is forbidden")
+                return res(1, f'pod "{POD}" deleted\n', "error: timed out waiting for the condition")
+            if "get" in cmd and POD in cmd:
+                return res(1, err="connection refused")
+            return self.kubectl(cmd, input, timeout)
+        self.e.run = kubectl
+        worker = self.db.one("SELECT * FROM machines WHERE name='cluster-a'")
+        executor = machines.executor_for(worker, self.e.cfg["runner"], kubectl)
+        with self.assertRaises(RuntimeError):
+            self.e._stop_runner_container(executor, {"name": POD}, worker)
+        self.assertIn((POD, "cluster-a"), self.e.intentional_stops)
+        refuse[0] = True
+        with self.assertRaises(RuntimeError):
+            self.e._stop_runner_container(executor, {"name": POD}, worker)
+        self.assertIn((POD, "cluster-a"), self.e.intentional_stops,
+                      "the refused retry did not create the mark, so it must not remove the earlier one")
+
     def test_attach_exit_after_input_keeps_the_runner_while_the_pod_exists(self):
         """SIMULATED: kubectl exits nonzero after the JIT input was written, but the pod may still register."""
         self.e.reconcile_machines()

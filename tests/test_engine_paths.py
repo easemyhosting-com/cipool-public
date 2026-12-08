@@ -1461,10 +1461,18 @@ class LaunchClientIdentity(unittest.TestCase):
             made = real_thread(*args, **kwargs)
             threads.append(made)
             if len(threads) == 1:  # the exit monitor cannot start: a launch error after the gate opened
-                made.start = mock.Mock(side_effect=RuntimeError("can't start new thread"))
+                def failing_start():
+                    # Inject the error only once the client has installed its TERM trap (Popen.wait does not show it).
+                    deadline = time.monotonic() + 5
+                    while not os.path.exists(ready) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    raise RuntimeError("can't start new thread")
+                made.start = mock.Mock(side_effect=failing_start)
             return made
+        ready = os.path.join(self.tmp, "trap-ready")
         with mock.patch.object(machines.threading, "Thread", side_effect=thread):
-            self.dispatch(command=f"trap '' TERM; while [ ! -e {shlex.quote(release)} ]; do sleep 0.05; done")
+            self.dispatch(command=f"trap '' TERM; touch {shlex.quote(ready)}; "
+                                  f"while [ ! -e {shlex.quote(release)} ]; do sleep 0.05; done")
         name = self.names[0]
         self.assertTrue(machines.launch_pending(name), "the client ignores SIGTERM and is still running")
         self.e._absorb_launch_exits()

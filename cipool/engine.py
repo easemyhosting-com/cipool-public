@@ -1148,13 +1148,19 @@ class Engine:
         but not seen to finish, or a stop call that timed out) keeps the mark: the runner may still stop because of it,
         and the exit that follows must not back the worker off for the controller's own cleanup. Cleanup retries."""
         key = (r["name"], m["name"])
-        marked = while_client_running(r["name"], lambda: self.intentional_stops.add(key))
+        created = []
+
+        def mark():
+            # Remember whether this attempt created the mark: an earlier unconfirmed stop keeps its own mark on a retry.
+            created.append(key not in self.intentional_stops)
+            self.intentional_stops.add(key)
+        marked = while_client_running(r["name"], mark)
         try:
             executor.stop(r["name"])
         except (StopUnconfirmed, TimeoutError):
             raise
         except BaseException:
-            if marked:
+            if marked and created[0]:
                 self.intentional_stops.discard(key)
             raise
 
