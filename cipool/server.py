@@ -473,9 +473,13 @@ def make_handler(engine, web_root=WEB_DIST):
                     elif not onboarding:
                         raise ValueError("GitHub App authentication is unavailable on this controller.")
                     elif kind == "github-app":
+                        visibility = d.get("visibility", "private")
+                        if visibility not in ("private", "public"):
+                            raise ValueError("Choose private (single-owner) or public (cross-account) App visibility.")
                         origin = public_url or f"http://{self.headers['Host']}"
                         result = onboarding.start_app(d.get("owner"), d.get("name"), origin + "/github/app/callback",
-                                                      d.get("organization") is True)
+                                                      d.get("organization") is True,
+                                                      visibility)
                     else:
                         result = onboarding.start_billing(d.get("owner"))
                 except ValueError as error:

@@ -256,7 +256,7 @@ def _app(e):
 def cmd_app(e, a):
     app = _app(e)
     if a.action == "create":
-        slug = run_manifest_flow(a.app_name, a.org, a.port, not a.no_browser)
+        slug = run_manifest_flow(a.app_name, a.org, a.port, not a.no_browser, visibility=a.visibility)
         print(f"created GitHub App '{slug}'. Next: enable Device Flow in its settings, then `cipool app install`.")
         print(ADMINISTRATION_WHY)
     elif not app.configured():
@@ -572,6 +572,8 @@ def main(argv=None):
     ap = sub.add_parser("app", help="GitHub App: create, install, status"); ap.add_argument("action", choices=["create", "install", "status"])
     ap.add_argument("--org", help="create the App under an organisation instead of your user"); ap.add_argument("--app-name", default="cipool")
     ap.add_argument("--port", type=int, default=8788); ap.add_argument("--no-browser", action="store_true"); ap.set_defaults(fn=cmd_app)
+    ap.add_argument("--visibility", choices=("private", "public"), default="private",
+                    help="private for a single-owner App (default), public when other account owners will install it")
     au = sub.add_parser("auth", help="per-account sign-in and token checks"); au.add_argument("action", choices=["login", "status", "check"])
     au.add_argument("owner", nargs="?"); au.set_defaults(fn=cmd_auth)
     ac = sub.add_parser("access", help="make the main account a write collaborator (plan is a dry run)")
