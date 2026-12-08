@@ -1375,6 +1375,121 @@ class LaunchClientIdentity(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(machines.launch_pending(self.names[0]), "the launch client did not exit")
 
+    def gate_probe(self, on_gate):
+        """Patch Popen so `on_gate(process)` runs just before the gate line is written to the launch client's stdin."""
+        from cipool import machines
+        real_popen = machines.subprocess.Popen
+
+        class GateProbe:
+            def __init__(self, process):
+                self.process, self.inner = process, process.stdin
+
+            def write(self, data):
+                if data.startswith(machines.GATE_OPEN):
+                    on_gate(self.process)
+                return self.inner.write(data)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.inner.close()
+
+            def __getattr__(self, attr):
+                return getattr(self.inner, attr)
+
+        def popen(args, *rest, **kwargs):
+            process = real_popen(args, *rest, **kwargs)
+            if list(args[:len(machines.LAUNCH_GATE)]) == list(machines.LAUNCH_GATE):
+                process.stdin = GateProbe(process)  # only the launch client; process_start's `ps` is left alone
+            return process
+        return mock.patch.object(machines.subprocess, "Popen", side_effect=popen)
+
+    def test_the_committed_start_identity_lets_the_cli_reject_a_reused_pid(self):
+        # CodeRabbit question on 29b4be0: is launch_client_start committed with the PID before the gate opens, and does
+        # the CLI reject the same PID with a different start? Both are checked against the real writer here.
+        from cipool import machines
+        at_gate = []
+
+        def read_committed(process):
+            with contextlib.closing(sqlite3.connect(self.path)) as other:
+                at_gate.append((other.execute("SELECT launch_client_pid, launch_client_start FROM runners").fetchone(),
+                                process.pid))
+        with self.gate_probe(read_committed):
+            self.dispatch()
+        (pid, start), client_pid = at_gate[0]
+        self.assertEqual(pid, client_pid)
+        self.assertIsNotNone(start, "the start identity was not committed before the gate opened")
+        self.assertEqual(start, machines.process_start(client_pid))
+        # The CLI: another process, so it does not track the client and relies on the committed identity.
+        cli = Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW + 10)
+        name = self.names[0]
+        with mock.patch("cipool.engine.launch_client_pids", return_value=[]):
+            self.assertTrue(cli._client_elsewhere(name), "the live client with its own start is the launch client")
+            method = start.split(":", 1)[0]
+            self.db.x("UPDATE runners SET launch_client_start=?", (method + ":another-start",))
+            self.assertFalse(cli._client_elsewhere(name), "the same PID with another start is a reused PID")
+
+    def test_an_exit_after_a_post_gate_error_dates_the_window_and_is_penalized_once(self):
+        # Fluffle (both reviews) on 29b4be0: after the gate opened, a launch error made attached_launch stop the client
+        # and leave its reap to a thread, which released the pending mark without reporting the exit. A drain after that
+        # cleared the client and kept the window from the error (t=0), so cleanup could deregister at t=241 although the
+        # client exited at t=50 and its window runs to t=290.
+        from cipool import machines
+        clock = [NOW]
+        self.e.now = lambda: clock[0]
+        release = os.path.join(self.tmp, "release")
+        real_thread = machines.threading.Thread
+        threads = []
+
+        def thread(*args, **kwargs):
+            made = real_thread(*args, **kwargs)
+            threads.append(made)
+            if len(threads) == 1:  # the exit monitor cannot start: a launch error after the gate opened
+                made.start = mock.Mock(side_effect=RuntimeError("can't start new thread"))
+            return made
+        with mock.patch.object(machines.threading, "Thread", side_effect=thread):
+            self.dispatch(command=f"trap '' TERM; while [ ! -e {shlex.quote(release)} ]; do sleep 0.05; done")
+        name = self.names[0]
+        self.assertTrue(machines.launch_pending(name), "the client ignores SIGTERM and is still running")
+        self.e._absorb_launch_exits()
+        settle = self.e._launch_settle_s()
+        self.assertEqual(self.db.one("SELECT launch_until FROM runners")["launch_until"], NOW + settle)
+        clock[0] = NOW + 50
+        open(release, "w").close()  # the client exits at t=50
+        self.wait_for_client_exit()
+        clock[0] = NOW + settle + 1
+        self.e._absorb_launch_exits()
+        self.assertEqual(self.db.one("SELECT launch_client_pid, launch_until FROM runners"),
+                         {"launch_client_pid": None, "launch_until": NOW + 50 + settle})
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 1, "penalized exactly once")
+
+    def test_a_drain_that_begins_before_the_gate_opens_keeps_it_shut(self):
+        # Fluffle on 29b4be0: drain set after the last drain check, but before the gate line was written, still let the
+        # runtime command start. Here a shutdown begins (Service.stop in another thread) at the moment the gate line is
+        # about to be written; it may not complete until the gate is open.
+        order = []
+        real_set = self.e.draining.set
+
+        def drain_set():
+            order.append("drain")
+            real_set()
+        self.e.draining.set = drain_set
+        service = Service(self.e, stop_grace_s=0)
+
+        def stop_now(_process):
+            stopper = threading.Thread(target=service.stop, daemon=True)
+            stopper.start()
+            stopper.join(0.5)  # a drain that can begin now completes well within this
+            order.append("gate")
+        with self.gate_probe(stop_now):
+            self.dispatch()
+        deadline = time.time() + 5
+        while "drain" not in order and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(order, ["gate", "drain"], "a drain completed after the gate check but before the gate opened")
+
     def test_a_database_error_before_the_gate_marks_the_runner_never_launched(self):
         # Fluffle review of 6f734f6: the row stayed 'starting' and covered the job although no client could run it.
         with mock.patch.object(self.e, "_record_launch_client",

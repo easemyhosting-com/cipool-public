@@ -653,7 +653,9 @@ def terminate_launch(name, wait_s=TERMINATE_WAIT_S, before_signal=None):
 
 # A real launch runs behind this gate: it starts the command only after reading GATE_OPEN on stdin. The caller records
 # the client (on_spawn) before that line is written, so a controller that stops first closes the pipe and the client
-# exits without starting anything. exec keeps the client's PID, group and start time.
+# exits without starting anything. exec keeps the client's PID, group and start time. The gate line is written on its
+# own, before the payload: `read` on a pipe takes one byte at a time up to the newline, so the payload reaches the
+# command intact (checked with a payload larger than the pipe buffer on each shell the tests find).
 LAUNCH_GATE = ("sh", "-c", 'IFS= read -r gate && [ "$gate" = go ] && exec "$@"; exit 1', "cipool-launch")
 GATE_OPEN = b"go\n"
 
@@ -661,11 +663,17 @@ GATE_OPEN = b"go\n"
 def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None, on_exit=None):
     """Run a launch command with `input` on its stdin and leave it attached while the runner works.
 
-    on_exit: called, with no arguments, when the client exits cleanly (status 0) after it was let through the gate, so
-    the caller can record when it ended. A nonzero exit goes to on_failure instead.
+    on_exit: called when the client has exited after it was let through the gate, without a failure for on_failure, so
+    the caller can record when it ended. With no arguments for a clean exit (status 0). With `reaped=True` (and
+    `refused`, whether the launch's preflight refused) when this call stopped and reaped the client after an error
+    that it raised to the caller: that error is the launch's only failure report, and this call only dates the exit.
+    It is called before the pending mark is released, so whoever sees the mark gone finds the exit already reported.
+    A client stopped before the gate opened started nothing and is not reported. A nonzero exit goes to on_failure.
 
-    on_spawn: called once the client is running and tracked but before it may start anything (see LAUNCH_GATE). If it
-    raises, the client is never let through and the error propagates.
+    on_spawn: called with one argument, `open_gate`, once the client is running and tracked but before it may start
+    anything (see LAUNCH_GATE). It may call open_gate() itself, under a lock of its own, so that a check it makes and
+    the gate opening cannot be separated; otherwise the gate opens when it returns. If it raises before opening the
+    gate, the client is never let through and the error propagates. The payload is written after on_spawn returns.
 
     refusal_exit: the exit status the launch's own preflight uses to say it refused before starting anything (the
     watchdog wrapper's NO_BOUND_EXIT), or None when the launch has no preflight. Only that status raises LaunchRefused
@@ -687,6 +695,7 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
     if name is not None:
         _mark_pending(name, 1)
     released = False
+    gate_opened = False
 
     process = None
 
@@ -707,6 +716,14 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
                 else:
                     _PENDING_LAUNCHES.pop(name, None)
 
+    def open_gate():
+        nonlocal gate_opened
+        if gate_opened:
+            return
+        gate_opened = True  # set first: a write that fails part-way may still have let the command start
+        process.stdin.write(GATE_OPEN)
+        process.stdin.flush()
+
     try:
         # Its own session, so a forced stop can signal the launch command and every process it started.
         process = subprocess.Popen([*LAUNCH_GATE, *args], stdin=subprocess.PIPE, start_new_session=True,
@@ -724,8 +741,9 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
         try:
             with process.stdin:
                 if on_spawn is not None:
-                    on_spawn()
-                process.stdin.write(GATE_OPEN + input.encode())
+                    on_spawn(open_gate)
+                open_gate()
+                process.stdin.write(input.encode())
         except BrokenPipeError:
             # The worker stopped reading before the payload was written. Its exit status says why: the bounding-tool
             # preflight refused (nothing started), which is a LaunchRefused; anything else keeps the original error.
@@ -761,16 +779,29 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
 
             threading.Thread(target=watch_exit, daemon=True).start()
             return
-    except BaseException:
-        # Stop the client, then keep the pending mark until it has actually exited.
+    except BaseException as error:
+        # Stop the client, then keep the pending mark until it has actually exited. Once the gate has opened, the exit
+        # is reported (on_exit with reaped=True) before the mark is released: the caller dates the launch window from
+        # the exit, not from this error, which can be much earlier. The error itself is the only failure report.
         with process.cipool_reap_lock:
             process.terminate()
+        # Read now: Python unbinds `error` when this block ends, before the reaping thread reports.
+        was_refused = isinstance(error, LaunchRefused)
+
+        def report_reaped():
+            # Never replaces the error being raised: a report that fails leaves the window dated from the error.
+            if gate_opened and on_exit is not None and process.returncode is not None:
+                try:
+                    on_exit(reaped=True, refused=was_refused)
+                except Exception:
+                    pass
 
         def wait_then_release():
             try:
                 _wait_unreaped(process)
                 with process.cipool_reap_lock:
                     process.wait()
+                report_reaped()
             finally:
                 release()
 
@@ -785,6 +816,7 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+                report_reaped()
             finally:
                 release()
         raise

@@ -454,7 +454,8 @@ class RealLaunch(unittest.TestCase):
 
     def test_exit_zero_returns(self):
         p = self.launch(self.proc([0]))
-        p.stdin.write.assert_called_once_with(machines.GATE_OPEN + b"JIT\n")
+        # The gate line goes on its own, then the payload.
+        self.assertEqual(p.stdin.write.call_args_list, [mock.call(machines.GATE_OPEN), mock.call(b"JIT\n")])
         self.assertEqual(self.popen_args.args[0], [*machines.LAUNCH_GATE, "sh", "-c", "docker run x"])
         self.assertEqual(self.popen_args.kwargs["stdout"], subprocess.DEVNULL)
         self.thread.assert_not_called()
@@ -907,7 +908,7 @@ class LaunchGate(unittest.TestCase):
         out = os.path.join(tmp, "stdin")
         order = []
         machines.attached_launch(machines._run, ["sh", "-c", f"cat > {shlex.quote(out)}"], "SYNTHETICJIT\n", name="r-gate",
-                                 on_spawn=lambda: order.append(os.path.exists(out)))
+                                 on_spawn=lambda _open_gate: order.append(os.path.exists(out)))
         deadline = time.time() + 5
         while machines.launch_pending("r-gate") and time.time() < deadline:
             time.sleep(0.05)
@@ -921,7 +922,7 @@ class LaunchGate(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         marker = os.path.join(tmp, "ran")
 
-        def fail():
+        def fail(_open_gate):
             raise OSError("cannot record the client")
         with self.assertRaises(OSError):
             machines.attached_launch(machines._run, ["sh", "-c", f": > {shlex.quote(marker)}"], "JIT\n", name="r-gate-fail",
@@ -931,6 +932,61 @@ class LaunchGate(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(machines.launch_pending("r-gate-fail"))
         self.assertFalse(os.path.exists(marker))
+
+
+    def test_an_exit_after_a_post_gate_error_is_reported_before_the_mark_is_released(self):
+        # Fluffle on 29b4be0: with no thread to watch the client, the synchronous fallback reaped it and released the
+        # pending mark without reporting when it exited. The report (reaped=True) is not a failure: the raised error is.
+        import threading
+        name = "r-gate-reaped"
+        reports = []
+        with mock.patch.object(machines.threading, "Thread", side_effect=RuntimeError("can't start new thread")):
+            with self.assertRaisesRegex(RuntimeError, "can't start new thread"):
+                machines.attached_launch(machines._run, ["sleep", "60"], "", name=name,
+                                         on_failure=lambda *a, **k: reports.append(("failure", a, k)),
+                                         on_exit=lambda **k: reports.append((k, machines.launch_pending(name))))
+        self.assertEqual(reports, [({"reaped": True, "refused": False}, True)])
+        self.assertFalse(machines.launch_pending(name))
+
+    def test_a_client_stopped_before_the_gate_opened_reports_no_exit(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        reports = []
+
+        def refuse(_open_gate):
+            raise RuntimeError("admission withdrawn")
+        with self.assertRaises(RuntimeError):
+            machines.attached_launch(machines._run, ["sh", "-c", "exit 0"], "JIT\n", name="r-gate-pre",
+                                     on_spawn=refuse, on_exit=lambda **k: reports.append(k))
+        deadline = time.monotonic() + 5
+        while machines.launch_pending("r-gate-pre") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(machines.launch_pending("r-gate-pre"))
+        self.assertEqual(reports, [], "nothing started, so there is no exit to date a window from")
+
+    def test_a_payload_larger_than_the_pipe_buffer_reaches_the_command_intact_on_each_shell(self):
+        """REAL SHELL: each POSIX shell found on this host runs the gate, and `cat` records what the command received.
+        Fluffle question on 29b4be0: could the gate's `read` consume payload bytes past the gate line?"""
+        shells = [path for path in ("/bin/sh", "/bin/dash", "/bin/bash", "/bin/ksh", "/bin/zsh", "/bin/busybox",
+                                    "/usr/bin/dash", "/usr/bin/bash", "/usr/bin/busybox") if os.path.exists(path)]
+        self.assertTrue(shells)
+        payload = "".join(chr(ord("A") + i % 26) for i in range(256 * 1024 + 1)) + "\n"
+        for shell in shells:
+            with self.subTest(shell=shell):
+                tmp = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, tmp, True)
+                out = os.path.join(tmp, "stdin")
+                gate = ((shell, "sh") if shell.endswith("busybox") else (shell,)) + machines.LAUNCH_GATE[1:]
+                name = "r-gate-big-" + os.path.basename(shell)
+                with mock.patch.object(machines, "LAUNCH_GATE", gate):
+                    machines.attached_launch(machines._run, ["sh", "-c", f"cat > {shlex.quote(out)}"], payload,
+                                             name=name)
+                deadline = time.monotonic() + 10
+                while machines.launch_pending(name) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertFalse(machines.launch_pending(name))
+                with open(out) as f:
+                    self.assertEqual(f.read(), payload)
 
 
 class ClientTerminationWithoutWaitid(unittest.TestCase):

@@ -61,6 +61,10 @@ LAUNCH_FAILURE_PENDING = "failure_pending"
 # Seconds a forced unblock's termination fence allows between reading the clock for the fence and the first signal: the
 # fence write and the drain checks after it. A termination that would start later is not begun.
 TERMINATE_FENCE_MARGIN_S = 30
+# The exit-code field of a client-exit event when attached_launch stopped and reaped the client itself after a launch
+# error it raised to dispatch. The event only dates the exit (and clears the client record); the error, queued by
+# dispatch with no exit code, is the launch's one failure report.
+CLIENT_REAPED = "reaped"
 
 
 def load_config(path=None):
@@ -154,6 +158,9 @@ class Engine:
         self.loop_health = {}
         # Set when the service starts stopping: no new GitHub, container or dashboard change starts after it.
         self.draining = threading.Event()
+        # Held while drain is checked and the launch gate is opened, and while drain begins (begin_drain), so a drain
+        # that begins before a gate opens keeps it shut. Only the gate line is written under it, never the payload.
+        self._gate_lock = threading.Lock()
         # Launch monitor threads report outcomes here; the controller tick owns all database changes.
         self.launch_failures = queue.SimpleQueue()
         # Events taken off launch_failures whose launch window is not yet persisted (a database error is retried on the
@@ -168,6 +175,11 @@ class Engine:
         self._never_launched_retry = set()
         self.routing_preview = RoutingPreview(self)
         self._ensure_launch_columns()
+
+    def begin_drain(self):
+        """Start draining. Taken under the launch-gate lock: a launch whose gate has not opened yet stays shut."""
+        with self._gate_lock:
+            self.draining.set()
 
     # --- durable launch markers ---------------------------------------------
     def _ensure_launch_columns(self):
@@ -803,20 +815,27 @@ class Engine:
                 executor.late_create_s = self._launch_settle_s()
             self._extend_launch_window(name)
             attempted = True
-            def record_then_recheck():
+            def record_then_recheck(open_gate):
                 # The client's identity is committed before it may start a create: a controller that stops before that
                 # commit closes the client's stdin and the client exits without starting anything. Drain or a lost
                 # admission during that write leaves the gate closed the same way.
                 try:
                     self._record_launch_client(name)
-                    # Drain is checked again after the admission read, so a shutdown that began during it keeps the gate
-                    # shut.
-                    withdrawn = self.draining.is_set() or not can_start_reserved_runner() or self.draining.is_set()
+                    admitted = not self.draining.is_set() and can_start_reserved_runner()
                 except sqlite3.Error:
                     gate_closed.append(True)
                     raise
-                if withdrawn:
-                    raise _AdmissionWithdrawn()
+                # Drain is checked once more and the gate opened under the lock begin_drain takes: a drain that begins
+                # before the gate opens keeps it shut, and one that begins later finds the launch already started.
+                with self._gate_lock:
+                    if not admitted or self.draining.is_set():
+                        raise _AdmissionWithdrawn()
+                    open_gate()
+
+            def client_exited(reaped=False, refused=False):
+                # A clean exit (code 0), or a client attached_launch reaped after a launch error: either way only its
+                # time is recorded here.
+                self.launch_failures.put((name, m["name"], CLIENT_REAPED if reaped else 0, self.now(), refused))
 
             # Each exit event carries the client's exit time, which anchors the controller's launch window. A failure
             # also says whether the launch's own preflight refused before starting anything; a clean exit (code 0) is
@@ -824,8 +843,7 @@ class Engine:
             executor.start(name, repo, jit,
                            on_failure=lambda code, refused=False: self.launch_failures.put(
                                (name, m["name"], code, self.now(), refused)),
-                           on_spawn=record_then_recheck,
-                           on_exit=lambda: self.launch_failures.put((name, m["name"], 0, self.now(), False)))
+                           on_spawn=record_then_recheck, on_exit=client_exited)
             # The local client exiting does not prove the remote launch finished: keep the reservation for
             # a bounded window and let cleanup confirm absence on a later runtime read. A client that has already
             # exited queued its exit first, and that exit opens the window from its own time; extending from now
@@ -866,7 +884,9 @@ class Engine:
                 failed_at = self.now()
                 self.launch_failures.put((name, m["name"], None, failed_at, isinstance(error, LaunchRefused)))
                 self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (name,))
-                self._extend_launch_window(name, since=failed_at)
+                # Never earlier than a window the client's own exit (reported when it was reaped) may already have set.
+                self.db.x("""UPDATE runners SET launch_until=MAX(COALESCE(launch_until, 0), ?)
+                             WHERE name=? AND never_launched=0""", (failed_at + self._launch_settle_s(), name))
                 raise _LaunchFailureQueued(NO_BOUND_MESSAGE if isinstance(error, LaunchRefused)
                                            else "runner launch failed") from error
             else:
@@ -970,7 +990,8 @@ class Engine:
             extend = not ((len(event) > 4 and event[4]) or intentional)
             # A synchronous launch error (no exit code) does not prove the client exited: after the gate opened it may
             # only have been sent SIGTERM, with its reap left to a thread. Its recorded PID stays until that client is
-            # reaped here (its pending mark released); _client_elsewhere then confirms the exit and clears it.
+            # reaped. attached_launch then queues a CLIENT_REAPED event, dated from the exit, before it releases the
+            # pending mark, and that event opens the window from the exit and clears the record.
             unconfirmed = len(event) > 2 and event[2] is None and launch_pending(runner)
             self._persist_client_exit(runner, machine, failed_at, extend, clear_client=not unconfirmed)
             self._exit_events.append((self._unpersisted_exits.pop(0), intentional))
@@ -998,7 +1019,11 @@ class Engine:
             event, intentional = self._exit_events[0]
             runner, machine = event[:2]
             refused = len(event) > 4 and bool(event[4])
-            if len(event) > 2 and event[2] == 0:
+            if len(event) > 2 and event[2] == CLIENT_REAPED:
+                # attached_launch reaped the client after a launch error: dispatch queued that error separately, and it
+                # is classified once, there. This event only dated the exit, which _absorb_launch_exits persisted.
+                pass
+            elif len(event) > 2 and event[2] == 0:
                 # A clean exit is not a failed launch. Its window and client record were persisted above.
                 self.intentional_stops.discard((runner, machine))
             elif intentional or (runner, machine) in self.intentional_stops:
@@ -1832,7 +1857,7 @@ class Service:
         after stop_grace_s is cut off when the process exits; an unfinished launch can leave a reservation in 'starting'. On restart,
         reconciliation and reap can wait for the normal spawn grace before retrying cleanup.
         """
-        self.e.draining.set()
+        self.e.begin_drain()
         self.stop_ev.set()
         deadline = time.monotonic() + max(0, self.stop_grace_s)
         preview = self.e.routing_preview.worker()
