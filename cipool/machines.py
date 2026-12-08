@@ -117,6 +117,11 @@ class LaunchRefused(RuntimeError):
     """The worker refused the launch before starting anything, for a reason the operator can fix."""
 
 
+class StopUnconfirmed(RuntimeError):
+    """A stop request may have been accepted, but its completion could not be confirmed (a bounded wait ran out, or the
+    request timed out). The runner may still stop because of it, so an exit that follows can be the stop's own."""
+
+
 def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT_LATE_CREATE_SECONDS,
                            poll_s=LATE_CREATE_POLL_SECONDS):
     """Wrap `run_cmd` in POSIX sh so the worker removes container `name` after `seconds`, without GitHub.

@@ -10,7 +10,7 @@ import json, os, queue, re, secrets, sqlite3, sys, threading, time, traceback, u
 
 from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
-from .machines import (Executor, LaunchRefused, NAME_RE, NO_BOUND_MESSAGE, executor_for, launch_pending, pending_launch_names,
+from .machines import (Executor, LaunchRefused, NAME_RE, StopUnconfirmed, NO_BOUND_MESSAGE, executor_for, launch_pending, pending_launch_names,
                        launch_client_pids, launch_client_alive, process_start, terminate_launch, TERMINATE_BOUND_S, while_client_running, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
                        tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run)
 from .router import Router
@@ -1143,12 +1143,16 @@ class Engine:
         The mark goes up before the stop so a client exit it causes is never read as a failed launch. Only a client
         this process still runs can be ended by the stop. The mark goes up under the client's reap lock, and only while
         the client has not exited: an exit reported before the stop, even one whose pending mark is not yet released,
-        keeps its own classification. If the stop itself raises, the mark comes down: an exit after a failed stop is
-        still unexpected."""
+        keeps its own classification. If the stop itself fails, the mark comes down: an exit after a stop that did not
+        happen is still unexpected. A stop whose outcome is unknown (StopUnconfirmed: a Kubernetes deletion accepted
+        but not seen to finish, or a stop call that timed out) keeps the mark: the runner may still stop because of it,
+        and the exit that follows must not back the worker off for the controller's own cleanup. Cleanup retries."""
         key = (r["name"], m["name"])
         marked = while_client_running(r["name"], lambda: self.intentional_stops.add(key))
         try:
             executor.stop(r["name"])
+        except (StopUnconfirmed, TimeoutError):
+            raise
         except BaseException:
             if marked:
                 self.intentional_stops.discard(key)
