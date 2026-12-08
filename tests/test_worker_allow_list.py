@@ -1,4 +1,5 @@
 """Per-worker allow-lists: parsing, the change API and enforcement at dispatch (simulated GitHub and workers)."""
+from contextlib import closing
 import os
 import sqlite3
 import tempfile
@@ -164,7 +165,7 @@ class Migration(unittest.TestCase):
     def test_existing_database_gains_empty_allow_list(self):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "old.db")
-            with sqlite3.connect(path) as c:
+            with closing(sqlite3.connect(path)) as c, c:
                 c.execute("CREATE TABLE machines(name TEXT PRIMARY KEY, kind TEXT DEFAULT 'ssh', host TEXT,"
                           " enabled INTEGER DEFAULT 0, slots INTEGER DEFAULT 0)")
                 c.execute("INSERT INTO machines(name, host) VALUES('old', 'old.test')")

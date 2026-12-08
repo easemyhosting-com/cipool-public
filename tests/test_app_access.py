@@ -55,7 +55,8 @@ class Jwt(unittest.TestCase):
             self.assertEqual((claims["iss"], claims["iat"], claims["exp"]), ("42", 999_940, 1_000_540))
             pub = os.path.join(t, "pub.pem")
             subprocess.run(["openssl", "rsa", "-in", p, "-pubout", "-out", pub], capture_output=True, check=True)
-            open(os.path.join(t, "sig"), "wb").write(base64.urlsafe_b64decode(pad(sig)))
+            with open(os.path.join(t, "sig"), "wb") as f:
+                f.write(base64.urlsafe_b64decode(pad(sig)))
             r = subprocess.run(["openssl", "dgst", "-sha256", "-verify", pub, "-signature", os.path.join(t, "sig")],
                                input=f"{h}.{b}".encode(), capture_output=True)
             self.assertIn(b"Verified OK", r.stdout)
