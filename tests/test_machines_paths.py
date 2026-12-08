@@ -1,6 +1,6 @@
 import signal
 """SIMULATED: subprocess, sockets and Docker/SSH are faked. Nothing touches real hosts."""
-import contextlib, json, os, shlex, shutil, subprocess, sys, tempfile, time, unittest
+import contextlib, errno, json, os, select, shlex, shutil, subprocess, sys, tempfile, time, unittest
 from types import SimpleNamespace
 from unittest import mock
 
@@ -17,11 +17,12 @@ def res(code=0, out="", err=""):
 
 
 
-def _process_states(proc="/proc"):
+def _process_states(proc="/proc", timeout=10):
     """(pid, state letter) for every process. A zombie's state is Z.
 
     Each stat file is read as bytes: it includes the process name, which need not be valid UTF-8. Only the state field,
-    after the last ")", is decoded."""
+    after the last ")", is decoded. Without /proc, `ps` is bounded by `timeout` seconds, and a `ps` that fails raises
+    instead of reporting no processes: only a successful scan can show that a session is empty."""
     if os.path.isdir(proc):
         found = []
         for p in os.listdir(proc):
@@ -33,16 +34,19 @@ def _process_states(proc="/proc"):
             except (OSError, IndexError, UnicodeDecodeError):
                 pass
         return found
-    lines = subprocess.run(["ps", "-A", "-o", "pid=,stat="], capture_output=True, text=True).stdout.splitlines()
+    scan = subprocess.run(["ps", "-A", "-o", "pid=,stat="], capture_output=True, text=True, timeout=max(0.1, timeout))
+    if scan.returncode != 0:
+        raise RuntimeError(f"process scan failed (ps exit {scan.returncode})")
+    lines = scan.stdout.splitlines()
     return [(int(pid), stat[:1]) for pid, stat in (line.split(None, 1) for line in lines if line.strip())]
 
 
-def _session_members(sid):
+def _session_members(sid, timeout=10):
     """PIDs of every live process in session `sid`, including any that moved to their own process group (GNU `timeout`
     does, so a bounded runtime call is not in the launch's group). A zombie has exited: where nothing reaps orphans (a
     container whose PID 1 does not), an exited watchdog stays listed with its session ID, so it is not counted."""
     members = []
-    for pid, state in _process_states():
+    for pid, state in _process_states(timeout=timeout):
         if state == "Z":
             continue
         try:
@@ -57,7 +61,7 @@ def _end_session(sid, timeout=10):
     """Kill every process in session `sid` until none is left. Returns False if one survived `timeout` seconds."""
     deadline = time.monotonic() + timeout
     while True:
-        members = _session_members(sid)
+        members = _session_members(sid, timeout=deadline - time.monotonic())
         if not members:
             return True
         if time.monotonic() > deadline:
@@ -70,20 +74,26 @@ def _end_session(sid, timeout=10):
 def _kill_session_member(pid, sid):
     """SIGKILL `pid` only if it is still in session `sid`: the PID came from an earlier scan, and the member may have
     exited and its PID been reused since. Where the OS has process handles (Linux pidfd), membership is checked after
-    the handle is taken and the signal goes through it, so a reused PID is never signalled. Elsewhere (macOS) membership
-    is read again just before the signal, which narrows the window but cannot close it."""
-    pidfd_open = getattr(os, "pidfd_open", None)
-    if pidfd_open is None:
+    the handle is taken and the signal goes through it, so a reused PID is never signalled. Elsewhere (macOS, or a
+    kernel or sandbox that refuses pidfd_open) membership is read again just before the signal, which narrows the
+    window but cannot close it."""
+    def recheck_and_kill():
         try:
             if os.getsid(pid) == sid:
                 os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
+
+    pidfd_open = getattr(os, "pidfd_open", None)
+    if pidfd_open is None:
+        recheck_and_kill()
         return
     try:
         fd = pidfd_open(pid)
-    except OSError:
-        return  # already gone
+    except OSError as error:
+        if error.errno != errno.ESRCH:
+            recheck_and_kill()  # no handle (ENOSYS, EPERM, ...): that does not mean the process has exited
+        return
     try:
         # Read after the handle was taken: a PID reused before then is no longer in the session, and one reused after
         # it is not the process the handle names, which the signal below then misses (ESRCH).
@@ -139,27 +149,57 @@ def _keep_dir():
     yield path
 
 
+# The session leader of every test launch: it runs the launch as its child, reports the launch's exit status on a pipe,
+# and exits. The fixture reaps it only after the last scan of its session, so its PID, which is the session ID, cannot
+# be reused by another session while cleanup scans for members of this one.
+_SESSION_ANCHOR = ("import os, subprocess, sys\n"
+                   "code = subprocess.call(sys.argv[2:])\n"  # close_fds: the launch does not hold the status pipe
+                   "os.write(int(sys.argv[1]), b'%d\\n' % code)\n")
+
+
+def _reap_anchor(anchor, status):
+    os.close(status)
+    anchor.wait(timeout=10)
+
+
 def _launch(test, args, **kwargs):
-    """Run a launch in its own session. Every process in that session (any watchdog it started, and a bounded runtime
-    call in its own process group) is killed in test cleanup, which runs before the test's directory is removed, so no
-    watchdog outlives its test or keeps calling a fake runtime. The result's `sid` names the session."""
+    """Run a launch in its own session and wait for it to exit. Every process in that session (any watchdog it started,
+    and a bounded runtime call in its own process group) is killed in test cleanup, which runs before the test's
+    directory is removed, so no watchdog outlives its test or keeps calling a fake runtime. The result's `sid` names
+    the session; its leader is a fixture-owned anchor that stays unreaped until cleanup has scanned the session."""
     kwargs.setdefault("stdout", subprocess.DEVNULL)
     kwargs.setdefault("stderr", subprocess.DEVNULL)
     timeout = kwargs.pop("timeout", 20)
     kwargs.pop("text", None)
     data = kwargs.pop("input", None)
-    proc = subprocess.Popen(args, start_new_session=True, stdin=subprocess.PIPE if data is not None else None,
-                            text=True, env=kwargs.pop("env", None), **kwargs)
-    test.addCleanup(_end_session_or_fail, test, proc.pid)
+    status, status_w = os.pipe()
     try:
-        out, err = proc.communicate(data, timeout=timeout)
-    except subprocess.TimeoutExpired:
-        # Stop and reap the direct child as subprocess.run would, then report the timeout.
-        proc.kill()
-        proc.communicate()
+        anchor = subprocess.Popen([sys.executable, "-c", _SESSION_ANCHOR, str(status_w), *args], start_new_session=True,
+                                  stdin=subprocess.PIPE if data is not None else None, pass_fds=(status_w,),
+                                  env=kwargs.pop("env", None), **kwargs)
+    except BaseException:
+        os.close(status)
         raise
-    result = subprocess.CompletedProcess(args, proc.returncode, out, err)
-    result.sid = proc.pid
+    finally:
+        os.close(status_w)
+    # Cleanups run last-in first-out: the session is ended first, and only then is its anchor reaped.
+    test.addCleanup(_reap_anchor, anchor, status)
+    test.addCleanup(_end_session_or_fail, test, anchor.pid)
+    if data is not None:
+        with anchor.stdin:
+            anchor.stdin.write(data.encode())
+    deadline = time.monotonic() + timeout
+    line = b""
+    while not line.endswith(b"\n"):
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([status], [], [], left)[0]:
+            raise subprocess.TimeoutExpired(args, timeout)
+        chunk = os.read(status, 64)
+        if not chunk:
+            raise AssertionError("the launch anchor exited without reporting the launch's status")
+        line += chunk
+    result = subprocess.CompletedProcess(args, int(line), None, None)
+    result.sid = anchor.pid
     return result
 
 
@@ -324,9 +364,11 @@ class ExecutorPaths(unittest.TestCase):
         ex = machines.LocalExecutor({"kind": "local"}, {**CFG, "max_job_seconds": 3600, "worker_lifetime_watchdog": True}, rec)
         ex.start("r1", "o/r", "SECRETJIT")
         cmd = rec.calls[0][0][2]
-        self.assertTrue(cmd.startswith(machines.NEED_BOUND + "; m=$$; ( trap '' HUP;"))
+        # The watchdog body is passed to `sh -c` as one quoted argument, under perl's setpgrp where perl works.
+        self.assertTrue(cmd.startswith(machines.NEED_BOUND + "; m=$$; { if perl -e 1 >/dev/null 2>&1; then exec perl "
+                                                             "-e 'setpgrp(0, 0); exec @ARGV' sh -c 'm=$1; trap '"))
         self.assertIn("sleep 4500 & p=$!; q=0; dl=0; r=1; while :; do", cmd)
-        self.assertIn("kill $p 2>/dev/null ) </dev/null", cmd)
+        self.assertIn("[ -n \"$p\" ] && kill $p 2>/dev/null' cipool-watchdog \"$m\"; fi; } </dev/null", cmd)
         self.assertIn("docker run -i --rm --name r1 ", cmd)
         # The launch shell never cancels the watchdog: only the watchdog's own absence window stands it down.
         self.assertNotIn("kill $w", cmd)
@@ -334,7 +376,7 @@ class ExecutorPaths(unittest.TestCase):
         self.assertTrue(cmd.endswith(f"; s=$?; [ $s -eq {machines.NO_BOUND_EXIT} ] && s=1; exit $s"))
         # late + two polls: the first empty read counts one poll, so late + one poll elapses before stand-down.
         self.assertIn(f"[ $q -ge {machines.DEFAULT_LATE_CREATE_SECONDS + 2 * machines.LATE_CREATE_POLL_SECONDS} ]", cmd)
-        self.assertIn(machines.BOUND, cmd)
+        self.assertIn(shlex.quote(machines.BOUND)[1:-1], cmd)
         self.assertLess(cmd.index("ps -aq"), cmd.index("docker run"))  # the run is the last foreground command
         self.assertNotIn("SECRETJIT", cmd)
         self.assertEqual(rec.calls[0][1], "SECRETJIT\n")
@@ -773,30 +815,34 @@ class ForcedClientTermination(unittest.TestCase):
 
     def test_terminate_launch_ends_and_reaps_the_tracked_client(self):
         name = "r-hung"
-        try:
-            machines.attached_launch(machines._run, ["sleep", "60"], "", name=name)
-            self.assertTrue(machines.launch_pending(name))
-            process = machines._LAUNCH_CLIENTS[name][0]
-            self.assertTrue(machines.terminate_launch(name, wait_s=5))
-            self.assertIsNotNone(process.poll())  # reaped, not left a zombie
-            self.assertFalse(machines.launch_pending(name))
-            self.assertNotIn(name, machines._LAUNCH_CLIENTS)
-            self.assertTrue(machines.terminate_launch(name))  # nothing left to end
-        finally:
-            for p in machines._LAUNCH_CLIENTS.pop(name, []):
-                p.kill()
-            machines._PENDING_LAUNCHES.pop(name, None)
+        machines.attached_launch(machines._run, ["sleep", "60"], "", name=name)
+        self.assertTrue(machines.launch_pending(name))
+        process = machines._LAUNCH_CLIENTS[name][0]
+        self.addCleanup(_end_tracked_client, name, process)
+        self.assertTrue(machines.terminate_launch(name, wait_s=5))
+        self.assertIsNotNone(process.poll())  # reaped, not left a zombie
+        self.assertFalse(machines.launch_pending(name))
+        self.assertNotIn(name, machines._LAUNCH_CLIENTS)
+        self.assertTrue(machines.terminate_launch(name))  # nothing left to end
 
 
     def test_sigterm_wait_is_not_stretched_by_a_wall_clock_step_back(self):
         """The wall clock steps back right after SIGTERM; the wait for SIGKILL must still end after `wait_s`."""
         import threading
         name = "r-ignores-term"
-        machines.attached_launch(machines._run, ["sh", "-c", "trap '' TERM; while :; do sleep 0.05; done"], "",
-                                 name=name)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ready = os.path.join(tmp, "trap-installed")
+        machines.attached_launch(machines._run, ["sh", "-c", f"trap '' TERM; : > {shlex.quote(ready)}; "
+                                                             "while :; do sleep 0.05; done"], "", name=name)
         process = machines._LAUNCH_CLIENTS[name][0]
 
         self.addCleanup(_end_tracked_client, name, process)
+        # SIGTERM must reach a client that ignores it, or the SIGTERM wait is never exercised.
+        deadline = time.monotonic() + 5
+        while not os.path.exists(ready) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(ready), "the client did not install its TERM trap")
         wall = iter([1000.0])
         stepped_back = SimpleNamespace(time=lambda: next(wall, 0.0), monotonic=time.monotonic, sleep=time.sleep)
         result = []
@@ -865,6 +911,7 @@ class LaunchGate(unittest.TestCase):
         deadline = time.time() + 5
         while machines.launch_pending("r-gate") and time.time() < deadline:
             time.sleep(0.05)
+        self.assertFalse(machines.launch_pending("r-gate"), "the launch monitor did not release its pending mark")
         self.assertEqual(order, [False], "the command had not started when on_spawn ran")
         with open(out) as f:
             self.assertEqual(f.read(), "SYNTHETICJIT\n")
@@ -892,17 +939,9 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
     def start_client(self, name):
         machines.attached_launch(machines._run, ["sleep", "60"], "", name=name)
         process = machines._LAUNCH_CLIENTS[name][0]
-
-        def end():
-            # The fixture's client is only `sleep`, so stopping it needs no group signal. Once it is reaped its group ID
-            # may belong to another process group, which must not be signalled.
-            with machines._reap_lock(process):
-                if process.poll() is None:
-                    process.kill()
-                process.wait()
-            machines._LAUNCH_CLIENTS.pop(name, None)
-            machines._PENDING_LAUNCHES.pop(name, None)
-        self.addCleanup(end)
+        # Checked cleanup: no group signal once the client is reaped (its group ID may belong to another group), and a
+        # failure is reported instead of clearing the tracking of a client whose reap is unconfirmed.
+        self.addCleanup(_end_tracked_client, name, process)
         return process
 
     def test_teardown_sends_no_group_signal_after_the_client_was_reaped(self):
@@ -1076,6 +1115,46 @@ class TestHelpers(unittest.TestCase):
         self.assertIsNotNone(process.returncode, "the client itself was killed and reaped")
         self.assertIn(name, machines._PENDING_LAUNCHES, "tracking is kept while the reap is unconfirmed")
 
+    def test_a_failed_process_scan_is_an_error_not_an_empty_session(self):
+        # Fluffle on bd52b0e: with no /proc, a `ps` that failed with no output read as "no processes", so cleanup
+        # could report success while a watchdog still ran.
+        calls = []
+
+        def failed_ps(cmd, **kwargs):
+            calls.append(kwargs.get("timeout"))
+            return subprocess.CompletedProcess(cmd, 1, "", "ps: failed")
+        with mock.patch.object(subprocess, "run", side_effect=failed_ps), \
+                mock.patch.object(os.path, "isdir", return_value=False):  # no /proc, as on macOS
+            with self.assertRaises(RuntimeError):
+                _process_states(timeout=2)
+            with self.assertRaises(RuntimeError):
+                _end_session(1, timeout=3)
+        self.assertEqual(calls[0], 2, "the scan is bounded by the caller's budget")
+        self.assertLessEqual(calls[1], 3)
+
+    def test_a_refused_process_handle_falls_back_to_the_membership_recheck(self):
+        # CodeRabbit on bd52b0e: pidfd_open failing with ENOSYS (or EPERM) does not mean the process exited.
+        member = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(member.wait)
+        self.addCleanup(lambda: member.poll() is None and member.kill())
+        with mock.patch.object(os, "pidfd_open", create=True, side_effect=OSError(errno.ENOSYS, "not supported")):
+            _kill_session_member(member.pid, member.pid)
+        self.assertEqual(member.wait(timeout=5), -signal.SIGKILL)
+        # A process that has exited (ESRCH) is left alone, and nothing else is signalled.
+        with mock.patch.object(os, "pidfd_open", create=True, side_effect=OSError(errno.ESRCH, "gone")), \
+                mock.patch.object(os, "kill") as kill:
+            _kill_session_member(member.pid, member.pid)
+        kill.assert_not_called()
+
+    def test_a_launch_session_id_stays_reserved_until_cleanup_has_scanned_it(self):
+        # Fluffle on bd52b0e: cleanup scanned by the leader's PID after that leader had been reaped, so a new session
+        # given the same PID could have been scanned and killed.
+        result = _launch(self, ["sh", "-c", "exit 3"], timeout=20)
+        self.assertEqual(result.returncode, 3)
+        self.assertTrue(machines.process_alive(result.sid), "the session leader was reaped before cleanup scanned it")
+        self.doCleanups()
+        self.assertFalse(machines.process_alive(result.sid), "cleanup reaps the session leader after its scan")
+
     def test_session_cleanup_does_not_signal_a_pid_that_left_the_session(self):
         # Fluffle review of 6f734f6: the member list is a snapshot. A PID from it that now belongs to a process outside
         # the session (exited, then reused) must not be signalled.
@@ -1084,7 +1163,7 @@ class TestHelpers(unittest.TestCase):
         self.addCleanup(unrelated.kill)
         sid = 1  # not the unrelated process's session (its own)
         stale = iter([[unrelated.pid]])
-        with mock.patch(f"{__name__}._session_members", side_effect=lambda _sid: next(stale, [])):
+        with mock.patch(f"{__name__}._session_members", side_effect=lambda _sid, timeout=None: next(stale, [])):
             self.assertTrue(_end_session(sid))
         self.assertIsNone(unrelated.poll(), "a process outside the session was signalled")
 
@@ -1324,6 +1403,76 @@ class LifecycleFollowups(unittest.TestCase):
         self.assertGreaterEqual(before.count("ps"), 1, "absence was already being counted before the deadline")
         # One read confirms the removal; then the full window: 4 + 2 polls of count, one per read.
         self.assertGreaterEqual(after.count("ps"), 1 + 6)
+
+    # A `kill` function that logs every signal it sends (not the `kill -0` probes) and then sends it. The launch shell
+    # defines it; the fake `sh` below defines it again for a watchdog started as a fresh `sh -c`.
+    KILL_LOG = ("kill() { [ \"$1\" = -0 ] || echo \"kill $*\" >> \"$FAKE_DOCKER_DIR/kills\"; command kill \"$@\"; }")
+
+    def test_watchdog_never_signals_its_timer_pid_after_the_timer_has_gone(self):
+        # CodeRabbit on bd52b0e: once `kill -0` reports the timer gone its PID may be reused, so the stand-down must not
+        # send `kill` to it.
+        tmp = self.tool_dir("#!/bin/sh\necho \"$1\" >> \"$FAKE_DOCKER_DIR/calls\"\n"
+                            "[ \"$1\" = run ] && exit 1\nexit 0\n")
+        with open(os.path.join(tmp, "sleep"), "w") as f:
+            # Records the timer's PID (the only `sleep 2`); exec keeps that PID.
+            f.write("#!/bin/sh\n[ \"$1\" = 2 ] && echo $$ > \"$FAKE_DOCKER_DIR/timer\"\nexec /bin/sleep \"$@\"\n")
+        with open(os.path.join(tmp, "sh"), "w") as f:
+            f.write("#!/bin/sh\n[ \"$1\" = -c ] || exec /bin/sh \"$@\"\nbody=$2; shift 2\n"
+                    f"exec /bin/sh -c {shlex.quote(self.KILL_LOG)}'; '\"$body\" \"$@\"\n")
+        for tool in ("sleep", "sh"):
+            os.chmod(os.path.join(tmp, tool), 0o755)
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 2,
+                                              late_create_s=1, poll_s=1)
+        env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+        result = _launch(self, ["/bin/sh", "-c", self.KILL_LOG + "; " + cmd], input="JIT\n", text=True, env=env,
+                         timeout=20)
+        _wait_session_exit(self, result.sid, timeout=20)
+        self.assertIn("rm", self.lines(os.path.join(tmp, "calls")), "the deadline passed before stand-down")
+        with open(os.path.join(tmp, "timer")) as f:
+            timer = f.read().strip()
+        kills = os.path.join(tmp, "kills")
+        sent = open(kills).read().splitlines() if os.path.exists(kills) else []
+        self.assertNotIn(f"kill {timer}", sent, "a signal went to the PID of a timer that had already exited")
+
+    def test_a_forced_stop_of_the_launch_group_leaves_the_watchdog_armed(self):
+        # Fluffle on bd52b0e: terminate_launch signals the launch client's process group. The watchdog must not be in
+        # it, or a container the runtime creates after the forced stop gets no worker-side deadline.
+        if shutil.which("perl") is None:
+            self.skipTest("perl puts the watchdog in its own process group")
+        tmp = self.tool_dir("#!/bin/sh\nd=\"$FAKE_DOCKER_DIR\"\necho \"$1\" >> \"$d/calls\"\ncase \"$1\" in\n"
+                            "  run) exec sleep 60 ;;\n"
+                            "  rm) if [ -e \"$d/created\" ]; then rm -f \"$d/created\"; echo removed >> \"$d/log\"; fi ;;\n"
+                            "  ps) [ -e \"$d/created\" ] && echo abc123 ;;\nesac\nexit 0\n")
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 3,
+                                              late_create_s=30, poll_s=1)
+        env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+        # The launch shell leads its own session and group, as attached_launch starts it. It is reaped only after the
+        # last scan of its session, so the session ID cannot be reused while cleanup scans it.
+        process = subprocess.Popen(["sh", "-c", cmd], stdin=subprocess.PIPE, start_new_session=True, env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(process.wait, 10)
+        self.addCleanup(_end_session_or_fail, self, process.pid)
+        process.stdin.write(b"JIT\n")
+        process.stdin.close()
+        calls = os.path.join(tmp, "calls")
+        deadline = time.monotonic() + 10
+        while "run" not in self.lines(calls) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIn("run", self.lines(calls))
+        # The forced stop, as terminate_launch sends it: the whole group, while the leader is unreaped.
+        os.killpg(process.pid, signal.SIGTERM)
+        time.sleep(0.3)
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        # The create request the client already sent lands after the stop.
+        open(os.path.join(tmp, "created"), "w").close()
+        log = os.path.join(tmp, "log")
+        deadline = time.monotonic() + 15
+        while "removed" not in self.lines(log) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIn("removed", self.lines(log), "the late container got no deadline after the forced stop")
 
     def test_launch_client_identity_distinguishes_a_reused_pid(self):
         process = subprocess.Popen(["sleep", "30"])

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from test_cipool import NOW, FakeShell, add_machine, add_repo, make_engine, queue_job
+from test_machines_paths import _end_tracked_client
 from cipool import engine
 from cipool.db import DB
 from cipool.engine import Engine, Service, load_config, percentile
@@ -48,16 +49,14 @@ def docker_runs(sh):
 
 
 def end_client_on_cleanup(test, name):
-    """Register, before the client exists, a cleanup that terminates and reaps the attached launch client for `name` and
-    waits for its monitor to release the pending mark, and only then clears what is left of its state."""
+    """Register, before the client exists, a cleanup that ends every attached launch client for `name` through the
+    checked tracked-client cleanup: it reaps the client (bounded), waits for its monitor to release the pending mark,
+    and fails, keeping the tracking, if the monitor does not finish."""
     from cipool import machines
 
     def end():
-        machines.terminate_launch(name, wait_s=2)
-        for process in machines._LAUNCH_CLIENTS.pop(name, []):
-            process.kill()
-            process.wait()
-        machines._PENDING_LAUNCHES.pop(name, None)
+        for process in list(machines._LAUNCH_CLIENTS.get(name, ())):
+            _end_tracked_client(name, process)
     test.addCleanup(end)
 
 
@@ -98,8 +97,9 @@ class LaunchMarkers(unittest.TestCase):
         self.assertEqual((plan[0]["action"], plan[0]["machine"]), ("spawn", "m2"))
         free = {m["name"]: m["free"] for m in self.e._free_machines()}
         self.assertEqual(free, {"m1": 0, "m2": 1})  # m1's slot stays reserved for cleanup
-        # A stopping row that did reach the executor still covers the job it might have produced.
-        self.db.x("UPDATE runners SET never_launched=0")
+        # A stopping row that did reach the executor (it recorded its registration first) still covers the job it
+        # might have produced.
+        self.db.x("UPDATE runners SET never_launched=0, runner_id=1")
         plan = self.e.dispatch(apply=False)
         self.assertEqual(plan[0]["action"], "covered")
 
@@ -530,9 +530,14 @@ class LaunchMarkers(unittest.TestCase):
         original = self.e.run
         self.e.run = lambda cmd, **kw: (SimpleNamespace(returncode=1, stdout="", stderr="")
                                         if "docker ps" in " ".join(cmd) else original(cmd, **kw))
+        self.addCleanup(setattr, self.e, "run", original)
         self.e.dispatch(apply=True)
+        # The queued failure is handled while the runtime still cannot be read: it is held, and nobody is penalized.
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"],
+                         engine.LAUNCH_FAILURE_PENDING)
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 0)
         self.e.run = original
-        self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"], "")
         self.e.reap(apply=True)
         self.assertEqual(self.g.deleted, [], "the runtime may still create it; wait for the window")
 
@@ -1114,6 +1119,92 @@ class LifecycleFollowups(unittest.TestCase):
         self.e._record_delayed_launch_failures()
         self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 1, "the failure was kept")
 
+    # --- CodeRabbit and Fluffle reviews of bd52b0e ------------------------------------------------------------------
+
+    def signal_moments(self):
+        """Patch the engine's terminate_launch to record (clock, launch_until) when the first signal is allowed."""
+        from cipool import machines
+        seen = []
+
+        def terminate(name, before_signal=None, **kwargs):
+            def check():
+                allowed = before_signal()
+                if allowed:
+                    seen.append((self.e.now(), self.until()))
+                return allowed
+            return machines.terminate_launch(name, before_signal=check, **kwargs)
+        return seen, mock.patch("cipool.engine.terminate_launch", side_effect=terminate)
+
+    def test_the_termination_fence_covers_a_termination_that_begins_after_its_write(self):
+        # CodeRabbit on bd52b0e: the fence's clock was read before its own write and the checks after it, so a slow
+        # write let the termination run past the fence.
+        seen, patch = self.signal_moments()
+
+        def slow_write(_client):
+            self.e.now = lambda: NOW + 300 + 20  # the fence write and the drain checks took 20 s
+        with patch:
+            self.forced_unblock_with_fence_hook(slow_write)
+        self.assertEqual(len(seen), 1, "the client was signalled")
+        signalled_at, fence = seen[0]
+        self.assertGreaterEqual(fence, signalled_at + engine.TERMINATE_BOUND_S + self.settle)
+
+    def test_a_termination_that_would_start_after_the_fence_margin_signals_nothing(self):
+        from cipool import machines
+        seen, patch = self.signal_moments()
+
+        def too_slow(_client):
+            self.e.now = lambda: NOW + 300 + engine.TERMINATE_FENCE_MARGIN_S + 1
+        with patch:
+            client, _message = self.forced_unblock_with_fence_hook(too_slow)
+        self.assertEqual(seen, [])
+        self.assertIsNone(client.poll(), "the client was not signalled")
+        self.assertTrue(machines.launch_pending(self.name))
+        self.assertEqual(self.until(), NOW + self.settle, "the fence was taken down")
+        self.assertNotIn((self.name, "m1"), self.e.intentional_stops)
+
+    def test_a_launch_whose_registration_was_deleted_covers_no_demand(self):
+        # CodeRabbit on bd52b0e: a forced unblock deletes the registration but keeps the row's window for a late
+        # container. That row can no longer take the job, so it must not keep the job covered.
+        add_machine(self.db, "m2", slots=1)
+        self.assertIsNotNone(self.row["runner_id"], "the launch recorded its registration at spawn")
+        self.db.x("UPDATE runners SET state='stopping'")
+        self.e.now = lambda: NOW + 10  # the window is open
+        self.e.collect()
+        self.db.x("UPDATE machines SET probe_checked_at=?", (NOW + 10,))
+        self.assertEqual(self.e.dispatch(apply=False)[0]["action"], "covered")
+        self.db.x("UPDATE runners SET runner_id=NULL")  # what _cleanup_runner writes after delete_runner
+        plan = self.e.dispatch(apply=False)
+        self.assertEqual((plan[0]["action"], plan[0]["machine"]), ("spawn", "m2"))
+        free = {m["name"]: m["free"] for m in self.e._free_machines()}
+        self.assertEqual(free["m1"], 0, "the slot stays reserved for a late container")
+
+    def test_a_spontaneous_failure_is_penalized_even_when_reap_released_the_runner_first(self):
+        # Fluffle on bd52b0e: the tick ran after the exit's window had ended, so reap marked the row gone before the
+        # failure was classified, and the failure was dropped as if cleanup had caused it.
+        self.db.x("UPDATE runners SET state='stopping'")
+        self.db.x("UPDATE machines SET fail_count=0, backoff_until=0")
+        self.e.launch_failures.put((self.name, "m1", 1, NOW + 5, False))
+        self.e.now = lambda: NOW + 5 + self.settle + 1
+        self.e._absorb_launch_exits()
+        self.e.reap(apply=True)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 1)
+        self.assertEqual(self.db.one("SELECT launch_outcome FROM runners")["launch_outcome"], engine.LAUNCH_FAILED)
+
+    def test_an_exit_cleanup_caused_is_not_penalized_after_the_runner_is_released(self):
+        self.db.x("UPDATE runners SET state='stopping'")
+        self.db.x("UPDATE machines SET fail_count=0, backoff_until=0")
+        self.e.intentional_stops.add((self.name, "m1"))  # marked before the stop, while the client still ran
+        self.e.launch_failures.put((self.name, "m1", 137, NOW + 5, False))
+        self.e.now = lambda: NOW + 5 + self.settle + 1
+        self.e._absorb_launch_exits()
+        self.e.reap(apply=True)  # confirmed removal drops the intentional mark
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+        self.assertNotIn((self.name, "m1"), self.e.intentional_stops)
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 0)
+
 
 class LaunchClientIdentity(unittest.TestCase):
     """SIMULATED: a real local shell is the launch client; fake GitHub, fixed clock, no container engine."""
@@ -1326,19 +1417,80 @@ class LaunchClientIdentity(unittest.TestCase):
                          {"state": "stopping", "never_launched": 1, "launch_until": None})
         self.assertFalse(os.path.exists(self.marker), "the client exited without starting the create")
 
+    def test_a_never_launched_mark_that_fails_after_admission_is_withdrawn_is_retried(self):
+        # CodeRabbit and Fluffle on bd52b0e: admission was withdrawn (the gate stayed closed), then the never-launched
+        # mark itself failed. The name was not queued for retry, so the row stayed 'starting' and covered the job.
+        real_x = self.db.x
+        recorded = []
+        real_record = self.e._record_launch_client
+
+        def record_then_drain(name):
+            real_record(name)
+            recorded.append(name)
+            self.e.draining.set()
+
+        def x(sql, args=()):
+            if recorded and "never_launched=1" in sql:
+                raise sqlite3.OperationalError("database is locked")
+            return real_x(sql, args)
+        with mock.patch.object(self.e, "_record_launch_client", side_effect=record_then_drain), \
+                mock.patch.object(self.db, "x", side_effect=x):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.dispatch()
+        self.wait_for_client_exit()
+        self.assertFalse(os.path.exists(self.marker), "the gate stayed closed")
+        self.assertEqual(self.db.one("SELECT state, never_launched FROM runners"),
+                         {"state": "starting", "never_launched": 0})
+        self.e.draining.clear()
+        plan = self.e.dispatch(apply=False)  # the database is back
+        self.assertNotEqual(plan[0]["action"], "covered")
+        self.assertEqual(self.db.one("SELECT state, never_launched, launch_until FROM runners"),
+                         {"state": "stopping", "never_launched": 1, "launch_until": None})
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 0, "the worker is not penalized")
+
+    def test_a_client_that_exits_before_the_post_start_renewal_keeps_its_exit_window(self):
+        # Fluffle on bd52b0e: the client exited after the queued-exit check and before the renewal, which then set the
+        # window from a later time than the exit; exit persistence keeps the later expiry.
+        from cipool import machines
+        real = self.e._exit_queued
+
+        def exits_after_the_check(name):
+            queued = real(name)
+            client = machines._LAUNCH_CLIENTS[name][0]
+            self.e.now = lambda: NOW + 5
+            client.kill()
+            deadline = time.monotonic() + 5
+            while machines.launch_pending(name) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(machines.launch_pending(name), "the monitor reported the exit")
+            self.e.now = lambda: NOW + 10  # the renewal runs later than the exit
+            return queued
+        with mock.patch.object(self.e, "_exit_queued", side_effect=exits_after_the_check):
+            self.dispatch()
+        self.e._absorb_launch_exits()
+        self.assertEqual(self.db.one("SELECT launch_until FROM runners")["launch_until"],
+                         NOW + 5 + self.e._launch_settle_s(), "the window runs from the exit, not the stale renewal")
+
     def test_a_launch_error_keeps_the_client_identity_until_the_client_is_reaped(self):
         # Fluffle review of 6f734f6: the monitor thread cannot start after the gate opened, so attached_launch only
         # sends SIGTERM and leaves the reap to another thread. That error does not prove the client exited: its recorded
         # PID must stay, or another process (the CLI) could treat the launch as over while the client still runs.
         from cipool import machines
         real_start = threading.Thread.start
+        ready = os.path.join(self.tmp, "trap-installed")
 
         def start(thread):
             if getattr(thread, "_target", None) is not None and thread._target.__name__ == "watch_exit":
+                # The client must ignore SIGTERM before the failure sends it, or the test never checks a live client.
+                deadline = time.monotonic() + 5
+                while not os.path.exists(ready) and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(os.path.exists(ready), "the client did not install its TERM trap")
                 raise RuntimeError("can't start new thread")
             return real_start(thread)
         with mock.patch.object(threading.Thread, "start", autospec=True, side_effect=start):
-            plan = self.dispatch(command="trap '' TERM; exec sleep 60")  # outlives the SIGTERM
+            # Outlives the SIGTERM.
+            plan = self.dispatch(command=f"trap '' TERM; : > {shlex.quote(ready)}; exec sleep 60")
         self.assertEqual(plan[0]["action"], "failed")
         name = self.names[0]
         client = machines._LAUNCH_CLIENTS[name][0]
@@ -1729,9 +1881,10 @@ class SpawnAndReap(unittest.TestCase):
                       VALUES('done','offline','alice/app','stopping',?,'["self-hosted","fleet"]')""", (NOW - 200,))
         self.db.x("""INSERT INTO jobs(id,run_id,repo,status,conclusion,runner_name,labels,created_at)
                       VALUES(50,50,'alice/app','completed','success','done','["self-hosted","fleet"]',?)""", (NOW - 300,))
-        # A launch that never received a job is still unresolved and keeps covering demand.
-        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels)
-                      VALUES('pending','offline','alice/app','stopping',?,'["self-hosted","fleet"]')""", (NOW - 200,))
+        # A launch that never received a job, and whose registration is not deleted, is still unresolved and keeps
+        # covering demand.
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels,runner_id)
+                      VALUES('pending','offline','alice/app','stopping',?,'["self-hosted","fleet"]',7)""", (NOW - 200,))
         queue_job(self.g, "alice/app", 1, created=NOW - 60)
         queue_job(self.g, "alice/app", 2, created=NOW - 30)
         self.e.collect()
@@ -1789,7 +1942,9 @@ class SpawnAndReap(unittest.TestCase):
         self.db.x("UPDATE machines SET fail_count=0, backoff_until=0 WHERE name='m1'")
         self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('gone1','m1','alice/app','gone',?)", (NOW,))
         self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('pending1','m1','alice/app','starting',?)", (NOW,))
-        # docker rm -f kills the attached docker run, so its monitor reports a nonzero exit after removal.
+        # docker rm -f kills the attached docker run, so its monitor reports a nonzero exit after removal. The stop
+        # marked that exit intentional first, while the client still ran (_stop_runner_container).
+        self.e.intentional_stops.add(("gone1", "m1"))
         self.e.launch_failures.put(("gone1", "m1"))
         self.e._record_delayed_launch_failures()
         self.assertEqual(self.db.one("SELECT state FROM runners WHERE name='gone1'")["state"], "gone")

@@ -147,19 +147,27 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
     # empty read already counts one poll, so the threshold is two polls past `late`: at least late + poll seconds elapse between the first empty read and stand-down. The deadline is checked again
     # right after each read, before stand-down is accepted, so a deadline that passes during a read always gets its
     # removal, and a read in flight delays that removal by at most one bounded call (35 s), well inside the grace.
-    watchdog = (f"( trap '' HUP; trap 'kill $p 2>/dev/null; exit 0' TERM; {BOUND}; {confirm}; "
-                f"sleep {int(seconds)} & p=$!; q=0; dl=0; r=1; "
-                f"while :; do "
-                f"if [ $dl = 0 ] && ! kill -0 $p 2>/dev/null; then dl=1; r=1; fi; "
-                f"if [ $dl = 1 ] && [ $r = 1 ]; then c; q=0; r=0; fi; "
-                f"if kill -0 $m 2>/dev/null; then r=1; sleep 1; continue; fi; "
-                f"if o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ]; then q=$((q+{poll})); "
-                f"else q=0; r=1; fi; "
-                f"if [ $dl = 0 ] && ! kill -0 $p 2>/dev/null; then continue; fi; "
-                f"[ $q -ge {late + 2 * poll} ] && break; "
-                f"sleep {poll}; done; "
-                f"kill $p 2>/dev/null "
-                f") </dev/null >/dev/null 2>&1 &")
+    # The first time `kill -0` finds the timer gone, its PID is dropped (p=): the shell may already have reaped it, and
+    # a reused PID must never be signalled. Only a timer still running is killed at stand-down or on SIGTERM.
+    body = (f"m=$1; trap '' HUP; trap '[ -n \"$p\" ] && kill $p 2>/dev/null; exit 0' TERM; {BOUND}; {confirm}; "
+            f"sleep {int(seconds)} & p=$!; q=0; dl=0; r=1; "
+            f"while :; do "
+            f"if [ $dl = 0 ] && ! kill -0 $p 2>/dev/null; then dl=1; r=1; p=; fi; "
+            f"if [ $dl = 1 ] && [ $r = 1 ]; then c; q=0; r=0; fi; "
+            f"if kill -0 $m 2>/dev/null; then r=1; sleep 1; continue; fi; "
+            f"if o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ]; then q=$((q+{poll})); "
+            f"else q=0; r=1; fi; "
+            f"if [ $dl = 0 ] && ! kill -0 $p 2>/dev/null; then dl=1; r=1; p=; continue; fi; "
+            f"[ $q -ge {late + 2 * poll} ] && break; "
+            f"sleep {poll}; done; "
+            f"[ -n \"$p\" ] && kill $p 2>/dev/null")
+    # The watchdog runs in its own process group where perl can put it there, so a forced stop that signals the launch
+    # client's group (terminate_launch) ends the launch but not the watchdog: a container created late still gets its
+    # deadline, and the watchdog stands down only after its absence window. It stays in the launch's session. Without a
+    # working perl it runs in the launch's group, as before, and a forced stop ends it with the launch.
+    watchdog_cmd = f"sh -c {shlex.quote(body)} cipool-watchdog \"$m\""
+    watchdog = (f"{{ if perl -e 1 >/dev/null 2>&1; then exec perl -e 'setpgrp(0, 0); exec @ARGV' {watchdog_cmd}; "
+                f"else exec {watchdog_cmd}; fi; }} </dev/null >/dev/null 2>&1 &")
     return f"{NEED_BOUND}; m=$$; {watchdog} {run_cmd}; s=$?; [ $s -eq {NO_BOUND_EXIT} ] && s=1; exit $s"
 
 

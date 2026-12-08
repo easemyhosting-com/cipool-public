@@ -51,12 +51,16 @@ DEFAULTS = {
     "runner": {"image": "", "entrypoint": "", "uid": 1000, "gid": 1000, "memory": "", "cpus": ""},
 }
 ACTIVE = ("starting", "idle", "busy", "stopping", "orphan")
-# runners.launch_outcome. FAILED is a definitive launch failure: the executor reported failure and either nothing was
-# started (the launch was refused before any client or container) or a runtime read right after the failure confirmed
-# no container. Cleanup may deregister such a runner inside its launch window. FAILURE_PENDING is a client failure
-# reported while the runtime still listed the runner; it is recorded once, when the runner is later confirmed absent.
+# runners.launch_outcome. FAILED is a definitive launch failure: the launch's own preflight refused before any client
+# or container started anything. Cleanup may deregister such a runner inside its launch window. An empty runtime listing
+# after an ordinary failure is not definitive: the runtime can still create the runner after that read, so it never
+# sets FAILED and never lets cleanup bypass the launch window. FAILURE_PENDING is a client failure reported while the
+# runtime still listed the runner; it is recorded once, when the runner is later confirmed absent.
 LAUNCH_FAILED = "failed"
 LAUNCH_FAILURE_PENDING = "failure_pending"
+# Seconds a forced unblock's termination fence allows between reading the clock for the fence and the first signal: the
+# fence write and the drain checks after it. A termination that would start later is not begun.
+TERMINATE_FENCE_MARGIN_S = 30
 
 
 def load_config(path=None):
@@ -661,8 +665,7 @@ class Engine:
 
     def dispatch(self, apply=False, can_apply=None):
         for name in sorted(self._never_launched_retry):
-            self._mark_never_launched(name)
-            self._never_launched_retry.discard(name)
+            self._mark_never_launched_or_retry(name)
         machines = self._free_machines()
         covered = {}
         for r in self.db.q("""SELECT r.*, m.allowed FROM runners r JOIN machines m ON m.name=r.machine
@@ -680,12 +683,15 @@ class Engine:
         # worker that will never take the job.
         # Pending launches are sampled before queued exits are persisted and the windows read: a client that exits after
         # this sample opens its window from its exit, which this pass might not read, so the sample keeps it covered.
+        # A row whose GitHub registration cleanup has deleted (runner_id cleared; every launch that reached the executor
+        # recorded one first) can no longer take a job: it keeps its window and slot for a late container, but covers
+        # nothing.
         pending = pending_launch_names()
         self._absorb_launch_exits()
         for r in self.db.q("""SELECT r.*, m.allowed, COALESCE(r.launch_until, r.spawned_at + ?) > ? AS window_open
                               FROM runners r JOIN machines m ON m.name=r.machine
                               WHERE r.state='stopping' AND r.job_started_at IS NULL AND r.deadline_at IS NULL
-                                AND r.never_launched=0 AND r.launch_outcome != ?
+                                AND r.never_launched=0 AND r.launch_outcome != ? AND r.runner_id IS NOT NULL
                                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.repo=r.repo AND j.runner_name=r.name)""",
                            (self._launch_settle_s(), self.now(), LAUNCH_FAILED)):
             # A recorded client that has ended with no exit persisted (another controller's) is reconciled as
@@ -825,26 +831,27 @@ class Engine:
             # exited queued its exit first, and that exit opens the window from its own time; extending from now
             # would hold it open past the exit-based expiry the worker watchdog uses. The monitor queues the exit before
             # it releases the pending mark, so the queue is read after the mark: an exit already queued means the mark
-            # was stale, and the exit sets the window.
+            # was stale, and the exit sets the window. The renewal itself runs under the client's reap lock and only
+            # while the client has not exited, so a client that exits after that check is reaped, and its exit dated,
+            # after the renewal: the exit's own window is never earlier than this one.
             if launch_pending(name) and not self._exit_queued(name):
-                self._extend_launch_window(name)
+                while_client_running(name, lambda: self._extend_launch_window(name))
             return True
         except WriteRefused:
             # GitHub did not receive the registration request. Release the unused slot.
             self.db.x("DELETE FROM runners WHERE name=?", (name,))
             return False
         except _AdmissionWithdrawn:
-            # The gate stayed closed, so the client started nothing: keep the slot for cleanup, penalize nobody.
-            self._mark_never_launched(name)
+            # The gate stayed closed, so the client started nothing: keep the slot for cleanup, penalize nobody. A
+            # database error in the mark propagates, and the next dispatch retries the mark.
+            self._mark_never_launched_or_retry(name)
             return False
         except sqlite3.Error:
             if gate_closed:
                 # The same holds for a database error before the gate opened. If the database is still unavailable,
                 # the mark is retried by the next dispatch, so the row does not cover a job it cannot run.
-                self._never_launched_retry.add(name)
                 try:
-                    self._mark_never_launched(name)
-                    self._never_launched_retry.discard(name)
+                    self._mark_never_launched_or_retry(name)
                 except sqlite3.Error:
                     pass
             raise
@@ -883,6 +890,13 @@ class Engine:
 
     def _mark_never_launched(self, name):
         self.db.x("UPDATE runners SET state='stopping', never_launched=1, launch_until=NULL WHERE name=?", (name,))
+
+    def _mark_never_launched_or_retry(self, name):
+        """Mark a launch whose gate stayed closed never launched. The name is queued for the next dispatch first and
+        leaves the queue only once the mark is written, so a database error here cannot leave the row covering a job."""
+        self._never_launched_retry.add(name)
+        self._mark_never_launched(name)
+        self._never_launched_retry.discard(name)
 
     def reap(self, apply=False, can_apply=None):
         """Retry cleanup while keeping the slot reserved until both sides are confirmed."""
@@ -949,18 +963,22 @@ class Engine:
             runner, machine = event[:2]
             failed_at = event[3] if len(event) > 3 and event[3] is not None else self.now()
             # A clean exit (code 0) opens the window from its own time too; only the failure handling below skips it.
-            extend = not ((len(event) > 4 and event[4]) or (runner, machine) in self.intentional_stops)
+            # Whether this controller caused the exit is read now, before reap can run: once cleanup confirms removal
+            # it drops the intentional mark, and the exit must keep the classification it had when it was reported.
+            # An exit is marked intentional only while its client is still running, so the mark cannot appear later.
+            intentional = (runner, machine) in self.intentional_stops
+            extend = not ((len(event) > 4 and event[4]) or intentional)
             # A synchronous launch error (no exit code) does not prove the client exited: after the gate opened it may
             # only have been sent SIGTERM, with its reap left to a thread. Its recorded PID stays until that client is
             # reaped here (its pending mark released); _client_elsewhere then confirms the exit and clears it.
             unconfirmed = len(event) > 2 and event[2] is None and launch_pending(runner)
             self._persist_client_exit(runner, machine, failed_at, extend, clear_client=not unconfirmed)
-            self._exit_events.append(self._unpersisted_exits.pop(0))
+            self._exit_events.append((self._unpersisted_exits.pop(0), intentional))
 
     def _exit_queued(self, name):
         """True when a client exit for `name` has been queued and not yet handled. Drains the queue first."""
         self._absorb_launch_exits()
-        return any(event[0] == name for event in (*self._unpersisted_exits, *self._exit_events))
+        return any(event[0] == name for event in (*self._unpersisted_exits, *(e for e, _ in self._exit_events)))
 
     def _record_delayed_launch_failures(self):
         """Record asynchronous client failures on the tick thread with fixed, sanitized diagnostics.
@@ -977,27 +995,27 @@ class Engine:
         # Each event leaves the list only after its handler has finished. A database error leaves it, and every event
         # behind it, for the next pass; the handler's final writes commit together, so a retry never counts it twice.
         while self._exit_events:
-            event = self._exit_events[0]
+            event, intentional = self._exit_events[0]
             runner, machine = event[:2]
             refused = len(event) > 4 and bool(event[4])
             if len(event) > 2 and event[2] == 0:
                 # A clean exit is not a failed launch. Its window and client record were persisted above.
                 self.intentional_stops.discard((runner, machine))
-            elif (runner, machine) in self.intentional_stops:
+            elif intentional or (runner, machine) in self.intentional_stops:
                 # The runner was stopped on purpose and stays reserved for deregistration retries. The worker
                 # launched and stopped it successfully, so it is not penalized for the client's exit.
                 self.intentional_stops.discard((runner, machine))
             else:
-                # A synchronous failure from executor.start is queued with no exit code. It happened inside dispatch,
-                # before any cleanup could stop this runner, so cleanup cannot have caused it.
-                self._launch_failure(runner, machine, refused=refused, reads=reads,
-                                     synchronous=len(event) > 2 and event[2] is None)
+                # Cleanup did not cause this exit: it was not marked intentional when it was reported. A synchronous
+                # failure from executor.start (queued with no exit code) happened inside dispatch, before any cleanup.
+                self._launch_failure(runner, machine, refused=refused, reads=reads)
             self._exit_events.pop(0)
         for row in self.db.q("SELECT name, machine FROM runners WHERE launch_outcome=?", (LAUNCH_FAILURE_PENDING,)):
             self._launch_failure(row["name"], row["machine"], pending=True, reads=reads)
 
-    def _launch_failure(self, runner, machine, refused=False, pending=False, reads=None, synchronous=False):
-        """Handle one client failure (`pending`: a held one, re-checked on a later tick).
+    def _launch_failure(self, runner, machine, refused=False, pending=False, reads=None):
+        """Handle one client failure (`pending`: a held one, re-checked on a later tick). A fresh failure reaches here
+        only when this controller did not cause the exit (see _record_delayed_launch_failures).
 
         Its launch window was already persisted from the client's exit by _absorb_launch_exits.
         reads: per-pass cache of runtime listings, by worker."""
@@ -1026,13 +1044,13 @@ class Engine:
             self._penalize(machine, refused, writes=[self._launch_outcome_write(runner, LAUNCH_FAILED)])
             return
         if row and row["state"] == "gone":
-            if refused or (synchronous and row["job_started_at"] is None and not assigned):
-                # The launch's own preflight refused before starting anything, or executor.start failed before any
-                # cleanup could stop the runner, so cleanup cannot have caused this failure: record it and back the
-                # worker off even though cleanup (a reap whose window expired first) has already released the runner.
+            if refused or (row["job_started_at"] is None and not assigned):
+                # The client failed on its own (an exit cleanup caused was classified intentional when it was reported)
+                # and the runner never took a job: record it and back the worker off even though cleanup (a reap whose
+                # window expired first) has already released the runner.
                 self._penalize(machine, refused, writes=[self._launch_outcome_write(runner, LAUNCH_FAILED)])
                 return
-            # Cleanup already confirmed removal; a forced stop can still exit nonzero, which is not a launch failure.
+            # The runner took a job before it was removed; its client exiting afterwards is not a launch failure.
             self._set_launch_outcome(runner, "")
             return
         if row and (row["job_started_at"] is not None or row["state"] == "busy" or assigned):
@@ -1136,9 +1154,12 @@ class Engine:
                 return False
             # A fence, committed before the first signal, that covers a window from the latest moment the termination
             # can end. Once the client is ended its exit is intentional and extends nothing, so without the fence a
-            # failed write below would leave only the expired window.
+            # failed write below would leave only the expired window. Termination begins only after this write and the
+            # checks below, so the fence adds TERMINATE_FENCE_MARGIN_S for that time, and the last check before the
+            # signal refuses to signal if more than that has passed.
             previous = self.db.one("SELECT launch_until FROM runners WHERE name=?", (r["name"],))["launch_until"]
-            self._extend_launch_window(r["name"], since=self.now() + TERMINATE_BOUND_S)
+            fence_from = self.now() + TERMINATE_FENCE_MARGIN_S
+            self._extend_launch_window(r["name"], since=fence_from + TERMINATE_BOUND_S)
 
             def restore_window():
                 self.db.x("UPDATE runners SET launch_until=? WHERE name=?", (previous, r["name"]))
@@ -1153,8 +1174,9 @@ class Engine:
             def before_signal():
                 # Under the client's reap lock, just before the first signal: drain is checked once more, and only an
                 # exit this call causes is marked intentional. A client that already exited on its own is not signalled,
-                # so the failure its monitor reported keeps its classification.
-                if not allowed():
+                # so the failure its monitor reported keeps its classification. A termination starting after the fence's
+                # margin could end after the fence's window: nothing is signalled then, and the window is restored.
+                if not allowed() or self.now() > fence_from:
                     return False
                 self.intentional_stops.add((r["name"], m["name"]))
                 signalled.append(True)

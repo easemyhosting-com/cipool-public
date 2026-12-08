@@ -568,11 +568,11 @@ class EngineWiring(EngineCase):
         self.e.now = lambda: NOW_LATER
 
         def end_client():
-            machines.terminate_launch(POD, wait_s=2)
-            for p in machines._LAUNCH_CLIENTS.pop(POD, []):
-                p.kill()
-                p.wait()
-            machines._PENDING_LAUNCHES.pop(POD, None)
+            # Checked cleanup: reaps the client (bounded), waits for its monitor, and fails, keeping the tracking, if
+            # the monitor does not finish.
+            from test_machines_paths import _end_tracked_client
+            for p in list(machines._LAUNCH_CLIENTS.get(POD, ())):
+                _end_tracked_client(POD, p)
         self.addCleanup(end_client)
         machines.attached_launch(machines._run, ["sleep", "60"], "", name=POD)
         self.assertIn("slot stays reserved", self.e.unblock(POD, force=True))

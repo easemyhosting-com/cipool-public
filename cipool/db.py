@@ -274,10 +274,14 @@ class DB:
 
     # Statements that end or nest a transaction. One inside atomic() would commit part of the batch before a later failure.
     _TRANSACTION_KEYWORD = re.compile(r"(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b", re.IGNORECASE)
+    # The only statements atomic() runs: DML (including RETURNING and a leading WITH) and DDL, which SQLite rolls back
+    # with the rest of the batch. PRAGMA, ATTACH, DETACH, VACUUM and the like change connection state or cannot run in a
+    # transaction, so a failed batch could not undo them.
+    _ROLLBACK_SAFE_KEYWORD = re.compile(r"(INSERT|UPDATE|DELETE|REPLACE|WITH|CREATE|DROP|ALTER)\b", re.IGNORECASE)
 
-    @classmethod
-    def _starts_with_transaction_control(cls, sql):
-        """True when `sql`, after the leading trivia SQLite skips, starts with a transaction-control keyword.
+    @staticmethod
+    def _statement_start(sql):
+        """Index of the first keyword of `sql`, after the leading trivia SQLite skips, or None if there is none.
 
         Skipped: whitespace, a UTF-8 byte order mark (U+FEFF, which SQLite treats as whitespace), empty statements (";":
         SQLite runs "; COMMIT" as a COMMIT), "--" line comments and "/* */" block comments. An unterminated comment runs
@@ -290,25 +294,41 @@ class DB:
             elif sql.startswith("--", i):
                 i = sql.find("\n", i)
                 if i < 0:
-                    return False
+                    return None
             elif sql.startswith("/*", i):
                 i = sql.find("*/", i + 2)
                 if i < 0:
-                    return False
+                    return None
                 i += 2
             else:
                 break
-        return cls._TRANSACTION_KEYWORD.match(sql, i) is not None
+        return i
+
+    @classmethod
+    def _starts_with_transaction_control(cls, sql):
+        """True when `sql`, after the leading trivia SQLite skips, starts with a transaction-control keyword."""
+        i = cls._statement_start(sql)
+        return i is not None and cls._TRANSACTION_KEYWORD.match(sql, i) is not None
+
+    @classmethod
+    def _rolls_back(cls, sql):
+        """True when `sql` is a statement a failed atomic() batch rolls back: DML or DDL."""
+        i = cls._statement_start(sql)
+        return i is not None and cls._ROLLBACK_SAFE_KEYWORD.match(sql, i) is not None
 
     def atomic(self, statements):
         """Run (sql, args) statements in one transaction: all commit or none do. Returns each one's row count.
 
-        Transaction control (BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT, RELEASE) is refused before anything runs: atomic()
-        owns the transaction. DDL and DML are allowed and roll back together."""
+        Only DML (INSERT, UPDATE, DELETE, REPLACE, with RETURNING or a leading WITH) and DDL (CREATE, DROP, ALTER) are
+        accepted, and anything else is refused before anything runs. Transaction control (BEGIN, COMMIT, END, ROLLBACK,
+        SAVEPOINT, RELEASE) would end atomic()'s own transaction, and PRAGMA or ATTACH changes are not undone by its
+        rollback."""
         statements = list(statements)
         for sql, _args in statements:
             if self._starts_with_transaction_control(sql):
                 raise ValueError("DB.atomic does not accept transaction-control statements")
+            if not self._rolls_back(sql):
+                raise ValueError("DB.atomic accepts only DML and DDL statements, which roll back together")
         with self._lock:
             c = self._conn()
             try:

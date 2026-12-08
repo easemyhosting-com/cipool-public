@@ -1,6 +1,6 @@
 """SIMULATED: SQLite store paths on temporary files. No network, GitHub or Docker."""
 from contextlib import closing
-import fcntl, os, sqlite3, sys, tempfile, time, unittest
+import fcntl, os, sqlite3, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -208,7 +208,8 @@ class Alerts(unittest.TestCase):
 
 class Atomic(unittest.TestCase):
     def check_rolls_back_ddl(self, d):
-        with self.assertRaises(sqlite3.OperationalError):
+        # The intended failure, not an earlier one (at BEGIN, say), which would leave nothing to roll back.
+        with self.assertRaisesRegex(sqlite3.OperationalError, "no such table: no_such_table"):
             d.atomic([("CREATE TABLE made_in_batch(x)", ()), ("INSERT INTO no_such_table VALUES(1)", ())])
         self.assertIsNone(d.one("SELECT name FROM sqlite_master WHERE name='made_in_batch'"),
                           "a statement before the failure survived the rollback")
@@ -265,14 +266,35 @@ class Atomic(unittest.TestCase):
     def test_pathological_comment_input_is_scanned_in_linear_time(self):
         # CodeQL on PR #22 (6f734f6): the old regex's overlapping repetition backtracked exponentially on this input.
         # It is an unterminated block comment, so it holds no transaction control and is not refused.
-        sql = "/*" + "*//*" * 50000
-        started = time.monotonic()
-        self.assertFalse(DB._starts_with_transaction_control(sql))
-        self.assertLess(time.monotonic() - started, 1.0)
+        # Run in its own interpreter with a generous timeout: runaway backtracking never finishes, but a slow or
+        # descheduled CI runner is not mistaken for it.
+        root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        scan = ("import sys; sys.path.insert(0, sys.argv[1]); from cipool.db import DB\n"
+                "assert DB._starts_with_transaction_control('/*' + '*//*' * 50000) is False\n")
+        subprocess.run([sys.executable, "-c", scan, root], check=True, timeout=60)
         for text, control in (("/**/COMMIT", True), ("/*/ COMMIT */ select 1", False), ("-- x", False),
                               ("--x\nEND", True), ("/* open", False), ("SELECT 1; COMMIT", False), ("ENDS", False)):
             with self.subTest(text=text):
                 self.assertIs(DB._starts_with_transaction_control(text), control)
+
+    def test_statements_a_rollback_cannot_undo_are_refused_before_anything_runs(self):
+        # Fluffle on bd52b0e: PRAGMA busy_timeout=0 in a batch that then failed left the timeout at zero.
+        d = DB(":memory:")
+        self.addCleanup(d._mem.close)
+        before = d.one("PRAGMA busy_timeout")
+        for statement in ("PRAGMA busy_timeout=0", " /* x */ pragma foreign_keys=OFF", "ATTACH ':memory:' AS other",
+                          "DETACH other", "VACUUM", "SELECT 1"):
+            with self.subTest(statement=statement):
+                with self.assertRaises(ValueError):
+                    d.atomic([("INSERT INTO settings(key,value) VALUES('leak','1')", ()), (statement, ()),
+                              ("INSERT INTO no_such_table VALUES(1)", ())])
+                self.assertIsNone(d.get("leak"))
+        self.assertEqual(d.one("PRAGMA busy_timeout"), before)
+        # DML (with RETURNING and a leading WITH) and DDL are still accepted.
+        counts = d.atomic([("CREATE TABLE t(x)", ()), ("WITH v(x) AS (VALUES (1)) INSERT INTO t SELECT x FROM v", ()),
+                           ("UPDATE t SET x=2 RETURNING x", ()), ("REPLACE INTO t(x) VALUES(3)", ()),
+                           ("DELETE FROM t WHERE x=3", ()), ("ALTER TABLE t ADD COLUMN y", ()), ("DROP TABLE t", ())])
+        self.assertEqual(counts[2:5], [1, 1, 1])  # the driver reports -1 for a WITH-prefixed INSERT
 
     def test_row_counts_include_returning_dml(self):
         # Fluffle review of 752216c: the driver reports rowcount 0 for UPDATE ... RETURNING until its rows are read.

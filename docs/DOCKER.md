@@ -374,7 +374,10 @@ process's client has ended. The CLI's refusal names the client's process group. 
    If what is listed does not match, do not signal the group.
 2. Send `kill -TERM -- -PID`, then wait about 10 seconds (the controller's own forced stop waits the same).
 3. Run the check from step 1 again. Only if the same launch processes are still listed, send `kill -KILL -- -PID`.
-4. Confirm the group is gone: `kill -0 -- -PID` must report no such process. Then run the unblock again.
+4. Confirm the group is gone: `kill -0 -- -PID` must report no such process. If the group still exists but step 1
+   no longer lists this runner's launch, another group has the same number: do not signal it or wait for it to
+   exit. Run the unblock again either way: the CLI rechecks the recorded client's identity and reports any
+   remaining settling window.
 
 The runtime may still create the runner after the client ends. If no controller has recorded the client's exit, the
 CLI opens one more launch window (`spawn_grace_s` × 2) from when it first sees the client gone and keeps the slot
