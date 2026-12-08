@@ -84,8 +84,8 @@ class FakeShell:
         return ok()
 
 
-def make_engine(live=True, usage=None):
-    db = DB(":memory:")
+def make_engine(live=True, usage=None, path=":memory:"):
+    db = DB(path)
     gh_t = FakeGitHub()
     gh = GH(FakeTokens(), transport=gh_t)
     sh = FakeShell()
@@ -265,7 +265,7 @@ class Dispatcher(unittest.TestCase):
         callbacks = []
 
         class AttachedBackend:
-            def start(self, _name, _repo, _jit, on_failure=None):
+            def start(self, _name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None):
                 callbacks.append(on_failure)
 
         queue_job(self.g, "alice/lo", 1)
@@ -297,6 +297,10 @@ class Dispatcher(unittest.TestCase):
         self.e.reap(apply=True)
         first_reap_command = " ".join(self.sh.cmds[commands_before_reap])
         self.assertIn("docker ps", first_reap_command, "runtime state must be readable before GitHub deletion")
+        # A runtime-absent failure is not definitive: its registration stays until the launch window has ended.
+        self.assertEqual(self.g.deleted, [])
+        self.e.now = lambda: NOW + 1000
+        self.e.reap(apply=True)
         self.assertTrue(self.g.deleted)
 
     def test_machine_slots_are_shared_across_repositories(self):
@@ -408,8 +412,12 @@ class Dispatcher(unittest.TestCase):
         queue_job(self.g, "alice/hi", 1)
         self.e.collect(); plan = self.e.dispatch(apply=True)
         self.assertEqual(plan[0]["action"], "failed")
+        self.e._record_delayed_launch_failures()  # the next tick records the queued failure
         self.assertGreater(self.db.one("SELECT backoff_until b FROM machines")["b"], NOW)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+        self.e.reap(apply=True)
+        self.assertEqual(self.g.deleted, [], "the registration waits for the launch window")
+        self.e.now = lambda: NOW + 1000  # the window has ended
         self.e.reap(apply=True)
         self.assertTrue(self.g.deleted, "orphan GitHub runner registration must be removed")
         self.assertTrue(self.db.one("SELECT * FROM alerts WHERE kind='spawn-failed'"))

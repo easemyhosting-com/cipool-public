@@ -360,6 +360,29 @@ files allow 30 seconds: `stop_grace_period: 30s` in `compose.yaml`, `TimeoutStop
 `terminationGracePeriodSeconds: 30` in the Kubernetes Deployment. A plain `docker stop` waits only 10 seconds; use
 `docker stop -t 30`. If you raise `stop_grace_s`, raise these too.
 
+Attached launch clients run in their own session. The shipped supervisors end them with the controller: systemd
+signals the whole control group, and stopping the container or pod ends every process in it. A controller run in a
+terminal is different: Ctrl-C does not reach its launch clients, which keep running. A client that then hangs keeps
+its runner's slot reserved, because neither the next controller nor `cipool unblock --force` can confirm that another
+process's client has ended. The CLI's refusal names the client's process group. On the controller host:
+
+1. Check that the group is still the launch: `ps -o pid,pgid,command -A | awk -v g=PID '$2 == g'`. What it lists
+   depends on the worker. For a local worker, the launch shell and its runtime client (`docker` or `podman`) for that
+   runner. For a Kubernetes worker, `kubectl run` with the runner's name. For an SSH worker, often only the local `ssh`
+   client: the launch shell and `docker` or `podman` run on the worker, not here. Check that its destination is that
+   worker and that its command names the runner. If nothing is listed, the client has already exited; skip to step 4.
+   If what is listed does not match, do not signal the group.
+2. Send `kill -TERM -- -PID`, then wait about 10 seconds (the controller's own forced stop waits the same).
+3. Run the check from step 1 again. Only if the same launch processes are still listed, send `kill -KILL -- -PID`.
+4. Confirm the group is gone: `kill -0 -- -PID` must report no such process. If the group still exists but step 1
+   no longer lists this runner's launch, another group has the same number: do not signal it or wait for it to
+   exit. Run the unblock again either way: the CLI rechecks the recorded client's identity and reports any
+   remaining settling window.
+
+The runtime may still create the runner after the client ends. If no controller has recorded the client's exit, the
+CLI opens one more launch window (`spawn_grace_s` × 2) from when it first sees the client gone and keeps the slot
+reserved until it ends; the refusal gives the remaining seconds. Run the unblock again after that window.
+
 The drain is covered by simulated tests (real threads, fake GitHub and shell). It has not been exercised under a
 real supervisor.
 
@@ -431,8 +454,20 @@ There are two clocks. The controller deadline starts when GitHub records the job
 optional worker lifetime watchdog starts when the container launches and removes it after `max_job_seconds` plus
 `worker_lifetime_grace_seconds` (900 by default). It is off by default (`worker_lifetime_watchdog = true` enables it).
 Because it starts at launch, it can stop a job earlier than the controller deadline if the job waited for assignment.
-It also does not survive a controller replacement and is not retried after a failed removal, so it is a partial bound,
-not a guarantee. It is unverified on real workers.
+Each removal is retried until the runtime confirms the container absent. After the launch command ends, the watchdog
+keeps reading the runtime and stands down only once the container has been absent for the controller's launch window
+(`spawn_grace_s` × 2) plus one poll interval (5 s), so a container the runtime creates late still gets its deadline.
+A removal restarts that absence count, so only reads taken after the deadline removal count toward stand-down.
+The two windows run on separate clocks. The watchdog's starts when the launch shell ends on the worker. The
+controller's starts when it sees its local launch client exit, and is dated from that exit; over SSH this can be later
+than the worker's view, which the extra poll is meant to cover (unverified over real SSH). Do not treat them as one
+shared expiry. Every runtime call it makes is bounded by `timeout -k 5 30` when the worker's `timeout` accepts those flags
+(coreutils does; a BusyBox build without `-k` falls back, and BusyBox is unverified), or else by `perl`; on a worker with
+neither, the launch is refused before anything starts and the worker shows an error naming the missing tools. Whether it
+outlives the controller depends on how the controller stops. On a local worker, the shipped supervisors (systemd,
+Compose, Kubernetes) end the launch client, and the watchdog with it. A terminal controller stopped with Ctrl-C leaves
+both running ([stopping](#stopping)). On an SSH worker, the watchdog ignores the dropped session's SIGHUP and keeps
+running. It is a partial bound, not a guaranteed deadline, and it is unverified on real workers.
 
 To check what you are pinning: `docker buildx imagetools inspect ghcr.io/OWNER/cipool-runner@sha256:DIGEST`
 (platforms, provenance, SBOM) and `gh attestation verify

@@ -1,5 +1,6 @@
 """Organization accounts. SIMULATED: fake GitHub transport and App; nothing touches the network.
 Never run against a real organization: the billing response shape is GitHub's documented one, assumed here."""
+from contextlib import closing
 import copy, json, os, sqlite3, sys, tempfile, unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -79,7 +80,7 @@ class Migration(unittest.TestCase):
     def test_old_owner_rows_become_users_with_an_empty_billing_note(self):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "cipool.db")
-            with sqlite3.connect(path) as c:
+            with closing(sqlite3.connect(path)) as c, c:
                 c.execute("CREATE TABLE owners(login TEXT PRIMARY KEY, allowance_minutes INTEGER)")
                 c.execute("INSERT INTO owners VALUES('legacy-user', 3000)")
             db = DB(path)
