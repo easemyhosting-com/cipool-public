@@ -2521,13 +2521,35 @@ class ServiceDrain(unittest.TestCase):
         return finished
 
     def test_stop_waits_for_a_running_invitation_apply(self):
-        release = threading.Event()
+        release, waiting, stopped = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
         e, svc = self._service(5, lambda: None)
         svc.start()
         finished = self._apply_in_flight(e, release)
-        threading.Timer(0.2, release.set).start()
-        self.assertEqual(svc.stop(), [])
+        real_wait = e.wait_invitation_applies
+        results = []
+
+        def wait_for_applies(deadline):
+            waiting.set()
+            return real_wait(deadline)
+
+        def stop():
+            results.append(svc.stop())
+            stopped.set()
+
+        stopper = threading.Thread(target=stop)
+        with mock.patch.object(e, "wait_invitation_applies", side_effect=wait_for_applies):
+            stopper.start()
+            try:
+                self.assertTrue(waiting.wait(2), "stop() did not wait for the invitation apply")
+                self.assertFalse(stopped.wait(0.1), "stop() returned while the invitation apply was blocked")
+            finally:
+                release.set()
+                stopper.join(5)
+        self.assertFalse(stopper.is_alive(), "stop() did not finish after the invitation apply completed")
+        self.assertEqual(results, [[]])
         self.assertTrue(finished.is_set(), "stop() returned before the invitation apply finished")
+        self.assertEqual(e._active_invitation_applies, 0)
         with e.invitation_apply() as gate:
             self.assertIsNone(gate, "an apply started after drain began")
 

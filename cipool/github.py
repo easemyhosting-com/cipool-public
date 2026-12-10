@@ -416,6 +416,10 @@ class _DeadlineConnection(http.client.HTTPSConnection):
         threading.Thread(target=self._establish, args=(setup,), name="cipool-github-connect", daemon=True).start()
         try:
             sock = setup.wait(limit - time.monotonic())
+        except BaseException:
+            # An interrupt (for example Ctrl-C) must stop the worker's connection setup, not leave it running.
+            setup.abandon()
+            raise
         finally:
             self._setup = None
         if sock is None:  # abandoned: the worker can still finish resolving, but closes whatever it opens

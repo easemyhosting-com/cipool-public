@@ -1,6 +1,7 @@
 import type { z } from "zod";
 import {
-  InvitationCandidatesSchema, InvitationPreviewSchema, InvitationResultsSchema, type InvitationSelection,
+  InvitationCandidatesSchema, InvitationPreviewSchema, InvitationResultsSchema, validateInvitationResults,
+  type InvitationPreview, type InvitationSelection,
 } from "./collaborator-invitations";
 import {
   AppStartSchema,
@@ -136,8 +137,11 @@ export const api = {
   invitationCandidates: () => request("/api/v1/collaborator-invitations", InvitationCandidatesSchema),
   previewInvitations: (grants: InvitationSelection[]) =>
     post("collaborator-invitations", { grants }, InvitationPreviewSchema, INVITATIONS_TIMEOUT_MS),
-  applyInvitations: (preview: string) =>
-    post("collaborator-invitations", { action: "apply", preview }, InvitationResultsSchema, INVITATIONS_TIMEOUT_MS),
+  applyInvitations: async (approved: InvitationPreview) => {
+    const report = await post("collaborator-invitations", { action: "apply", preview: approved.preview },
+      InvitationResultsSchema, INVITATIONS_TIMEOUT_MS);
+    return validateInvitationResults(approved, report);
+  },
   cancelInvitations: (preview: string) =>
     post("collaborator-invitations", { action: "cancel", preview }, OkSchema),
   setRepo: (fullName: string, changes: RepoChanges) => post("repo", { full_name: fullName, ...changes }, RepoSaveSchema),
