@@ -80,8 +80,8 @@ class Base(unittest.TestCase):
         self.port = self.server.server_port
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
-        self.addCleanup(self._stop)
         self.addCleanup(self.db._mem.close)
+        self.addCleanup(self._stop)
 
     def _make_fake(self, app):
         self.fake = FakeOnboarding(app)
@@ -674,6 +674,7 @@ class CollaboratorInvitations(Base):
         code, response = self.post(self.path, {"preview": approved["preview"], "action": "apply"})
         self.assertEqual(code, 200, response)
         self.assertEqual(seen, [1])
+        self.assertTrue(self.e.wait_invitation_applies(time.monotonic() + 1))
         self.assertEqual(self.e._active_invitation_applies, 0)
         self.github.writes.clear()
         approved = self.preview(WRITE)
@@ -686,7 +687,16 @@ class CollaboratorInvitations(Base):
             code, response = self.post(self.path, {"preview": approved["preview"], "action": "apply"})
         self.assertEqual((code, response), (503, {"error": "controller is stopping"}))
         self.assertEqual(self.github.writes, [])
+        self.assertTrue(self.e.wait_invitation_applies(time.monotonic() + 1))
         self.assertEqual(self.e._active_invitation_applies, 0)
+
+    def test_operation_lock_failure_returns_a_no_send_response(self):
+        approved = self.preview(READ)
+        with patch.object(self.db, "operation", side_effect=OSError("lock path unavailable")):
+            code, response = self.post(self.path, {"preview": approved["preview"], "action": "apply"})
+        self.assertEqual(code, 409)
+        self.assertIn("No invitations sent", response["error"])
+        self.assertEqual(self.github.writes, [])
 
     def test_stop_waits_for_the_apply_response_to_be_written(self):
         # Codex on the Opus change: the apply was unregistered before its response was written, so with the response
@@ -719,17 +729,32 @@ class CollaboratorInvitations(Base):
             responses = []
             poster = threading.Thread(target=lambda: responses.append(
                 self.post(self.path, {"preview": approved["preview"], "action": "apply"})))
+            threads.append(poster)
             poster.start()
             self.assertTrue(writing.wait(5), "the apply response was not written")
             self.assertEqual(self.e._active_invitation_applies, 1)
             return poster, responses
 
-        with patch.object(handler, "_send", send):
+        patcher = patch.object(handler, "_send", send)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        threads = []
+
+        def cleanup_threads():
+            release.set()
+            for thread in threads:
+                if thread.ident is not None:
+                    thread.join(5)
+                    self.assertFalse(thread.is_alive(), f"{thread.name or 'test'} thread did not stop")
+
+        self.addCleanup(cleanup_threads)
+        try:
             # Released within the grace period: stop() returns once the response has been written.
             poster, responses = apply(previews[0])
             stop_results, stopped = [], threading.Event()
             stopper = threading.Thread(target=lambda: (stop_results.extend(Service(self.e, stop_grace_s=5).stop()),
                                                          stopped.set()))
+            threads.append(stopper)
             stopper.start()
             self.assertFalse(stopped.wait(0.1), "stop returned while the response was blocked")
             release.set()
@@ -739,6 +764,8 @@ class CollaboratorInvitations(Base):
             poster.join(5)
             self.assertEqual(responses[0][0], 200)
             self.assertEqual(responses[0][1]["results"][0]["outcome"], "invited")
+            self.assertTrue(self.e.wait_invitation_applies(time.monotonic() + 1))
+            self.assertEqual(self.e._active_invitation_applies, 0)
             # Still blocked when the grace period ends: stop() names the apply instead of returning [].
             self.e.draining.clear()
             writing.clear()
@@ -747,6 +774,7 @@ class CollaboratorInvitations(Base):
             stop_results, stopped = [], threading.Event()
             stopper = threading.Thread(target=lambda: (stop_results.extend(
                 Service(self.e, stop_grace_s=0.3).stop()), stopped.set()))
+            threads.append(stopper)
             stopper.start()
             self.assertFalse(stopped.wait(0.1), "stop returned before the grace period elapsed")
             self.assertTrue(stopped.wait(2))
@@ -755,6 +783,9 @@ class CollaboratorInvitations(Base):
             release.set()
             poster.join(5)
             stopper.join(5)
+            self.assertTrue(self.e.wait_invitation_applies(time.monotonic() + 1))
+        finally:
+            cleanup_threads()
         self.assertEqual(responses[0][0], 200)
         self.assertEqual(self.e._active_invitation_applies, 0)
 

@@ -76,6 +76,18 @@ describe("optional collaborator invitations", () => {
     expect(controller.posts.map((post) => post.body)).toEqual([{ grants: [{ repo: "alice/api", github_id: 101, role: "read" }] }]);
   });
 
+  it("clears a preview error when a repository role changes", async () => {
+    render(<CollaboratorInvitations />);
+    await choose();
+    await selectRole("alice/api", "read");
+    controller.routes[path] = { body: { error: "Scope changed. No invitations sent." }, status: 409 };
+    await userEvent.click(button("Preview invitations"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Scope changed. No invitations sent.");
+
+    await selectRole("alice/api", "write");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
   it("cancels a preview without sending the apply request", async () => {
     render(<CollaboratorInvitations />);
     await review();

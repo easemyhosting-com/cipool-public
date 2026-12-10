@@ -3,6 +3,7 @@ import contextlib
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -102,6 +103,8 @@ def _check_no_access(gh, grant, recipient, recipient_id, *, deadline=None):
 
 
 def preview(gh, db, main, selection, *, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + MAX_PREVIEW_SECONDS
     recipient = _recipient(main)
     if not isinstance(selection, list) or not 1 <= len(selection) <= MAX_GRANTS:
         raise ValueError(f"Select 1 to {MAX_GRANTS} repositories with explicit roles.")
@@ -155,7 +158,7 @@ def apply(gh, db, main, approved, *, stopping=lambda: False, gate=None):
     checks `stopping` under it and keeps holding it until the whole request is transmitted, so a drain that has begun
     refuses every write not yet decided, and a drain that begins later returns only after the decided write is sent."""
     deadline = time.monotonic() + MAX_APPLY_SECONDS
-    with db.operation("collaborator-invitations", blocking=False) as acquired:
+    with _batch_operation(db) as acquired:
         if not acquired:
             raise ScopeChanged("Another invitation batch is in progress. Review a new preview.")
         return _apply(gh, db, main, approved, stopping, deadline, gate or contextlib.nullcontext())
@@ -164,8 +167,11 @@ def apply(gh, db, main, approved, *, stopping=lambda: False, gate=None):
 def _granted(gh, grant, recipient, expected_recipient_id, deadline):
     """After HTTP 204, whether the recipient now holds exactly the approved role (no invitation was created)."""
     try:
+        identity = _identity(gh, grant.repo, grant.owner, grant.github_id, recipient, deadline=deadline)
+        if identity != (grant.owner_id, grant.owner_type, expected_recipient_id):
+            return False
         role, observed_recipient_id = gh.collaborator_permission(grant.owner, grant.repo, recipient, deadline=deadline)
-    except GHError:
+    except (GHError, ValueError):
         return False
     return role == grant.role and observed_recipient_id == expected_recipient_id
 
@@ -174,6 +180,23 @@ def _in_scope(db, approved, deadline):
     current = {row["full_name"]: (row["owner"], row["github_id"])
                for row in _eligible(db, approved.recipient, deadline=deadline)}
     return all(current.get(grant.repo) == (grant.owner, grant.github_id) for grant in approved.grants)
+
+
+@contextlib.contextmanager
+def _batch_operation(db):
+    """Turn only operation-lock acquisition failures into a no-send scope error."""
+    try:
+        operation = db.operation("collaborator-invitations", blocking=False)
+        acquired = operation.__enter__()
+    except OSError as error:
+        raise ScopeChanged("Could not acquire the invitation batch lock. No invitations sent.") from error
+    try:
+        yield acquired
+    except BaseException:
+        operation.__exit__(*sys.exc_info())
+        raise
+    else:
+        operation.__exit__(None, None, None)
 
 
 def _apply(gh, db, main, approved, stopping, deadline, gate):
@@ -257,6 +280,8 @@ def _apply(gh, db, main, approved, stopping, deadline, gate):
             except GHError as error:
                 outcome = "failed" if 400 <= error.status < 500 else "unconfirmed"
                 result.update(outcome=outcome, detail=str(error))
+                if error.status == 201:
+                    blocked = "A previous invitation could not be confirmed."
             else:
                 invitation_id = _object_id(invite)
                 if status == 201:

@@ -1925,8 +1925,8 @@ class Service:
         reconciliation and reap can wait for the normal spawn grace before retrying cleanup.
         """
         deadline = time.monotonic() + max(0, self.stop_grace_s)
-        self.e.begin_drain(deadline=deadline)
         self.stop_ev.set()
+        self.e.begin_drain(deadline=deadline)
         preview = self.e.routing_preview.worker()
         threads = [*self.threads, preview] if preview and preview.ident is not None else self.threads
         for t in threads:
