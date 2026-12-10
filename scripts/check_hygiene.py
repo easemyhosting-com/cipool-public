@@ -58,9 +58,8 @@ SAFE_EMAIL_DOMAINS = {
     "localhost",
     "users.noreply.github.com",
 }
-# GitHub commits web merges as "GitHub <noreply@github.com>" and Dependabot signs
-# off as "support@github.com"; both are role addresses that identify no person.
-SAFE_EMAILS = {"noreply@github.com", "support@github.com"}
+# Web merges, Dependabot sign-offs and Anthropic co-author trailers use role addresses that identify no person.
+SAFE_EMAILS = {"noreply@github.com", "support@github.com", "noreply@anthropic.com"}
 
 
 @dataclass(frozen=True)

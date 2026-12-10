@@ -186,17 +186,15 @@ class Engine:
     def begin_drain(self, deadline=None):
         """Atomically stop new launches and invitation sends, bounding a wait for an admitted invitation PUT."""
         with self._gate_lock:
-            if deadline is None:
-                self._invitation_send_lock.acquire()
-                acquired = True
-            else:
-                acquired = self._invitation_send_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
-            try:
-                self.draining.set()
-            finally:
-                if acquired:
-                    self._invitation_send_lock.release()
-            return acquired
+            self.draining.set()
+        # Admission is closed. Only the send already admitted can still hold this lock.
+        if deadline is None:
+            acquired = self._invitation_send_lock.acquire()
+        else:
+            acquired = self._invitation_send_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+        if acquired:
+            self._invitation_send_lock.release()
+        return acquired
 
     @contextlib.contextmanager
     def invitation_send_gate(self):

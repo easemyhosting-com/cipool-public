@@ -2487,16 +2487,25 @@ class ServiceDrain(unittest.TestCase):
         self.assertTrue(started.wait(5))
         self.assertEqual(svc.stop(), ["discover"])
 
-    def test_stop_signals_loops_before_waiting_for_drain_send_lock(self):
-        e, svc = self._service(0, lambda: None)
-        begin_drain = e.begin_drain
-
-        def check_signal(deadline=None):
-            self.assertTrue(svc.stop_ev.is_set())
-            return begin_drain(deadline=deadline)
-
-        with mock.patch.object(e, "begin_drain", side_effect=check_signal):
-            self.assertEqual(svc.stop(), [])
+    def test_stop_closes_admission_while_an_invitation_send_is_in_progress(self):
+        e, svc = self._service(5, lambda: None)
+        results = []
+        worker = threading.Thread(target=lambda: results.append(svc.stop()))
+        try:
+            with e.invitation_send_gate() as admitted:
+                self.assertTrue(admitted)
+                worker.start()
+                self.assertTrue(e.draining.wait(2), "drain stayed open during the send")
+                self.assertTrue(svc.stop_ev.is_set())
+                with e.invitation_apply() as gate:
+                    self.assertIsNone(gate)
+                with e.invitation_send_gate() as next_admitted:
+                    self.assertFalse(next_admitted)
+                self.assertTrue(worker.is_alive(), "stop returned while the send was still in progress")
+        finally:
+            if worker.ident is not None:
+                worker.join(5)
+        self.assertEqual(results, [[]])
 
     def _apply_in_flight(self, e, release):
         started, finished = threading.Event(), threading.Event()
