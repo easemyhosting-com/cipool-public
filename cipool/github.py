@@ -232,6 +232,10 @@ REQUEST_TIMEOUT_SECONDS = 30
 GATED_SEND_SECONDS = 5  # longest a write's request transmission may hold its send gate
 
 
+def write_budget_seconds():
+    return REQUEST_TIMEOUT_SECONDS + GATED_SEND_SECONDS
+
+
 def _number(value, default=0.0):
     try:
         number = float(value)
@@ -384,8 +388,8 @@ class _DeadlineConnection(http.client.HTTPSConnection):
     because getaddrinfo, trying several addresses and the TLS handshake are not bounded by one socket timeout. The
     request itself is only ever sent from the caller's thread, after connect() returns.
 
-    A write (`before_send` or `send_gate`) needs a full REQUEST_TIMEOUT_SECONDS left for the response, so its connect
-    waits only until then. Once connected, the final check is taken and the complete request headers and body are
+    A write (`before_send` or `send_gate`) reserves time for both transmission and the full response timeout, so its
+    connect waits only until then. Once connected, the final check is taken and the complete request headers and body are
     sent while `send_gate()` is entered (or after `before_send()` allows it); otherwise WriteRefused is raised and
     nothing is sent.
     """
@@ -399,11 +403,11 @@ class _DeadlineConnection(http.client.HTTPSConnection):
         self._setup = None
         self.response_class = functools.partial(_DeadlineResponse, deadline=deadline, cap=cap)
 
-    def _time_for_response(self):
-        return self._deadline - time.monotonic() >= REQUEST_TIMEOUT_SECONDS
+    def _time_to_write(self):
+        return self._deadline - time.monotonic() >= write_budget_seconds()
 
     def connect(self):
-        limit = self._deadline - (REQUEST_TIMEOUT_SECONDS if self._writes else 0)
+        limit = self._deadline - (write_budget_seconds() if self._writes else 0)
         if limit - time.monotonic() <= 0:
             if self._writes:
                 raise WriteRefused()
@@ -494,7 +498,7 @@ class _DeadlineConnection(http.client.HTTPSConnection):
             self.connect()  # outside any send gate: DNS and TLS never hold up a drain
         if not self._writes:
             return super().endheaders(message_body, encode_chunked=encode_chunked)
-        if not self._time_for_response():
+        if not self._time_to_write():
             raise WriteRefused()
         # The gate stays entered from the final check until the whole request is sent, so a drain that begins in
         # between waits for the transmission instead of finding the write already decided but not yet sent.
@@ -502,10 +506,10 @@ class _DeadlineConnection(http.client.HTTPSConnection):
         with gate as admitted:
             if admitted and self._before_send is not None:
                 admitted = self._before_send()
-            if not admitted or not self._time_for_response():
+            if not admitted or not self._time_to_write():
                 raise WriteRefused()
             self._admitted = True
-            self._gated_deadline = min(self._deadline, time.monotonic() + GATED_SEND_SECONDS)
+            self._gated_deadline = min(self._deadline - REQUEST_TIMEOUT_SECONDS, time.monotonic() + GATED_SEND_SECONDS)
             try:
                 super().endheaders(message_body, encode_chunked=encode_chunked)
             finally:
@@ -562,13 +566,17 @@ def _urllib_transport(method, url, headers, body, *, timeout=REQUEST_TIMEOUT_SEC
         opener = urllib.request.build_opener(_ApiRedirect(), _DeadlineHTTPS(deadline, before_send, timeout, send_gate))
     try:
         with opener.open(req, timeout=timeout) as r:
-            return r.status, dict(r.headers), _read_response(r, deadline)
+            try:
+                body = _read_response(r, deadline)
+            except _TRANSPORT_ERRORS:
+                raise GHError(r.status, "GitHub response was incomplete") from None
+            return r.status, dict(r.headers), body
     except urllib.error.HTTPError as e:
         try:
             with e:  # HTTPError wraps the response: read its body from e.fp, keep its status and headers
                 return e.code, dict(e.headers or {}), _read_response(e.fp, deadline)
-        except _TRANSPORT_ERRORS as error:
-            raise GHError(0, _transport_failure(error, deadline)) from None
+        except _TRANSPORT_ERRORS:
+            return e.code, dict(e.headers or {}), b""
     except _TRANSPORT_ERRORS as error:
         raise GHError(0, _transport_failure(error, deadline)) from None
 
@@ -669,7 +677,7 @@ class GH:
             raise WriteRefused()
         if deadline is not None:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or (write is not None and remaining < REQUEST_TIMEOUT_SECONDS):
+            if remaining <= 0 or (write is not None and remaining < write_budget_seconds()):
                 self._deadline_reached(write)
         if deadline is not None and self.transport is _urllib_transport:
             # The connection checks the deadline and `send_gate` (or `before_send`) again once it is set up, holds the

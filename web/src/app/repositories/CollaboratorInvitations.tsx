@@ -12,7 +12,8 @@ type Step =
   | { kind: "closed" }
   | { kind: "select"; candidates: InvitationCandidates }
   | { kind: "review"; approved: InvitationPreview }
-  | { kind: "results"; report: InvitationResults };
+  | { kind: "submitted"; approved: InvitationPreview }
+  | { kind: "results"; approved: InvitationPreview; report: InvitationResults };
 
 const ROLE_LABEL = { read: "Read", write: "Write" };
 const OUTCOME_LABEL = {
@@ -93,31 +94,38 @@ export function CollaboratorInvitations() {
         </div>
       </>
     );
-  } else if (step.kind === "review") {
+  } else if (step.kind === "review" || step.kind === "submitted") {
     const { approved } = step;
     content = (
       <>
-        <p>Review the GitHub access changes for <strong>{approved.recipient}</strong>. Approving this plan writes to GitHub even in dry run.</p>
-        <p>GitHub may create a pending invitation, or grant access immediately to a member of a selected repository's organization or an Enterprise Managed User in the same enterprise.</p>
+        {step.kind === "review" ? (
+          <>
+            <p>Review the GitHub access changes for <strong>{approved.recipient}</strong>. Approving this plan writes to GitHub even in dry run.</p>
+            <p>GitHub may create a pending invitation, or grant access immediately to a member of a selected repository's organization or an Enterprise Managed User in the same enterprise.</p>
+          </>
+        ) : <p>Reviewed GitHub access changes for <strong>{approved.recipient}</strong>.</p>}
         <ul className="grid gap-1 break-all">
           {approved.grants.map(({ repo, role }) => <li key={repo}>{repo} · {ROLE_LABEL[role]}</li>)}
         </ul>
-        <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="primary" disabled={busy} onClick={() => void run(async () => {
-            setStep({ kind: "closed" });
-            setStep({ kind: "results", report: await api.applyInvitations(approved.preview) });
-          }, true)}>Send invitations</Button>
-          <Button size="sm" disabled={busy} onClick={() => void run(async () => {
-            setStep({ kind: "closed" });
-            await api.cancelInvitations(approved.preview);
-            setNotice("Canceled. No invitations sent.");
-          })}>Cancel</Button>
-        </div>
+        {step.kind === "review" ? (
+          <div className="flex flex-wrap gap-2">
+            <Button size="sm" variant="primary" disabled={busy} onClick={() => void run(async () => {
+              setStep({ kind: "submitted", approved });
+              setStep({ kind: "results", approved, report: await api.applyInvitations(approved.preview) });
+            }, true)}>Send invitations</Button>
+            <Button size="sm" disabled={busy} onClick={() => void run(async () => {
+              setStep({ kind: "closed" });
+              await api.cancelInvitations(approved.preview);
+              setNotice("Canceled. No invitations sent.");
+            })}>Cancel</Button>
+          </div>
+        ) : <Button size="sm" disabled={busy} onClick={open}>Start another invitation batch</Button>}
       </>
     );
   } else if (step.kind === "results") {
     content = (
       <>
+        <p>GitHub access results for <strong>{step.approved.recipient}</strong>.</p>
         <ul aria-label="Invitation results" className="grid gap-1 break-all">
           {step.report.results.map((result) => (
             <li key={result.repo}>

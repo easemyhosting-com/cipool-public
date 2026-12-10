@@ -336,7 +336,10 @@ def cmd_access(e, a):
               "the repository's organization or an Enterprise Managed User.")
         try:
             confirmed = input("Type INVITE to send these invitations: ").strip() == "INVITE"
-        except (EOFError, KeyboardInterrupt):
+        except (EOFError, OSError, RuntimeError, ValueError):
+            print("Could not read confirmation. No invitations sent.")
+            return
+        except KeyboardInterrupt:
             confirmed = False
         if not confirmed:
             print("Canceled. No invitations sent.")

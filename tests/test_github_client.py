@@ -307,6 +307,7 @@ class Loopback:
         self.conn = None
         self.closed = False
         self.accepted = threading.Event()
+        self.eof = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
         # Resolve api.github.com to this listener and skip the TLS layer; the connect worker, deadlines and the
@@ -363,6 +364,7 @@ class Loopback:
     def drain(self, conn):
         while chunk := conn.recv(65536):
             self.received += chunk
+        self.eof.set()
 
     def close(self):
         if self.closed:
@@ -442,37 +444,43 @@ class DeadlineTransport(unittest.TestCase):
             gh.invite_collaborator("o", "o/r", "u", "push", allow=lambda: True, deadline=time.monotonic() + 40)
         self.assertEqual((caught.exception.status, str(caught.exception)), (422, "HTTP 422"))
 
-    def test_truncated_and_malformed_bodies_are_status_zero(self):
-        for raw in (b"HTTP/1.1 201 X\r\nContent-Length: 100\r\n\r\n" + self.SECRET,
-                    b"HTTP/1.1 201 X\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" + self.SECRET,
-                    b"HTTP/1.1 201 X\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n" + self.SECRET,
-                    b"HTTP/1.1 404 X\r\nContent-Length: 100\r\n\r\n" + self.SECRET):
+    def test_truncated_and_malformed_bodies_keep_response_status(self):
+        for status, raw in (
+                (201, b"HTTP/1.1 201 X\r\nContent-Length: 100\r\n\r\n" + self.SECRET),
+                (201, b"HTTP/1.1 201 X\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" + self.SECRET),
+                (201, b"HTTP/1.1 201 X\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n" + self.SECRET),
+                (404, b"HTTP/1.1 404 X\r\nContent-Length: 100\r\n\r\n" + self.SECRET)):
             with self.subTest(raw=raw[:40]):
                 self.serve(lambda s, c, raw=raw: (s.request(c), c.sendall(raw)))
                 with self.assertRaises(GHError) as caught:
                     self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: True,
                                                   deadline=time.monotonic() + 40)
-                self.assertEqual(caught.exception.status, 0)
+                self.assertEqual(caught.exception.status, status)
                 self.assertNotIn("secret", str(caught.exception))
                 self.assertIsNone(caught.exception.__cause__)
 
     def test_slow_headers_end_at_the_absolute_deadline(self):
+        request_received = threading.Event()
+
         def trickle(server, conn):
             server.request(conn)
+            request_received.set()
             for byte in reply(200, b"{}"):
                 conn.sendall(bytes([byte]))
                 time.sleep(0.1)
-        self.serve(trickle)
+        server = self.serve(trickle)
         started = time.monotonic()
         with self.assertRaisesRegex(GHError, "timed out") as caught:
             self.gh().request("o", "GET", "/user", deadline=started + 0.6)
         self.assertEqual(caught.exception.status, 0)
         self.assertLess(time.monotonic() - started, 2)
+        self.assertTrue(request_received.is_set())
+        self.assertIn(b"GET /user", server.received)
 
     def test_write_timeout_after_transmission_is_unconfirmed_status_zero(self):
         sent = threading.Event()
         self.serve(lambda s, c: (s.request(c), sent.set(), time.sleep(2)))
-        with patch.object(gh_mod, "REQUEST_TIMEOUT_SECONDS", 0.5):
+        with patch.multiple(gh_mod, REQUEST_TIMEOUT_SECONDS=0.5, GATED_SEND_SECONDS=0.05):
             started = time.monotonic()
             with self.assertRaises(GHError) as caught:
                 self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: True, deadline=started + 0.8)
@@ -498,12 +506,13 @@ class DeadlineTransport(unittest.TestCase):
     def test_slow_connect_leaves_no_time_for_the_response_so_put_is_not_sent(self):
         server = self.serve(Loopback.drain)
         try:
-            with patch.object(gh_mod, "REQUEST_TIMEOUT_SECONDS", 1.0), self.slow_resolver(server, 0.6):
+            with patch.multiple(gh_mod, REQUEST_TIMEOUT_SECONDS=1.0, GATED_SEND_SECONDS=0.1), \
+                    self.slow_resolver(server, 0.6):
                 started = time.monotonic()
                 with self.assertRaises(WriteRefused):
                     self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: True, deadline=started + 1.4)
-                # The write needs a full REQUEST_TIMEOUT_SECONDS for its response, so its connect gives up at +0.4.
-                self.assertLess(time.monotonic() - started, 0.4 + self.MARGIN)
+                # Reserve 1 second to respond and 0.1 seconds to transmit.
+                self.assertLess(time.monotonic() - started, 0.3 + self.MARGIN)
                 self.join_connect_workers()
         finally:
             server.close()
@@ -558,11 +567,11 @@ class DeadlineTransport(unittest.TestCase):
             with self.assertRaisesRegex(GHError, "timed out"):
                 self.gh().request("o", "GET", "/user", deadline=started + 0.1)
             self.assertLess(time.monotonic() - started, 0.1 + self.MARGIN)
-            with patch.object(gh_mod, "REQUEST_TIMEOUT_SECONDS", 0.5):
+            with patch.multiple(gh_mod, REQUEST_TIMEOUT_SECONDS=0.5, GATED_SEND_SECONDS=0.05):
                 started = time.monotonic()
                 with self.assertRaises(WriteRefused):
                     self.gh().invite_collaborator("o", "o/r", "u", "push", gate=admit, deadline=started + 0.6)
-                self.assertLess(time.monotonic() - started, 0.1 + self.MARGIN)
+                self.assertLess(time.monotonic() - started, 0.05 + self.MARGIN)
             release.set()
             self.join_connect_workers()
         server.close()
@@ -577,11 +586,11 @@ class DeadlineTransport(unittest.TestCase):
                 with self.assertRaisesRegex(GHError, "timed out"):
                     self.gh().request("o", "GET", "/user", deadline=started + 0.3)
                 self.assertLess(time.monotonic() - started, 0.3 + self.MARGIN)
+                self.assertTrue(server.accepted.is_set())
+                self.assertTrue(server.eof.wait(2), "the handshake socket was left open")
                 self.join_connect_workers()
         finally:
             server.close()
-        server.thread.join(2)
-        self.assertFalse(server.thread.is_alive(), "the handshake socket was left open")
         self.assertNotIn(b"GET /user", bytes(server.received))
 
     def test_close_stops_an_established_socket_during_setup(self):
@@ -603,6 +612,7 @@ class DeadlineTransport(unittest.TestCase):
                 started = time.monotonic()
                 conn.close()
                 worker.join(2)
+                self.assertTrue(server.eof.wait(2), "the established socket was left open")
         finally:
             conn.close()
             worker.join(2)
@@ -612,8 +622,6 @@ class DeadlineTransport(unittest.TestCase):
         self.assertEqual(len(failed), 1)
         self.assertIsInstance(failed[0], OSError)
         self.join_connect_workers()
-        server.thread.join(2)
-        self.assertFalse(server.thread.is_alive(), "the established socket was left open")
 
     def test_drain_beginning_after_the_send_check_waits_for_the_whole_put(self):
         # Codex on the Opus change: the drain lock was released after the final check and before the PUT was sent, so
@@ -621,6 +629,7 @@ class DeadlineTransport(unittest.TestCase):
         # byte, start a drain there, and record what had been transmitted when the drain completed.
         server = self.serve(lambda s, c: (s.request(c), c.sendall(reply(201, b'{"id": 5}'))))
         gate, draining = threading.Lock(), threading.Event()
+        drain_started = threading.Event()
         sent, at_drain, drainers = bytearray(), [], []
 
         @contextlib.contextmanager
@@ -629,9 +638,12 @@ class DeadlineTransport(unittest.TestCase):
                 yield not draining.is_set()
 
         def begin_drain():  # Engine.begin_drain
+            drain_started.set()
             with gate:
                 draining.set()
                 at_drain.append(bytes(sent))
+
+        self_test = self
 
         class Recording:
             def __init__(self, sock):
@@ -644,6 +656,7 @@ class DeadlineTransport(unittest.TestCase):
                 if not drainers:
                     drainers.append(threading.Thread(target=begin_drain))
                     drainers[0].start()
+                    self_test.assertTrue(drain_started.wait(2))
                     drainers[0].join(0.3)  # long enough for a drain that is not held off to complete
                 self._sock.sendall(data)
                 sent.extend(data)
@@ -713,12 +726,62 @@ class DeadlineTransport(unittest.TestCase):
             self.assertFalse(gate.locked())
         with self.subTest("timed out waiting for the response"):
             self.serve(lambda s, c: answer_after_checking_the_gate(s, c, None))
-            with patch.object(gh_mod, "REQUEST_TIMEOUT_SECONDS", 0.5):
+            with patch.multiple(gh_mod, REQUEST_TIMEOUT_SECONDS=0.5, GATED_SEND_SECONDS=0.05):
                 with self.assertRaises(GHError) as caught:
                     invite("o", "o/r", "u", "push", gate=admit_with(True), deadline=time.monotonic() + 0.8)
             self.assertEqual(caught.exception.status, 0)
             self.assertFalse(gate.locked())
         self.assertEqual(free_while_waiting, [True, True], "the send gate was held while the response was read")
+
+    def test_full_transmission_allowance_preserves_response_reserve(self):
+        now = [0]
+        response_timeouts = []
+
+        class TimedSocket:
+            def settimeout(self, timeout):
+                self.timeout = timeout
+
+            def sendall(self, data):
+                now[0] += self.timeout
+
+            def makefile(self, *args, **kwargs):
+                sock = self
+
+                class SlowResponse(io.BytesIO):
+                    def readinto(self, buffer):
+                        response_timeouts.append(sock.timeout)
+                        now[0] = 74.9
+                        return super().readinto(buffer)
+
+                return SlowResponse(reply(201, b'{"id": 5}'))
+
+            def close(self):
+                pass
+
+        @contextlib.contextmanager
+        def gate(admitted_at):
+            now[0] = admitted_at
+            yield True
+
+        with patch.object(gh_mod.time, "monotonic", side_effect=lambda: now[0]):
+            for admitted_at in (41, 40):
+                with self.subTest(admitted_at=admitted_at):
+                    now[0] = 0
+                    conn = gh_mod._DeadlineConnection("api.github.com", deadline=75, before_send=None,
+                                                      cap=30, send_gate=lambda: gate(admitted_at))
+                    conn.sock = TimedSocket()
+                    if admitted_at == 41:
+                        with self.assertRaises(WriteRefused):
+                            conn.request("PUT", "/repo")
+                        self.assertEqual(now[0], 41)
+                    else:
+                        conn.request("PUT", "/repo")
+                        self.assertEqual(now[0], 45)
+                        self.assertEqual(75 - now[0], 30)
+                        response = conn.getresponse()
+                        self.assertEqual((response.status, response.read()), (201, b'{"id": 5}'))
+                        self.assertEqual(now[0], 74.9)
+                        self.assertEqual(response_timeouts, [30])
 
     def test_send_gate_timeout_is_shared_by_headers_and_body(self):
         class RecordingSocket:

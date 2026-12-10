@@ -26,8 +26,10 @@ future open-core and SaaS evaluation.
 Current limits:
 
 - **Dry run is the verified path.** In dry run CIPool reads usage, checks workers and shows what it would do, but
-  starts no runners and writes no repository variables. Explicitly confirmed collaborator invitations still send a
-  real GitHub invitation in dry run. Dry run has been verified on real GitHub accounts and Linux workers.
+  starts no runners and writes no repository variables. Explicit confirmation still sends a real GitHub invitation
+  in dry run, or grants access directly to members of the repository's organization and same-enterprise Enterprise
+  Managed Users. The CLI and dashboard report which happened. Dry run has been verified on real GitHub accounts and
+  Linux workers.
 - **The first live profile is gated.** It requires one approved private repository, one rootless Linux Docker worker,
   fresh readiness evidence and explicit owner-approved confirmation. Registry pull evidence is still unavailable.
   Earlier canaries ran private ARM64 jobs on two K3s workers and one rootless Docker worker.

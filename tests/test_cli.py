@@ -537,7 +537,8 @@ class AccessTests(CLITestCase):
         apply.assert_not_called()
 
     def test_access_apply_requires_confirmation_after_showing_plan(self):
-        for confirmation in ("", "no", EOFError(), KeyboardInterrupt()):
+        for confirmation in ("", "no", EOFError(), RuntimeError("input(): lost sys.stdin"),
+                             OSError("stdin unavailable"), ValueError("stdin closed"), KeyboardInterrupt()):
             with self.subTest(confirmation=confirmation), mock.patch.object(cli.acc, "preview", return_value=self.preview), \
                     mock.patch.object(cli.acc, "apply") as apply, mock.patch("builtins.input") as ui:
                 if isinstance(confirmation, BaseException):
@@ -547,7 +548,10 @@ class AccessTests(CLITestCase):
                 code, out, _ = self.run_cli("access", "apply", *self.grant)
                 self.assertEqual(code, 0)
                 self.assertRegex(out, r"acct-two/app\s+write")
-                self.assertIn("No invitations sent", out)
+                if isinstance(confirmation, (EOFError, RuntimeError, OSError, ValueError)):
+                    self.assertIn("Could not read confirmation. No invitations sent.", out)
+                else:
+                    self.assertIn("Canceled. No invitations sent.", out)
                 apply.assert_not_called()
 
     def test_access_apply_passes_the_displayed_preview(self):

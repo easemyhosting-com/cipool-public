@@ -2,7 +2,7 @@
 
 No network beyond 127.0.0.1, no GitHub, Docker or SSH. GitHub App onboarding is replaced by a fake.
 """
-import http.client, io, json, os, sys, tempfile, threading, time, unittest
+import http.client, io, json, os, sqlite3, sys, tempfile, threading, time, unittest
 from contextlib import closing
 from email.message import Message
 from http.server import ThreadingHTTPServer
@@ -615,6 +615,10 @@ class CollaboratorInvitations(Base):
         self.e.cfg["main_account"] = ""
         self.assertEqual(self.get(self.path)[0], 400)
         self.assertEqual(self.get("/api/v1/onboarding")[0], 200)
+
+    def test_candidates_return_sanitized_503_when_inventory_is_locked(self):
+        with patch.object(self.db, "q", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertEqual(self.get(self.path), (503, {"error": "Repository inventory is unavailable."}))
 
     def test_origin_guard_cancel_and_replay(self):
         approved = self.preview(READ)

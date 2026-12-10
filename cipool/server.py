@@ -1,5 +1,5 @@
 """Dashboard + JSON API. Binds to the Tailscale IP by default (never 0.0.0.0)."""
-import ipaddress, json, os, threading, time
+import ipaddress, json, os, sqlite3, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -385,6 +385,8 @@ def make_handler(engine, web_root=WEB_DIST):
                     result = access.candidates(engine.db, engine.cfg.get("main_account"))
                 except ValueError as error:
                     return self._send(400, json.dumps({"error": str(error)}))
+                except sqlite3.Error:
+                    return self._send(503, json.dumps({"error": "Repository inventory is unavailable."}))
                 self._send(200, json.dumps(result))
             elif url.path == "/api/v1/router-preview":
                 self._send(200, json.dumps(engine.routing_preview.status()))
