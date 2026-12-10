@@ -30,6 +30,7 @@ export function CreateAppForm() {
   const [owner, setOwner] = useState("");
   const [name, setName] = useState("");
   const [organization, setOrganization] = useState(false);
+  const [visibility, setVisibility] = useState<"private" | "public">("private");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const valid = LOGIN.test(owner.trim()) && name.trim().length >= 1 && name.trim().length <= 34;
@@ -40,7 +41,7 @@ export function CreateAppForm() {
     setBusy(true);
     setError(null);
     try {
-      const result = await api.startApp({ owner: owner.trim(), name: name.trim(), organization });
+      const result = await api.startApp({ owner: owner.trim(), name: name.trim(), organization, visibility });
       postManifest(result.url, result.manifest);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not start App creation.");
@@ -68,6 +69,20 @@ export function CreateAppForm() {
         <input type="checkbox" checked={organization} onChange={(e) => setOrganization(e.target.checked)} className="size-4 accent-primary" />
         An organization owns the App
       </label>
+      <fieldset className="flex flex-col gap-2 rounded border border-line p-3">
+        <legend className="px-1 text-xs font-semibold">Who can install this App?</legend>
+        <label className="flex items-start gap-2 text-[13px]">
+          <input type="radio" name="app-visibility" value="private" checked={visibility === "private"}
+            onChange={() => setVisibility("private")} className="mt-0.5 accent-primary" />
+          <span><strong>Single owner (private)</strong><span className="block text-xs text-slate">Only the App owner can install it. This is the default.</span></span>
+        </label>
+        <label className="flex items-start gap-2 text-[13px]">
+          <input type="radio" name="app-visibility" value="public" checked={visibility === "public"}
+            onChange={() => setVisibility("public")} className="mt-0.5 accent-primary" />
+          <span><strong>Multiple account owners (public)</strong><span className="block text-xs text-slate">Use this for a shared App that other GitHub accounts will install.</span></span>
+        </label>
+        <p className="text-xs leading-5 text-slate">Visibility only controls which accounts can install the App. Each account owner separately selects the repositories CIPool can access when installing it.</p>
+      </fieldset>
       <PermissionDisclosure />
       <p className="text-xs leading-5 text-slate">
         GitHub opens with the App&apos;s permissions filled in. Sign in there as the owner and confirm. GitHub returns here and

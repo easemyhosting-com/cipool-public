@@ -55,7 +55,8 @@ class Jwt(unittest.TestCase):
             self.assertEqual((claims["iss"], claims["iat"], claims["exp"]), ("42", 999_940, 1_000_540))
             pub = os.path.join(t, "pub.pem")
             subprocess.run(["openssl", "rsa", "-in", p, "-pubout", "-out", pub], capture_output=True, check=True)
-            open(os.path.join(t, "sig"), "wb").write(base64.urlsafe_b64decode(pad(sig)))
+            with open(os.path.join(t, "sig"), "wb") as f:
+                f.write(base64.urlsafe_b64decode(pad(sig)))
             r = subprocess.run(["openssl", "dgst", "-sha256", "-verify", pub, "-signature", os.path.join(t, "sig")],
                                input=f"{h}.{b}".encode(), capture_output=True)
             self.assertIn(b"Verified OK", r.stdout)
@@ -111,7 +112,8 @@ class ManifestAndFiles(unittest.TestCase):
         self.assertFalse(m["hook_attributes"]["active"])
         self.assertEqual(m["default_permissions"]["administration"], "write")
         self.assertNotIn("contents", m["default_permissions"]); self.assertNotIn("pull_requests", m["default_permissions"])
-        self.assertTrue(m["public"])
+        self.assertFalse(m["public"])
+        self.assertTrue(app_manifest("cipool", "http://127.0.0.1:1/callback", public=True)["public"])
 
     def test_conversion_ok_and_error(self):
         h = FakeHTTP(); h.on("POST", "/app-manifests/CODE/conversions", 201, {"id": 1, "slug": "s", "pem": "P", "client_id": "c", "client_secret": "x"})

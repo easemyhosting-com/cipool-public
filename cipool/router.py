@@ -2,7 +2,7 @@
 import copy, datetime, itertools, json, math, os, threading, time, uuid
 from dataclasses import dataclass
 from .github import GHError, RateLimited, WriteRefused
-from .machines import machine_labels
+from .machines import machine_allows, machine_labels
 from . import telemetry, usage as usage_ledger
 
 HOSTED = '"ubuntu-latest"'
@@ -306,16 +306,23 @@ class Router:
                          AND resolved_at IS NULL AND detail<>?""", (detail, login, detail))
             self.db.raise_alert("usage-unreadable", login, detail, self.notify if apply else None)
 
-    def pool_online(self):
+    def pool_online(self, repo=None):
+        """Whether at least one healthy worker can serve this repo (or the pool when omitted).
+
+        Do not require a free slot: saturation is temporary queue pressure, not loss of routing eligibility.
+        Dispatch applies the allow-list and free-slot checks when placing each job.
+        """
         machines = self.db.q("""SELECT * FROM machines WHERE enabled=1 AND slots>0 AND online=1
                              AND backoff_until<=? AND probe_checked_at>=?""",
                              (self.now(), self.now() - max(30, self.cfg.get("loop_interval_s", 15) * 3)))
         labels = {str(label).lower() for label in self.cfg.get("fleet_labels", FLEET_DEFAULT)}
+        machines = [m for m in machines if labels <= set(machine_labels(m))
+                    and (repo is None or machine_allows(m, repo))]
         if self.cfg.get("placement", {}).get("enabled"):
             minimum = self.now() - max(30, self.cfg.get("loop_interval_s", 15) * 3)
             machines = [m for m in machines if m["capacity_checked_at"] is not None
                         and m["capacity_checked_at"] >= minimum]
-        return any(labels <= set(machine_labels(m)) for m in machines)
+        return bool(machines)
 
     def run(self, apply=False, owner_filter=None, repo_filter=None, can_apply=None, *, begin_preview=None,
             rotate=True):
@@ -932,7 +939,7 @@ class Router:
             # Collection can finish after the write deadline every cycle. Route on that scan when it can still
             # justify a write under the usual checks.
             estimate = self._scan_estimate(login, previous)
-            if estimate is not None and self._estimate_supports_write(o, reserve, estimate, previous):
+            if estimate is not None and self._estimate_supports_write(o, selected, reserve, estimate, previous):
                 self._route_estimate(o, selected, reserve, policy, estimate, previous, apply, can_apply,
                                      decisions, billing_errors)
 
@@ -995,26 +1002,30 @@ class Router:
     def _stale(self, scan):
         return scan is not None and self.now() - scan.cutoff > self.cfg.get("router_interval_s", 600)
 
-    def _estimate_supports_write(self, o, reserve, estimate, scan):
+    def _estimate_supports_write(self, o, repos, reserve, estimate, scan):
         """Fresh totals can route either way; older totals only move to an online pool on observed usage."""
-        return not self._stale(scan) or (self.pool_online()
-                                         and self._target(o, reserve, estimate.known, True)[0] == "fleet")
+        return not self._stale(scan) or any(
+            self.pool_online(repo["full_name"])
+            and self._target(o, reserve, estimate.known, True, self._repo_last_target(o, repo))[0] == "fleet"
+            for repo in repos)
 
     def _route_estimate(self, o, selected, reserve, policy, estimate, scan, apply, can_apply, decisions,
                         billing_errors):
         login = o["login"]
-        online = self.pool_online()
         stale = self._stale(scan)
-        # Older totals can justify moving to the pool only when observed usage alone calls for it.
-        supports_pool = (estimate is not None and online
-                         and self._target(o, reserve, estimate.known, online)[0] == "fleet")
+        # Older totals can justify moving to the pool only when observed usage alone calls for it. Each repository
+        # must have its own worker online for its own fleet decision; a sibling's worker does not count.
+        supports_pool = estimate is not None and any(
+            self.pool_online(repo["full_name"])
+            and self._target(o, reserve, estimate.known, True, self._repo_last_target(o, repo))[0] == "fleet"
+            for repo in selected)
         usable = None if stale and not supports_pool else estimate
         used, calibrated = self._estimated_usage(login, usable, billing_errors.get(login), apply, stale)
         observation = (RoutingObservation(scan.cutoff, o["usage_mode"] or "auto", scan,
                                           estimate.known if supports_pool else None, reserve,
                                           calibrated, policy)
                        if scan else None)
-        decisions[login] = self._route(o, selected, apply, reserve, can_apply, used, "estimated", online,
+        decisions[login] = self._route(o, selected, apply, reserve, can_apply, used, "estimated",
                                        observation=observation)
 
     def _update_calibration(self, login, scan):
@@ -1108,17 +1119,36 @@ class Router:
             self._usage_alert(login, billing_error, apply)
         return None, False
 
+    def _repo_last_target(self, owner, repo):
+        """Where a repository is routed now: its own CI_RUNNER value, or the owner's last target if unrecognised.
+
+        Hysteresis must read this per repository. The owner row keeps only the last repository written, so a sibling's
+        write would otherwise move this repository's threshold.
+        """
+        value = repo["ci_runner"]
+        if value == fleet_value(self.cfg.get("fleet_labels")):
+            return "fleet"
+        if value == HOSTED:
+            return "hosted"
+        return owner["last_target"] or None
+
     @staticmethod
-    def _target(owner, reserve, used, online):
-        last_target = owner["last_target"] or None
+    def _target(owner, reserve, used, online, last_target):
         return decide(owner["allowance_minutes"], used, reserve, last_target or "hosted",
                       owner["hysteresis_minutes"], online, used is not None, last_target)
 
-    def _write_allowed(self, owner, repo, github_id, target, can_apply, observation, deadline=True):
-        """Whether a write may still go out. The cycle deadline applies only to writes, not to the read before them."""
+    def _write_allowed(self, owner, repo, github_id, target, can_apply, observation, deadline=True,
+                       needs_pool=False):
+        """Whether a write may still go out. The cycle deadline applies only to writes, not to the read before them.
+
+        needs_pool marks a pool decision taken with allowance left: it holds only while a worker can still serve the
+        repository. An exhausted allowance routes to the pool without one (queued beats blocked).
+        """
         if deadline and self._deadline_passed():
             return False
         if can_apply is not None and not can_apply():
+            return False
+        if needs_pool and not self.pool_online(repo):
             return False
         if usage_ledger.month_key(observation.observed_at) != usage_ledger.month_key(self.now()):
             return False
@@ -1130,9 +1160,12 @@ class Router:
                 # Re-decide on observed usage with the pool online now; never write hosted from stale totals,
                 # and never send new jobs to a pool with no machine to run them.
                 current = self.db.one("SELECT * FROM owners WHERE login=?", (owner,))
-                if (target != "fleet" or observation.known_used is None or current is None
-                        or not self.pool_online()
-                        or self._target(current, observation.reserve, observation.known_used, True)[0] != "fleet"):
+                current_repo = self.db.one("SELECT ci_runner FROM repos WHERE full_name=?", (repo,))
+                if (target != "fleet" or observation.known_used is None or current is None or current_repo is None
+                        or not self.pool_online(repo)
+                        or self._target(current, observation.reserve, observation.known_used,
+                                        self.pool_online(repo),
+                                        self._repo_last_target(current, current_repo))[0] != "fleet"):
                     return False
         if observation.calibrated and self.ledger.coverage(owner) is None:
             return False
@@ -1177,10 +1210,10 @@ class Router:
             self._drop_write_intent(repo)
         return sent
 
-    def _apply_route(self, login, repo, github_id, target, value, reason, can_apply, observation):
+    def _apply_route(self, login, repo, github_id, target, value, reason, can_apply, observation, needs_pool=False):
         def allowed(deadline=True):
             # Read the database again: an observation taken earlier in this pass may be out of date.
-            return self._write_allowed(login, repo, github_id, target, can_apply, observation, deadline)
+            return self._write_allowed(login, repo, github_id, target, can_apply, observation, deadline, needs_pool)
 
         def refused():
             # Deferred only when the deadline alone stopped the write; any other refusal means the inputs changed.
@@ -1210,7 +1243,16 @@ class Router:
             return False, detail
         return changed, reason
 
-    def _route(self, o, repos, apply, reserve, can_apply, used, source, online=None, *, observation=None):
+    def _owner_scope_offline(self, o, reserve, used):
+        """Whether any repository in the owner's full routed scope is exhausted with no eligible worker."""
+        for repo in self._routed_repos(o):
+            online = self.pool_online(repo["full_name"])
+            target, _reason = self._target(o, reserve, used, online, self._repo_last_target(o, repo))
+            if target == "fleet" and not online:
+                return True
+        return False
+
+    def _route(self, o, repos, apply, reserve, can_apply, used, source, *, observation=None):
         login = o["login"]
         if observation is not None and (usage_ledger.month_key(observation.observed_at)
                                         != usage_ledger.month_key(self.now())):
@@ -1221,29 +1263,37 @@ class Router:
                   (used, remaining, reserve, self.now(), source if usage_known else "", login))
         if not repos:
             return []
-        if online is None:
-            online = self.pool_online()
-        target, reason = self._target(o, reserve, used, online)
+        online_by_repo = {repo["full_name"]: self.pool_online(repo["full_name"]) for repo in repos}
+        targets = {}
+        for repo in repos:
+            targets[repo["full_name"]] = self._target(
+                o, reserve, used, online_by_repo[repo["full_name"]], self._repo_last_target(o, repo))
         if usage_known:
-            if source == "estimated":
-                reason = f"estimated usage; {reason}"
-            if target == "fleet" and not online and remaining <= 0:
+            exhausted_without_eligible_worker = any(
+                target == "fleet" and not online_by_repo[repo]
+                for repo, (target, _reason) in targets.items())
+            if exhausted_without_eligible_worker and remaining <= 0:
                 self.db.raise_alert("fleet-offline", login, f"{login}: allowance exhausted and no pool machine online",
                                     self.notify if apply else None)
-            else:
+            elif remaining > 0 or not self._owner_scope_offline(o, reserve, used):
+                # A filtered run sees only its own repositories; clear the owner alert only when no sibling is unserved.
                 self.db.resolve_alert("fleet-offline", login)
-        value = HOSTED if target == "hosted" else fleet_value(self.cfg.get("fleet_labels"))
         res = []
         # Repositories the deadline deferred go first, earliest deferral first, so a fixed write budget cannot starve
         # the later ones.
         for r in sorted(repos, key=lambda repo: ((login, repo["full_name"]) not in self._deferred,
                                                  self._deferred.get((login, repo["full_name"]), 0))):
+            target, reason = targets[r["full_name"]]
+            if source == "estimated":
+                reason = f"estimated usage; {reason}"
+            value = HOSTED if target == "hosted" else fleet_value(self.cfg.get("fleet_labels"))
             changed = usage_known and r["ci_runner"] != value
             wrote = False
             detail = reason
             if usage_known and apply:
                 changed, detail = self._apply_route(
-                    login, r["full_name"], r["github_id"], target, value, reason, can_apply, observation)
+                    login, r["full_name"], r["github_id"], target, value, reason, can_apply, observation,
+                    needs_pool=target == "fleet" and remaining > 0)
                 wrote = changed
             if apply:
                 if detail.endswith(DEFERRED):

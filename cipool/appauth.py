@@ -66,7 +66,7 @@ def make_jwt(app_id, pem_path, now=None, run=subprocess.run):
     return f"{head}.{body}.{_b64(r.stdout)}"
 
 
-def app_manifest(name, redirect_url, public=True):
+def app_manifest(name, redirect_url, public=False):
     """GitHub App manifest. Permissions are the minimum cipool needs."""
     return {
         "name": name,
@@ -437,18 +437,21 @@ class DashboardOnboarding:
         self._billing_active = False
         self._billing_expires_at = 0.0
 
-    def start_app(self, owner, name, redirect, organization=False):
+    def start_app(self, owner, name, redirect, organization=False, visibility="private"):
         if not isinstance(owner, str) or not GITHUB_LOGIN.fullmatch(owner):
             raise ValueError("Enter the GitHub account that will own the App.")
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 34:
             raise ValueError("Enter a GitHub App name of 1–34 characters.")
+        if visibility not in ("private", "public"):
+            raise ValueError("Choose private (single-owner) or public (cross-account) App visibility.")
         with self.lock:
             if self.app.configured():
                 raise ValueError("A GitHub App is already configured.")
             state = secrets.token_urlsafe(32)
             self.pending_app = (state, owner.casefold(), time.monotonic() + 600)
         path = f"/organizations/{owner}/settings/apps/new" if organization else "/settings/apps/new"
-        return {"url": f"https://github.com{path}?state={state}", "manifest": app_manifest(name.strip(), redirect)}
+        return {"url": f"https://github.com{path}?state={state}",
+                "manifest": app_manifest(name.strip(), redirect, public=visibility == "public")}
 
     def finish_app(self, state, code):
         with self.lock:
@@ -536,7 +539,8 @@ class DashboardOnboarding:
         return {"url": device["verification_uri"], "code": code}
 
 
-def run_manifest_flow(name="cipool", org=None, port=8788, open_browser=True, http=None, directory=None, timeout=600):
+def run_manifest_flow(name="cipool", org=None, port=8788, open_browser=True, http=None, directory=None, timeout=600,
+                      visibility="private"):
     """Serve a local page that posts the manifest to GitHub, then store the returned App credentials.
 
     Run this on a machine with a browser (or port-forward 8788) while signed in to GitHub as the account
@@ -544,7 +548,9 @@ def run_manifest_flow(name="cipool", org=None, port=8788, open_browser=True, htt
     """
     state = secrets.token_urlsafe(16)
     redirect = f"http://127.0.0.1:{port}/callback"
-    manifest = app_manifest(name, redirect)
+    if visibility not in ("private", "public"):
+        raise ValueError("Choose private (single-owner) or public (cross-account) App visibility.")
+    manifest = app_manifest(name, redirect, public=visibility == "public")
     target = (f"https://github.com/organizations/{org}/settings/apps/new" if org else "https://github.com/settings/apps/new")
     result = {}
     done = threading.Event()
@@ -563,8 +569,11 @@ def run_manifest_flow(name="cipool", org=None, port=8788, open_browser=True, htt
             q = urllib.parse.parse_qs(u.query)
             if u.path == "/":
                 man = html.escape(json.dumps(manifest), quote=True)
-                self._page(f"<h2>Create the cipool GitHub App</h2><p>You will be asked to confirm on github.com. "
-                           f"Be signed in as the account that should own the App.</p>"
+                visibility_text = ("Public: other GitHub account owners can install this shared App."
+                                   if visibility == "public" else "Private: only the App owner can install this App.")
+                self._page(f"<h2>Create the cipool GitHub App</h2><p>{visibility_text} Each account owner separately "
+                           f"chooses which repositories to include during installation. Be signed in as the account "
+                           f"that should own the App.</p>"
                            f"<form method=post action='{html.escape(target)}?state={state}'>"
                            f"<input type=hidden name=manifest value='{man}'><button style='font:inherit;padding:8px 16px'>Continue to GitHub</button></form>")
             elif u.path == "/callback":
