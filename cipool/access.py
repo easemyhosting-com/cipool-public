@@ -8,7 +8,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-from .github import GHError, REQUEST_TIMEOUT_SECONDS, WriteRefused
+from .github import GHError, WriteRefused, write_budget_seconds
 
 ROLES = {"read": "pull", "write": "push"}
 MAX_GRANTS = 10
@@ -154,14 +154,14 @@ def preview(gh, db, main, selection, *, deadline=None):
 
 
 def apply(gh, db, main, approved, *, stopping=lambda: False, gate=None):
-    """Send the approved invitations. `gate` is the lock the controller takes to begin draining: each send decision
-    checks `stopping` under it and keeps holding it until the whole request is transmitted, so a drain that has begun
-    refuses every write not yet decided, and a drain that begins later returns only after the decided write is sent."""
+    """Send the approved invitations. The optional controller gate yields admission and holds its send lock through
+    transmission. Once drain starts, the gate refuses new sends while shutdown waits for any admitted transmission."""
+    gate = gate if gate is not None else contextlib.nullcontext(True)
     deadline = time.monotonic() + MAX_APPLY_SECONDS
     with _batch_operation(db) as acquired:
         if not acquired:
             raise ScopeChanged("Another invitation batch is in progress. Review a new preview.")
-        return _apply(gh, db, main, approved, stopping, deadline, gate or contextlib.nullcontext())
+        return _apply(gh, db, main, approved, stopping, deadline, gate)
 
 
 def _granted(gh, grant, recipient, expected_recipient_id, deadline):
@@ -209,13 +209,15 @@ def _apply(gh, db, main, approved, stopping, deadline, gate):
     if current != approved:
         raise ScopeChanged("Invitation scope changed. No invitations sent. Review a new preview.")
 
+    write_budget = write_budget_seconds()
+
     def may_send():
-        return not stopping() and deadline - time.monotonic() >= REQUEST_TIMEOUT_SECONDS
+        return not stopping() and deadline - time.monotonic() >= write_budget
 
     @contextlib.contextmanager
     def admit():
         """Serialize final admission with database writers and hold the drain lock through request transmission."""
-        guard_budget = deadline - REQUEST_TIMEOUT_SECONDS - time.monotonic()
+        guard_budget = deadline - write_budget - time.monotonic()
         if guard_budget <= 0:
             gate_context = gate() if callable(gate) else gate
             with gate_context:
@@ -237,8 +239,8 @@ def _apply(gh, db, main, approved, stopping, deadline, gate):
             # The SQLite write guard prevents a CLI or dashboard update from disabling a repository after this query.
             # If a drain starts first it refuses the send; if it starts later it waits until transmission completes.
             gate_context = gate() if callable(gate) else gate
-            with gate_context:
-                yield in_scope and may_send()
+            with gate_context as admitted_by_gate:
+                yield admitted_by_gate and in_scope and may_send()
         finally:
             guard.__exit__(None, None, None)
 
@@ -273,8 +275,8 @@ def _apply(gh, db, main, approved, stopping, deadline, gate):
                                                         permission, gate=admit, deadline=deadline)
             except WriteRefused:
                 blocked = (
-                    f"Invitation apply stopped with less than {REQUEST_TIMEOUT_SECONDS} seconds remaining."
-                    if deadline - time.monotonic() < REQUEST_TIMEOUT_SECONDS
+                    f"Invitation apply stopped with less than {write_budget} seconds remaining."
+                    if deadline - time.monotonic() < write_budget
                     else "Scope changed or the controller is stopping."
                 )
             except GHError as error:

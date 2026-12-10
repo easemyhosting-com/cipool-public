@@ -104,22 +104,26 @@ cipool access plan --grant example-org/project=read
 cipool access apply --grant example-org/project=read
 ```
 
-`apply` displays the checked preview and waits for you to type `INVITE`. Cancel or close the prompt to abandon it.
+`apply` displays the checked preview and waits for you to type `INVITE`. If stdin ends or cannot be read,
+the CLI reports that it could not read confirmation and sends nothing.
 The CLI reports an outcome per repository: `invited` (the recipient accepts it in GitHub), `granted` (GitHub gave an
 organization member or Enterprise Managed User access directly, and CIPool verified the approved role), `failed`,
 `unconfirmed` or `skipped`. It exits with an error unless every outcome is `invited` or `granted`.
 Accept individual invitations in GitHub. See [Onboarding](ONBOARDING.md#optional-collaborator-invitations) for
 eligible repositories and roles.
 
-The dashboard reads candidates with `GET /api/v1/collaborator-invitations`. A POST to the same endpoint with
-`grants` (each with `repo`, `github_id`, and `role`) returns the exact preview and a five-minute token.
+The dashboard reads candidates with `GET /api/v1/collaborator-invitations`. The GET returns HTTP 503 when the
+repository inventory is unavailable. A POST to the same endpoint with `grants` (each with `repo`, `github_id`,
+and `role`) returns the exact preview and a five-minute token.
 POST `{action, preview}`, where `action` is `apply` or `cancel`, to consume the token. Apply returns a result
 for each selected repository with the same outcomes as the CLI, and a scope conflict before any invitation is sent
 returns HTTP 409. A stopping controller answers HTTP 503 and starts no preview or apply. If the first scope check
 times out before any invitation is sent, the endpoint returns HTTP 409 and sends nothing. If a later check times out
 after earlier invitations were confirmed, the endpoint returns HTTP 200 with those results and marks unsent grants
-as `skipped`. If a transmitted request times out without confirmation, its repository is `unconfirmed`. API clients
-must inspect per-repository results before retrying. All POSTs use the standard dashboard origin and `X-CiPool` checks.
+as `skipped`. Each send requires at least 35 seconds in the 75-second apply budget, including up to 5 seconds
+for transmission. If a transmitted request times out without confirmation, its repository is `unconfirmed`. An
+incomplete HTTP 201 response also marks the repository `unconfirmed` and stops the batch. API clients must inspect
+per-repository results before retrying. All POSTs use the standard dashboard origin and `X-CiPool` checks.
 
 ## Readiness report
 

@@ -40,10 +40,11 @@ On a host install without containers, use `cipool` directly instead of `cip`.
 
 **On Kubernetes,** items 1-3 above do not apply. Follow the [Kubernetes guide](guides/controller-kubernetes.md)
 instead: the SSH key and `known_hosts` go in the `cipool-ssh` Secret, token files in `cipool-tokens`, and the
-Tailscale key in `cipool-tailscale-auth`. Define the helper against the pod:
+Tailscale key in `cipool-tailscale-auth`. Define the helper against the pod. The `-i` flag forwards input for
+the `cip access apply` confirmation prompt.
 
 ```sh
-cip() { kubectl -n cipool exec deployment/cipool -c cipool -- cipool "$@"; }
+cip() { kubectl -n cipool exec -i deployment/cipool -c cipool -- cipool "$@"; }
 ```
 
 Where a later section says to seed the private volume or runs `docker compose`, use the Kubernetes step it links to:
@@ -306,15 +307,19 @@ without setting a main account.
      role, CIPool sends nothing more from the batch and marks the rest as skipped.
    - **Failed** or **Skipped**: nothing was granted for that repository.
 
-This action sends real GitHub invitations after confirmation even when routing is in dry run. Preview checks and
-apply each have a 75-second budget; the time you spend at the CLI's `INVITE` prompt is outside both budgets. Apply
-starts no new invitation unless 30 seconds remain for GitHub's response. If scope times out before the first send,
-the dashboard returns HTTP 409 with no invitation sent. If a later check times out after earlier results, the
-dashboard returns those per-repository results and marks unsent repositories as skipped. If a sent request times
-out before GitHub confirms it, that repository is unconfirmed; check GitHub before retrying. A stopping controller
-refuses new dashboard previews and applies, and its stop grace period (`stop_grace_s`) waits for active dashboard
-applies to report. CLI applies do not receive the controller's drain state or send gate, so stop or wait for separate
-CLI batches before stopping the controller. See [the command reference](REFERENCE.md#collaborator-invitations).
+Confirming this action writes to GitHub even when routing is in dry run. Preview checks and apply each have a
+75-second budget. Time spent at the CLI's `INVITE` prompt is outside both budgets. Each send requires at least
+35 seconds in the apply budget, allowing 5 seconds to transmit and reserving 30 seconds for GitHub's response.
+If scope times out before the first send, the dashboard returns HTTP 409 with no invitation sent. If a later check
+times out after earlier results, the dashboard reports those results and marks unsent repositories as skipped.
+If a sent request times out before GitHub confirms it, that repository is unconfirmed. The dashboard keeps the
+reviewed recipient and repositories visible if it cannot confirm the apply result. Check GitHub before retrying.
+
+A stopping controller refuses new dashboard previews and applies. The stop grace period (`stop_grace_s`) bounds how
+long it waits for an admitted send and for active dashboard applies to report. If shutdown interrupts an apply
+before its results reach the dashboard, check GitHub for pending invitations and verify the recipient's repository
+access before retrying. CLI applies do not receive the controller's drain state or send gate, so stop or wait for
+separate CLI batches before stopping the controller. See [the command reference](REFERENCE.md#collaborator-invitations).
 
 ## Troubleshooting
 

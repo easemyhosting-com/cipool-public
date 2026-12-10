@@ -9,9 +9,10 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from cipool import access
+from cipool import access, github
 from cipool.github import GH, GHError, WriteRefused
-from test_cipool import FakeTokens, add_repo
+from test_cipool import FakeTokens, add_repo, make_engine
+from test_github_client import Loopback
 
 
 READ = {"repo": "alice/api", "github_id": 101, "role": "read"}
@@ -181,7 +182,15 @@ class Access(unittest.TestCase):
         with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted|deadline"):
             self.db.q(query, deadline=started + 0.02)
         self.assertLess(time.monotonic() - started, 0.5)
-        self.assertEqual(self.db.q("SELECT 1 AS value"), [{"value": 1}])
+        # Use enough VM steps to invoke the progress handler if it was left installed.
+        recovery_query = query.replace("100000000", "1000")
+        self.assertEqual(self.db.q(recovery_query), [{"sum(n)": 500500}])
+
+    def test_database_query_rechecks_deadline_after_fetch(self):
+        # A short query finishes without invoking the progress handler.
+        with patch("cipool.db.time.monotonic", side_effect=[0, 0, 0, 2]):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "query deadline reached"):
+                self.db.q("SELECT 1", deadline=1)
 
     def test_database_scope_failure_preserves_earlier_invitation_results(self):
         approved = self.preview(READ, WRITE)
@@ -259,6 +268,16 @@ class Access(unittest.TestCase):
             with self.assertRaisesRegex(access.ScopeChanged, "No invitations sent"):
                 access.apply(self.gh, self.db, RECIPIENT, approved, stopping=stopping)
         self.assertEqual(self.transport.writes, [])
+
+    def test_apply_reserves_time_for_transmission_and_response(self):
+        approved = self.preview(READ, WRITE)
+        now = [0]
+        self.transport.on_write = lambda: now.__setitem__(0, access.MAX_APPLY_SECONDS - 34)
+        with patch("cipool.access.time.monotonic", side_effect=lambda: now[0]):
+            results = access.apply(self.gh, self.db, RECIPIENT, approved)
+        self.assertEqual([row["outcome"] for row in results], ["invited", "skipped"])
+        self.assertIn("35 seconds remaining", results[1]["detail"])
+        self.assertEqual([name for name, _ in self.transport.writes], [READ["repo"]])
 
     def test_organization_can_select_write_explicitly(self):
         approved = self.preview(READ | {"role": "write"})
@@ -351,6 +370,53 @@ class Access(unittest.TestCase):
         self.assertEqual([row["outcome"] for row in results], ["unconfirmed", "skipped"])
         self.assertEqual([name for name, _ in self.transport.writes], [READ["repo"]])
 
+    def apply_with_truncated_reply(self, raw, *grants):
+        def respond(server, conn):
+            server.request(conn)
+            conn.sendall(raw)
+
+        approved = self.preview(*grants)
+        server = Loopback(self, respond)
+        puts = []
+
+        def transport(method, url, headers, body):
+            if method != "PUT":
+                return self.transport(method, url, headers, body)
+            puts.append(urlsplit(url).path)
+            if len(puts) > 1:
+                return self.transport(method, url, headers, body)
+            return github._urllib_transport(method, url, headers, body, deadline=time.monotonic() + 5)
+
+        self.gh.transport = transport
+        with patch.object(github.urllib.request, "getproxies", return_value={}):
+            results = access.apply(self.gh, self.db, RECIPIENT, approved)
+        return results, puts, bytes(server.received)
+
+    def test_truncated_201_stops_batch_before_second_put(self):
+        results, puts, received = self.apply_with_truncated_reply(
+            b"HTTP/1.1 201 X\r\nContent-Length: 100\r\n\r\n{}", READ, WRITE)
+        self.assertEqual([row["outcome"] for row in results], ["unconfirmed", "skipped"])
+        self.assertEqual(results[0]["detail"], "HTTP 201 GitHub response was incomplete")
+        self.assertEqual(puts, [f"/repos/{READ['repo']}/collaborators/{RECIPIENT}"])
+        self.assertIn(f"PUT {puts[0]}".encode(), received)
+
+    def test_truncated_429_pauses_next_grant_for_same_credential(self):
+        second = READ | {"repo": "alice/extra", "github_id": 103}
+        add_repo(self.db, second["repo"])
+        self.db.x("UPDATE repos SET github_id=? WHERE full_name=?", (second["github_id"], second["repo"]))
+        self.repos[second["repo"]] = self.repos[READ["repo"]] | {
+            "id": second["github_id"], "full_name": second["repo"],
+        }
+        with patch("cipool.github.time.time", return_value=1000):
+            results, puts, received = self.apply_with_truncated_reply(
+                b"HTTP/1.1 429 X\r\nContent-Length: 100\r\nRetry-After: 47\r\n\r\nprivate-body",
+                READ, second)
+        self.assertEqual(self.gh.backoff_until[self.gh.bucket("alice")], 1047)
+        self.assertEqual([row["outcome"] for row in results], ["failed", "skipped"])
+        self.assertTrue(all("private-body" not in row["detail"] for row in results))
+        self.assertEqual(puts, [f"/repos/{READ['repo']}/collaborators/{RECIPIENT}"])
+        self.assertIn(f"PUT {puts[0]}".encode(), received)
+
     def test_204_with_verified_role_is_a_direct_grant(self):
         def grant_directly(name, permission, role_name, user_id, push):
             def write():
@@ -380,14 +446,22 @@ class Access(unittest.TestCase):
 
     def test_204_with_a_replaced_repository_is_unconfirmed(self):
         original = self.repos[READ["repo"]].copy()
-        for change in ({"id": 999}, {"owner": original["owner"] | {"id": 999}}):
+        def grant_after_change(change):
+            self.repos[READ["repo"]].update(change)
+            self.transport.permissions[READ["repo"]] = {
+                "permission": "read", "role_name": "read",
+                "user": {"id": 30, "permissions": {"push": False}},
+            }
+
+        for change, outcome in (({}, "granted"), ({"id": 999}, "unconfirmed"),
+                                ({"owner": original["owner"] | {"id": 999}}, "unconfirmed")):
             with self.subTest(change=change):
                 self.transport.reset()
-                self.repos[READ["repo"]] = original.copy() | {"owner": original["owner"].copy()}
+                self.repos[READ["repo"]] = original.copy()
                 self.transport.write_responses[READ["repo"]] = (204, None)
-                self.transport.on_write = lambda change=change: self.repos[READ["repo"]].update(change)
+                self.transport.on_write = lambda change=change: grant_after_change(change)
                 result = access.apply(self.gh, self.db, RECIPIENT, self.preview(READ))
-                self.assertEqual(result[0]["outcome"], "unconfirmed")
+                self.assertEqual(result[0]["outcome"], outcome)
 
     def test_unconfirmed_201_stops_the_rest_of_the_batch(self):
         last = {"repo": "bob/extra", "role": "write", "github_id": 103}
@@ -464,6 +538,7 @@ class Access(unittest.TestCase):
             def __enter__(self):
                 gate.acquire()
                 held.append("decide")
+                return True
 
             def __exit__(self, *exc):
                 gate.release()
@@ -475,6 +550,24 @@ class Access(unittest.TestCase):
         self.assertEqual(held[-2:], [True, ("drain finished before the send", False)])
         drains[0].join(5)
         self.assertFalse(gate.locked())  # released once the request is sent
+
+    def test_contended_invitation_send_gate_refuses_put_without_drain(self):
+        engine, db, *_ = make_engine()
+        self.addCleanup(db.close)
+        approved = self.preview(READ)
+        invite = self.gh.invite_collaborator
+
+        def invite_while_contended(*args, **kwargs):
+            with engine._invitation_send_lock:
+                self.assertFalse(engine.draining.is_set())
+                return invite(*args, **kwargs)
+
+        with patch.object(self.gh, "invite_collaborator", side_effect=invite_while_contended) as attempted:
+            with self.assertRaisesRegex(access.ScopeChanged, "No invitations sent"):
+                access.apply(self.gh, self.db, RECIPIENT, approved, stopping=engine.draining.is_set,
+                             gate=engine.invitation_send_gate)
+        attempted.assert_called_once()
+        self.assertEqual(self.transport.writes, [])
 
     def test_stopping_between_grants_skips_their_reads(self):
         approved = self.preview(READ, WRITE)
@@ -542,6 +635,20 @@ class Access(unittest.TestCase):
         with self.db.operation("collaborator-invitations"), self.assertRaisesRegex(access.ScopeChanged, "in progress"):
             access.apply(self.gh, self.db, RECIPIENT, approved)
         self.assertEqual(self.transport.writes, [])
+
+    def test_apply_error_propagates_and_releases_operation_lock(self):
+        approved = self.preview(READ)
+
+        def fail_after_acquiring(*args):
+            with self.db.operation("collaborator-invitations", blocking=False) as acquired:
+                self.assertFalse(acquired)
+            raise OSError("apply failed")
+
+        with patch.object(access, "_apply", side_effect=fail_after_acquiring):
+            with self.assertRaisesRegex(OSError, "apply failed"):
+                access.apply(self.gh, self.db, RECIPIENT, approved)
+        results = access.apply(self.gh, self.db, RECIPIENT, approved)
+        self.assertEqual([row["outcome"] for row in results], ["invited"])
 
     def test_preview_store_expires_and_consumes_tokens(self):
         pending = access.PendingPreviews()

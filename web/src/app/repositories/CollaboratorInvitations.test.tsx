@@ -129,6 +129,7 @@ describe("optional collaborator invitations", () => {
     ] } };
     await userEvent.click(button("Send invitations"));
     const results = await screen.findByRole("list", { name: "Invitation results" });
+    expect(screen.getByText("main-user")).toBeVisible();
     expect(results).toHaveTextContent("alice/api · Read · Access granted");
     expect(results).not.toHaveTextContent("awaiting acceptance");
     expect(screen.getByText("bob/worker · Write · Unconfirmed · GitHub did not confirm the approved access.")).toBeVisible();
@@ -140,6 +141,9 @@ describe("optional collaborator invitations", () => {
     controller.routes[path] = { body: { error: "Scope changed. No invitations sent." }, status: 409 };
     await userEvent.click(button("Send invitations"));
     expect(await screen.findByRole("alert")).toHaveTextContent("Scope changed. No invitations sent.");
+    expect(screen.getByText("main-user")).toBeVisible();
+    expect(screen.getByText("alice/api · Read")).toBeVisible();
+    expect(screen.getByText("bob/worker · Write")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
   });
 
@@ -149,6 +153,10 @@ describe("optional collaborator invitations", () => {
     controller.routes[path] = { body: { ok: true } };
     await userEvent.click(button("Send invitations"));
     expect(await screen.findByRole("alert")).toHaveTextContent("Check pending invitations and access in GitHub before retrying.");
+    expect(screen.getByText("main-user")).toBeVisible();
+    expect(screen.getByText("alice/api · Read")).toBeVisible();
+    expect(screen.getByText("bob/worker · Write")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
   });
 
   it("reports an unavailable candidate request", async () => {
