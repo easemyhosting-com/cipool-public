@@ -1,17 +1,18 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/Button";
 import { INPUT } from "@/components/Operations";
 import { Banner } from "@/components/PageHeader";
 import { api, ApiError } from "@/lib/api";
 import {
-  CollaboratorRoleSchema, type CollaboratorRole, type InvitationCandidates, type InvitationPreview, type InvitationResults,
+  CollaboratorRoleSchema, UNCONFIRMED_INVITATION_RESULT, type CollaboratorRole, type InvitationCandidates,
+  type InvitationPreview, type InvitationResults,
 } from "@/lib/collaborator-invitations";
 
 type Step =
   | { kind: "closed" }
   | { kind: "select"; candidates: InvitationCandidates }
-  | { kind: "review"; approved: InvitationPreview }
+  | { kind: "review"; approved: InvitationPreview; cancelRequested?: boolean }
   | { kind: "submitted"; approved: InvitationPreview }
   | { kind: "results"; approved: InvitationPreview; report: InvitationResults };
 
@@ -27,6 +28,11 @@ export function CollaboratorInvitations() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const resultsHeading = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    if (step.kind === "results") resultsHeading.current?.focus();
+  }, [step.kind]);
 
   async function run(work: () => Promise<void>, applying = false) {
     setBusy(true);
@@ -39,7 +45,7 @@ export function CollaboratorInvitations() {
         setError(caught.message);
       } else {
         setError(applying
-          ? "CIPool could not confirm the result. Check pending invitations and access in GitHub before retrying."
+          ? UNCONFIRMED_INVITATION_RESULT
           : "Could not complete the request. Try again.");
       }
     } finally {
@@ -109,13 +115,14 @@ export function CollaboratorInvitations() {
         </ul>
         {step.kind === "review" ? (
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="primary" disabled={busy} onClick={() => void run(async () => {
+            <Button size="sm" variant="primary" disabled={busy || step.cancelRequested} onClick={() => void run(async () => {
               setStep({ kind: "submitted", approved });
-              setStep({ kind: "results", approved, report: await api.applyInvitations(approved.preview) });
+              setStep({ kind: "results", approved, report: await api.applyInvitations(approved) });
             }, true)}>Send invitations</Button>
             <Button size="sm" disabled={busy} onClick={() => void run(async () => {
-              setStep({ kind: "closed" });
+              setStep({ ...step, cancelRequested: true });
               await api.cancelInvitations(approved.preview);
+              setStep({ kind: "closed" });
               setNotice("Canceled. No invitations sent.");
             })}>Cancel</Button>
           </div>
@@ -125,7 +132,9 @@ export function CollaboratorInvitations() {
   } else if (step.kind === "results") {
     content = (
       <>
-        <p>GitHub access results for <strong>{step.approved.recipient}</strong>.</p>
+        <h3 ref={resultsHeading} tabIndex={-1}>
+          GitHub access results for <strong>{step.approved.recipient}</strong>.
+        </h3>
         <ul aria-label="Invitation results" className="grid gap-1 break-all">
           {step.report.results.map((result) => (
             <li key={result.repo}>

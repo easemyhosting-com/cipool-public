@@ -537,21 +537,32 @@ class AccessTests(CLITestCase):
         apply.assert_not_called()
 
     def test_access_apply_requires_confirmation_after_showing_plan(self):
-        for confirmation in ("", "no", EOFError(), RuntimeError("input(): lost sys.stdin"),
-                             OSError("stdin unavailable"), ValueError("stdin closed"), KeyboardInterrupt()):
+        for confirmation in ("", "no", KeyboardInterrupt()):
             with self.subTest(confirmation=confirmation), mock.patch.object(cli.acc, "preview", return_value=self.preview), \
                     mock.patch.object(cli.acc, "apply") as apply, mock.patch("builtins.input") as ui:
                 if isinstance(confirmation, BaseException):
                     ui.side_effect = confirmation
                 else:
                     ui.return_value = confirmation
-                code, out, _ = self.run_cli("access", "apply", *self.grant)
+                code, out, err = self.run_cli("access", "apply", *self.grant)
                 self.assertEqual(code, 0)
                 self.assertRegex(out, r"acct-two/app\s+write")
-                if isinstance(confirmation, (EOFError, RuntimeError, OSError, ValueError)):
-                    self.assertIn("Could not read confirmation. No invitations sent.", out)
-                else:
-                    self.assertIn("Canceled. No invitations sent.", out)
+                self.assertIn("Canceled. No invitations sent.", out)
+                self.assertEqual(err, "")
+                apply.assert_not_called()
+
+    def test_access_apply_exits_on_unreadable_confirmation(self):
+        message = "Could not read confirmation. No invitations sent."
+        for error in (EOFError(), OSError("stdin unavailable"),
+                      RuntimeError("input(): lost sys.stdin"), ValueError("stdin closed")):
+            with self.subTest(error=error), mock.patch.object(cli.acc, "preview", return_value=self.preview), \
+                    mock.patch.object(cli.acc, "apply") as apply, mock.patch("builtins.input", side_effect=error):
+                code, out, err = self.run_cli("access", "apply", *self.grant)
+                # run_cli catches SystemExit before Python can print its string to stderr and exit with status 1.
+                self.assertEqual(code, message)
+                self.assertRegex(out, r"acct-two/app\s+write")
+                self.assertNotIn(message, out)
+                self.assertEqual(err, "")
                 apply.assert_not_called()
 
     def test_access_apply_passes_the_displayed_preview(self):

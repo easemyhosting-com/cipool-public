@@ -307,6 +307,7 @@ class Loopback:
         self.conn = None
         self.closed = False
         self.accepted = threading.Event()
+        self.first_bytes = threading.Event()
         self.eof = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
@@ -364,6 +365,7 @@ class Loopback:
     def drain(self, conn):
         while chunk := conn.recv(65536):
             self.received += chunk
+            self.first_bytes.set()
         self.eof.set()
 
     def close(self):
@@ -420,6 +422,18 @@ class DeadlineTransport(unittest.TestCase):
 
     def serve(self, serve):
         return Loopback(self, serve)
+
+    def assert_received_through_eof(self, server, expected):
+        self.assertTrue(server.accepted.wait(2), "the loopback server did not accept the connection")
+        self.assertTrue(server.eof.wait(2), "the loopback server did not read through EOF")
+        self.assertEqual(bytes(server.received), expected)
+
+    def test_loopback_drain_records_sent_bytes(self):
+        server = self.serve(Loopback.drain)
+        payload = b"loopback drain control"
+        with socket.create_connection(("127.0.0.1", server.port), timeout=2) as client:
+            client.sendall(payload)
+        self.assert_received_through_eof(server, payload)
 
     def test_content_length_response_is_read_to_the_end(self):
         server = self.serve(lambda s, c: (s.request(c), c.sendall(reply(200, b'{"login": "u", "id": 7}'))))
@@ -503,19 +517,41 @@ class DeadlineTransport(unittest.TestCase):
             return server.addresses
         return patch.object(gh_mod._DeadlineConnection, "_addresses", addresses)
 
+    def test_connect_abandons_setup_when_wait_is_interrupted(self):
+        conn = gh_mod._DeadlineConnection("example.invalid", deadline=time.monotonic() + 10,
+                                          before_send=None, cap=1024)
+        self.addCleanup(conn.close)
+        with patch.object(gh_mod, "_Setup") as setup_class, patch.object(gh_mod.threading, "Thread"):
+            setup = setup_class.return_value
+            setup.wait.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                conn.connect()
+        setup.abandon.assert_called_once_with()
+        self.assertIsNone(conn._setup)
+
     def test_slow_connect_leaves_no_time_for_the_response_so_put_is_not_sent(self):
         server = self.serve(Loopback.drain)
-        try:
-            with patch.multiple(gh_mod, REQUEST_TIMEOUT_SECONDS=1.0, GATED_SEND_SECONDS=0.1), \
-                    self.slow_resolver(server, 0.6):
+        resolving, release_resolver = threading.Event(), threading.Event()
+
+        def stalled_resolver(conn):
+            resolving.set()
+            release_resolver.wait(5)
+            return server.addresses
+
+        with patch.multiple(gh_mod, REQUEST_TIMEOUT_SECONDS=1.0, GATED_SEND_SECONDS=0.1), \
+                patch.object(gh_mod._DeadlineConnection, "_addresses", stalled_resolver), \
+                patch.object(socket.socket, "connect", side_effect=AssertionError("unexpected TCP connect")) as connect:
+            try:
                 started = time.monotonic()
                 with self.assertRaises(WriteRefused):
                     self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: True, deadline=started + 1.4)
                 # Reserve 1 second to respond and 0.1 seconds to transmit.
                 self.assertLess(time.monotonic() - started, 0.3 + self.MARGIN)
+            finally:
+                release_resolver.set()
                 self.join_connect_workers()
-        finally:
-            server.close()
+            self.assertTrue(resolving.is_set(), "the connection worker did not reach the resolver")
+            connect.assert_not_called()
         self.assertEqual(bytes(server.received), b"")
 
     def test_send_check_after_connection_setup_refuses_late_put(self):
@@ -524,8 +560,7 @@ class DeadlineTransport(unittest.TestCase):
         with self.assertRaises(WriteRefused):
             self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: next(answers),
                                           deadline=time.monotonic() + 40)
-        server.close()
-        self.assertEqual(bytes(server.received), b"")
+        self.assert_received_through_eof(server, b"")
 
     def test_slow_connect_for_a_read_ends_at_the_deadline(self):
         server = self.serve(Loopback.drain)
@@ -607,8 +642,7 @@ class DeadlineTransport(unittest.TestCase):
         try:
             with patch.object(gh_mod._DeadlineConnection, "_secure", REAL_SECURE):
                 worker.start()
-                self.assertTrue(server.accepted.wait(5))
-                time.sleep(0.1)  # the TLS handshake is now waiting on a silent server, with a 30-second socket timeout
+                self.assertTrue(server.first_bytes.wait(5), "the silent server did not receive the TLS handshake")
                 started = time.monotonic()
                 conn.close()
                 worker.join(2)
@@ -673,23 +707,25 @@ class DeadlineTransport(unittest.TestCase):
 
     def test_send_gate_is_released_on_every_outcome_and_free_while_the_response_is_read(self):
         gate = threading.Lock()
+        gate_released = threading.Event()
         free_while_waiting = []
 
         def admit_with(answer):
             @contextlib.contextmanager
             def admit():
-                with gate:
-                    yield answer
+                try:
+                    with gate:
+                        gate_released.clear()
+                        yield answer
+                finally:
+                    gate_released.set()
             return admit
 
         def answer_after_checking_the_gate(server, conn, reply_bytes):
             server.request(conn)
-            deadline = time.monotonic() + 1
-            while gate.locked() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            free_while_waiting.append(not gate.locked())
+            free_while_waiting.append(gate_released.wait(1))
             if reply_bytes is None:
-                time.sleep(1.5)  # never answers within the request's time
+                server.drain(conn)  # keep the connection open without sending a response
             else:
                 conn.sendall(reply_bytes)
 
@@ -715,8 +751,7 @@ class DeadlineTransport(unittest.TestCase):
             with self.assertRaises(WriteRefused):
                 invite("o", "o/r", "u", "push", gate=admit_with(False), deadline=time.monotonic() + 40)
             self.assertFalse(gate.locked())
-            server.close()
-            self.assertEqual(bytes(server.received), b"")
+            self.assert_received_through_eof(server, b"")
         with self.subTest("socket error while sending"):
             self.serve(Loopback.drain)
             with patch.object(gh_mod._DeadlineConnection, "_secure", lambda conn, sock, setup: Failing(sock)):
@@ -725,12 +760,14 @@ class DeadlineTransport(unittest.TestCase):
             self.assertEqual(caught.exception.status, 0)
             self.assertFalse(gate.locked())
         with self.subTest("timed out waiting for the response"):
-            self.serve(lambda s, c: answer_after_checking_the_gate(s, c, None))
+            gate_released.clear()
+            server = self.serve(lambda s, c: answer_after_checking_the_gate(s, c, None))
             with patch.multiple(gh_mod, REQUEST_TIMEOUT_SECONDS=0.5, GATED_SEND_SECONDS=0.05):
                 with self.assertRaises(GHError) as caught:
                     invite("o", "o/r", "u", "push", gate=admit_with(True), deadline=time.monotonic() + 0.8)
             self.assertEqual(caught.exception.status, 0)
             self.assertFalse(gate.locked())
+            self.assertTrue(server.eof.wait(2), "the timed-out connection was left open")
         self.assertEqual(free_while_waiting, [True, True], "the send gate was held while the response was read")
 
     def test_full_transmission_allowance_preserves_response_reserve(self):

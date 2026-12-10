@@ -337,8 +337,8 @@ def cmd_access(e, a):
         try:
             confirmed = input("Type INVITE to send these invitations: ").strip() == "INVITE"
         except (EOFError, OSError, RuntimeError, ValueError):
-            print("Could not read confirmation. No invitations sent.")
-            return
+            # Unreadable input is a failure, not a cancellation: exit nonzero so scripts do not treat it as done.
+            sys.exit("Could not read confirmation. No invitations sent.")
         except KeyboardInterrupt:
             confirmed = False
         if not confirmed:

@@ -102,6 +102,23 @@ describe("optional collaborator invitations", () => {
     ]);
   });
 
+  it("keeps Cancel available after a network failure and closes after a successful retry", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    vi.mocked(fetch).mockRejectedValueOnce(new TypeError("network unavailable"));
+    await userEvent.click(button("Cancel"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not complete the request.");
+    expect(button("Cancel")).toBeEnabled();
+    expect(button("Send invitations")).toBeDisabled();
+
+    controller.routes[path] = { body: { ok: true } };
+    await userEvent.click(button("Cancel"));
+    expect(await screen.findByText("Canceled. No invitations sent.")).toBeVisible();
+    expect(button("Choose repositories")).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+    expect(controller.posts.slice(1).map(({ body }) => body)).toEqual([{ action: "cancel", preview: "preview-token" }]);
+  });
+
   it("applies only the preview token and reports each result", async () => {
     render(<CollaboratorInvitations />);
     await review();
@@ -114,6 +131,7 @@ describe("optional collaborator invitations", () => {
     expect(await screen.findByRole("list", { name: "Invitation results" }))
       .toHaveTextContent("alice/api · Read · Invited, awaiting acceptance (#1)");
     expect(screen.getByText("bob/worker · Write · Failed · HTTP 422")).toBeVisible();
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "GitHub access results for main-user." }));
     expect(controller.posts[1]?.body).toEqual({ action: "apply", preview: "preview-token" });
     controller.routes[path] = { body: candidates };
     await userEvent.click(button("Start another invitation batch"));
@@ -157,6 +175,15 @@ describe("optional collaborator invitations", () => {
     expect(screen.getByText("alice/api · Read")).toBeVisible();
     expect(screen.getByText("bob/worker · Write")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
+  });
+
+  it("shows the existing error banner when an approved grant is missing from the report", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    controller.routes[path] = { body: { results: [{ repo: "alice/api", role: "read", outcome: "granted" }] } };
+    await userEvent.click(button("Send invitations"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("CIPool could not confirm the result.");
+    expect(screen.queryByRole("list", { name: "Invitation results" })).not.toBeInTheDocument();
   });
 
   it("reports an unavailable candidate request", async () => {

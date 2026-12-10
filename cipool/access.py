@@ -270,6 +270,8 @@ def _apply(gh, db, main, approved, stopping, deadline, gate):
                 blocked = f"Invitation scope could not be confirmed. {error}"
         if blocked is None:
             try:
+                # GitHub offers no create-only or conditional collaborator write, so a grant added after the last
+                # check above can still be replaced by this PUT. This residual risk is recorded in ROADMAP.md.
                 permission = ROLES[grant.role] if grant.owner_type == "Organization" else None
                 status, invite = gh.invite_collaborator(grant.owner, grant.repo, approved.recipient,
                                                         permission, gate=admit, deadline=deadline)
@@ -280,9 +282,11 @@ def _apply(gh, db, main, approved, stopping, deadline, gate):
                     else "Scope changed or the controller is stopping."
                 )
             except GHError as error:
+                # A 4xx means GitHub refused the request and wrote nothing. Any other error may have written an
+                # invitation, so stop the batch; grants after it are reported as skipped.
                 outcome = "failed" if 400 <= error.status < 500 else "unconfirmed"
                 result.update(outcome=outcome, detail=str(error))
-                if error.status == 201:
+                if outcome == "unconfirmed":
                     blocked = "A previous invitation could not be confirmed."
             else:
                 invitation_id = _object_id(invite)
@@ -301,7 +305,9 @@ def _apply(gh, db, main, approved, stopping, deadline, gate):
                     # Organization members and Enterprise Managed Users get access directly, without an invitation.
                     result.update(outcome="granted")
                 else:
+                    # The PUT may have changed access that CIPool cannot confirm, so send nothing more.
                     result.update(outcome="unconfirmed", detail="GitHub did not confirm the approved access.")
+                    blocked = "A previous grant could not be confirmed."
         if blocked is not None and "outcome" not in result:
             if not results:
                 raise ScopeChanged(f"No invitations sent. {blocked}")

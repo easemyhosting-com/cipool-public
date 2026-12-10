@@ -755,14 +755,22 @@ class CollaboratorInvitations(Base):
         try:
             # Released within the grace period: stop() returns once the response has been written.
             poster, responses = apply(previews[0])
-            stop_results, stopped = [], threading.Event()
+            stop_results, stopped, draining = [], threading.Event(), threading.Event()
+            real_begin_drain = self.e.begin_drain
+
+            def begin_drain(deadline):
+                draining.set()
+                return real_begin_drain(deadline=deadline)
+
             stopper = threading.Thread(target=lambda: (stop_results.extend(Service(self.e, stop_grace_s=5).stop()),
                                                          stopped.set()))
             threads.append(stopper)
-            stopper.start()
-            self.assertFalse(stopped.wait(0.1), "stop returned while the response was blocked")
-            release.set()
-            stopper.join(5)
+            with patch.object(self.e, "begin_drain", side_effect=begin_drain):
+                stopper.start()
+                self.assertTrue(draining.wait(2), "stop did not begin draining")
+                self.assertFalse(stopped.wait(0.1), "stop returned while the response was blocked")
+                release.set()
+                stopper.join(5)
             self.assertTrue(stopped.is_set())
             self.assertEqual(stop_results, [])
             poster.join(5)
@@ -775,13 +783,20 @@ class CollaboratorInvitations(Base):
             writing.clear()
             release.clear()
             poster, responses = apply(previews[1])
-            stop_results, stopped = [], threading.Event()
-            stopper = threading.Thread(target=lambda: (stop_results.extend(
-                Service(self.e, stop_grace_s=0.3).stop()), stopped.set()))
+            stop_results, stop_elapsed, stopped = [], [], threading.Event()
+            svc = Service(self.e, stop_grace_s=0.3)
+
+            def stop():
+                started = time.monotonic()
+                stop_results.extend(svc.stop())
+                stop_elapsed.append(time.monotonic() - started)
+                stopped.set()
+
+            stopper = threading.Thread(target=stop)
             threads.append(stopper)
             stopper.start()
-            self.assertFalse(stopped.wait(0.1), "stop returned before the grace period elapsed")
             self.assertTrue(stopped.wait(2))
+            self.assertGreaterEqual(stop_elapsed[0], svc.stop_grace_s, "stop returned before the grace period elapsed")
             self.assertEqual(stop_results, ["collaborator invitations"])
             self.assertEqual(self.e._active_invitation_applies, 1)
             release.set()

@@ -302,10 +302,12 @@ without setting a main account.
      the repository and role before accepting.
    - **Access granted**: GitHub gave access directly, and CIPool confirmed the recipient now has the approved role.
      There is nothing to accept.
-   - **Unconfirmed**: CIPool could not confirm what GitHub did. Check pending invitations and access in GitHub
-     before retrying. If GitHub returned an invitation that did not match the approved repository, recipient and
-     role, CIPool sends nothing more from the batch and marks the rest as skipped.
-   - **Failed** or **Skipped**: nothing was granted for that repository.
+   - **Unconfirmed**: CIPool could not confirm what GitHub did, for example after a lost response, a server error,
+     an invitation that did not match the approved repository, recipient and role, or access it could not verify
+     after a 204. Check pending invitations and access in GitHub before retrying. CIPool sends nothing more from the
+     batch and marks the rest as skipped.
+   - **Failed**: GitHub refused that request and wrote nothing. The batch continues with the next repository.
+   - **Skipped**: a previous result stopped the batch before this repository was sent. Nothing was granted for it.
 
 Confirming this action writes to GitHub even when routing is in dry run. Preview checks and apply each have a
 75-second budget. Time spent at the CLI's `INVITE` prompt is outside both budgets. Each send requires at least

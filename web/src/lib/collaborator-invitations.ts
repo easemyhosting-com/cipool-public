@@ -28,3 +28,16 @@ export type InvitationSelection = z.infer<typeof RepositoryIdentitySchema> & z.i
 export type InvitationCandidates = z.infer<typeof InvitationCandidatesSchema>;
 export type InvitationPreview = z.infer<typeof InvitationPreviewSchema>;
 export type InvitationResults = z.infer<typeof InvitationResultsSchema>;
+
+export const UNCONFIRMED_INVITATION_RESULT =
+  "CIPool could not confirm the result. Check pending invitations and access in GitHub before retrying.";
+
+export function validateInvitationResults(approved: InvitationPreview, report: InvitationResults): InvitationResults {
+  const grantKey = ({ repo, role }: z.infer<typeof GrantSchema>) => JSON.stringify([repo, role]);
+  const remaining = new Set(approved.grants.map(grantKey));
+  if (report.results.length !== approved.grants.length ||
+      !report.results.every((result) => remaining.delete(grantKey(result))) || remaining.size > 0) {
+    throw new Error(UNCONFIRMED_INVITATION_RESULT);
+  }
+  return report;
+}

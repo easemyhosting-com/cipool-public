@@ -344,16 +344,36 @@ class Access(unittest.TestCase):
             self.preview(READ)
         self.assertEqual(self.transport.writes, [])
 
-    def test_apply_reports_partial_failure_and_unknown_results(self):
-        for response, outcome in (((422, {}), "failed"), ((204, None), "unconfirmed"), ((200, {}), "unconfirmed"),
-                                  (GHError(0, "GitHub connection failed"), "unconfirmed"),
-                                  (GHError(0, "GitHub response was incomplete"), "unconfirmed")):
+    def test_apply_continues_after_a_4xx_refusal(self):
+        self.transport.write_responses[READ["repo"]] = (422, {})
+        results = access.apply(self.gh, self.db, RECIPIENT, self.preview(READ, WRITE))
+        self.assertEqual([result["outcome"] for result in results], ["failed", "invited"])
+        self.assertEqual([result["role"] for result in results], ["read", "write"])
+        self.assertEqual(self.transport.writes, [(READ["repo"], {"permission": "pull"}), (WRITE["repo"], None)])
+
+    def test_apply_stops_after_an_unconfirmed_invitation_error(self):
+        for response in ((503, {}), GHError(0, "GitHub connection failed"),
+                         GHError(0, "GitHub response was incomplete")):
             with self.subTest(response=response):
-                self.transport.pending.clear()
+                self.transport.reset()
                 self.transport.write_responses[READ["repo"]] = response
                 results = access.apply(self.gh, self.db, RECIPIENT, self.preview(READ, WRITE))
-                self.assertEqual([result["outcome"] for result in results], [outcome, "invited"])
+                self.assertEqual([result["outcome"] for result in results], ["unconfirmed", "skipped"])
                 self.assertEqual([result["role"] for result in results], ["read", "write"])
+                self.assertEqual(self.transport.writes, [(READ["repo"], {"permission": "pull"})])
+
+    def test_apply_stops_after_an_unconfirmed_grant(self):
+        for status in (204, 200):
+            with self.subTest(status=status):
+                self.transport.reset()
+                self.transport.permission_failures.clear()
+                self.transport.write_responses[READ["repo"]] = (status, None if status == 204 else {})
+                self.transport.on_write = lambda: self.transport.permission_failures.update({READ["repo"]: 403})
+                results = access.apply(self.gh, self.db, RECIPIENT, self.preview(READ, WRITE))
+                self.assertEqual([result["outcome"] for result in results], ["unconfirmed", "skipped"])
+                self.assertEqual([result["role"] for result in results], ["read", "write"])
+                self.assertEqual(results[1]["detail"], "A previous grant could not be confirmed.")
+                self.assertEqual(self.transport.writes, [(READ["repo"], {"permission": "pull"})])
 
     def test_incomplete_response_after_a_confirmed_invitation_keeps_the_report(self):
         self.transport.write_responses[WRITE["repo"]] = GHError(0, "GitHub response was incomplete")
@@ -438,7 +458,11 @@ class Access(unittest.TestCase):
                 results = access.apply(self.gh, self.db, RECIPIENT, approved)
                 self.assertEqual(results[0]["outcome"], outcome)
                 self.assertNotIn("invitation", results[0])
-                self.assertEqual(results[1]["outcome"], "invited")
+                self.assertEqual(results[1]["outcome"], "invited" if outcome == "granted" else "skipped")
+                expected_writes = [(READ["repo"], {"permission": "pull"})]
+                if outcome == "granted":
+                    expected_writes.append((WRITE["repo"], None))
+                self.assertEqual(self.transport.writes, expected_writes)
         self.transport.reset()
         self.transport.write_responses[READ["repo"]] = (204, None)
         self.transport.on_write = lambda: self.transport.permission_failures.__setitem__(READ["repo"], 502)
