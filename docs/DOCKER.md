@@ -375,9 +375,12 @@ process's client has ended. The CLI's refusal names the client's process group. 
 2. Send `kill -TERM -- -PID`, then wait about 10 seconds (the controller's own forced stop waits the same).
 3. Run the check from step 1 again. Only if the same launch processes are still listed, send `kill -KILL -- -PID`.
 4. Confirm the group is gone: `kill -0 -- -PID` must report no such process. If the group still exists but step 1
-   no longer lists this runner's launch, another group has the same number: do not signal it or wait for it to
-   exit. Run the unblock again either way: the CLI rechecks the recorded client's identity and reports any
-   remaining settling window.
+   no longer lists this runner's launch, you cannot tell from that alone whether another process of the original
+   launch is still in it or the number now belongs to an unrelated group. Do not signal it. Treat the launch as
+   unresolved until you have confirmed that none of the group's members belongs to it, for example from their
+   commands, parents and start times (`ps -o pid,pgid,ppid,lstart,command -A | awk -v g=PID '$2 == g'`). The CLI
+   cannot settle this for you: it rechecks only the recorded client's PID and start time, not the rest of the group.
+   Run the unblock again once the group is gone or confirmed unrelated; it reports any remaining settling window.
 
 The runtime may still create the runner after the client ends. If no controller has recorded the client's exit, the
 CLI opens one more launch window (`spawn_grace_s` × 2) from when it first sees the client gone and keeps the slot
@@ -463,11 +466,19 @@ controller's starts when it sees its local launch client exit, and is dated from
 than the worker's view, which the extra poll is meant to cover (unverified over real SSH). Do not treat them as one
 shared expiry. Every runtime call it makes is bounded by `timeout -k 5 30` when the worker's `timeout` accepts those flags
 (coreutils does; a BusyBox build without `-k` falls back, and BusyBox is unverified), or else by `perl`; on a worker with
-neither, the launch is refused before anything starts and the worker shows an error naming the missing tools. Whether it
-outlives the controller depends on how the controller stops. On a local worker, the shipped supervisors (systemd,
-Compose, Kubernetes) end the launch client, and the watchdog with it. A terminal controller stopped with Ctrl-C leaves
-both running ([stopping](#stopping)). On an SSH worker, the watchdog ignores the dropped session's SIGHUP and keeps
-running. It is a partial bound, not a guaranteed deadline, and it is unverified on real workers.
+neither, the launch is refused before anything starts and the worker shows an error naming the missing tools. The
+deadline is read from the worker's clock (`date +%s`, which GNU, BSD and BusyBox `date` print), not from a timer
+process, so a wall-clock step on the worker moves it by the size of the step. A worker whose `date` cannot print epoch
+seconds is refused at launch the same way (its stderr names `date`; the controller shows the bounding-tool message).
+Whether it outlives the controller depends on how the controller stops. On a local worker, the shipped supervisors
+(systemd, Compose, Kubernetes) end the launch client, and the watchdog with it. A terminal controller stopped with
+Ctrl-C leaves both running ([stopping](#stopping)). An operator's forced unblock signals the launch client's process
+group. Where `perl` works, the watchdog first moves to its own process group and survives that stop. On a worker with
+a usable `timeout -k` but no `perl`, nothing can move it, so the forced stop ends the watchdog too: a container the
+runtime creates after that stop gets no worker-side deadline and depends on controller cleanup (the slot stays
+reserved for a fresh launch window and a later reap removes it). Install `perl` on such a worker if that matters. On
+an SSH worker, the watchdog ignores the dropped session's SIGHUP and keeps running. It is a partial bound, not a
+guaranteed deadline, and it is unverified on real workers.
 
 To check what you are pinning: `docker buildx imagetools inspect ghcr.io/OWNER/cipool-runner@sha256:DIGEST`
 (platforms, provenance, SBOM) and `gh attestation verify

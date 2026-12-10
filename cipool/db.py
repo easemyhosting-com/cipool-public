@@ -276,8 +276,13 @@ class DB:
     _TRANSACTION_KEYWORD = re.compile(r"(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b", re.IGNORECASE)
     # The only statements atomic() runs: DML (including RETURNING and a leading WITH) and DDL, which SQLite rolls back
     # with the rest of the batch. PRAGMA, ATTACH, DETACH, VACUUM and the like change connection state or cannot run in a
-    # transaction, so a failed batch could not undo them.
-    _ROLLBACK_SAFE_KEYWORD = re.compile(r"(INSERT|UPDATE|DELETE|REPLACE|WITH|CREATE|DROP|ALTER)\b", re.IGNORECASE)
+    # transaction, so a failed batch could not undo them. A WITH statement counts as DML only when the statement after
+    # its common table expressions is one: WITH ... SELECT is a query and is refused.
+    _DML_KEYWORD = re.compile(r"(INSERT|UPDATE|DELETE|REPLACE)\b", re.IGNORECASE)
+    _DDL_KEYWORD = re.compile(r"(CREATE|DROP|ALTER)\b", re.IGNORECASE)
+    _WITH_KEYWORD = re.compile(r"WITH\b", re.IGNORECASE)
+    _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+    _QUOTE_CLOSE = {"'": "'", '"': '"', "`": "`", "[": "]"}
 
     @staticmethod
     def _statement_start(sql):
@@ -311,24 +316,98 @@ class DB:
         return i is not None and cls._TRANSACTION_KEYWORD.match(sql, i) is not None
 
     @classmethod
+    def _with_body_keyword(cls, sql, i):
+        """The keyword of the statement that the WITH clause at `sql[i]` introduces, upper-cased, or None.
+
+        A linear scan that skips comments, quoted strings and identifiers ('', "", ``, []) and anything inside
+        parentheses (column lists and CTE bodies). Every CTE ends with its parenthesized body, followed by a comma or
+        the statement itself, so the answer is the first word after a top-level ")" other than AS (which follows a
+        column list). A CTE name such as `replace`, which SQLite accepts as an identifier, is never taken for it."""
+        n, depth, after_close = len(sql), 0, False
+        i += 4  # past WITH
+        while i < n:
+            ch = sql[i]
+            if sql.startswith("--", i):
+                i = sql.find("\n", i)
+                if i < 0:
+                    return None
+            elif sql.startswith("/*", i):
+                i = sql.find("*/", i + 2)
+                if i < 0:
+                    return None
+                i += 2
+            elif ch.isspace() or ch == "\ufeff":
+                i += 1
+            elif ch in cls._QUOTE_CLOSE:
+                after_close = after_close and depth > 0
+                close = cls._QUOTE_CLOSE[ch]
+                i += 1
+                while True:
+                    i = sql.find(close, i)
+                    if i < 0:
+                        return None
+                    i += 1
+                    if close != "]" and sql.startswith(close, i):
+                        i += 1  # a doubled quote is part of the string
+                        continue
+                    break
+            elif ch == "(":
+                depth, i = depth + 1, i + 1
+            elif ch == ")":
+                depth, i = depth - 1, i + 1
+                after_close = depth == 0
+            else:
+                word = cls._WORD.match(sql, i)
+                if word is None:
+                    if depth == 0:
+                        after_close = False  # a comma: the next CTE's name follows
+                    i += 1
+                    continue
+                if depth == 0 and after_close:
+                    if word.group().upper() != "AS":
+                        return word.group().upper()
+                    after_close = False
+                i = word.end()
+        return None
+
+    @classmethod
+    def _statement_kind(cls, sql):
+        """'dml' or 'ddl' for a statement a failed atomic() batch rolls back, else None."""
+        i = cls._statement_start(sql)
+        if i is None:
+            return None
+        if cls._DML_KEYWORD.match(sql, i):
+            return "dml"
+        if cls._DDL_KEYWORD.match(sql, i):
+            return "ddl"
+        if cls._WITH_KEYWORD.match(sql, i) and cls._DML_KEYWORD.fullmatch(cls._with_body_keyword(sql, i) or ""):
+            return "dml"
+        return None
+
+    @classmethod
     def _rolls_back(cls, sql):
         """True when `sql` is a statement a failed atomic() batch rolls back: DML or DDL."""
-        i = cls._statement_start(sql)
-        return i is not None and cls._ROLLBACK_SAFE_KEYWORD.match(sql, i) is not None
+        return cls._statement_kind(sql) is not None
 
     def atomic(self, statements):
         """Run (sql, args) statements in one transaction: all commit or none do. Returns each one's row count.
 
         Only DML (INSERT, UPDATE, DELETE, REPLACE, with RETURNING or a leading WITH) and DDL (CREATE, DROP, ALTER) are
-        accepted, and anything else is refused before anything runs. Transaction control (BEGIN, COMMIT, END, ROLLBACK,
-        SAVEPOINT, RELEASE) would end atomic()'s own transaction, and PRAGMA or ATTACH changes are not undone by its
-        rollback."""
+        accepted, and anything else, including WITH ... SELECT, is refused before anything runs. Transaction control
+        (BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT, RELEASE) would end atomic()'s own transaction, and PRAGMA or ATTACH
+        changes are not undone by its rollback.
+
+        A DML statement's count is the rows it changed (SQLite's changes(), read right after it on the same
+        connection), so a WITH-prefixed write reports its real count. A DDL statement's count is -1."""
         statements = list(statements)
+        kinds = []
         for sql, _args in statements:
             if self._starts_with_transaction_control(sql):
                 raise ValueError("DB.atomic does not accept transaction-control statements")
-            if not self._rolls_back(sql):
+            kind = self._statement_kind(sql)
+            if kind is None:
                 raise ValueError("DB.atomic accepts only DML and DDL statements, which roll back together")
+            kinds.append(kind)
         with self._lock:
             c = self._conn()
             try:
@@ -337,10 +416,12 @@ class DB:
                 if not c.in_transaction:
                     c.execute("BEGIN")
                 counts = []
-                for sql, args in statements:
+                for (sql, args), kind in zip(statements, kinds):
                     cur = c.execute(sql, args)
-                    cur.fetchall()  # the driver updates rowcount of row-producing DML (RETURNING) only once drained
-                    counts.append(cur.rowcount)
+                    cur.fetchall()  # a row-producing DML statement (RETURNING) completes only once its rows are read
+                    # The driver reports -1 for a WITH-prefixed write, so DML reads SQLite's own count. DDL does not
+                    # reset changes(), which would still hold the previous write's count, so it keeps the driver's -1.
+                    counts.append(c.execute("SELECT changes()").fetchone()[0] if kind == "dml" else cur.rowcount)
                 c.commit()
                 return counts
             except BaseException:

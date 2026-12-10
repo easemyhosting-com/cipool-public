@@ -114,10 +114,42 @@ def _end_session_or_fail(test, sid):
 def _wait_session_exit(test, sid, timeout=15):
     """Wait, bounded, until session `sid` (a launch and the watchdog it started) has no process left."""
     deadline = time.monotonic() + timeout
-    while _session_members(sid):
+    # Each scan gets only the time left, so a stalled `ps` cannot hold the caller past its deadline.
+    while _session_members(sid, timeout=max(0.1, deadline - time.monotonic())):
         if time.monotonic() > deadline:
             test.fail("the watchdog did not exit")
         time.sleep(0.1)
+
+
+def _member_alive(pid, start):
+    """True while `pid` is a live process (not a zombie) that started at `start` (machines.process_start)."""
+    return dict(_process_states()).get(pid, "Z") != "Z" and machines.process_start(pid) == start
+
+
+def _kill_member(pid, start):
+    """Test cleanup: SIGKILL the process `pid` only if it is still the one that started at `start`. Where Linux pidfd
+    exists, identity is checked after the handle is taken and the signal goes through it, so a reused PID is never
+    signalled; elsewhere it is checked again just before the signal."""
+    pidfd_open = getattr(os, "pidfd_open", None)
+    fd = None
+    if pidfd_open is not None:
+        try:
+            fd = pidfd_open(pid)
+        except OSError as error:
+            if error.errno == errno.ESRCH:
+                return
+    try:
+        if not _member_alive(pid, start):
+            return
+        if fd is not None:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def _end_tracked_client(name, process, timeout=10):
@@ -365,10 +397,10 @@ class ExecutorPaths(unittest.TestCase):
         ex.start("r1", "o/r", "SECRETJIT")
         cmd = rec.calls[0][0][2]
         # The watchdog body is passed to `sh -c` as one quoted argument, under perl's setpgrp where perl works.
-        self.assertTrue(cmd.startswith(machines.NEED_BOUND + "; m=$$; { if perl -e 1 >/dev/null 2>&1; then exec perl "
+        self.assertTrue(cmd.startswith(machines.NEED_BOUND + "; " + machines.NEED_CLOCK + "; m=$$; { if perl -e 1 >/dev/null 2>&1; then exec perl "
                                                              "-e 'setpgrp(0, 0); exec @ARGV' sh -c 'm=$1; trap '"))
-        self.assertIn("sleep 4500 & p=$!; q=0; dl=0; r=1; while :; do", cmd)
-        self.assertIn("[ -n \"$p\" ] && kill $p 2>/dev/null' cipool-watchdog \"$m\"; fi; } </dev/null", cmd)
+        self.assertIn("e=$(( $(date +%s) + 4500 )); q=0; dl=0; r=1; while :; do", cmd)
+        self.assertIn("sleep 5; done' cipool-watchdog \"$m\"; fi; } </dev/null", cmd)
         self.assertIn("docker run -i --rm --name r1 ", cmd)
         # The launch shell never cancels the watchdog: only the watchdog's own absence window stands it down.
         self.assertNotIn("kill $w", cmd)
@@ -386,7 +418,7 @@ class ExecutorPaths(unittest.TestCase):
         ex = machines.LocalExecutor({"kind": "local", "container_runtime": "podman"},
                                     {**CFG, "worker_lifetime_watchdog": True, "worker_lifetime_grace_seconds": 60}, rec)
         ex.start("r1", "o/r", "JIT")
-        self.assertIn(f"sleep {machines.MAX_JOB_SECONDS + 60} & p=$!; q=0; dl=0; r=1; while :; do", rec.calls[0][0][2])
+        self.assertIn(f"e=$(( $(date +%s) + {machines.MAX_JOB_SECONDS + 60} )); q=0; dl=0; r=1; while :; do", rec.calls[0][0][2])
         self.assertEqual(machines.worker_lifetime_seconds({**CFG, "worker_lifetime_watchdog": True}),
                          machines.MAX_JOB_SECONDS + 900)
         self.assertIsNone(machines.worker_lifetime_seconds(CFG))
@@ -415,7 +447,7 @@ class ExecutorPaths(unittest.TestCase):
                              {**CFG, "worker_lifetime_watchdog": True}, rec).start("r1", "o/r", "JIT")
         remote = rec.calls[0][0][-1]
         self.assertTrue(remote.startswith(machines.NEED_BOUND))
-        self.assertIn("p=$!; q=0; dl=0; r=1; while :; do", remote)
+        self.assertIn("q=0; dl=0; r=1; while :; do", remote)
 
     def test_stop_paths(self):
         rec = Recorder()
@@ -454,7 +486,8 @@ class RealLaunch(unittest.TestCase):
 
     def test_exit_zero_returns(self):
         p = self.launch(self.proc([0]))
-        p.stdin.write.assert_called_once_with(machines.GATE_OPEN + b"JIT\n")
+        # The gate line goes on its own, then the payload.
+        self.assertEqual(p.stdin.write.call_args_list, [mock.call(machines.GATE_OPEN), mock.call(b"JIT\n")])
         self.assertEqual(self.popen_args.args[0], [*machines.LAUNCH_GATE, "sh", "-c", "docker run x"])
         self.assertEqual(self.popen_args.kwargs["stdout"], subprocess.DEVNULL)
         self.thread.assert_not_called()
@@ -815,10 +848,12 @@ class ForcedClientTermination(unittest.TestCase):
 
     def test_terminate_launch_ends_and_reaps_the_tracked_client(self):
         name = "r-hung"
+        # Registered before the launch: if the client starts but is not marked pending, the assertion below fails and
+        # this cleanup still ends it.
+        self.addCleanup(lambda: [_end_tracked_client(name, p) for p in list(machines._LAUNCH_CLIENTS.get(name, ()))])
         machines.attached_launch(machines._run, ["sleep", "60"], "", name=name)
         self.assertTrue(machines.launch_pending(name))
         process = machines._LAUNCH_CLIENTS[name][0]
-        self.addCleanup(_end_tracked_client, name, process)
         self.assertTrue(machines.terminate_launch(name, wait_s=5))
         self.assertIsNotNone(process.poll())  # reaped, not left a zombie
         self.assertFalse(machines.launch_pending(name))
@@ -907,7 +942,7 @@ class LaunchGate(unittest.TestCase):
         out = os.path.join(tmp, "stdin")
         order = []
         machines.attached_launch(machines._run, ["sh", "-c", f"cat > {shlex.quote(out)}"], "SYNTHETICJIT\n", name="r-gate",
-                                 on_spawn=lambda: order.append(os.path.exists(out)))
+                                 on_spawn=lambda _open_gate: order.append(os.path.exists(out)))
         deadline = time.time() + 5
         while machines.launch_pending("r-gate") and time.time() < deadline:
             time.sleep(0.05)
@@ -921,7 +956,7 @@ class LaunchGate(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         marker = os.path.join(tmp, "ran")
 
-        def fail():
+        def fail(_open_gate):
             raise OSError("cannot record the client")
         with self.assertRaises(OSError):
             machines.attached_launch(machines._run, ["sh", "-c", f": > {shlex.quote(marker)}"], "JIT\n", name="r-gate-fail",
@@ -931,6 +966,61 @@ class LaunchGate(unittest.TestCase):
             time.sleep(0.05)
         self.assertFalse(machines.launch_pending("r-gate-fail"))
         self.assertFalse(os.path.exists(marker))
+
+
+    def test_an_exit_after_a_post_gate_error_is_reported_before_the_mark_is_released(self):
+        # Fluffle on 29b4be0: with no thread to watch the client, the synchronous fallback reaped it and released the
+        # pending mark without reporting when it exited. The report (reaped=True) is not a failure: the raised error is.
+        import threading
+        name = "r-gate-reaped"
+        reports = []
+        with mock.patch.object(machines.threading, "Thread", side_effect=RuntimeError("can't start new thread")):
+            with self.assertRaisesRegex(RuntimeError, "can't start new thread"):
+                machines.attached_launch(machines._run, ["sleep", "60"], "", name=name,
+                                         on_failure=lambda *a, **k: reports.append(("failure", a, k)),
+                                         on_exit=lambda **k: reports.append((k, machines.launch_pending(name))))
+        self.assertEqual(reports, [({"reaped": True, "refused": False}, True)])
+        self.assertFalse(machines.launch_pending(name))
+
+    def test_a_client_stopped_before_the_gate_opened_reports_no_exit(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        reports = []
+
+        def refuse(_open_gate):
+            raise RuntimeError("admission withdrawn")
+        with self.assertRaises(RuntimeError):
+            machines.attached_launch(machines._run, ["sh", "-c", "exit 0"], "JIT\n", name="r-gate-pre",
+                                     on_spawn=refuse, on_exit=lambda **k: reports.append(k))
+        deadline = time.monotonic() + 5
+        while machines.launch_pending("r-gate-pre") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(machines.launch_pending("r-gate-pre"))
+        self.assertEqual(reports, [], "nothing started, so there is no exit to date a window from")
+
+    def test_a_payload_larger_than_the_pipe_buffer_reaches_the_command_intact_on_each_shell(self):
+        """REAL SHELL: each POSIX shell found on this host runs the gate, and `cat` records what the command received.
+        Fluffle question on 29b4be0: could the gate's `read` consume payload bytes past the gate line?"""
+        shells = [path for path in ("/bin/sh", "/bin/dash", "/bin/bash", "/bin/ksh", "/bin/zsh", "/bin/busybox",
+                                    "/usr/bin/dash", "/usr/bin/bash", "/usr/bin/busybox") if os.path.exists(path)]
+        self.assertTrue(shells)
+        payload = "".join(chr(ord("A") + i % 26) for i in range(256 * 1024 + 1)) + "\n"
+        for shell in shells:
+            with self.subTest(shell=shell):
+                tmp = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, tmp, True)
+                out = os.path.join(tmp, "stdin")
+                gate = ((shell, "sh") if shell.endswith("busybox") else (shell,)) + machines.LAUNCH_GATE[1:]
+                name = "r-gate-big-" + os.path.basename(shell)
+                with mock.patch.object(machines, "LAUNCH_GATE", gate):
+                    machines.attached_launch(machines._run, ["sh", "-c", f"cat > {shlex.quote(out)}"], payload,
+                                             name=name)
+                deadline = time.monotonic() + 10
+                while machines.launch_pending(name) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertFalse(machines.launch_pending(name))
+                with open(out) as f:
+                    self.assertEqual(f.read(), payload)
 
 
 class ClientTerminationWithoutWaitid(unittest.TestCase):
@@ -979,7 +1069,6 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
         pid_file = os.path.join(tmp, "member")
         member = f"trap '' TERM; echo $$ > {shlex.quote(pid_file)}; exec sleep 60"
         process = subprocess.Popen(["sh", "-c", f"sh -c {shlex.quote(member)} & wait"], start_new_session=True)
-        self.addCleanup(_end_session_or_fail, self, process.pid)
         process.cipool_reap_lock = __import__("threading").Lock()
         machines._LAUNCH_CLIENTS[name] = [process]
         self.addCleanup(machines._LAUNCH_CLIENTS.pop, name, None)
@@ -989,15 +1078,21 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
             time.sleep(0.02)
         with open(pid_file) as f:
             member_pid = int(f.read())
+        # CodeRabbit and Fluffle on 29b4be0: the leader is reaped before teardown (by terminate_launch, or by the
+        # cleanup above), so its session ID can be reused and a sweep of that session could kill unrelated processes.
+        # The only other process is this member, so it is held by its own identity (PID and start time) instead.
+        member_start = machines.process_start(member_pid)
+        self.assertIsNotNone(member_start)
+        self.addCleanup(_kill_member, member_pid, member_start)
         with mock.patch.object(machines.os, "waitid", side_effect=AttributeError, create=True):
             self.assertTrue(machines.terminate_launch(name, wait_s=1))
         self.assertIsNotNone(process.returncode)
         # Zombie-aware (Fluffle review of 6f734f6): where nothing reaps orphans, the killed member can stay a zombie,
         # which has exited. Only a live member counts as a survivor.
         deadline = time.monotonic() + 5
-        while member_pid in _session_members(process.pid) and time.monotonic() < deadline:
+        while _member_alive(member_pid, member_start) and time.monotonic() < deadline:
             time.sleep(0.02)
-        self.assertNotIn(member_pid, _session_members(process.pid), "a member of the launch outlived the forced stop")
+        self.assertFalse(_member_alive(member_pid, member_start), "a member of the launch outlived the forced stop")
 
     def test_the_group_signals_are_sent_while_the_leader_is_unreaped(self):
         name = "r-no-waitid-kill"
@@ -1030,7 +1125,10 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
         real_killpg, real_run = os.killpg, subprocess.run
 
         def record(pgid, sig):
-            sent.append((sig, time.monotonic()))
+            # Whether the client still ran (it ignored SIGTERM), read without reaping it and without the stalled ps.
+            state = real_run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True, timeout=5)
+            alive = state.returncode == 0 and not state.stdout.strip().startswith("Z")
+            sent.append((sig, time.monotonic(), alive))
             return real_killpg(pgid, sig)
 
         def hung_ps(cmd, *args, **kwargs):
@@ -1038,19 +1136,30 @@ class ClientTerminationWithoutWaitid(unittest.TestCase):
                 time.sleep(kwargs["timeout"])
                 raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
             return real_run(cmd, *args, **kwargs)
-        process = subprocess.Popen(["sh", "-c", "trap '' TERM; exec sleep 60"], start_new_session=True)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        ready = os.path.join(tmp, "trap-installed")
+        # The ignored disposition survives exec, so `sleep` itself ignores SIGTERM.
+        process = subprocess.Popen(["sh", "-c", f"trap '' TERM; : > {shlex.quote(ready)}; exec sleep 60"],
+                                   start_new_session=True)
         process.cipool_reap_lock = __import__("threading").Lock()
         machines._LAUNCH_CLIENTS[name] = [process]
         self.addCleanup(machines._LAUNCH_CLIENTS.pop, name, None)
         self.addCleanup(process.wait)
         self.addCleanup(lambda: process.returncode is None and process.kill())
-        time.sleep(0.2)  # the trap is installed before SIGTERM arrives
+        # CodeRabbit on 29b4be0: a fixed 0.2 s sleep let a busy host deliver SIGTERM before the trap, and the test then
+        # measured a client that died at once. Wait, bounded, for the child to say the trap is installed.
+        deadline = time.monotonic() + 5
+        while not os.path.exists(ready) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(ready), "the client did not install its TERM trap")
         wait_s = 0.5
         with mock.patch.object(machines.os, "waitid", side_effect=AttributeError, create=True), \
                 mock.patch.object(machines.os, "killpg", side_effect=record), \
                 mock.patch.object(machines.subprocess, "run", side_effect=hung_ps):
             self.assertTrue(machines.terminate_launch(name, wait_s=wait_s))
-        self.assertEqual([sig for sig, _ in sent], [signal.SIGTERM, signal.SIGKILL])
+        self.assertEqual([sig for sig, _, _ in sent], [signal.SIGTERM, signal.SIGKILL])
+        self.assertTrue(sent[1][2], "the client ignored SIGTERM, so SIGKILL was what ended it")
         self.assertLess(sent[1][1] - sent[0][1], wait_s + 0.5, "the exit probe outlasted the SIGTERM wait")
 
 
@@ -1132,6 +1241,18 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(calls[0], 2, "the scan is bounded by the caller's budget")
         self.assertLessEqual(calls[1], 3)
 
+    def test_waiting_for_a_session_to_empty_bounds_each_scan_by_the_time_left(self):
+        # CodeRabbit on 29b4be0: the first scan used its own 10 s ps timeout, so a stalled ps held a 1 s wait for 10 s.
+        def stalled_ps(cmd, **kwargs):
+            time.sleep(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        started = time.monotonic()
+        with mock.patch.object(subprocess, "run", side_effect=stalled_ps), \
+                mock.patch.object(os.path, "isdir", return_value=False):  # no /proc, as on macOS
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _wait_session_exit(self, 1, timeout=1)
+        self.assertLess(time.monotonic() - started, 3, "a scan outlasted the caller's deadline")
+
     def test_a_refused_process_handle_falls_back_to_the_membership_recheck(self):
         # CodeRabbit on bd52b0e: pidfd_open failing with ENOSYS (or EPERM) does not mean the process exited.
         member = subprocess.Popen(["sleep", "60"], start_new_session=True)
@@ -1151,8 +1272,18 @@ class TestHelpers(unittest.TestCase):
         # given the same PID could have been scanned and killed.
         result = _launch(self, ["sh", "-c", "exit 3"], timeout=20)
         self.assertEqual(result.returncode, 3)
-        self.assertTrue(machines.process_alive(result.sid), "the session leader was reaped before cleanup scanned it")
-        self.doCleanups()
+        # CodeRabbit on 29b4be0: checked inside each scan, not only before and after teardown, which would also pass if
+        # teardown reaped the anchor right before scanning.
+        unreaped_during_scan = []
+        real_members = _session_members
+
+        def scan(sid, timeout=10):
+            unreaped_during_scan.append(machines.process_alive(result.sid))
+            return real_members(sid, timeout=timeout)
+        with mock.patch(f"{__name__}._session_members", side_effect=scan):
+            self.doCleanups()
+        self.assertTrue(unreaped_during_scan, "cleanup scanned the session")
+        self.assertTrue(all(unreaped_during_scan), "the session leader was reaped before cleanup scanned it")
         self.assertFalse(machines.process_alive(result.sid), "cleanup reaps the session leader after its scan")
 
     def test_session_cleanup_does_not_signal_a_pid_that_left_the_session(self):
@@ -1408,31 +1539,43 @@ class LifecycleFollowups(unittest.TestCase):
     # defines it; the fake `sh` below defines it again for a watchdog started as a fresh `sh -c`.
     KILL_LOG = ("kill() { [ \"$1\" = -0 ] || echo \"kill $*\" >> \"$FAKE_DOCKER_DIR/kills\"; command kill \"$@\"; }")
 
-    def test_watchdog_never_signals_its_timer_pid_after_the_timer_has_gone(self):
-        # CodeRabbit on bd52b0e: once `kill -0` reports the timer gone its PID may be reused, so the stand-down must not
-        # send `kill` to it.
+    def test_the_deadline_does_not_depend_on_a_child_pid_that_can_be_reused(self):
+        # CodeRabbit on 29b4be0: the deadline was a `sleep` child probed with `kill -0`. Once the shell reaped it, the OS
+        # could give its PID to another process, the probe kept succeeding and the deadline never fired. A `sleep` for
+        # the deadline that never ends stands in for that reused PID: the probe sees it alive for as long as it runs.
         tmp = self.tool_dir("#!/bin/sh\necho \"$1\" >> \"$FAKE_DOCKER_DIR/calls\"\n"
                             "[ \"$1\" = run ] && exit 1\nexit 0\n")
         with open(os.path.join(tmp, "sleep"), "w") as f:
-            # Records the timer's PID (the only `sleep 2`); exec keeps that PID.
-            f.write("#!/bin/sh\n[ \"$1\" = 2 ] && echo $$ > \"$FAKE_DOCKER_DIR/timer\"\nexec /bin/sleep \"$@\"\n")
+            f.write("#!/bin/sh\n[ \"$1\" = 2 ] && exec /bin/sleep 600\nexec /bin/sleep \"$@\"\n")
         with open(os.path.join(tmp, "sh"), "w") as f:
             f.write("#!/bin/sh\n[ \"$1\" = -c ] || exec /bin/sh \"$@\"\nbody=$2; shift 2\n"
                     f"exec /bin/sh -c {shlex.quote(self.KILL_LOG)}'; '\"$body\" \"$@\"\n")
         for tool in ("sleep", "sh"):
             os.chmod(os.path.join(tmp, tool), 0o755)
         cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 2,
-                                              late_create_s=1, poll_s=1)
+                                              late_create_s=30, poll_s=1)
         env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
-        result = _launch(self, ["/bin/sh", "-c", self.KILL_LOG + "; " + cmd], input="JIT\n", text=True, env=env,
-                         timeout=20)
-        _wait_session_exit(self, result.sid, timeout=20)
-        self.assertIn("rm", self.lines(os.path.join(tmp, "calls")), "the deadline passed before stand-down")
-        with open(os.path.join(tmp, "timer")) as f:
-            timer = f.read().strip()
-        kills = os.path.join(tmp, "kills")
-        sent = open(kills).read().splitlines() if os.path.exists(kills) else []
-        self.assertNotIn(f"kill {timer}", sent, "a signal went to the PID of a timer that had already exited")
+        _launch(self, ["/bin/sh", "-c", self.KILL_LOG + "; " + cmd], input="JIT\n", text=True, env=env, timeout=20)
+        calls = os.path.join(tmp, "calls")
+        deadline = time.monotonic() + 12
+        while "rm" not in self.lines(calls) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertIn("rm", self.lines(calls), "the deadline waited on a child PID instead of the clock")
+        # With no timer child there is nothing to cancel: the watchdog never signals any PID.
+        self.assertEqual(self.lines(os.path.join(tmp, "kills")), [])
+
+    def test_a_worker_whose_date_cannot_print_epoch_seconds_is_refused_before_anything_starts(self):
+        tmp = self.tool_dir("#!/bin/sh\necho \"$1\" >> \"$FAKE_DOCKER_DIR/calls\"\nexit 0\n")
+        with open(os.path.join(tmp, "date"), "w") as f:
+            f.write("#!/bin/sh\necho '%s'\n")  # a date without %s support prints the format back
+        os.chmod(os.path.join(tmp, "date"), 0o755)
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 60)
+        env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+        refused = subprocess.run(["/bin/sh", "-c", cmd], input="JIT\n", text=True, env=env, capture_output=True,
+                                 timeout=10)
+        self.assertEqual(refused.returncode, machines.NO_BOUND_EXIT)
+        self.assertIn("cannot print epoch seconds", refused.stderr)
+        self.assertEqual(self.lines(os.path.join(tmp, "calls")), [], "nothing is started")
 
     def test_a_forced_stop_of_the_launch_group_leaves_the_watchdog_armed(self):
         # Fluffle on bd52b0e: terminate_launch signals the launch client's process group. The watchdog must not be in
@@ -1473,6 +1616,52 @@ class LifecycleFollowups(unittest.TestCase):
         while "removed" not in self.lines(log) and time.monotonic() < deadline:
             time.sleep(0.1)
         self.assertIn("removed", self.lines(log), "the late container got no deadline after the forced stop")
+
+    def test_without_perl_a_forced_stop_of_the_launch_group_also_ends_the_watchdog(self):
+        # CodeRabbit on 29b4be0: a worker with a usable `timeout -k` but no perl passes the preflight, but nothing can move
+        # its watchdog out of the launch's process group, so terminate_launch's group signal ends it too and a late
+        # container then depends on controller cleanup. This pins that documented limit (docs/DOCKER.md).
+        tmp = self.tool_dir("#!/bin/sh\nd=\"$FAKE_DOCKER_DIR\"\necho \"$1\" >> \"$d/calls\"\ncase \"$1\" in\n"
+                            "  run) exec sleep 60 ;;\n"
+                            "  rm) if [ -e \"$d/created\" ]; then rm -f \"$d/created\"; echo removed >> \"$d/log\"; fi ;;\n"
+                            "  ps) [ -e \"$d/created\" ] && echo abc123 ;;\nesac\nexit 0\n")
+        with open(os.path.join(tmp, "timeout"), "w") as f:
+            f.write("#!/bin/sh\nshift 3; exec \"$@\"\n")  # accepts -k; runs the call in the caller's group
+        os.chmod(os.path.join(tmp, "timeout"), 0o755)
+        for tool in ("sh", "date", "sleep", "rm", "true"):
+            os.symlink(shutil.which(tool, path="/usr/bin:/bin"), os.path.join(tmp, tool))
+        env = {"PATH": tmp, "FAKE_DOCKER_DIR": tmp}
+        self.assertNotEqual(subprocess.run(["sh", "-c", "command -v perl"], env=env).returncode, 0, "perl is hidden")
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 2,
+                                              late_create_s=30, poll_s=1)
+        process = subprocess.Popen([os.path.join(tmp, "sh"), "-c", cmd], stdin=subprocess.PIPE, start_new_session=True,
+                                   env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(process.wait, 10)  # reaped only after the session scan below
+        self.addCleanup(_end_session_or_fail, self, process.pid)
+        process.stdin.write(b"JIT\n")
+        process.stdin.close()
+        calls = os.path.join(tmp, "calls")
+        deadline = time.monotonic() + 10
+        while "run" not in self.lines(calls) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertIn("run", self.lines(calls))
+        members = _session_members(process.pid)
+
+        def shares_the_group(pid):
+            try:
+                return os.getpgid(pid) == process.pid
+            except ProcessLookupError:  # exited between the scan and the check: the poll process is gone, not a mismatch
+                return True
+        self.assertTrue(members and all(shares_the_group(pid) for pid in members),
+                        "without perl the watchdog shares the launch's process group")
+        os.killpg(process.pid, signal.SIGTERM)
+        time.sleep(0.3)
+        with contextlib.suppress(OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+        open(os.path.join(tmp, "created"), "w").close()  # the create the client already sent lands after the stop
+        time.sleep(4)  # past the 2 s deadline
+        self.assertEqual(_session_members(process.pid), [], "the forced stop ended the watchdog with the launch")
+        self.assertNotIn("removed", self.lines(os.path.join(tmp, "log")), "no worker-side deadline is left")
 
     def test_launch_client_identity_distinguishes_a_reused_pid(self):
         process = subprocess.Popen(["sleep", "30"])

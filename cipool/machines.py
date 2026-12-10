@@ -99,6 +99,11 @@ NO_BOUND_MESSAGE = ("worker has neither a timeout that accepts -k nor perl, so t
                     "runtime calls; install coreutils timeout or perl, or turn worker_lifetime_watchdog off")
 NEED_BOUND = (f"if ! {TIMEOUT_WORKS} && ! command -v perl >/dev/null 2>&1; then "
               f"echo {shlex.quote('cipool: ' + NO_BOUND_MESSAGE)} >&2; exit {NO_BOUND_EXIT}; fi")
+# The watchdog's deadline is an epoch second from `date +%s` (GNU, BSD and BusyBox date all print it). A worker whose
+# date cannot is refused the same way, before anything starts: its watchdog could never reach the deadline.
+NO_CLOCK_MESSAGE = "worker date cannot print epoch seconds (date +%s), so the lifetime watchdog cannot keep its deadline"
+NEED_CLOCK = (f"case $(date +%s 2>/dev/null) in ''|*[!0-9]*) "
+              f"echo {shlex.quote('cipool: ' + NO_CLOCK_MESSAGE)} >&2; exit {NO_BOUND_EXIT};; esac")
 # After the launch shell ends, the watchdog keeps reading the runtime this long before it stands down, so a container
 # the runtime creates after the client has exited still gets its deadline. It matches the controller's default launch
 # settle window (spawn_grace_s * 2); the engine passes its own value. The two windows run on different clocks: the
@@ -110,6 +115,11 @@ LATE_CREATE_POLL_SECONDS = 5
 
 class LaunchRefused(RuntimeError):
     """The worker refused the launch before starting anything, for a reason the operator can fix."""
+
+
+class StopUnconfirmed(RuntimeError):
+    """A stop request may have been accepted, but its completion could not be confirmed (a bounded wait ran out, or the
+    request timed out). The runner may still stop because of it, so an exit that follows can be the stop's own."""
 
 
 def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT_LATE_CREATE_SECONDS,
@@ -138,29 +148,31 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
     confirm = (f"c() {{ d=1; while :; do b {engine} rm -f {target} >/dev/null 2>&1; "
                f"o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ] && return 0; "
                f"sleep $d; q=0; [ $d -lt 60 ] && d=$((d*2)); done; }}")
-    # The deadline (sleep $p) sets dl=1 and removes the name then; from that point it is removed again each second for as
-    # long as the launch shell lives, and once more after it ends. After that, a removal runs only when a read finds the
-    # container present or cannot be read (r=1): a name just confirmed absent is not removed again. Stand-down happens
-    # only after the launch shell has ended and the name has been confirmed absent for `late` consecutive seconds:
-    # a late create keeps being watched through the whole window. q counts that absence; a present container, a
-    # failed read or a removal resets it, so absence read before a removal never counts toward stand-down. The first
-    # empty read already counts one poll, so the threshold is two polls past `late`: at least late + poll seconds elapse between the first empty read and stand-down. The deadline is checked again
-    # right after each read, before stand-down is accepted, so a deadline that passes during a read always gets its
-    # removal, and a read in flight delays that removal by at most one bounded call (35 s), well inside the grace.
-    # The first time `kill -0` finds the timer gone, its PID is dropped (p=): the shell may already have reaped it, and
-    # a reused PID must never be signalled. Only a timer still running is killed at stand-down or on SIGTERM.
-    body = (f"m=$1; trap '' HUP; trap '[ -n \"$p\" ] && kill $p 2>/dev/null; exit 0' TERM; {BOUND}; {confirm}; "
-            f"sleep {int(seconds)} & p=$!; q=0; dl=0; r=1; "
+    # The deadline (epoch second e) sets dl=1 and removes the name then; from that point it is removed again each second
+    # for as long as the launch shell lives, and once more after it ends. After that, a removal runs only when a read
+    # finds the container present or cannot be read (r=1): a name just confirmed absent is not removed again.
+    # Stand-down happens only after the launch shell has ended and the name has been confirmed absent for `late`
+    # consecutive seconds: a late create keeps being watched through the whole window. q counts that absence; a present
+    # container, a failed read or a removal resets it, so absence read before a removal never counts toward stand-down.
+    # The first empty read already counts one poll, so the threshold is two polls past `late`: at least late + poll
+    # seconds elapse between the first empty read and stand-down. The deadline is checked again right after each read,
+    # before stand-down is accepted, so a deadline that passes during a read always gets its removal, and a read in
+    # flight delays that removal by at most one bounded call (35 s), well inside the grace.
+    # The deadline is a clock reading, not a timer child: a timer's completion could only be seen by probing its PID,
+    # which the shell may already have reaped and the OS given to another process, so the deadline would be missed. A
+    # wall-clock step moves the deadline by the size of the step; the grace (15 minutes by default) absorbs small ones.
+    # A clock that cannot be read counts as the deadline (t=e), so a broken `date` removes early rather than never.
+    body = (f"m=$1; trap '' HUP; trap 'exit 0' TERM; {BOUND}; {confirm}; "
+            f"e=$(( $(date +%s) + {int(seconds)} )); q=0; dl=0; r=1; "
             f"while :; do "
-            f"if [ $dl = 0 ] && ! kill -0 $p 2>/dev/null; then dl=1; r=1; p=; fi; "
+            f"t=$(date +%s) || t=$e; if [ $dl = 0 ] && [ \"$t\" -ge $e ]; then dl=1; r=1; fi; "
             f"if [ $dl = 1 ] && [ $r = 1 ]; then c; q=0; r=0; fi; "
             f"if kill -0 $m 2>/dev/null; then r=1; sleep 1; continue; fi; "
             f"if o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ]; then q=$((q+{poll})); "
             f"else q=0; r=1; fi; "
-            f"if [ $dl = 0 ] && ! kill -0 $p 2>/dev/null; then dl=1; r=1; p=; continue; fi; "
+            f"t=$(date +%s) || t=$e; if [ $dl = 0 ] && [ \"$t\" -ge $e ]; then dl=1; r=1; continue; fi; "
             f"[ $q -ge {late + 2 * poll} ] && break; "
-            f"sleep {poll}; done; "
-            f"[ -n \"$p\" ] && kill $p 2>/dev/null")
+            f"sleep {poll}; done")
     # The watchdog runs in its own process group where perl can put it there, so a forced stop that signals the launch
     # client's group (terminate_launch) ends the launch but not the watchdog: a container created late still gets its
     # deadline, and the watchdog stands down only after its absence window. It stays in the launch's session. Without a
@@ -168,7 +180,8 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
     watchdog_cmd = f"sh -c {shlex.quote(body)} cipool-watchdog \"$m\""
     watchdog = (f"{{ if perl -e 1 >/dev/null 2>&1; then exec perl -e 'setpgrp(0, 0); exec @ARGV' {watchdog_cmd}; "
                 f"else exec {watchdog_cmd}; fi; }} </dev/null >/dev/null 2>&1 &")
-    return f"{NEED_BOUND}; m=$$; {watchdog} {run_cmd}; s=$?; [ $s -eq {NO_BOUND_EXIT} ] && s=1; exit $s"
+    return (f"{NEED_BOUND}; {NEED_CLOCK}; m=$$; {watchdog} {run_cmd}; s=$?; [ $s -eq {NO_BOUND_EXIT} ] && s=1; "
+            f"exit $s")
 
 
 def validate_runner_config(cfg):
@@ -645,7 +658,9 @@ def terminate_launch(name, wait_s=TERMINATE_WAIT_S, before_signal=None):
 
 # A real launch runs behind this gate: it starts the command only after reading GATE_OPEN on stdin. The caller records
 # the client (on_spawn) before that line is written, so a controller that stops first closes the pipe and the client
-# exits without starting anything. exec keeps the client's PID, group and start time.
+# exits without starting anything. exec keeps the client's PID, group and start time. The gate line is written on its
+# own, before the payload: `read` on a pipe takes one byte at a time up to the newline, so the payload reaches the
+# command intact (checked with a payload larger than the pipe buffer on each shell the tests find).
 LAUNCH_GATE = ("sh", "-c", 'IFS= read -r gate && [ "$gate" = go ] && exec "$@"; exit 1', "cipool-launch")
 GATE_OPEN = b"go\n"
 
@@ -653,11 +668,17 @@ GATE_OPEN = b"go\n"
 def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None, on_exit=None):
     """Run a launch command with `input` on its stdin and leave it attached while the runner works.
 
-    on_exit: called, with no arguments, when the client exits cleanly (status 0) after it was let through the gate, so
-    the caller can record when it ended. A nonzero exit goes to on_failure instead.
+    on_exit: called when the client has exited after it was let through the gate, without a failure for on_failure, so
+    the caller can record when it ended. With no arguments for a clean exit (status 0). With `reaped=True` (and
+    `refused`, whether the launch's preflight refused) when this call stopped and reaped the client after an error
+    that it raised to the caller: that error is the launch's only failure report, and this call only dates the exit.
+    It is called before the pending mark is released, so whoever sees the mark gone finds the exit already reported.
+    A client stopped before the gate opened started nothing and is not reported. A nonzero exit goes to on_failure.
 
-    on_spawn: called once the client is running and tracked but before it may start anything (see LAUNCH_GATE). If it
-    raises, the client is never let through and the error propagates.
+    on_spawn: called with one argument, `open_gate`, once the client is running and tracked but before it may start
+    anything (see LAUNCH_GATE). It may call open_gate() itself, under a lock of its own, so that a check it makes and
+    the gate opening cannot be separated; otherwise the gate opens when it returns. If it raises before opening the
+    gate, the client is never let through and the error propagates. The payload is written after on_spawn returns.
 
     refusal_exit: the exit status the launch's own preflight uses to say it refused before starting anything (the
     watchdog wrapper's NO_BOUND_EXIT), or None when the launch has no preflight. Only that status raises LaunchRefused
@@ -679,6 +700,7 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
     if name is not None:
         _mark_pending(name, 1)
     released = False
+    gate_opened = False
 
     process = None
 
@@ -699,6 +721,14 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
                 else:
                     _PENDING_LAUNCHES.pop(name, None)
 
+    def open_gate():
+        nonlocal gate_opened
+        if gate_opened:
+            return
+        gate_opened = True  # set first: a write that fails part-way may still have let the command start
+        process.stdin.write(GATE_OPEN)
+        process.stdin.flush()
+
     try:
         # Its own session, so a forced stop can signal the launch command and every process it started.
         process = subprocess.Popen([*LAUNCH_GATE, *args], stdin=subprocess.PIPE, start_new_session=True,
@@ -716,8 +746,9 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
         try:
             with process.stdin:
                 if on_spawn is not None:
-                    on_spawn()
-                process.stdin.write(GATE_OPEN + input.encode())
+                    on_spawn(open_gate)
+                open_gate()
+                process.stdin.write(input.encode())
         except BrokenPipeError:
             # The worker stopped reading before the payload was written. Its exit status says why: the bounding-tool
             # preflight refused (nothing started), which is a LaunchRefused; anything else keeps the original error.
@@ -753,16 +784,29 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
 
             threading.Thread(target=watch_exit, daemon=True).start()
             return
-    except BaseException:
-        # Stop the client, then keep the pending mark until it has actually exited.
+    except BaseException as error:
+        # Stop the client, then keep the pending mark until it has actually exited. Once the gate has opened, the exit
+        # is reported (on_exit with reaped=True) before the mark is released: the caller dates the launch window from
+        # the exit, not from this error, which can be much earlier. The error itself is the only failure report.
         with process.cipool_reap_lock:
             process.terminate()
+        # Read now: Python unbinds `error` when this block ends, before the reaping thread reports.
+        was_refused = isinstance(error, LaunchRefused)
+
+        def report_reaped():
+            # Never replaces the error being raised: a report that fails leaves the window dated from the error.
+            if gate_opened and on_exit is not None and process.returncode is not None:
+                try:
+                    on_exit(reaped=True, refused=was_refused)
+                except Exception:
+                    pass
 
         def wait_then_release():
             try:
                 _wait_unreaped(process)
                 with process.cipool_reap_lock:
                     process.wait()
+                report_reaped()
             finally:
                 release()
 
@@ -777,6 +821,7 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
+                report_reaped()
             finally:
                 release()
         raise

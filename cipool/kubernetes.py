@@ -9,8 +9,8 @@ environment, an annotation, kubectl's argv or a log; only the runner process ins
 """
 import json, re
 
-from .machines import (MAX_JOB_SECONDS, BACKENDS, NAME_RE, RUNNER_HOME_DIR, RUNNER_SCRATCH, WorkerBackend, _run, attached_launch,
-                       tmpfs_size, validate_runner_config)
+from .machines import (MAX_JOB_SECONDS, BACKENDS, NAME_RE, RUNNER_HOME_DIR, RUNNER_SCRATCH, StopUnconfirmed, WorkerBackend, _run,
+                       attached_launch, tmpfs_size, validate_runner_config)
 
 KIND = "kubernetes"
 CLASSES = ("always_on", "opportunistic")
@@ -28,6 +28,10 @@ KEYS = {"kubeconfig", "in_cluster", "context", "namespace", "slots", "class", "a
 # emptyDir medium for the writable paths under [runner] read_only_root: memory (tmpfs, like Docker) or node disk.
 SCRATCH_MEDIUMS = {"memory": "Memory", "disk": ""}
 STOP_WAIT_S = 60
+# `kubectl delete` output once the API server has accepted a deletion, and errors after which it may have been.
+DELETE_ACCEPTED = re.compile(r"\bdeleted\b")
+REQUEST_TIMED_OUT = re.compile(r"timed out|timeout|deadline exceeded|unable to return a response in the time",
+                               re.IGNORECASE)
 QUANTITY_UNITS = {"k": "Ki", "m": "Mi", "g": "Gi"}
 # Where a worker's pods live. Changing any of these while runners exist would point cleanup at the wrong pods.
 TARGET_KEYS = ("kubeconfig", "in_cluster", "context", "namespace")
@@ -361,14 +365,23 @@ class KubernetesBackend(WorkerBackend):
             return
         # Wait (bounded) until the pod is gone, so the caller frees the slot and deregisters only after the job
         # has stopped. A pod that is already gone is success. --request-timeout bounds each API call, not the wait.
-        r = self.run(self._kubectl("delete", "pod", name, "--ignore-not-found", "--wait=true",
-                                   f"--timeout={STOP_WAIT_S}s", "--request-timeout=20s"), timeout=STOP_WAIT_S + 30)
+        try:
+            r = self.run(self._kubectl("delete", "pod", name, "--ignore-not-found", "--wait=true",
+                                       f"--timeout={STOP_WAIT_S}s", "--request-timeout=20s"), timeout=STOP_WAIT_S + 30)
+        except TimeoutError as error:
+            raise StopUnconfirmed("Kubernetes pod deletion may have been accepted; its outcome is unknown") from error
         if r.returncode == 0:
             return
+        # kubectl prints `pod "NAME" deleted` once the API server accepts the deletion, before its bounded wait. After
+        # that line, or after a request that timed out, the pod may still be stopping because of this call.
+        accepted = DELETE_ACCEPTED.search(r.stdout or "") is not None
+        unknown = accepted or REQUEST_TIMED_OUT.search(r.stderr or "") is not None
         # Not list(): it hides finished pods, so a failed delete of one would look like success and leak the pod.
         check = self.run(self._kubectl("get", "pod", name, "--ignore-not-found", "-o", "name",
                                        "--request-timeout=20s"), timeout=30)
         if check.returncode != 0 or (check.stdout or "").strip():
+            if unknown:
+                raise StopUnconfirmed("Kubernetes pod deletion was sent but its completion is unconfirmed")
             raise RuntimeError("Kubernetes could not remove runner pod")
 
 
