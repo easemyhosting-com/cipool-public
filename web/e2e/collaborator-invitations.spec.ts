@@ -2,6 +2,12 @@ import { expect, test } from "./fixtures";
 
 test.skip((process.env.CIPOOL_E2E_SCENARIO ?? "fleet") !== "fleet", "Uses the synthetic fleet's invitation endpoints.");
 
+// A retry reuses the preview server: forget invitations an earlier attempt sent through this test-only fixture route
+// (tests/preview_dashboard.py). The controller keeps refusing repositories with pending invitations.
+test.beforeEach(async ({ request }) => {
+  expect((await request.post("/__fixture__/collaborator-invitations/reset", { headers: { "X-CiPool": "1" } })).ok()).toBe(true);
+});
+
 test("reviews exact roles, cancels, refuses drift, and reports partial invitations", async ({ page, request, guard }) => {
   const endpoint = "/api/v1/collaborator-invitations";
   const repoChanges = { headers: { "X-CiPool": "1" } };
@@ -38,6 +44,6 @@ test("reviews exact roles, cancels, refuses drift, and reports partial invitatio
   await choose();
   await panel.getByRole("button", { name: "Send invitations" }).click();
   const results = panel.getByRole("list", { name: "Invitation results" });
-  await expect(results).toContainText("alice/api · Read · Invited (#1)");
+  await expect(results).toContainText("alice/api · Read · Invited, awaiting acceptance (#1)");
   await expect(results).toContainText("bob/worker · Write · Failed · HTTP 422");
 });

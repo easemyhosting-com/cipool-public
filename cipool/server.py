@@ -447,6 +447,18 @@ def make_handler(engine, web_root=WEB_DIST):
             return self._send(409, '{"error":"A routing preview is already running."}')
 
         def _collaborator_invitation(self, data):
+            if (set(data) == {"preview", "action"} and isinstance(data["preview"], str)
+                    and data["action"] == "apply"):
+                # Registered before anything is sent and until the response is written, so stop() waits for this
+                # apply, and for its results to reach the browser, within its grace period.
+                with engine.invitation_apply() as gate:
+                    if gate is None:
+                        return self._send(503, '{"error":"controller is stopping"}')
+                    return self._send(*self._collaborator_result(data, gate))
+            return self._send(*self._collaborator_result(data, None))
+
+        def _collaborator_result(self, data, gate):
+            """The status and JSON body for a preview, cancel or (with the drain `gate`) apply request."""
             main = engine.cfg.get("main_account")
             try:
                 if set(data) == {"grants"}:
@@ -454,7 +466,8 @@ def make_handler(engine, web_root=WEB_DIST):
                     if not isinstance(grants, list) or any(
                             not isinstance(grant, dict) or "github_id" not in grant for grant in grants):
                         raise ValueError("Select repositories with their GitHub identities and roles.")
-                    approved = access.preview(engine.gh, engine.db, main, grants)
+                    deadline = time.monotonic() + access.MAX_PREVIEW_SECONDS
+                    approved = access.preview(engine.gh, engine.db, main, grants, deadline=deadline)
                     result = approved.display() | {"preview": collaborator_previews.store(approved)}
                 elif (set(data) == {"preview", "action"} and isinstance(data["preview"], str)
                       and data["action"] in ("apply", "cancel")):
@@ -464,14 +477,14 @@ def make_handler(engine, web_root=WEB_DIST):
                     else:
                         approved = collaborator_previews.take(data["preview"])
                         result = {"results": access.apply(engine.gh, engine.db, main, approved,
-                                                          stopping=engine.draining.is_set)}
+                                                          stopping=engine.draining.is_set, gate=gate)}
                 else:
                     raise ValueError("Preview selected grants or apply or cancel a saved preview.")
             except access.ScopeChanged as error:
-                return self._send(409, json.dumps({"error": str(error)}))
+                return 409, json.dumps({"error": str(error)})
             except (ValueError, GHError) as error:
-                return self._send(400 if isinstance(error, ValueError) else 502, json.dumps({"error": str(error)}))
-            return self._send(200, json.dumps(result))
+                return 400 if isinstance(error, ValueError) else 502, json.dumps({"error": str(error)})
+            return 200, json.dumps(result)
 
         def do_POST(self):
             telemetry.observe(self, "POST", self._do_POST)
@@ -492,6 +505,8 @@ def make_handler(engine, web_root=WEB_DIST):
                     raise ValueError
             except (ValueError, TimeoutError):
                 return self._send(400, '{"error":"expected a JSON object"}')
+            if engine.draining.is_set():  # draining can begin while the body is read
+                return self._send(503, '{"error":"controller is stopping"}')
             if self.path == "/api/v1/collaborator-invitations":
                 return self._collaborator_invitation(d)
             routes = {"repo", "machine", "owner", "mode", "discover", "router", "alert-resolve", "priority",
@@ -500,8 +515,6 @@ def make_handler(engine, web_root=WEB_DIST):
             prefix, _, kind = self.path.rpartition("/")
             if self.path != "/api/v1/router-preview" and (prefix not in ("/api", "/api/v1") or kind not in routes):
                 return self._send(404, '{"error":"not found"}')
-            if engine.draining.is_set():
-                return self._send(503, '{"error":"controller is stopping"}')
             if kind in ("add-worker", "github-app", "github-billing"):
                 try:
                     if kind == "add-worker":

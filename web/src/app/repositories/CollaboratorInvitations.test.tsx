@@ -97,13 +97,29 @@ describe("optional collaborator invitations", () => {
       { repo: "alice/api", role: "read", outcome: "invited", invitation: 1 },
       { repo: "bob/worker", role: "write", outcome: "failed", detail: "HTTP 422" },
     ] } };
+    expect(screen.getByText(/Enterprise Managed User in the same enterprise/)).toBeVisible();
     await userEvent.click(button("Send invitations"));
-    expect(await screen.findByRole("list", { name: "Invitation results" })).toHaveTextContent("alice/api · Read · Invited (#1)");
+    expect(await screen.findByRole("list", { name: "Invitation results" }))
+      .toHaveTextContent("alice/api · Read · Invited, awaiting acceptance (#1)");
     expect(screen.getByText("bob/worker · Write · Failed · HTTP 422")).toBeVisible();
     expect(controller.posts[1]?.body).toEqual({ action: "apply", preview: "preview-token" });
     controller.routes[path] = { body: candidates };
     await userEvent.click(button("Start another invitation batch"));
     expect(button("Preview invitations")).toBeDisabled();
+  });
+
+  it("distinguishes a direct grant from an invitation that needs acceptance", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    controller.routes[path] = { body: { results: [
+      { repo: "alice/api", role: "read", outcome: "granted" },
+      { repo: "bob/worker", role: "write", outcome: "unconfirmed", detail: "GitHub did not confirm the approved access." },
+    ] } };
+    await userEvent.click(button("Send invitations"));
+    const results = await screen.findByRole("list", { name: "Invitation results" });
+    expect(results).toHaveTextContent("alice/api · Read · Access granted");
+    expect(results).not.toHaveTextContent("awaiting acceptance");
+    expect(screen.getByText("bob/worker · Write · Unconfirmed · GitHub did not confirm the approved access.")).toBeVisible();
   });
 
   it("displays a scope conflict and discards the spent preview", async () => {

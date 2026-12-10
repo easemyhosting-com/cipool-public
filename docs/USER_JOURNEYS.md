@@ -254,12 +254,15 @@ Add a new App key, verify it, and remove the old one with no downtime. Rotate th
 ### J-29 · Give the main account access to other accounts' repositories (Operator)
 The operator opens **Collaborator invitations** on Repositories or uses the CLI. After choosing admitted private
 repositories and roles, the operator reviews the exact recipient, repositories and roles before confirming or
-canceling. The recipient reviews and accepts invitations in GitHub.
-**Today:** *Simulated.* The controller refuses a stale scope before sending and reports each invitation result.
-The dashboard and CLI are independent of setup. GitHub shows pending invitations and current access. A controller-wide mutation
-audit trail remains tracked under F14.
-**Complete when:** a disposable GitHub fixture confirms that the invited repository and role match approval.
-Public, archived, foreign, identity-changed and unadmitted repositories must be excluded.
+canceling. The recipient accepts invitations in GitHub when GitHub creates them; organization members and Enterprise
+Managed Users may receive access directly.
+**Today:** *Simulated.* The controller rechecks scope before sending and reports each repository result. A disposable
+GitHub fixture still needs to confirm that each invitation or direct grant matches the approved recipient, repository
+and role. A repository that becomes public between the final identity read and the invitation PUT remains a narrow
+GitHub-side race because the API offers no visibility precondition. The dashboard and CLI work independently of setup.
+A controller-wide mutation audit trail remains tracked under F14.
+**Complete when:** a disposable fixture confirms the approved recipient, repository and role for both pending
+invitations and direct grants. Public, archived, foreign, identity-changed and unadmitted repositories are excluded.
 **Epics:** F05
 
 <a id="20-an-account-owner-wont-do-the-usage-sign-in-owner-account-owner"></a>
