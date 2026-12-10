@@ -121,7 +121,9 @@ allow-list, runners, latest heartbeat, failed probes in the last hour and stuck 
 `check-machine` returns `{"connection": {"status", "checked_at", "container_runtime"}}`. The runtime is empty until the check identifies it.
 Routing confirmations in dry run say that the controller records the change without starting runners or
 writing routing variables. The separate, optional collaborator preview on Repositories explains that confirming
-an invitation sends it to GitHub even in dry run. Stuck runners show the `cipool unblock` command: there is no unblock endpoint. Health settings
+the batch can send an invitation or grant access immediately to a member of the repository's organization or an
+Enterprise Managed User in the same enterprise, even in dry run. Stuck runners show the `cipool unblock` command: there
+is no unblock endpoint. Health settings
 (`health_settings` in the snapshot, with each value's source, and each worker's `health_override`) are shown
 read-only with the `cipool settings` command: there is no write endpoint for them, and placement, pool labels and
 the main account come from `config.toml`.

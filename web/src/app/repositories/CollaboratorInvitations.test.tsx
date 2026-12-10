@@ -174,6 +174,17 @@ describe("optional collaborator invitations", () => {
     expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
   });
 
+  it("focuses the retained review heading after a failed apply", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    controller.routes[path] = { body: { error: "Scope changed. No invitations sent." }, status: 409 };
+    button("Send invitations").focus();
+    await userEvent.keyboard("{Enter}");
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Scope changed. No invitations sent.");
+    expect(screen.getByRole("heading", { name: "Reviewed GitHub access changes for main-user." })).toHaveFocus();
+  });
+
   it("reports a non-JSON 503 apply response as unconfirmed", async () => {
     render(<CollaboratorInvitations />);
     await review();

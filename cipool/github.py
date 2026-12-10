@@ -308,6 +308,11 @@ class _DeadlineResponse(http.client.HTTPResponse):
         super().__init__(_DeadlineSocket(sock, deadline, cap), *args, **kwargs)
 
 
+_MAX_SETUP_WORKERS = 8
+_setup_workers = 0
+_setup_workers_lock = threading.Lock()
+
+
 class _Setup:
     """One connection setup running on a worker thread, which the caller can abandon at its deadline.
 
@@ -322,6 +327,33 @@ class _Setup:
         self._sock = None  # the socket being set up
         self._ready = None  # the finished socket, until the caller takes it
         self._error = None
+
+    def start(self, establish):
+        global _setup_workers
+        # Reserve a slot before starting so concurrent setups cannot all time out and exceed the bound.
+        with _setup_workers_lock:
+            if _setup_workers >= _MAX_SETUP_WORKERS:
+                return False
+            _setup_workers += 1
+
+        def run():
+            try:
+                establish(self)
+            finally:
+                self._release_worker()
+
+        try:
+            threading.Thread(target=run, name="cipool-github-connect", daemon=True).start()
+        except Exception:
+            self._release_worker()
+            raise
+        return True
+
+    @staticmethod
+    def _release_worker():
+        global _setup_workers
+        with _setup_workers_lock:
+            _setup_workers -= 1
 
     def track(self, sock):
         """Register the socket the next blocking step uses. Closes it and raises once the caller has given up."""
@@ -413,8 +445,11 @@ class _DeadlineConnection(http.client.HTTPSConnection):
                 raise WriteRefused()
             raise TimeoutError("GitHub request deadline reached")
         setup = self._setup = _Setup()
-        threading.Thread(target=self._establish, args=(setup,), name="cipool-github-connect", daemon=True).start()
         try:
+            if not setup.start(self._establish):
+                if self._writes:
+                    raise WriteRefused()
+                raise GHError(0, "GitHub connection setup is busy; retry")
             sock = setup.wait(limit - time.monotonic())
         except BaseException:
             # An interrupt (for example Ctrl-C) must stop the worker's connection setup, not leave it running.

@@ -333,7 +333,7 @@ def cmd_access(e, a):
         if a.action == "plan":
             return
         print("GitHub grants access immediately, without an invitation to accept, when the recipient is a member of "
-              "the repository's organization or an Enterprise Managed User.")
+              "the repository's organization or an Enterprise Managed User in the same enterprise.")
         try:
             confirmed = input("Type INVITE to send these invitations: ").strip() == "INVITE"
         except (EOFError, OSError, RuntimeError, ValueError):

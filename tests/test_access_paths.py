@@ -121,7 +121,7 @@ class Access(unittest.TestCase):
             self.db.x(f"UPDATE repos SET github_id=201, {changes} WHERE full_name=?", (name,))
         self.assertEqual(access.candidates(self.db, "MAIN-USER")["repositories"], [
             {"repo": READ["repo"], "github_id": 101, "roles": ["read", "write"]},
-            {"repo": WRITE["repo"], "github_id": 102, "roles": ["read", "write"]},
+            {"repo": WRITE["repo"], "github_id": 102, "roles": ["write"]},
         ])
         for repo in ("alice/disabled", "alice/archive", "alice/public", "alice/unavailable",
                      "alice/legacy", "foreign/repo", "disabled/worker", "main-user/self", "alice/never"):
@@ -129,18 +129,22 @@ class Access(unittest.TestCase):
                 self.preview({"repo": repo, "role": "write"})
         self.assertEqual(self.transport.writes, [])
 
-    def test_candidates_offer_read_and_write_for_unknown_owner_type(self):
+    def test_candidates_offer_write_only_for_unconfirmed_owner(self):
         self.db.x("UPDATE owners SET account_type='user' WHERE login='alice'")
         self.assertEqual(access.candidates(self.db, RECIPIENT)["repositories"][0], {
-            "repo": READ["repo"], "github_id": 101, "roles": ["read", "write"],
+            "repo": READ["repo"], "github_id": 101, "roles": ["write"],
         })
         self.assertEqual(self.preview(READ).grants[0].owner_type, "Organization")
         with self.assertRaisesRegex(ValueError, "write collaborator role"):
             self.preview(WRITE | {"role": "read"})
 
     def test_recipient_accepts_enterprise_managed_user_login(self):
-        self.assertEqual(access.candidates(self.db, "Pool-Bot_example1")["recipient"], "pool-bot_example1")
-        for login in ("pool-bot_example_1", "_example", "pool-bot_Example"):
+        for login in ("Pool-Bot_SHORT-CODE", "A" * 37 + "_B"):
+            with self.subTest(login=login):
+                self.assertEqual(access.candidates(self.db, login)["recipient"], login.lower())
+
+    def test_recipient_rejects_invalid_managed_user_logins(self):
+        for login in ("pool-bot_example_1", "_example", "pool-bot_short--code", "a" * 38 + "_b"):
             with self.subTest(login=login), self.assertRaisesRegex(ValueError, "main_account"):
                 access.candidates(self.db, login)
 
@@ -647,9 +651,17 @@ class Access(unittest.TestCase):
         self.assertEqual([row["outcome"] for row in results], ["invited", "skipped"])
 
     def test_local_change_after_first_invitation_skips_remaining_writes(self):
-        def draining():
-            return bool(self.transport.writes)
-        result = access.apply(self.gh, self.db, RECIPIENT, self.preview(READ, WRITE), stopping=draining)
+        send = self.gh.invite_collaborator
+
+        def disable_after_send(owner, repo, *args, **kwargs):
+            response = send(owner, repo, *args, **kwargs)
+            if repo == READ["repo"]:
+                self.db.x("UPDATE repos SET enabled=0 WHERE full_name=?", (WRITE["repo"],))
+            return response
+
+        approved = self.preview(READ, WRITE)
+        with patch.object(self.gh, "invite_collaborator", side_effect=disable_after_send):
+            result = access.apply(self.gh, self.db, RECIPIENT, approved)
         self.assertEqual([row["outcome"] for row in result], ["invited", "skipped"])
         self.assertEqual(self.transport.writes, [(READ["repo"], {"permission": "pull"})])
 
