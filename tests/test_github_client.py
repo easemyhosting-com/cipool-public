@@ -717,6 +717,53 @@ class Helpers(unittest.TestCase):
                 self.gh((201, body)).jit_config("o", "o/r", "w", [])
             self.assertEqual(str(c.exception), "HTTP 0 unexpected runner registration response")
 
+    def test_deadline_stops_slowly_streamed_response(self):
+        now = [0.0]
+
+        class Socket:
+            def settimeout(self, value):
+                self.timeout = value
+
+        class Response:
+            fp = SimpleNamespace(raw=SimpleNamespace(_sock=Socket()))
+
+            def __init__(self):
+                self.reads = 0
+
+            def read1(self, size):
+                self.reads += 1
+                now[0] = 1.0
+                return b"first chunk"
+
+        response = Response()
+        with patch.object(gh_mod.time, "monotonic", side_effect=lambda: now[0]):
+            with self.assertRaises(TimeoutError):
+                gh_mod._read_response(response, deadline=1.0)
+        self.assertEqual(response.reads, 1)
+        self.assertEqual(response.fp.raw._sock.timeout, 1.0)
+
+    def test_deadline_expiring_during_credential_resolution_sends_nothing(self):
+        now = [0.0]
+
+        class SlowApp:
+            def configured(self):
+                return True
+
+            def installation_token(self, owner, *, deadline=None):
+                self.deadline = deadline
+                now[0] = deadline + 1
+                return "installation-token"
+
+        app = SlowApp()
+        tokens = TokenProvider(runner=lambda cmd: SimpleNamespace(returncode=1, stdout=""), app=app)
+        transport = Transport((200, {}, b"{}"))
+        gh = GH(tokens, transport=transport)
+        with patch.object(gh_mod.time, "monotonic", side_effect=lambda: now[0]):
+            with self.assertRaisesRegex(GHError, "time limit"):
+                gh.request("owner", "GET", "/user", deadline=10.0)
+        self.assertEqual(app.deadline, 10.0)
+        self.assertEqual(transport.calls, [])
+
     def test_collaborator_permission(self):
         gh = self.gh((200, {"permission": "write", "user": {"permissions": {"push": True}}}))
         self.assertEqual(gh.collaborator_permission("o", "o/r", "main-user"), ("write", True))

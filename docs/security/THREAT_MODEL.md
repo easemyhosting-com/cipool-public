@@ -15,8 +15,9 @@ The 2026-12-05 source review identified the following open risks. The [roadmap](
   check recorded admission and current GitHub repository, owner and recipient identity. The server consumes an
   in-memory preview once and revalidates the whole batch before sending. CIPool rechecks each grant again before
   writing. GitHub has no documented conditional invitation write, so a concurrent change can still race the
-  last check. GitHub carries out acceptance. App credential and role behavior on real repositories needs fixture
-  verification.
+  last check. On organization repositories, the invitation endpoint can change a collaborator's role if that user
+  gains access between the final check and the write. GitHub carries out acceptance. App credential and role behavior
+  on real repositories needs fixture verification.
 - Live entry requires every check for the single configured repository and rootless Linux Docker worker and explicit owner-approved confirmation. Startup rechecks saved approval and fresh evidence before dispatch and routing can write. An unavailable or unknown required check keeps startup dry. The gate currently lacks fresh registry pull evidence and has simulated coverage. GitHub may assign an already registered runner any matching job in its scope, so workflow lint alone does not enforce assignment.
 - Routing health is fleet-wide while placement checks repository allow-lists. Persisting unknown workloads can occupy capacity. Report blocked capacity without treating unknown workloads as available or assuming ownership for cleanup.
 

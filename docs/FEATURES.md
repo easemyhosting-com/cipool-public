@@ -89,7 +89,7 @@ What operators pull is current, identified and checkable.
 
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
-| FIX-05 | Preview and confirm explicit roles on selected admitted private repositories | P0 | M | IMPLEMENTED | Simulated CLI, API and dashboard checks cover exclusion, scope recheck, cancellation and per-repository results. Send and accept invitations on a disposable GitHub fixture to verify the real roles and App permissions. |
+| FIX-05 | Preview and confirm explicit roles on selected admitted private repositories | P0 | M | IMPLEMENTED | Simulated CLI, API and dashboard checks cover exclusion, scope recheck, cancellation, response identity, apply timeout and per-repository results. The recipient accepts each invitation in GitHub. Send and accept on disposable personal and organization repositories to verify real roles and App permissions. |
 
 ### F06 · Admission and readiness profile
 *fix/extend · P0 · Phase 0-1 · J-01, J-08*
