@@ -279,23 +279,43 @@ class Atomic(unittest.TestCase):
 
     def test_statements_a_rollback_cannot_undo_are_refused_before_anything_runs(self):
         # Fluffle on bd52b0e: PRAGMA busy_timeout=0 in a batch that then failed left the timeout at zero.
+        # CodeRabbit on 29b4be0: a validator that ran the INSERT and then refused would also leave nothing committed,
+        # so a trace callback checks that SQLite never ran it. WITH ... SELECT is a query, not DML.
         d = DB(":memory:")
         self.addCleanup(d._mem.close)
+        traced = []
+        d._mem.set_trace_callback(traced.append)
+        self.addCleanup(lambda: d._mem.set_trace_callback(None))  # holds d, whose finalizer closes the connection
         before = d.one("PRAGMA busy_timeout")
         for statement in ("PRAGMA busy_timeout=0", " /* x */ pragma foreign_keys=OFF", "ATTACH ':memory:' AS other",
-                          "DETACH other", "VACUUM", "SELECT 1"):
+                          "DETACH other", "VACUUM", "SELECT 1", "WITH c AS (SELECT 1) SELECT * FROM c",
+                          "with recursive c(n) as (select 1 union all select n+1 from c where n<3) select n from c",
+                          "WITH replace AS (SELECT 1) SELECT * FROM replace",
+                          "WITH c(x) AS (VALUES (1)) VALUES (2)",
+                          "WITH \"update\" AS (SELECT ')') /* ) INSERT */ SELECT 1"):
             with self.subTest(statement=statement):
+                traced.clear()
                 with self.assertRaises(ValueError):
                     d.atomic([("INSERT INTO settings(key,value) VALUES('leak','1')", ()), (statement, ()),
                               ("INSERT INTO no_such_table VALUES(1)", ())])
+                self.assertEqual(traced, [], "a statement ran before the refusal")
                 self.assertIsNone(d.get("leak"))
         self.assertEqual(d.one("PRAGMA busy_timeout"), before)
-        # DML (with RETURNING and a leading WITH) and DDL are still accepted.
+        # DML (with a leading WITH) and DDL are still accepted.
         counts = d.atomic([("CREATE TABLE t(x)", ()), ("WITH v(x) AS (VALUES (1)) INSERT INTO t SELECT x FROM v", ()),
-                           ("UPDATE t SET x=2 RETURNING x", ()), ("REPLACE INTO t(x) VALUES(3)", ()),
-                           ("DELETE FROM t WHERE x=3", ()), ("ALTER TABLE t ADD COLUMN y", ()), ("DROP TABLE t", ())])
-        self.assertEqual(counts[2:5], [1, 1, 1])  # the driver reports -1 for a WITH-prefixed INSERT
+                           ("REPLACE INTO t(x) VALUES(3)", ()), ("DELETE FROM t WHERE x=3", ()),
+                           ("ALTER TABLE t ADD COLUMN y", ()), ("DROP TABLE t", ())])
+        self.assertEqual(counts, [-1, 1, 1, 1, -1, -1])
 
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 35, 0), "RETURNING needs SQLite 3.35 or newer")
+    def test_returning_dml_is_accepted(self):
+        d = DB(":memory:")
+        self.addCleanup(d._mem.close)
+        counts = d.atomic([("CREATE TABLE t(x)", ()), ("INSERT INTO t VALUES(1)", ()),
+                           ("UPDATE t SET x=2 RETURNING x", ())])
+        self.assertEqual(counts, [-1, 1, 1])
+
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 35, 0), "RETURNING needs SQLite 3.35 or newer")
     def test_row_counts_include_returning_dml(self):
         # Fluffle review of 752216c: the driver reports rowcount 0 for UPDATE ... RETURNING until its rows are read.
         d = DB(":memory:")
@@ -306,6 +326,33 @@ class Atomic(unittest.TestCase):
                            ("UPDATE settings SET value='2' WHERE key='none'", ())])
         self.assertEqual(counts, [1, 1, 0])
         self.assertEqual(d.get("n"), "1")
+
+    def test_with_prefixed_writes_report_the_rows_they_changed(self):
+        # CodeRabbit on 29b4be0: the driver reports -1 for a WITH-prefixed write. DDL after a write keeps -1, not the
+        # write's count, which SQLite's changes() would still hold.
+        d = DB(":memory:")
+        self.addCleanup(d._mem.close)
+        d.x("INSERT INTO settings(key,value) VALUES('n','0'), ('m','0')")
+        counts = d.atomic([
+            ("WITH k(key) AS (VALUES ('n')) UPDATE settings SET value='1' WHERE key IN (SELECT key FROM k)", ()),
+            ("WITH \"select\"(key) AS (SELECT 'none') UPDATE settings SET value='2' "
+             "WHERE key IN (SELECT key FROM \"select\")", ()),
+            ("WITH k AS (SELECT 'm' AS key), j AS (SELECT 1) DELETE FROM settings "
+             "WHERE key IN (SELECT key FROM k)", ()),
+            ("CREATE TABLE after_write(x)", ())])
+        self.assertEqual(counts, [1, 0, 1, -1])
+        self.assertEqual((d.get("n"), d.get("m")), ("1", None))
+
+    @unittest.skipIf(sqlite3.sqlite_version_info < (3, 35, 0), "AS MATERIALIZED needs SQLite 3.35 or newer")
+    def test_with_materialization_hint_still_reports_the_rows_it_changed(self):
+        # Fluffle review of 834e3d3: the materialization hint is a 3.35 feature, so it stays out of the portable test.
+        d = DB(":memory:")
+        self.addCleanup(d._mem.close)
+        d.x("INSERT INTO settings(key,value) VALUES('m','0'), ('n','0')")
+        counts = d.atomic([("WITH k AS MATERIALIZED (SELECT 'm' AS key) DELETE FROM settings "
+                            "WHERE key IN (SELECT key FROM k)", ())])
+        self.assertEqual(counts, [1])
+        self.assertIsNone(d.get("m"))
 
 
 if __name__ == "__main__":
