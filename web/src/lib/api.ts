@@ -155,6 +155,6 @@ export const api = {
   setUsageMode: ({ login, mode }: { login: string; mode: "auto" | "estimate" }) =>
     post("owner", { login, usage_mode: mode }, OkSchema),
   startBilling: (owner: string) => post("github-billing", { owner }, BillingStartSchema),
-  startApp: ({ owner, name, organization }: { owner: string; name: string; organization: boolean }) =>
-    post("github-app", { owner, name, organization }, AppStartSchema),
+  startApp: ({ owner, name, organization, visibility }: { owner: string; name: string; organization: boolean; visibility?: "private" | "public" }) =>
+    post("github-app", { owner, name, organization, visibility }, AppStartSchema),
 };

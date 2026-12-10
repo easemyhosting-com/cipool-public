@@ -3,7 +3,7 @@
 Executors never put secrets on a command line: the JIT config goes in through stdin
 to the runner entrypoint, so it never shows up in `ps` locally or remotely.
 """
-import json, os, re, shlex, shutil, socket, subprocess, threading, time
+import json, os, re, shlex, shutil, signal, socket, subprocess, threading, time
 
 from .capacity import PROBE, parse_sample
 
@@ -79,40 +79,109 @@ def worker_lifetime_seconds(cfg):
             + cfg.get("worker_lifetime_grace_seconds", DEFAULT_WORKER_LIFETIME_GRACE_SECONDS))
 
 
-# A shell function `b` that bounds one runtime call to 30 s: coreutils `timeout` where present (not on macOS by default),
-# then perl's alarm (present on macOS and Linux), and otherwise the call unbounded.
-BOUND = ("b() { if command -v timeout >/dev/null 2>&1; then timeout -k 5 30 \"$@\"; "
-         "elif command -v perl >/dev/null 2>&1; then perl -e 'my $p = fork; if (!$p) { exec @ARGV; exit 127 } "
-         "$SIG{ALRM} = sub { kill 9, $p }; alarm 30; waitpid $p, 0; exit($? & 127 ? 124 : $? >> 8)' \"$@\"; else \"$@\"; fi; }")
+# A shell function `b` that bounds one runtime call to 30 s: `timeout -k 5 30` where the worker's `timeout` accepts it,
+# then perl's alarm (present on macOS and Linux). There is no unbounded fallback: a launch that needs `b` first checks
+# NEED_BOUND and refuses to start when the worker has neither tool.
+# Only `-k SECS` and a positional duration are used, never GNU-only long options such as --foreground, which BusyBox
+# rejects. A BusyBox build without `-k` would reject the call, so `timeout` is used only after a probe run of it with
+# the same flags succeeds; otherwise `b` falls back to perl. If perl cannot fork (the worker is at its process limit),
+# `b` fails with 124 rather than running the call in perl itself without the alarm, so the caller retries with backoff.
+TIMEOUT_WORKS = "timeout -k 5 30 true >/dev/null 2>&1"
+BOUND = (f"b() {{ if {TIMEOUT_WORKS}; then timeout -k 5 30 \"$@\"; "
+         "elif command -v perl >/dev/null 2>&1; then perl -e 'my $p = fork; defined $p or exit 124; if (!$p) { exec @ARGV; exit 127 } "
+         "$SIG{ALRM} = sub { kill 9, $p }; alarm 30; waitpid $p, 0; exit($? & 127 ? 124 : $? >> 8)' \"$@\"; "
+         "else return 124; fi; }")
+# Exit status of a watchdog launch refused because the worker cannot bound its runtime calls. Nothing is started.
+# Docker forwards the container's own exit status, so the watchdog wrapper maps a runtime exit of 86 to 1: only the
+# preflight can end a watchdog launch with 86. A launch without the watchdog has no preflight, so 86 means nothing there.
+NO_BOUND_EXIT = 86
+NO_BOUND_MESSAGE = ("worker has neither a timeout that accepts -k nor perl, so the lifetime watchdog cannot bound its "
+                    "runtime calls; install coreutils timeout or perl, or turn worker_lifetime_watchdog off")
+NEED_BOUND = (f"if ! {TIMEOUT_WORKS} && ! command -v perl >/dev/null 2>&1; then "
+              f"echo {shlex.quote('cipool: ' + NO_BOUND_MESSAGE)} >&2; exit {NO_BOUND_EXIT}; fi")
+# The watchdog's deadline is an epoch second from `date +%s` (GNU, BSD and BusyBox date all print it). A worker whose
+# date cannot is refused the same way, before anything starts: its watchdog could never reach the deadline.
+NO_CLOCK_MESSAGE = "worker date cannot print epoch seconds (date +%s), so the lifetime watchdog cannot keep its deadline"
+NEED_CLOCK = (f"case $(date +%s 2>/dev/null) in ''|*[!0-9]*) "
+              f"echo {shlex.quote('cipool: ' + NO_CLOCK_MESSAGE)} >&2; exit {NO_BOUND_EXIT};; esac")
+# After the launch shell ends, the watchdog keeps reading the runtime this long before it stands down, so a container
+# the runtime creates after the client has exited still gets its deadline. It matches the controller's default launch
+# settle window (spawn_grace_s * 2); the engine passes its own value. The two windows run on different clocks: the
+# watchdog's starts when the launch shell ends on the worker, the controller's when it sees its local client exit,
+# which over SSH is later. The watchdog therefore stays one extra poll interval past its window.
+DEFAULT_LATE_CREATE_SECONDS = 240
+LATE_CREATE_POLL_SECONDS = 5
 
 
-def with_lifetime_watchdog(engine, name, run_cmd, seconds):
+class LaunchRefused(RuntimeError):
+    """The worker refused the launch before starting anything, for a reason the operator can fix."""
+
+
+class StopUnconfirmed(RuntimeError):
+    """A stop request may have been accepted, but its completion could not be confirmed (a bounded wait ran out, or the
+    request timed out). The runner may still stop because of it, so an exit that follows can be the stop's own."""
+
+
+def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT_LATE_CREATE_SECONDS,
+                           poll_s=LATE_CREATE_POLL_SECONDS):
     """Wrap `run_cmd` in POSIX sh so the worker removes container `name` after `seconds`, without GitHub.
 
+    The wrapper first refuses (exit NO_BOUND_EXIT, nothing started) when the worker has neither `timeout` nor `perl`:
+    without one, every runtime call the watchdog makes would be unbounded.
+
     The watchdog ignores SIGHUP so it outlives a dropped SSH session, and keeps off the launch's stdin (the JIT
-    payload). When the run returns and the container is gone, the shell cancels the watchdog so it cannot remove a
-    later container with the same name. If the container is still there (only the client died), the watchdog stays.
-    After the deadline the watchdog keeps removing the name for as long as the launch shell is alive, and once more
-    when it ends, so a container created late (a slow image pull) is still removed instead of escaping the timer.
-    Each removal is retried with backoff until the runtime confirms the container absent, so a runtime that is
-    briefly unavailable at the deadline does not end the watchdog without a confirmed removal.
+    payload). The launch shell never cancels it. Once the launch shell has ended, the watchdog reads the runtime every
+    `poll_s` seconds and stands down only after the container has been confirmed absent on consecutive reads for
+    `late_create_s` + `poll_s` seconds (the extra poll covers the controller seeing the exit later than the worker
+    does). A container seen in that time (a client that died while its container runs, or one
+    created late after a failed or empty launch), a read that fails, or a removal restarts that count, so the deadline stays
+    armed while the container may exist. At the deadline it
+    removes the name, and keeps removing it while the launch shell is alive and once more when it ends; after that it
+    removes again only when a read finds the container present or fails. Each removal is retried with backoff until the
+    runtime confirms the container absent.
     """
     target = shlex.quote(name)
     pattern = shlex.quote("name=^" + name + "$")
+    late, poll = int(late_create_s), max(1, int(poll_s))
     # One bounded removal attempt plus a bounded absence read, retried with backoff (1 s doubling to 60 s) until the
-    # runtime itself reports the container absent. A runtime that is down at the deadline is retried, never
-    # abandoned. `timeout` bounds each call when the worker has it.
+    # runtime itself reports the container absent. A runtime that is down at the deadline is retried, never abandoned.
     confirm = (f"c() {{ d=1; while :; do b {engine} rm -f {target} >/dev/null 2>&1; "
                f"o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ] && return 0; "
-               f"sleep $d; [ $d -lt 60 ] && d=$((d*2)); done; }}")
-    watchdog = (f"( trap '' HUP; trap 'kill $p 2>/dev/null; exit 0' TERM; {BOUND}; {confirm}; "
-                f"sleep {int(seconds)} & p=$!; "
-                f"wait $p && {{ c; while kill -0 $m 2>/dev/null; do sleep 1; c; done; c; }} "
-                f") </dev/null >/dev/null 2>&1 &")
-    # The launch shell's own absence check is bounded like the watchdog's: a hung runtime must not keep the foreground
-    # launch attached. A timed-out check fails, so the watchdog keeps its deadline.
-    absent = (f"{BOUND}; out=$(b {engine} ps -aq --filter {shlex.quote('name=^' + name + '$')}) && [ -z \"$out\" ]")
-    return f"m=$$; {watchdog} w=$!; {run_cmd}; s=$?; {absent} && kill $w 2>/dev/null; exit $s"
+               f"sleep $d; q=0; [ $d -lt 60 ] && d=$((d*2)); done; }}")
+    # The deadline (epoch second e) sets dl=1 and removes the name then; from that point it is removed again each second
+    # for as long as the launch shell lives, and once more after it ends. After that, a removal runs only when a read
+    # finds the container present or cannot be read (r=1): a name just confirmed absent is not removed again.
+    # Stand-down happens only after the launch shell has ended and the name has been confirmed absent for `late`
+    # consecutive seconds: a late create keeps being watched through the whole window. q counts that absence; a present
+    # container, a failed read or a removal resets it, so absence read before a removal never counts toward stand-down.
+    # The first empty read already counts one poll, so the threshold is two polls past `late`: at least late + poll
+    # seconds elapse between the first empty read and stand-down. The deadline is checked again right after each read,
+    # before stand-down is accepted, so a deadline that passes during a read always gets its removal, and a read in
+    # flight delays that removal by at most one bounded call (35 s), well inside the grace.
+    # The deadline is a clock reading, not a timer child: a timer's completion could only be seen by probing its PID,
+    # which the shell may already have reaped and the OS given to another process, so the deadline would be missed. A
+    # wall-clock step moves the deadline by the size of the step; the grace (15 minutes by default) absorbs small ones.
+    # A clock that cannot be read counts as the deadline (t=e), so a broken `date` removes early rather than never.
+    body = (f"m=$1; trap '' HUP; trap 'exit 0' TERM; {BOUND}; {confirm}; "
+            f"e=$(( $(date +%s) + {int(seconds)} )); q=0; dl=0; r=1; "
+            f"while :; do "
+            f"t=$(date +%s) || t=$e; if [ $dl = 0 ] && [ \"$t\" -ge $e ]; then dl=1; r=1; fi; "
+            f"if [ $dl = 1 ] && [ $r = 1 ]; then c; q=0; r=0; fi; "
+            f"if kill -0 $m 2>/dev/null; then r=1; sleep 1; continue; fi; "
+            f"if o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ]; then q=$((q+{poll})); "
+            f"else q=0; r=1; fi; "
+            f"t=$(date +%s) || t=$e; if [ $dl = 0 ] && [ \"$t\" -ge $e ]; then dl=1; r=1; continue; fi; "
+            f"[ $q -ge {late + 2 * poll} ] && break; "
+            f"sleep {poll}; done")
+    # The watchdog runs in its own process group where perl can put it there, so a forced stop that signals the launch
+    # client's group (terminate_launch) ends the launch but not the watchdog: a container created late still gets its
+    # deadline, and the watchdog stands down only after its absence window. It stays in the launch's session. Without a
+    # working perl it runs in the launch's group, as before, and a forced stop ends it with the launch.
+    watchdog_cmd = f"sh -c {shlex.quote(body)} cipool-watchdog \"$m\""
+    watchdog = (f"{{ if perl -e 1 >/dev/null 2>&1; then exec perl -e 'setpgrp(0, 0); exec @ARGV' {watchdog_cmd}; "
+                f"else exec {watchdog_cmd}; fi; }} </dev/null >/dev/null 2>&1 &")
+    return (f"{NEED_BOUND}; {NEED_CLOCK}; m=$$; {watchdog} {run_cmd}; s=$?; [ $s -eq {NO_BOUND_EXIT} ] && s=1; "
+            f"exit $s")
 
 
 def validate_runner_config(cfg):
@@ -377,6 +446,8 @@ def prune_stale_nodes(db, listed, now, stale_after_s):
 
 _PENDING_LOCK = threading.Lock()
 _PENDING_LAUNCHES = {}
+# Attached launch clients still running in this process, by runner name, so an operator's forced cleanup can end them.
+_LAUNCH_CLIENTS = {}
 
 
 def _mark_pending(name, delta):
@@ -398,10 +469,228 @@ def launch_pending(name):
         return _PENDING_LAUNCHES.get(name, 0) > 0
 
 
-def attached_launch(run, args, input, on_failure=None, name=None):
-    """Run a launch command with `input` on its stdin and leave it attached while the runner works."""
+def pending_launch_names():
+    """Names of the runners whose attached launch is still running in this process (see launch_pending)."""
+    with _PENDING_LOCK:
+        return {name for name, count in _PENDING_LAUNCHES.items() if count > 0}
+
+
+def _reap_lock(process):
+    """The lock held while a launch client is signalled or reaped. A client's process-group ID stays its own only until
+    the client is reaped; holding this lock around both keeps a signal from reaching a group whose ID the OS reused."""
+    lock = getattr(process, "cipool_reap_lock", None)
+    return lock if lock is not None else _UNTRACKED_REAP_LOCK
+
+
+_UNTRACKED_REAP_LOCK = threading.Lock()
+
+
+def _wait_unreaped(process):
+    """Block until `process` exits. Where os.waitid exists it is left unreaped, so its PID (and group ID) stays reserved
+    until it is reaped under its lock. Where it does not (macOS with Python 3.11 or 3.12), the client is polled, and reaped,
+    under that lock, which is released between checks: a forced stop is never kept waiting behind a live client."""
+    try:
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+        return
+    except ChildProcessError:
+        return  # already reaped
+    except (AttributeError, OSError, TypeError):
+        pass
+    while True:
+        with _reap_lock(process):
+            if process.poll() is not None:
+                return
+        time.sleep(0.05)
+
+
+def _leader_exited(process):
+    """True once the launch client has exited (reaped or not), without reaping it."""
+    if process.returncode is not None:
+        return True
+    try:
+        return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
+    except (AttributeError, OSError, TypeError):
+        return process.poll() is not None
+
+
+def _leader_exited_unreaped(process, timeout=5):
+    """True once the launch client has exited, and never reaps it. Without os.waitid an exited client is a zombie, read
+    from ps (bounded by `timeout` seconds); a failed or late read counts as running. While it is unreaped the client
+    keeps its group ID."""
+    if process.returncode is not None:
+        return True
+    try:
+        return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    except ChildProcessError:
+        return True
+    except (AttributeError, OSError, TypeError):
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True,
+                             timeout=max(0.01, timeout))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0 and out.stdout.strip().startswith("Z")
+
+
+def while_client_running(name, action):
+    """Call `action` under a launch client's reap lock if a client for `name` has not exited yet; return whether it ran.
+
+    A client's monitor reports its exit only after reaping it under that lock, so an exit reported after `action` ran
+    happened after it. A client that has already exited, even one whose pending mark is not yet released, is skipped."""
+    with _PENDING_LOCK:
+        clients = list(_LAUNCH_CLIENTS.get(name, ()))
+    for process in clients:
+        with _reap_lock(process):
+            if process.returncode is None and not _leader_exited(process):
+                action()
+                return True
+    return False
+
+
+def launch_client_pids(name):
+    """PIDs of the attached launch clients this process still runs for runner `name`."""
+    with _PENDING_LOCK:
+        return [process.pid for process in _LAUNCH_CLIENTS.get(name, ())]
+
+
+def process_alive(pid):
+    """True when process `pid` exists, including one this process may not signal. Used across processes, where the
+    caller cannot reap the client; a reused PID errs toward keeping a slot reserved."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, OverflowError, ValueError, TypeError):
+        return False
+
+
+def process_start(pid):
+    """An identity token for process `pid` that changes when the PID is reused (its start time), or None if unknown.
+
+    Linux reads /proc; elsewhere (macOS) `ps -o lstart=`. The method is part of the token, so tokens from different
+    methods are never compared as a mismatch."""
+    try:
+        with open(f"/proc/{int(pid)}/stat") as f:
+            return "proc:" + f.read().rsplit(")", 1)[1].split()[19]
+    except (OSError, ValueError, IndexError, TypeError):
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5)
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return None
+    start = " ".join(out.stdout.split())
+    return "ps:" + start if out.returncode == 0 and start else None
+
+
+def launch_client_alive(pid, start=None):
+    """True when the launch client recorded as `pid` (started at `start`, a process_start token) may still run.
+
+    False only when the PID is gone, or when it now belongs to a process with a different start time (a reused PID).
+    An unknown start on either side errs toward alive, which keeps the slot reserved."""
+    if not process_alive(pid):
+        return False
+    if not start:
+        return True
+    current = process_start(pid)
+    if current is None or current.split(":", 1)[0] != start.split(":", 1)[0]:
+        return True
+    return current == start
+
+
+TERMINATE_WAIT_S = 10
+# The longest terminate_launch can run for one client at the default wait: the SIGTERM wait (its exit probe is bounded
+# by the time left in it), the reap wait and the wait for the pending mark, plus a second for the polling interval and
+# the probe's own teardown. A caller's fence written before the first signal covers an exit up to this long after it.
+TERMINATE_BOUND_S = 3 * TERMINATE_WAIT_S + 1
+
+
+def terminate_launch(name, wait_s=TERMINATE_WAIT_S, before_signal=None):
+    """End every attached launch client this process runs for runner `name`, and wait for each to be reaped.
+
+    SIGTERM first, then SIGKILL after `wait_s`. Returns True when no launch for `name` is still pending afterwards.
+    Only an operator's forced cleanup uses it: automatic cleanup keeps waiting for the client to exit on its own.
+
+    before_signal: called once, under the client's reap lock, just before the first signal. If it returns false nothing
+    is signalled and the result is False. A client that has already exited is never signalled, so its exit (and the
+    failure its monitor reports) is not caused by this call and before_signal is not called for it.
+    """
+    with _PENDING_LOCK:
+        clients = list(_LAUNCH_CLIENTS.get(name, ()))
+    signalled = False
+    for process in clients:
+        # Its monitor reaps it only under this lock, so while the lock is held an unreaped client keeps its group ID:
+        # every signal below reaches this launch's group and no other. A client already reaped is not signalled.
+        with _reap_lock(process):
+            if process.returncode is not None or _leader_exited(process):
+                continue
+            if not signalled and before_signal is not None and not before_signal():
+                return False
+            signalled = True
+            try:
+                # The launch runs in its own session, so the group holds the launch command and its runtime client too.
+                os.killpg(process.pid, signal.SIGTERM)
+                deadline = time.monotonic() + wait_s
+                # The exit check never reaps the leader, so a member that outlives SIGTERM (a runtime CLI that proxies
+                # it, for one) is still in a group whose ID the leader holds, and the SIGKILL below reaches it.
+                while (time.monotonic() < deadline
+                       and not _leader_exited_unreaped(process, timeout=deadline - time.monotonic())):
+                    time.sleep(0.05)
+                # Ends any group member still running, but only while the leader is unreaped and so still holds the
+                # group ID. A leader already reaped (by another path) may have had its ID reused: send nothing more.
+                if process.returncode is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except OSError:
+                        pass  # only the exited leader is left (macOS refuses the signal with EPERM): reap it below
+                process.wait(timeout=wait_s)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    # The monitor thread releases the pending mark once it has seen the exit; give it a moment.
+    deadline = time.monotonic() + wait_s
+    while launch_pending(name) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not launch_pending(name)
+
+
+# A real launch runs behind this gate: it starts the command only after reading GATE_OPEN on stdin. The caller records
+# the client (on_spawn) before that line is written, so a controller that stops first closes the pipe and the client
+# exits without starting anything. exec keeps the client's PID, group and start time. The gate line is written on its
+# own, before the payload: `read` on a pipe takes one byte at a time up to the newline, so the payload reaches the
+# command intact (checked with a payload larger than the pipe buffer on each shell the tests find).
+LAUNCH_GATE = ("sh", "-c", 'IFS= read -r gate && [ "$gate" = go ] && exec "$@"; exit 1', "cipool-launch")
+GATE_OPEN = b"go\n"
+
+
+def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None, on_exit=None):
+    """Run a launch command with `input` on its stdin and leave it attached while the runner works.
+
+    on_exit: called when the client has exited after it was let through the gate, without a failure for on_failure, so
+    the caller can record when it ended. With no arguments for a clean exit (status 0). With `reaped=True` (and
+    `refused`, whether the launch's preflight refused) when this call stopped and reaped the client after an error
+    that it raised to the caller: that error is the launch's only failure report, and this call only dates the exit.
+    It is called before the pending mark is released, so whoever sees the mark gone finds the exit already reported.
+    A client stopped before the gate opened started nothing and is not reported. A nonzero exit goes to on_failure.
+
+    on_spawn: called with one argument, `open_gate`, once the client is running and tracked but before it may start
+    anything (see LAUNCH_GATE). It may call open_gate() itself, under a lock of its own, so that a check it makes and
+    the gate opening cannot be separated; otherwise the gate opens when it returns. If it raises before opening the
+    gate, the client is never let through and the error propagates. The payload is written after on_spawn returns.
+
+    refusal_exit: the exit status the launch's own preflight uses to say it refused before starting anything (the
+    watchdog wrapper's NO_BOUND_EXIT), or None when the launch has no preflight. Only that status raises LaunchRefused
+    or reaches on_failure as `refused=True`; any other exit, including the same number from a launch without a
+    preflight, is an ordinary failure that normal reconciliation resolves."""
+    def refused(code):
+        return refusal_exit is not None and code == refusal_exit
+
     if run is not _run:
         result = run(args, input=input, timeout=30)
+        if refused(result.returncode):
+            raise LaunchRefused(NO_BOUND_MESSAGE)
         if result.returncode != 0:
             raise RuntimeError("runner launch failed")
         return
@@ -411,6 +700,9 @@ def attached_launch(run, args, input, on_failure=None, name=None):
     if name is not None:
         _mark_pending(name, 1)
     released = False
+    gate_opened = False
+
+    process = None
 
     def release():
         # The pending mark ends only when the client has exited. Releasing it exactly once is enough.
@@ -418,43 +710,103 @@ def attached_launch(run, args, input, on_failure=None, name=None):
         with _PENDING_LOCK:
             if name is not None and not released:
                 released = True
+                tracked = _LAUNCH_CLIENTS.get(name, [])
+                if process in tracked:
+                    tracked.remove(process)
+                if not tracked:
+                    _LAUNCH_CLIENTS.pop(name, None)
                 count = _PENDING_LAUNCHES.get(name, 0) - 1
                 if count > 0:
                     _PENDING_LAUNCHES[name] = count
                 else:
                     _PENDING_LAUNCHES.pop(name, None)
 
+    def open_gate():
+        nonlocal gate_opened
+        if gate_opened:
+            return
+        gate_opened = True  # set first: a write that fails part-way may still have let the command start
+        process.stdin.write(GATE_OPEN)
+        process.stdin.flush()
+
     try:
-        process = subprocess.Popen(args, stdin=subprocess.PIPE,
+        # Its own session, so a forced stop can signal the launch command and every process it started.
+        process = subprocess.Popen([*LAUNCH_GATE, *args], stdin=subprocess.PIPE, start_new_session=True,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except BaseException:
         release()
         raise
+    # Every reap of this client below takes this lock, as terminate_launch does around each signal.
+    process.cipool_reap_lock = threading.Lock()
+    if name is not None:
+        with _PENDING_LOCK:
+            if not released:
+                _LAUNCH_CLIENTS.setdefault(name, []).append(process)
     try:
-        with process.stdin:
-            process.stdin.write(input.encode())
         try:
-            code = process.wait(timeout=0.2)
+            with process.stdin:
+                if on_spawn is not None:
+                    on_spawn(open_gate)
+                open_gate()
+                process.stdin.write(input.encode())
+        except BrokenPipeError:
+            # The worker stopped reading before the payload was written. Its exit status says why: the bounding-tool
+            # preflight refused (nothing started), which is a LaunchRefused; anything else keeps the original error.
+            time.sleep(0.2)  # the worker exits right after its refusal; a short wait lets that status be read
+            with process.cipool_reap_lock:
+                status = process.poll()
+            if refused(status):
+                raise LaunchRefused(NO_BOUND_MESSAGE)
+            raise
+        try:
+            with process.cipool_reap_lock:
+                code = process.wait(timeout=0.2)
         except subprocess.TimeoutExpired:
             def watch_exit():
                 try:
-                    exit_code = process.wait()
+                    _wait_unreaped(process)
+                    with process.cipool_reap_lock:
+                        exit_code = process.wait()
                 except Exception:
                     exit_code = None
+                # Report the failure before releasing the pending mark: anyone who sees the mark gone can then find
+                # the exit already queued, so cleanup never acts on a stale launch window between the two.
+                try:
+                    if exit_code == 0 and on_exit is not None:
+                        on_exit()
+                    elif isinstance(exit_code, int) and exit_code != 0 and on_failure is not None:
+                        if refused(exit_code):
+                            on_failure(exit_code, refused=True)
+                        else:
+                            on_failure(exit_code)
                 finally:
                     release()
-                if isinstance(exit_code, int) and exit_code != 0 and on_failure is not None:
-                    on_failure(exit_code)
 
             threading.Thread(target=watch_exit, daemon=True).start()
             return
-    except BaseException:
-        # Stop the client, then keep the pending mark until it has actually exited.
-        process.terminate()
+    except BaseException as error:
+        # Stop the client, then keep the pending mark until it has actually exited. Once the gate has opened, the exit
+        # is reported (on_exit with reaped=True) before the mark is released: the caller dates the launch window from
+        # the exit, not from this error, which can be much earlier. The error itself is the only failure report.
+        with process.cipool_reap_lock:
+            process.terminate()
+        # Read now: Python unbinds `error` when this block ends, before the reaping thread reports.
+        was_refused = isinstance(error, LaunchRefused)
+
+        def report_reaped():
+            # Never replaces the error being raised: a report that fails leaves the window dated from the error.
+            if gate_opened and on_exit is not None and process.returncode is not None:
+                try:
+                    on_exit(reaped=True, refused=was_refused)
+                except Exception:
+                    pass
 
         def wait_then_release():
             try:
-                process.wait()
+                _wait_unreaped(process)
+                with process.cipool_reap_lock:
+                    process.wait()
+                report_reaped()
             finally:
                 release()
 
@@ -463,15 +815,23 @@ def attached_launch(run, args, input, on_failure=None, name=None):
         except BaseException:
             # No thread to wait for the client: wait here, so the mark never ends while it may still run.
             try:
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+                with process.cipool_reap_lock:
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                report_reaped()
             finally:
                 release()
         raise
-    release()
+    try:
+        if code == 0 and on_exit is not None:
+            on_exit()
+    finally:
+        release()
+    if refused(code):
+        raise LaunchRefused(NO_BOUND_MESSAGE)
     if code:
         raise RuntimeError("runner launch failed")
 
@@ -511,8 +871,10 @@ class WorkerBackend:
         """Names of the CIPool runners present on the worker. Raises RuntimeError if it cannot tell."""
         raise NotImplementedError
 
-    def start(self, name, repo, jit, on_failure=None):
-        """Start one ephemeral runner called `name` for `repo`, passing `jit` over stdin only."""
+    def start(self, name, repo, jit, on_failure=None, on_spawn=None, on_exit=None):
+        """Start one ephemeral runner called `name` for `repo`, passing `jit` over stdin only.
+
+        on_spawn, on_exit: see attached_launch."""
         raise NotImplementedError
 
     def stop(self, name):
@@ -540,6 +902,9 @@ def _ssh_failure_detail(stderr):
 
 class Executor(WorkerBackend):
     """Docker-compatible workers reached locally or over SSH."""
+    # How long the lifetime watchdog keeps watching for a late container after the launch shell ends. The engine sets
+    # it to its own launch settle window.
+    late_create_s = DEFAULT_LATE_CREATE_SECONDS
 
     def __init__(self, machine, runner_cfg, run=_run):
         super().__init__(machine, runner_cfg, run)
@@ -617,7 +982,7 @@ class Executor(WorkerBackend):
             raise RuntimeError("Container list failed")
         return {x for x in r.stdout.split() if x}
 
-    def start(self, name, repo, jit, on_failure=None):
+    def start(self, name, repo, jit, on_failure=None, on_spawn=None, on_exit=None):
         if not NAME_RE.match(name):
             raise ValueError("bad runner name")
         c = self.cfg
@@ -649,12 +1014,16 @@ class Executor(WorkerBackend):
         parts += ["--entrypoint", c["entrypoint"], c["image"]]
         cmd = " ".join(shlex.quote(p) for p in parts)
         lifetime = worker_lifetime_seconds(c)
+        refusal = None
         if lifetime is not None:
-            cmd = with_lifetime_watchdog(self.engine, name, cmd, lifetime)
-        self._launch(cmd, input=jit + "\n", on_failure=on_failure, name=name)
+            cmd = with_lifetime_watchdog(self.engine, name, cmd, lifetime, late_create_s=self.late_create_s)
+            refusal = NO_BOUND_EXIT
+        self._launch(cmd, input=jit + "\n", on_failure=on_failure, name=name, refusal_exit=refusal, on_spawn=on_spawn,
+                     on_exit=on_exit)
 
-    def _launch(self, cmd, input, on_failure=None, name=None):
-        attached_launch(self.run, self._command(cmd), input, on_failure=on_failure, name=name)
+    def _launch(self, cmd, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None, on_exit=None):
+        attached_launch(self.run, self._command(cmd), input, on_failure=on_failure, name=name,
+                        refusal_exit=refusal_exit, on_spawn=on_spawn, on_exit=on_exit)
 
     def stop(self, name):
         if NAME_RE.match(name):

@@ -1,5 +1,5 @@
 """SQLite store. One short-lived connection per call keeps threads safe (WAL mode)."""
-import fcntl, os, sqlite3, time, threading
+import fcntl, os, re, sqlite3, time, threading, weakref
 from contextlib import contextmanager
 
 SCHEMA = """
@@ -111,6 +111,9 @@ class DB:
         if self.path == ":memory:":
             self._mem = sqlite3.connect(":memory:", check_same_thread=False)
             self._mem.row_factory = sqlite3.Row
+            # The store owns this one long-lived connection: close it with the store (close(), or when the store is
+            # discarded) instead of leaving it to garbage collection, which warns about an unclosed database.
+            self._closer = weakref.finalize(self, self._mem.close)
         else:
             self.path = os.path.realpath(self.path)
             if default_path:
@@ -233,6 +236,11 @@ class DB:
             else:
                 yield True
 
+    def close(self):
+        """Close the in-memory connection. A file-backed store holds no connection between calls."""
+        if self._mem is not None:
+            self._closer()
+
     def _conn(self):
         if self._mem is not None:
             return self._mem
@@ -258,6 +266,165 @@ class DB:
                 cur = c.execute(sql, args)
                 c.commit()
                 return (cur.lastrowid or cur.rowcount) if cur.rowcount else 0
+            except BaseException:
+                c.rollback()
+                raise
+            finally:
+                if self._mem is None:
+                    c.close()
+
+    # Statements that end or nest a transaction. One inside atomic() would commit part of the batch before a later failure.
+    _TRANSACTION_KEYWORD = re.compile(r"(BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE)\b", re.IGNORECASE)
+    # The only statements atomic() runs: DML (including RETURNING and a leading WITH) and DDL, which SQLite rolls back
+    # with the rest of the batch. PRAGMA, ATTACH, DETACH, VACUUM and the like change connection state or cannot run in a
+    # transaction, so a failed batch could not undo them. A WITH statement counts as DML only when the statement after
+    # its common table expressions is one: WITH ... SELECT is a query and is refused.
+    _DML_KEYWORD = re.compile(r"(INSERT|UPDATE|DELETE|REPLACE)\b", re.IGNORECASE)
+    _DDL_KEYWORD = re.compile(r"(CREATE|DROP|ALTER)\b", re.IGNORECASE)
+    _WITH_KEYWORD = re.compile(r"WITH\b", re.IGNORECASE)
+    _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+    _QUOTE_CLOSE = {"'": "'", '"': '"', "`": "`", "[": "]"}
+
+    @staticmethod
+    def _statement_start(sql):
+        """Index of the first keyword of `sql`, after the leading trivia SQLite skips, or None if there is none.
+
+        Skipped: whitespace, a UTF-8 byte order mark (U+FEFF, which SQLite treats as whitespace), empty statements (";":
+        SQLite runs "; COMMIT" as a COMMIT), "--" line comments and "/* */" block comments. An unterminated comment runs
+        to the end of the text, so nothing follows it. A linear scan, not a regex repetition:
+        overlapping alternatives there backtrack exponentially on input such as "/*" + "*//*" * n."""
+        i, n = 0, len(sql)
+        while i < n:
+            if sql[i].isspace() or sql[i] in ";\ufeff":
+                i += 1
+            elif sql.startswith("--", i):
+                i = sql.find("\n", i)
+                if i < 0:
+                    return None
+            elif sql.startswith("/*", i):
+                i = sql.find("*/", i + 2)
+                if i < 0:
+                    return None
+                i += 2
+            else:
+                break
+        return i
+
+    @classmethod
+    def _starts_with_transaction_control(cls, sql):
+        """True when `sql`, after the leading trivia SQLite skips, starts with a transaction-control keyword."""
+        i = cls._statement_start(sql)
+        return i is not None and cls._TRANSACTION_KEYWORD.match(sql, i) is not None
+
+    @classmethod
+    def _with_body_keyword(cls, sql, i):
+        """The keyword of the statement that the WITH clause at `sql[i]` introduces, upper-cased, or None.
+
+        A linear scan that skips comments, quoted strings and identifiers ('', "", ``, []) and anything inside
+        parentheses (column lists and CTE bodies). Every CTE ends with its parenthesized body, followed by a comma or
+        the statement itself, so the answer is the first word after a top-level ")" other than AS (which follows a
+        column list). A CTE name such as `replace`, which SQLite accepts as an identifier, is never taken for it."""
+        n, depth, after_close = len(sql), 0, False
+        i += 4  # past WITH
+        while i < n:
+            ch = sql[i]
+            if sql.startswith("--", i):
+                i = sql.find("\n", i)
+                if i < 0:
+                    return None
+            elif sql.startswith("/*", i):
+                i = sql.find("*/", i + 2)
+                if i < 0:
+                    return None
+                i += 2
+            elif ch.isspace() or ch == "\ufeff":
+                i += 1
+            elif ch in cls._QUOTE_CLOSE:
+                after_close = after_close and depth > 0
+                close = cls._QUOTE_CLOSE[ch]
+                i += 1
+                while True:
+                    i = sql.find(close, i)
+                    if i < 0:
+                        return None
+                    i += 1
+                    if close != "]" and sql.startswith(close, i):
+                        i += 1  # a doubled quote is part of the string
+                        continue
+                    break
+            elif ch == "(":
+                depth, i = depth + 1, i + 1
+            elif ch == ")":
+                depth, i = depth - 1, i + 1
+                after_close = depth == 0
+            else:
+                word = cls._WORD.match(sql, i)
+                if word is None:
+                    if depth == 0:
+                        after_close = False  # a comma: the next CTE's name follows
+                    i += 1
+                    continue
+                if depth == 0 and after_close:
+                    if word.group().upper() != "AS":
+                        return word.group().upper()
+                    after_close = False
+                i = word.end()
+        return None
+
+    @classmethod
+    def _statement_kind(cls, sql):
+        """'dml' or 'ddl' for a statement a failed atomic() batch rolls back, else None."""
+        i = cls._statement_start(sql)
+        if i is None:
+            return None
+        if cls._DML_KEYWORD.match(sql, i):
+            return "dml"
+        if cls._DDL_KEYWORD.match(sql, i):
+            return "ddl"
+        if cls._WITH_KEYWORD.match(sql, i) and cls._DML_KEYWORD.fullmatch(cls._with_body_keyword(sql, i) or ""):
+            return "dml"
+        return None
+
+    @classmethod
+    def _rolls_back(cls, sql):
+        """True when `sql` is a statement a failed atomic() batch rolls back: DML or DDL."""
+        return cls._statement_kind(sql) is not None
+
+    def atomic(self, statements):
+        """Run (sql, args) statements in one transaction: all commit or none do. Returns each one's row count.
+
+        Only DML (INSERT, UPDATE, DELETE, REPLACE, with RETURNING or a leading WITH) and DDL (CREATE, DROP, ALTER) are
+        accepted, and anything else, including WITH ... SELECT, is refused before anything runs. Transaction control
+        (BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT, RELEASE) would end atomic()'s own transaction, and PRAGMA or ATTACH
+        changes are not undone by its rollback.
+
+        A DML statement's count is the rows it changed (SQLite's changes(), read right after it on the same
+        connection), so a WITH-prefixed write reports its real count. A DDL statement's count is -1."""
+        statements = list(statements)
+        kinds = []
+        for sql, _args in statements:
+            if self._starts_with_transaction_control(sql):
+                raise ValueError("DB.atomic does not accept transaction-control statements")
+            kind = self._statement_kind(sql)
+            if kind is None:
+                raise ValueError("DB.atomic accepts only DML and DDL statements, which roll back together")
+            kinds.append(kind)
+        with self._lock:
+            c = self._conn()
+            try:
+                # Opened explicitly: the driver begins a transaction implicitly only before DML, so DDL run first (and
+                # any statement before the first DML) would otherwise commit on its own and survive the rollback.
+                if not c.in_transaction:
+                    c.execute("BEGIN")
+                counts = []
+                for (sql, args), kind in zip(statements, kinds):
+                    cur = c.execute(sql, args)
+                    cur.fetchall()  # a row-producing DML statement (RETURNING) completes only once its rows are read
+                    # The driver reports -1 for a WITH-prefixed write, so DML reads SQLite's own count. DDL does not
+                    # reset changes(), which would still hold the previous write's count, so it keeps the driver's -1.
+                    counts.append(c.execute("SELECT changes()").fetchone()[0] if kind == "dml" else cur.rowcount)
+                c.commit()
+                return counts
             except BaseException:
                 c.rollback()
                 raise
@@ -291,15 +458,23 @@ class DB:
         return self.get("apply", "0") == "1" and (self.live_guard is None or self.live_guard())
 
     # alerts ---------------------------------------------------------------
-    def raise_alert(self, kind, key, detail, notifier=None, *, defer_notification=False):
-        """Open an alert once per key and optionally notify later. Return True for a new alert."""
-        inserted = self.x("""INSERT INTO alerts(ts,kind,key,detail,notification_pending)
+    def raise_alert(self, kind, key, detail, notifier=None, *, defer_notification=False, writes=()):
+        """Open an alert once per key and optionally notify later. Return True for a new alert.
+
+        writes: (sql, args) statements that commit in the same transaction as the alert row. A deferred notification
+        is claimed in that transaction too, so a failed claim also undoes the writes and a retry never repeats them."""
+        writes = list(writes)  # read once: a generator would have no length below
+        statements = [*writes, ("""INSERT INTO alerts(ts,kind,key,detail,notification_pending)
             SELECT ?,?,?,?,? WHERE NOT EXISTS (
                 SELECT 1 FROM alerts WHERE kind=? AND key=? AND resolved_at IS NULL)""",
-                          (time.time(), kind, key, detail, int(defer_notification and notifier is None), kind, key))
+                          (time.time(), kind, key, detail, int(defer_notification and notifier is None), kind, key))]
         if notifier:
-            should_notify = inserted or self.x("""UPDATE alerts SET notification_pending=0
-                WHERE kind=? AND key=? AND resolved_at IS NULL AND notification_pending=1""", (kind, key))
+            statements.append(("""UPDATE alerts SET notification_pending=0
+                WHERE kind=? AND key=? AND resolved_at IS NULL AND notification_pending=1""", (kind, key)))
+        counts = self.atomic(statements)
+        inserted = counts[len(writes)]
+        if notifier:
+            should_notify = inserted or counts[-1]
             if should_notify:
                 try:
                     notifier(kind, key, detail)

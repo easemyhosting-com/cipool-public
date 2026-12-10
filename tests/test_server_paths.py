@@ -36,8 +36,8 @@ class FakeOnboarding:
         self.calls.append(("finish", state, code))
         self._maybe_fail()
 
-    def start_app(self, owner, name, redirect, organization):
-        self.calls.append(("start_app", owner, name, redirect, organization))
+    def start_app(self, owner, name, redirect, organization, visibility="private"):
+        self.calls.append(("start_app", owner, name, redirect, organization, visibility))
         self._maybe_fail()
         return {"url": "https://github.example/apps/new"}
 
@@ -712,9 +712,16 @@ class Onboarding(Base):
         status, body = self.post("/api/github-app", {"owner": "alice", "name": "pool", "organization": True})
         self.assertEqual((status, body), (200, {"url": "https://github.example/apps/new"}))
         self.assertEqual(self.fake.calls[-1], ("start_app", "alice", "pool",
-                                               f"http://127.0.0.1:{self.port}/github/app/callback", True))
+                                               f"http://127.0.0.1:{self.port}/github/app/callback", True, "private"))
+        self.post("/api/github-app", {"owner": "alice", "name": "pool", "visibility": "public"})
+        self.assertEqual(self.fake.calls[-1][-1], "public")
         self.post("/api/github-app", {"owner": "alice", "name": "pool", "organization": "yes"})
-        self.assertIs(self.fake.calls[-1][-1], False)
+        self.assertEqual(self.fake.calls[-1][-2:], (False, "private"))
+        before = len(self.fake.calls)
+        status, body = self.post("/api/github-app", {"owner": "alice", "name": "pool", "visibility": "invalid"})
+        self.assertEqual(status, 400)
+        self.assertIn("Choose private", body["error"])
+        self.assertEqual(len(self.fake.calls), before)
 
     def test_start_billing(self):
         self.assertEqual(self.post("/api/v1/github-billing", {"owner": "bob"}),

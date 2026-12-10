@@ -278,14 +278,33 @@ class ListStop(unittest.TestCase):
         # A Succeeded pod whose delete failed: list() would hide it, the unfiltered get does not.
         with self.assertRaisesRegex(RuntimeError, "could not remove"):
             backend(Recorder(res(1), res(0, f"pod/{POD}\n"))).stop(POD)
-        # The bounded wait ran out while the pod was still terminating.
-        with self.assertRaisesRegex(RuntimeError, "could not remove"):
+        # The bounded wait ran out while the pod was still terminating: kubectl waits only after the API server
+        # accepted the deletion, so the pod is still in place but the stop's outcome is unknown, not refused.
+        with self.assertRaises(machines.StopUnconfirmed):
             backend(Recorder(res(1, err="timed out waiting"), res(0, f"pod/{POD}"))).stop(POD)
         # The existence check itself failed: absence is not confirmed.
         with self.assertRaisesRegex(RuntimeError, "could not remove"):
             backend(Recorder(res(1), res(1, err="connection refused"))).stop(POD)
-        with self.assertRaises(TimeoutError):
+        # The delete call itself timed out: it may have been accepted, so the outcome is unknown, not a failure.
+        with self.assertRaises(machines.StopUnconfirmed):
             backend(Recorder(TimeoutError())).stop(POD)
+
+    def test_a_deletion_that_was_accepted_but_not_seen_to_finish_is_unconfirmed(self):
+        # CodeRabbit on 29b4be0: kubectl accepted the deletion (it printed `deleted`), then its bounded wait ran out and
+        # the follow-up read failed. The pod may still be stopping because of this call: not the same as a refused stop.
+        accepted = res(1, f'pod "{POD}" deleted\n', "error: timed out waiting for the condition on pods/" + POD)
+        with self.assertRaises(machines.StopUnconfirmed):
+            backend(Recorder(accepted, res(1, err="connection refused"))).stop(POD)
+        with self.assertRaises(machines.StopUnconfirmed):
+            backend(Recorder(accepted, res(0, f"pod/{POD}\n"))).stop(POD)
+        request_timeout = res(1, err="Error from server: context deadline exceeded")
+        with self.assertRaises(machines.StopUnconfirmed):
+            backend(Recorder(request_timeout, res(0, f"pod/{POD}\n"))).stop(POD)
+        # A deletion the API server refused was not sent to the pod: a plain failure.
+        with self.assertRaises(RuntimeError) as refused:
+            backend(Recorder(res(1, err="Error from server (Forbidden): pods is forbidden"),
+                             res(0, f"pod/{POD}\n"))).stop(POD)
+        self.assertNotIsInstance(refused.exception, machines.StopUnconfirmed)
 
 
 class Health(unittest.TestCase):
@@ -462,6 +481,80 @@ class EngineWiring(EngineCase):
         self.e.reap(apply=True)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
 
+    def test_an_unconfirmed_pod_deletion_keeps_the_exit_it_causes_intentional(self):
+        """SIMULATED kubectl. CodeRabbit on 29b4be0: the deletion was accepted, then the wait and the follow-up read
+        failed, and the intentional-stop mark came down. The pod's attach then ended nonzero and the worker was backed
+        off for the controller's own cleanup."""
+        import subprocess
+        from test_cipool import NOW
+        self.db.x("UPDATE machines SET online=1, fail_count=0, backoff_until=0")
+        self.db.x("INSERT INTO runners(name, machine, repo, state, spawned_at) VALUES(?, 'cluster-a', ?, 'stopping', ?)",
+                  (POD, "alice/app", NOW - 60))
+        client = subprocess.Popen(["sleep", "30"])  # the attached kubectl client, still running
+        self.addCleanup(client.wait)
+        self.addCleanup(client.kill)
+        machines._LAUNCH_CLIENTS[POD] = [client]
+        machines._PENDING_LAUNCHES[POD] = 1
+        self.addCleanup(machines._LAUNCH_CLIENTS.pop, POD, None)
+        self.addCleanup(machines._PENDING_LAUNCHES.pop, POD, None)
+
+        def kubectl(cmd, input=None, timeout=60):
+            self.cmds.append((cmd, input))
+            if "delete" in cmd:
+                return res(1, f'pod "{POD}" deleted\n', "error: timed out waiting for the condition")
+            if "get" in cmd and POD in cmd:
+                return res(1, err="connection refused")
+            return self.kubectl(cmd, input, timeout)
+        self.e.run = kubectl
+        worker = self.db.one("SELECT * FROM machines WHERE name='cluster-a'")
+        executor = machines.executor_for(worker, self.e.cfg["runner"], kubectl)
+        with self.assertRaises(RuntimeError):
+            self.e._stop_runner_container(executor, {"name": POD}, worker)
+        self.assertIn((POD, "cluster-a"), self.e.intentional_stops, "the stop may still take effect")
+        # The accepted deletion ends the attach with a nonzero status.
+        self.e.launch_failures.put((POD, "cluster-a", 1, NOW, False))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines WHERE name='cluster-a'")["fail_count"], 0)
+
+    def test_a_refused_retry_keeps_an_earlier_unconfirmed_stop_marked(self):
+        """SIMULATED kubectl. Fluffle review of 834e3d3: the first deletion was accepted but unconfirmed, so its mark
+        stays. A retry refused with a definite error must not remove that earlier mark, or the exit the first deletion
+        causes is penalized as an unexpected client exit."""
+        import subprocess
+        from test_cipool import NOW
+        self.db.x("UPDATE machines SET online=1, fail_count=0, backoff_until=0")
+        self.db.x("INSERT INTO runners(name, machine, repo, state, spawned_at) VALUES(?, 'cluster-a', ?, 'stopping', ?)",
+                  (POD, "alice/app", NOW - 60))
+        client = subprocess.Popen(["sleep", "30"])  # the attached kubectl client, still running
+        self.addCleanup(client.wait)
+        self.addCleanup(client.kill)
+        machines._LAUNCH_CLIENTS[POD] = [client]
+        machines._PENDING_LAUNCHES[POD] = 1
+        self.addCleanup(machines._LAUNCH_CLIENTS.pop, POD, None)
+        self.addCleanup(machines._PENDING_LAUNCHES.pop, POD, None)
+        refuse = [False]
+
+        def kubectl(cmd, input=None, timeout=60):
+            self.cmds.append((cmd, input))
+            if "delete" in cmd:
+                if refuse[0]:
+                    return res(1, err="Error from server (Forbidden): pods is forbidden")
+                return res(1, f'pod "{POD}" deleted\n', "error: timed out waiting for the condition")
+            if "get" in cmd and POD in cmd:
+                return res(1, err="connection refused")
+            return self.kubectl(cmd, input, timeout)
+        self.e.run = kubectl
+        worker = self.db.one("SELECT * FROM machines WHERE name='cluster-a'")
+        executor = machines.executor_for(worker, self.e.cfg["runner"], kubectl)
+        with self.assertRaises(RuntimeError):
+            self.e._stop_runner_container(executor, {"name": POD}, worker)
+        self.assertIn((POD, "cluster-a"), self.e.intentional_stops)
+        refuse[0] = True
+        with self.assertRaises(RuntimeError):
+            self.e._stop_runner_container(executor, {"name": POD}, worker)
+        self.assertIn((POD, "cluster-a"), self.e.intentional_stops,
+                      "the refused retry did not create the mark, so it must not remove the earlier one")
+
     def test_attach_exit_after_input_keeps_the_runner_while_the_pod_exists(self):
         """SIMULATED: kubectl exits nonzero after the JIT input was written, but the pod may still register."""
         self.e.reconcile_machines()
@@ -496,6 +589,96 @@ class EngineWiring(EngineCase):
         self.e.now = lambda: NOW_LATER
         self.e.reap(apply=True)
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+
+    def test_one_attach_failure_then_pod_disappearance_releases_the_slot_and_records_once(self):
+        """SIMULATED: kubectl reports one failure while the pod exists; the pod later disappears with no second event."""
+        self.e.reconcile_machines()
+        self.e.collect()
+        self.e.dispatch(apply=True)
+        name = self.db.one("SELECT name FROM runners")["name"]
+        pods = [{"metadata": {"name": name, "labels": {"cipool": "1", "cipool.worker": "cluster-a"}},
+                 "status": {"phase": "Running"}}]
+
+        def kubectl(cmd, input=None, timeout=60):
+            self.cmds.append((cmd, input))
+            if "get" in cmd and "pods" in cmd:
+                return res(0, json.dumps({"items": pods}))
+            return self.kubectl(cmd, input, timeout)
+        self.e.run = kubectl
+        self.e.launch_failures.put((name, "cluster-a"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "starting")
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 0)
+        pods.clear()  # the pod is gone; kubectl reports nothing more
+        self.e.now = lambda: NOW_LATER
+        for _ in range(2):  # the live tick's order: reconcile the runtime, reap, then record client failures
+            self.e.reconcile_machines()
+            self.e.reap(apply=True)
+            self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 1)
+        # The slot is released (the worker itself is in backoff for the recorded failure).
+        self.assertIsNone(self.db.one("SELECT 1 FROM runners WHERE state!='gone'"))
+        # A late second report for the same launch is not counted again.
+        self.e.launch_failures.put((name, "cluster-a"))
+        self.e._record_delayed_launch_failures()
+        self.assertEqual(self.db.one("SELECT fail_count FROM machines")["fail_count"], 1)
+
+    def test_forced_unblock_deletes_a_failed_pod_by_name_after_ending_the_client(self):
+        """SIMULATED: a local `sleep` is the hung kubectl attach; the fake kubectl lists the pod as Failed."""
+        from cipool import machines
+        self.db.put("apply", "1")  # an operator unblock is a live write
+        self.db.x("UPDATE machines SET online=1")
+        self.db.x("INSERT INTO runners(name, machine, repo, state, spawned_at) VALUES(?, 'cluster-a', ?, 'starting', ?)",
+                  (POD, "alice/app", NOW_LATER - 3600))
+        failed_pod = {"metadata": {"name": POD, "labels": {"cipool": "1", "cipool.worker": "cluster-a"}},
+                      "status": {"phase": "Failed"}}
+        other = "cipool-cluster-a-fedcba9876543210"  # another runner's pod, which the unblock must leave alone
+        other_pod = {"metadata": {"name": other, "labels": {"cipool": "1", "cipool.worker": "cluster-a"}},
+                     "status": {"phase": "Running"}}
+        pods, deletes = [failed_pod, other_pod], []  # the hung attach created the pod, and it failed
+
+        def kubectl(cmd, input=None, timeout=60):
+            self.cmds.append((cmd, input))
+            if "delete" in cmd:
+                # Only a delete of the pod resource by its exact name removes it; a selector delete removes nothing.
+                # Every argument after the name is checked: kubectl deletes every name it is given, so a second name
+                # or a selector among the flags must fail here too (Fluffle review of 6f734f6).
+                at = cmd.index("delete")
+                target = cmd[at + 1:at + 3]
+                extra = [arg for arg in cmd[at + 3:] if arg not in ("--ignore-not-found", "--wait=true")
+                         and not arg.startswith(("--timeout=", "--request-timeout="))]
+                target += extra
+                deletes.append((target, machines.launch_pending(POD)))
+                if target != ["pod", POD]:
+                    return res(1)  # an untargeted delete fails on every pass, the final reap included
+                pods[:] = [p for p in pods if target != ["pod", p["metadata"]["name"]]]
+                return res(0)
+            if "get" in cmd and "pods" in cmd:
+                return res(0, json.dumps({"items": pods}))
+            return self.kubectl(cmd, input, timeout)
+        self.e.run = kubectl
+        self.e.now = lambda: NOW_LATER
+
+        def end_client():
+            # Checked cleanup: reaps the client (bounded), waits for its monitor, and fails, keeping the tracking, if
+            # the monitor does not finish.
+            from test_machines_paths import _end_tracked_client
+            for p in list(machines._LAUNCH_CLIENTS.get(POD, ())):
+                _end_tracked_client(POD, p)
+        self.addCleanup(end_client)
+        machines.attached_launch(machines._run, ["sleep", "60"], "", name=POD)
+        self.assertIn("slot stays reserved", self.e.unblock(POD, force=True))
+        # The client is reaped before any delete, and list() hides a Failed pod, so only the delete by name removes it.
+        self.assertEqual(deletes, [(["pod", POD], False)])
+        self.assertEqual([p["metadata"]["name"] for p in pods], [other])
+        # A create the ended attach already sent can still land: the slot stays reserved for a fresh window.
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+        self.e.now = lambda: NOW_LATER + self.e._launch_settle_s() + 1
+        self.e.reap(apply=True)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+        self.assertEqual({tuple(target) for target, _pending in deletes}, {("pod", POD)}, "every delete is by name")
+        self.assertEqual([p["metadata"]["name"] for p in pods], [other])
 
     def test_unreadable_pod_list_keeps_the_runner_reserved(self):
         self.e.reconcile_machines()

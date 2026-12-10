@@ -1,4 +1,5 @@
 """SIMULATED: usage ledger, calibration and router fallback. Fake GitHub transport; nothing touches the network."""
+from contextlib import closing
 import datetime, json, os, sqlite3, sys, tempfile, unittest, urllib.parse
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -1465,7 +1466,7 @@ class LegacyUpgrade(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         path = os.path.join(tmp.name, "cipool.db")
-        with sqlite3.connect(path) as c:
+        with closing(sqlite3.connect(path)) as c, c:
             c.execute("""CREATE TABLE repos(  -- as released before the access flag and GitHub IDs
                 full_name TEXT PRIMARY KEY, owner TEXT, name TEXT, private INTEGER, archived INTEGER DEFAULT 0,
                 enabled INTEGER DEFAULT 0, priority INTEGER DEFAULT 5, max_slots INTEGER DEFAULT 0,
