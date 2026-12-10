@@ -2569,11 +2569,20 @@ class ServiceDrain(unittest.TestCase):
         with e.invitation_apply() as send_gate:
             with send_gate() as admitted:
                 self.assertTrue(admitted)
-                results, finished = [], threading.Event()
-                worker = threading.Thread(target=lambda: (results.extend(svc.stop()), finished.set()))
+                results, durations, finished = [], [], threading.Event()
+
+                def stop():
+                    started = time.monotonic()
+                    unfinished = svc.stop()
+                    durations.append(time.monotonic() - started)
+                    results.extend(unfinished)
+                    finished.set()
+
+                worker = threading.Thread(target=stop, daemon=True)
                 worker.start()
-                self.assertTrue(finished.wait(0.3), "stop waited beyond its grace deadline for a live send")
+                self.assertTrue(finished.wait(2), "stop failed to return while the send gate was held")
                 worker.join(1)
+                self.assertLess(durations[0], 0.3, "stop waited beyond its grace deadline for a live send")
                 self.assertEqual(results, ["collaborator invitations"])
 
     def test_grace_comes_from_config_and_is_validated(self):

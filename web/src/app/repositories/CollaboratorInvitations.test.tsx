@@ -1,6 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { UNCONFIRMED_INVITATION_RESULT } from "@/lib/collaborator-invitations";
 import { fakeController, stateFixture } from "@/test/controller";
 import { CollaboratorInvitations } from "./CollaboratorInvitations";
 import RepositoriesPage from "./page";
@@ -55,6 +56,7 @@ describe("optional collaborator invitations", () => {
     expect(await screen.findByText("No admitted private repositories are available for invitations.")).toBeVisible();
     expect(button("Preview invitations")).toBeDisabled();
     await userEvent.click(button("Cancel"));
+    expect(document.activeElement).toBe(button("Choose repositories"));
     expect(controller.posts).toEqual([]);
   });
 
@@ -88,13 +90,20 @@ describe("optional collaborator invitations", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("cancels a preview without sending the apply request", async () => {
+  it("focuses the review heading after preview", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Review the GitHub access changes for main-user." }));
+  });
+
+  it("cancels a preview and restores focus to Choose repositories without applying", async () => {
     render(<CollaboratorInvitations />);
     await review();
     expect(screen.getByText("bob/worker · Write")).toBeVisible();
     controller.routes[path] = { body: { ok: true } };
     await userEvent.click(button("Cancel"));
     expect(await screen.findByText("Canceled. No invitations sent.")).toBeVisible();
+    expect(document.activeElement).toBe(button("Choose repositories"));
     expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
     expect(controller.posts).toMatchObject([
       { url: path, body: { grants: [{ repo: "alice/api", github_id: 101, role: "read" }, { repo: "bob/worker", github_id: 102, role: "write" }] } },
@@ -165,7 +174,19 @@ describe("optional collaborator invitations", () => {
     expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
   });
 
-  it("reports a timed-out or unrecognized apply result as unconfirmed", async () => {
+  it("reports a non-JSON 503 apply response as unconfirmed", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    vi.mocked(fetch).mockResolvedValueOnce(new Response("<html>Service unavailable</html>", {
+      status: 503,
+      headers: { "Content-Type": "text/html" },
+    }));
+    await userEvent.click(button("Send invitations"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(UNCONFIRMED_INVITATION_RESULT);
+    expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
+  });
+
+  it("reports an unrecognized apply result as unconfirmed", async () => {
     render(<CollaboratorInvitations />);
     await review();
     controller.routes[path] = { body: { ok: true } };

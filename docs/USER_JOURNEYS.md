@@ -255,7 +255,7 @@ Add a new App key, verify it, and remove the old one with no downtime. Rotate th
 The operator opens **Collaborator invitations** on Repositories or uses the CLI. After choosing admitted private
 repositories and roles, the operator reviews the exact recipient, repositories and roles before confirming or
 canceling. The recipient accepts invitations in GitHub when GitHub creates them; organization members and Enterprise
-Managed Users may receive access directly.
+Managed Users in the same enterprise may receive access directly.
 **Today:** *Simulated.* The controller rechecks scope before sending and reports each repository result. A disposable
 GitHub fixture still needs to confirm that each invitation or direct grant matches the approved recipient, repository
 and role. A repository that becomes public between the final identity read and the invitation PUT remains a narrow

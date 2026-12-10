@@ -17,6 +17,7 @@ MAX_PREVIEW_SECONDS = 75
 PREVIEW_TTL = 300
 MAX_PREVIEWS = 64
 LOGIN = r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}"
+RECIPIENT_LOGIN = re.compile(LOGIN + r"(?:_[a-z0-9]+)?")
 REPO = re.compile(LOGIN + r"/(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,100}")
 
 
@@ -48,13 +49,13 @@ class Preview:
 
 
 def _recipient(main):
-    if not isinstance(main, str) or not re.fullmatch(LOGIN, main):
+    if not isinstance(main, str) or not RECIPIENT_LOGIN.fullmatch(main):
         raise ValueError("Configure a valid main_account before inviting collaborators.")
     return main.lower()
 
 
 def _eligible(db, recipient, *, deadline=None):
-    return db.q("""SELECT r.full_name, r.owner, r.github_id, o.account_type FROM repos r
+    return db.q("""SELECT r.full_name, r.owner, r.github_id FROM repos r
                    JOIN owners o ON o.login=r.owner
                    WHERE r.enabled=1 AND r.private=1 AND r.archived=0 AND r.accessible=1
                      AND o.enabled=1 AND typeof(r.github_id)='integer' AND r.github_id>0
@@ -63,9 +64,9 @@ def _eligible(db, recipient, *, deadline=None):
 
 def candidates(db, main):
     recipient = _recipient(main)
+    # A stored owner type of "user" can also be the default before discovery. Preview checks GitHub.
     return {"recipient": recipient, "max_grants": MAX_GRANTS, "repositories": [
-        {"repo": row["full_name"], "github_id": row["github_id"],
-         "roles": list(ROLES) if row["account_type"] == "organization" else ["write"]}
+        {"repo": row["full_name"], "github_id": row["github_id"], "roles": list(ROLES)}
         for row in _eligible(db, recipient)
         if REPO.fullmatch(row["full_name"]) and row["full_name"].split("/")[0].lower() == row["owner"].lower()
     ]}
@@ -94,12 +95,13 @@ def _identity(gh, repo, owner, github_id, recipient, *, deadline=None):
 
 
 def _check_no_access(gh, grant, recipient, recipient_id, *, deadline=None):
-    role, _ = gh.collaborator_permission(grant.owner, grant.repo, recipient, deadline=deadline)
-    if role != "none":
-        raise ValueError(f"{recipient} already has access to {grant.repo}.")
     if any(inv.get("expired") is not True and _object_id(inv.get("invitee")) in (None, recipient_id)
            for inv in gh.repo_invitations(grant.owner, grant.repo, deadline=deadline)):
         raise ValueError(f"{grant.repo} has a pending invitation for {recipient} or an unknown recipient.")
+    # Check effective access last in case the recipient accepted an invitation during the listing.
+    role, _ = gh.collaborator_permission(grant.owner, grant.repo, recipient, deadline=deadline)
+    if role != "none":
+        raise ValueError(f"{recipient} already has access to {grant.repo}.")
 
 
 def preview(gh, db, main, selection, *, deadline=None):

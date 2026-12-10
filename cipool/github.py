@@ -864,12 +864,7 @@ class GH:
         return data["id"]
 
     def collaborator_permission(self, owner, repo, user, *, deadline=None):
-        try:
-            _, data = self.request(owner, "GET", f"/repos/{repo}/collaborators/{user}/permission", deadline=deadline)
-        except GHError as error:
-            if error.status == 404:
-                return "none", None
-            raise
+        _, data = self.request(owner, "GET", f"/repos/{repo}/collaborators/{user}/permission", deadline=deadline)
         if not isinstance(data, dict) or not isinstance(data.get("role_name"), str):
             raise GHError(0, "GitHub did not confirm the collaborator permission")
         if data["role_name"] == "none":
