@@ -119,19 +119,19 @@ class Provider(EnvCase):
                                     capture_output=True, text=True, timeout=7.0)
 
     def test_custom_gh_runner_cannot_hold_credential_lookup_past_deadline(self):
-        started = threading.Event()
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
 
         def slow_runner(_cmd):
             started.set()
-            time.sleep(0.2)
+            release.wait(5)
             return proc(stdout="late-token")
 
         provider = TokenProvider(runner=slow_runner)
-        deadline = time.monotonic() + 0.03
         before = time.monotonic()
-        self.assertIsNone(provider._gh("demo-owner", deadline=deadline))
-        self.assertTrue(started.is_set())
-        self.assertLess(time.monotonic() - before, 0.1)
+        self.assertIsNone(provider._gh("demo-owner", deadline=before + 0.03))
+        self.assertLess(time.monotonic() - before, 1)
+        self.assertTrue(started.wait(1))
 
     def test_accounts_merges_sources_dedupes_case_insensitively(self):
         Path(self.tmp.name, "file-owner").write_text("t")
@@ -451,7 +451,9 @@ class DeadlineTransport(unittest.TestCase):
     def test_http_errors_keep_status_and_hide_the_body(self):
         self.serve(lambda s, c: (s.request(c), c.sendall(reply(404, self.SECRET, ["X-RateLimit-Remaining: 7"]))))
         gh = self.gh()
-        self.assertEqual(gh.collaborator_permission("o", "o/r", "u", deadline=time.monotonic() + 10), ("none", None))
+        with self.assertRaises(GHError) as caught:
+            gh.collaborator_permission("o", "o/r", "u", deadline=time.monotonic() + 10)
+        self.assertEqual((caught.exception.status, str(caught.exception)), (404, "HTTP 404"))
         self.assertEqual(gh.rate["o"]["remaining"], 7)
         self.serve(lambda s, c: (s.request(c), c.sendall(reply(422, self.SECRET))))
         with self.assertRaises(GHError) as caught:
@@ -1355,9 +1357,9 @@ class Helpers(unittest.TestCase):
                          .collaborator_permission("o", "o/r", "main-user"), ("maintain", 7))
         self.assertEqual(self.urls(), [("GET", "/repos/o/r/collaborators/main-user/permission")])
         self.assertEqual(self.gh((200, {"permission": "none", "role_name": "none", "user": None})).collaborator_permission("o", "o/r", "u"), ("none", None))
-        self.assertEqual(self.gh((404, {})).collaborator_permission("o", "o/r", "u"), ("none", None))
-        with self.assertRaises(GHError):
-            self.gh((403, {})).collaborator_permission("o", "o/r", "u")
+        for status in (403, 404):
+            with self.subTest(status=status), self.assertRaisesRegex(GHError, f"HTTP {status}"):
+                self.gh((status, {})).collaborator_permission("o", "o/r", "u")
 
     def test_invite_collaborator(self):
         gh = self.gh((201, {"id": 77}))

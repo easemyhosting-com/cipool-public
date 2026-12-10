@@ -10,7 +10,7 @@ import {
 } from "@/lib/collaborator-invitations";
 
 type Step =
-  | { kind: "closed" }
+  | { kind: "closed"; restoreFocus?: true }
   | { kind: "select"; candidates: InvitationCandidates }
   | { kind: "review"; approved: InvitationPreview; cancelRequested?: boolean }
   | { kind: "submitted"; approved: InvitationPreview }
@@ -28,11 +28,19 @@ export function CollaboratorInvitations() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const chooseRepositories = useRef<HTMLButtonElement>(null);
+  const reviewHeading = useRef<HTMLHeadingElement>(null);
   const resultsHeading = useRef<HTMLHeadingElement>(null);
+  const restoreChooseFocus = step.kind === "closed" && step.restoreFocus && !busy;
 
   useEffect(() => {
+    if (step.kind === "review") reviewHeading.current?.focus();
     if (step.kind === "results") resultsHeading.current?.focus();
   }, [step.kind]);
+
+  useEffect(() => {
+    if (restoreChooseFocus) chooseRepositories.current?.focus();
+  }, [restoreChooseFocus]);
 
   async function run(work: () => Promise<void>, applying = false) {
     setBusy(true);
@@ -41,7 +49,7 @@ export function CollaboratorInvitations() {
     try {
       await work();
     } catch (caught) {
-      if (caught instanceof ApiError && (!applying || [400, 409, 503].includes(caught.status))) {
+      if (caught instanceof ApiError) {
         setError(caught.message);
       } else {
         setError(applying
@@ -94,7 +102,7 @@ export function CollaboratorInvitations() {
             setStep({ kind: "review", approved: await api.previewInvitations(grants) });
           })}>Preview invitations</Button>
           <Button size="sm" disabled={busy} onClick={() => {
-            setStep({ kind: "closed" });
+            setStep({ kind: "closed", restoreFocus: true });
             setError("");
           }}>Cancel</Button>
         </div>
@@ -106,7 +114,10 @@ export function CollaboratorInvitations() {
       <>
         {step.kind === "review" ? (
           <>
-            <p>Review the GitHub access changes for <strong>{approved.recipient}</strong>. Approving this plan writes to GitHub even in dry run.</p>
+            <h3 ref={reviewHeading} tabIndex={-1}>
+              Review the GitHub access changes for <strong>{approved.recipient}</strong>.
+            </h3>
+            <p>Approving this plan writes to GitHub even in dry run.</p>
             <p>GitHub may create a pending invitation, or grant access immediately to a member of a selected repository's organization or an Enterprise Managed User in the same enterprise.</p>
           </>
         ) : <p>Reviewed GitHub access changes for <strong>{approved.recipient}</strong>.</p>}
@@ -122,7 +133,7 @@ export function CollaboratorInvitations() {
             <Button size="sm" disabled={busy} onClick={() => void run(async () => {
               setStep({ ...step, cancelRequested: true });
               await api.cancelInvitations(approved.preview);
-              setStep({ kind: "closed" });
+              setStep({ kind: "closed", restoreFocus: true });
               setNotice("Canceled. No invitations sent.");
             })}>Cancel</Button>
           </div>
@@ -147,7 +158,7 @@ export function CollaboratorInvitations() {
       </>
     );
   } else {
-    content = <Button size="sm" disabled={busy} onClick={open}>Choose repositories</Button>;
+    content = <Button ref={chooseRepositories} size="sm" disabled={busy} onClick={open}>Choose repositories</Button>;
   }
 
   return (

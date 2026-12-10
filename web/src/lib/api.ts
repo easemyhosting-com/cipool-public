@@ -1,6 +1,7 @@
 import type { z } from "zod";
 import {
-  InvitationCandidatesSchema, InvitationPreviewSchema, InvitationResultsSchema, validateInvitationResults,
+  InvitationCandidatesSchema, InvitationPreviewSchema, InvitationResultsSchema, UNCONFIRMED_INVITATION_RESULT,
+  validateInvitationResults,
   type InvitationPreview, type InvitationSelection,
 } from "./collaborator-invitations";
 import {
@@ -50,9 +51,8 @@ export function liveReadinessError(error: unknown) {
   return LiveReadinessSchema.safeParse(error.body.readiness).data ?? null;
 }
 
-function errorMessage(body: unknown, status: number): string {
+function controllerErrorMessage(body: unknown): string | undefined {
   if (body && typeof body === "object" && "error" in body && typeof body.error === "string") return body.error;
-  return `Request failed (HTTP ${status})`;
 }
 
 async function request<S extends z.ZodType>(path: string, schema: S, init?: RequestInit, timeoutMs = TIMEOUT_MS): Promise<z.infer<S>> {
@@ -63,7 +63,7 @@ async function request<S extends z.ZodType>(path: string, schema: S, init?: Requ
   } catch {
     body = null;
   }
-  if (!response.ok) throw new ApiError(errorMessage(body, response.status), response.status, body);
+  if (!response.ok) throw new ApiError(controllerErrorMessage(body) ?? `Request failed (HTTP ${response.status})`, response.status, body);
   const parsed = schema.safeParse(body);
   if (!parsed.success) throw new ApiError("The controller sent a response this dashboard doesn't understand.", response.status);
   return parsed.data;
@@ -138,9 +138,14 @@ export const api = {
   previewInvitations: (grants: InvitationSelection[]) =>
     post("collaborator-invitations", { grants }, InvitationPreviewSchema, INVITATIONS_TIMEOUT_MS),
   applyInvitations: async (approved: InvitationPreview) => {
-    const report = await post("collaborator-invitations", { action: "apply", preview: approved.preview },
-      InvitationResultsSchema, INVITATIONS_TIMEOUT_MS);
-    return validateInvitationResults(approved, report);
+    try {
+      const report = await post("collaborator-invitations", { action: "apply", preview: approved.preview },
+        InvitationResultsSchema, INVITATIONS_TIMEOUT_MS);
+      return validateInvitationResults(approved, report);
+    } catch (error) {
+      if (error instanceof ApiError && controllerErrorMessage(error.body) !== undefined) throw error;
+      throw new Error(UNCONFIRMED_INVITATION_RESULT, { cause: error });
+    }
   },
   cancelInvitations: (preview: string) =>
     post("collaborator-invitations", { action: "cancel", preview }, OkSchema),

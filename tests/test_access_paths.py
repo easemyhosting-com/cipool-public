@@ -2,6 +2,7 @@
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -9,6 +10,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from cipool import access, github
 from cipool.github import GH, GHError, WriteRefused
 from test_cipool import FakeTokens, add_repo, make_engine
@@ -119,13 +121,28 @@ class Access(unittest.TestCase):
             self.db.x(f"UPDATE repos SET github_id=201, {changes} WHERE full_name=?", (name,))
         self.assertEqual(access.candidates(self.db, "MAIN-USER")["repositories"], [
             {"repo": READ["repo"], "github_id": 101, "roles": ["read", "write"]},
-            {"repo": WRITE["repo"], "github_id": 102, "roles": ["write"]},
+            {"repo": WRITE["repo"], "github_id": 102, "roles": ["read", "write"]},
         ])
         for repo in ("alice/disabled", "alice/archive", "alice/public", "alice/unavailable",
                      "alice/legacy", "foreign/repo", "disabled/worker", "main-user/self", "alice/never"):
             with self.subTest(repo=repo), self.assertRaisesRegex((ValueError, GHError), "eligible|owner mismatch"):
                 self.preview({"repo": repo, "role": "write"})
         self.assertEqual(self.transport.writes, [])
+
+    def test_candidates_offer_read_and_write_for_unknown_owner_type(self):
+        self.db.x("UPDATE owners SET account_type='user' WHERE login='alice'")
+        self.assertEqual(access.candidates(self.db, RECIPIENT)["repositories"][0], {
+            "repo": READ["repo"], "github_id": 101, "roles": ["read", "write"],
+        })
+        self.assertEqual(self.preview(READ).grants[0].owner_type, "Organization")
+        with self.assertRaisesRegex(ValueError, "write collaborator role"):
+            self.preview(WRITE | {"role": "read"})
+
+    def test_recipient_accepts_enterprise_managed_user_login(self):
+        self.assertEqual(access.candidates(self.db, "Pool-Bot_example1")["recipient"], "pool-bot_example1")
+        for login in ("pool-bot_example_1", "_example", "pool-bot_Example"):
+            with self.subTest(login=login), self.assertRaisesRegex(ValueError, "main_account"):
+                access.candidates(self.db, login)
 
     def test_rejects_invalid_or_ambiguous_selections_before_any_writes(self):
         for selection in (None, [], [READ] * 11, [None], [{"repo": "alice/api"}],
@@ -332,6 +349,18 @@ class Access(unittest.TestCase):
                 self.preview(READ, WRITE)
         self.assertEqual(self.transport.writes, [])
 
+    def test_preview_checks_pending_invitations_before_effective_permission(self):
+        paths = []
+
+        def record(method, url, headers, body):
+            paths.append(urlsplit(url).path)
+            return self.transport(method, url, headers, body)
+
+        self.gh.transport = record
+        self.preview(READ)
+        base = f"/repos/{READ['repo']}"
+        self.assertEqual(paths[-2:], [f"{base}/invitations", f"{base}/collaborators/{RECIPIENT}/permission"])
+
     def test_pending_checks_and_no_permission_to_preview(self):
         repo = READ["repo"]
         self.transport.pending[repo] = [{"invitee": {"id": 30}, "expired": True}, {"invitee": {"id": 31}}]
@@ -339,9 +368,11 @@ class Access(unittest.TestCase):
         self.transport.pending[repo].append({"invitee": None})
         with self.assertRaisesRegex(ValueError, "unknown recipient"):
             self.preview(READ)
-        self.transport.permission_failures[repo] = 403
-        with self.assertRaisesRegex(GHError, "403"):
-            self.preview(READ)
+        self.transport.pending[repo].pop()
+        for status in (403, 404):
+            self.transport.permission_failures[repo] = status
+            with self.subTest(status=status), self.assertRaisesRegex(GHError, str(status)):
+                self.preview(READ)
         self.assertEqual(self.transport.writes, [])
 
     def test_apply_continues_after_a_4xx_refusal(self):

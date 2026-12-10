@@ -17,7 +17,7 @@ The 2026-12-05 source review identified the following open risks. The [roadmap](
   writing. GitHub has no documented conditional invitation write, so a concurrent change can still race the
   last check. On organization repositories, the invitation endpoint can change a collaborator's role if that user
   gains access between the final check and the write. GitHub carries out acceptance. For an organization member or
-  an Enterprise Managed User, GitHub grants access directly (HTTP 204) without an invitation to accept; CIPool then
+  an Enterprise Managed User in the same enterprise, GitHub grants access directly (HTTP 204) without an invitation to accept; CIPool then
   reads the recipient's permission and reports `granted` only when it equals the approved role. An invitation
   response that names a different repository, recipient or role stops the rest of the batch. App credential and
   role behavior on real repositories needs fixture verification.

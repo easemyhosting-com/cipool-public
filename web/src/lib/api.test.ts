@@ -2,6 +2,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import integrations from "@/test/fixtures/integrations.json";
 import { ApiError, api, liveReadinessError } from "./api";
+import { UNCONFIRMED_INVITATION_RESULT, type InvitationPreview } from "./collaborator-invitations";
+
+const approved: InvitationPreview = {
+  recipient: "main-user",
+  grants: [{ repo: "example/app", role: "read" }],
+  preview: "preview-token",
+};
 
 function respond(status: number, body: unknown) {
   const fetchMock = vi.fn<typeof fetch>(async () =>
@@ -41,6 +48,26 @@ describe("api client", () => {
   it("falls back to the HTTP status when the body is not JSON", async () => {
     respond(502, "<html>bad gateway</html>");
     await expect(api.onboarding()).rejects.toThrow("Request failed (HTTP 502)");
+  });
+
+  it.each([502, 503, 504])("reports HTTP %i without a controller error as an unconfirmed apply", async (status) => {
+    respond(status, { message: "Upstream unavailable" });
+    await expect(api.applyInvitations(approved)).rejects.toThrow(UNCONFIRMED_INVITATION_RESULT);
+  });
+
+  it("preserves a controller JSON error on apply", async () => {
+    respond(503, { error: "Invitation service is unavailable." });
+    await expect(api.applyInvitations(approved)).rejects.toMatchObject({
+      name: "ApiError", status: 503, message: "Invitation service is unavailable.",
+    });
+  });
+
+  it.each([
+    ["a network failure", new TypeError("network unavailable")],
+    ["an abort", new DOMException("request aborted", "AbortError")],
+  ])("reports %s as an unconfirmed apply", async (_cause, error) => {
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockRejectedValueOnce(error));
+    await expect(api.applyInvitations(approved)).rejects.toThrow(UNCONFIRMED_INVITATION_RESULT);
   });
 
   it("rejects a response that fails the schema", async () => {
