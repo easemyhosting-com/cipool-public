@@ -32,6 +32,7 @@ class InvitationGitHub:
         self.permission_failures = {}
         self.write_responses = {}
         self.on_read = lambda: None
+        self.on_write = lambda: None
         self.writes = []
 
     def __call__(self, method, url, headers, raw_body):
@@ -55,6 +56,7 @@ class InvitationGitHub:
             if path == base + f"/collaborators/{RECIPIENT}" and method == "PUT":
                 body = json.loads(raw_body) if raw_body else None
                 self.writes.append((name, body))
+                self.on_write()
                 if name in self.write_responses:
                     response = self.write_responses[name]
                     if isinstance(response, Exception):
@@ -134,6 +136,32 @@ class Access(unittest.TestCase):
         ])
         with self.assertRaisesRegex(access.ScopeChanged, "pending invitation"):
             access.apply(self.gh, self.db, RECIPIENT, approved)
+
+    def test_apply_deadline_skips_remaining_invitations(self):
+        approved = self.preview(READ, WRITE)
+        now = [100.0]
+        self.transport.on_write = lambda: now.__setitem__(0, now[0] + 76)
+        with patch("cipool.access.time.monotonic", side_effect=lambda: now[0]):
+            results = access.apply(self.gh, self.db, RECIPIENT, approved)
+        self.assertEqual([result["outcome"] for result in results], ["invited", "skipped"])
+        self.assertEqual(self.transport.writes, [(READ["repo"], {"permission": "pull"})])
+        self.assertIn("time limit", results[1]["detail"])
+
+    def test_apply_deadline_during_pre_send_check_sends_nothing(self):
+        approved = self.preview(READ)
+        now = [100.0]
+        calls = [0]
+
+        def stopping():
+            calls[0] += 1
+            if calls[0] == 2:
+                now[0] += 76
+            return False
+
+        with patch("cipool.access.time.monotonic", side_effect=lambda: now[0]):
+            with self.assertRaisesRegex(access.ScopeChanged, "No invitations sent"):
+                access.apply(self.gh, self.db, RECIPIENT, approved, stopping=stopping)
+        self.assertEqual(self.transport.writes, [])
 
     def test_organization_can_select_write_explicitly(self):
         approved = self.preview(READ | {"role": "write"})

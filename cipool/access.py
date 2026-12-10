@@ -5,10 +5,11 @@ import threading
 import time
 from dataclasses import dataclass
 
-from .github import GHError, WriteRefused
+from .github import GHError, REQUEST_TIMEOUT_SECONDS, WriteRefused
 
 ROLES = {"read": "pull", "write": "push"}
 MAX_GRANTS = 10
+MAX_APPLY_SECONDS = 75
 PREVIEW_TTL = 300
 MAX_PREVIEWS = 64
 LOGIN = r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}"
@@ -72,8 +73,8 @@ def _object_id(value):
     return None
 
 
-def _identity(gh, repo, owner, github_id, recipient):
-    details = gh.require_private_repo(owner, repo, github_id)
+def _identity(gh, repo, owner, github_id, recipient, *, deadline=None):
+    details = gh.require_private_repo(owner, repo, github_id, deadline=deadline)
     if details.get("visibility", "private") != "private":
         raise ValueError(f"{repo} is not private.")
     if _object_id(details) != github_id:
@@ -85,19 +86,19 @@ def _identity(gh, repo, owner, github_id, recipient):
     owner_type = repo_owner.get("type")
     if owner_type not in ("User", "Organization"):
         raise ValueError(f"GitHub did not confirm the owner type of {repo}.")
-    return owner_id, owner_type, gh.collaborator_recipient_id(owner, recipient)
+    return owner_id, owner_type, gh.collaborator_recipient_id(owner, recipient, deadline=deadline)
 
 
-def _check_no_access(gh, grant, recipient, recipient_id):
-    permission, can_push = gh.collaborator_permission(grant.owner, grant.repo, recipient)
+def _check_no_access(gh, grant, recipient, recipient_id, *, deadline=None):
+    permission, can_push = gh.collaborator_permission(grant.owner, grant.repo, recipient, deadline=deadline)
     if permission != "none" or can_push:
         raise ValueError(f"{recipient} already has access to {grant.repo}.")
     if any(inv.get("expired") is not True and _object_id(inv.get("invitee")) in (None, recipient_id)
-           for inv in gh.repo_invitations(grant.owner, grant.repo)):
+           for inv in gh.repo_invitations(grant.owner, grant.repo, deadline=deadline)):
         raise ValueError(f"{grant.repo} has a pending invitation for {recipient} or an unknown recipient.")
 
 
-def preview(gh, db, main, selection):
+def preview(gh, db, main, selection, *, deadline=None):
     recipient = _recipient(main)
     if not isinstance(selection, list) or not 1 <= len(selection) <= MAX_GRANTS:
         raise ValueError(f"Select 1 to {MAX_GRANTS} repositories with explicit roles.")
@@ -121,7 +122,7 @@ def preview(gh, db, main, selection):
     recipient_id = None
     for row, role in selected.values():
         owner_id, owner_type, observed_recipient_id = _identity(
-            gh, row["full_name"], row["owner"], row["github_id"], recipient,
+            gh, row["full_name"], row["owner"], row["github_id"], recipient, deadline=deadline,
         )
         if role == "read" and owner_type != "Organization":
             raise ValueError(f"GitHub only supports the write collaborator role for personal repository {row['full_name']}.")
@@ -129,30 +130,31 @@ def preview(gh, db, main, selection):
             raise ValueError("GitHub returned conflicting recipient identities.")
         recipient_id = observed_recipient_id
         grant = Grant(row["full_name"], role, row["github_id"], row["owner"], owner_id, owner_type)
-        _check_no_access(gh, grant, recipient, recipient_id)
+        _check_no_access(gh, grant, recipient, recipient_id, deadline=deadline)
         grants.append(grant)
     return Preview(recipient, recipient_id, tuple(grants))
 
 
 def apply(gh, db, main, approved, *, stopping=lambda: False):
+    deadline = time.monotonic() + MAX_APPLY_SECONDS
     with db.operation("collaborator-invitations", blocking=False) as acquired:
         if not acquired:
             raise ScopeChanged("Another invitation batch is in progress. Review a new preview.")
-        return _apply(gh, db, main, approved, stopping)
+        return _apply(gh, db, main, approved, stopping, deadline)
 
 
-def _apply(gh, db, main, approved, stopping):
+def _apply(gh, db, main, approved, stopping, deadline):
     selection = [{"repo": grant.repo, "role": grant.role, "github_id": grant.github_id}
                  for grant in approved.grants]
     try:
-        current = preview(gh, db, main, selection)
+        current = preview(gh, db, main, selection, deadline=deadline)
     except (ValueError, GHError) as error:
         raise ScopeChanged(f"Invitation scope could not be confirmed. No invitations sent. {error}") from error
     if current != approved:
         raise ScopeChanged("Invitation scope changed. No invitations sent. Review a new preview.")
 
     def allowed():
-        if stopping():
+        if stopping() or deadline - time.monotonic() < REQUEST_TIMEOUT_SECONDS:
             return False
         current = {row["full_name"]: (row["owner"], row["github_id"]) for row in _eligible(db, approved.recipient)}
         return all(current.get(grant.repo) == (grant.owner, grant.github_id) for grant in approved.grants)
@@ -163,22 +165,29 @@ def _apply(gh, db, main, approved, stopping):
     blocked = None
     for grant in approved.grants:
         result = {"repo": grant.repo, "role": grant.role}
+        if blocked is None and time.monotonic() >= deadline:
+            blocked = f"Invitation apply exceeded its {MAX_APPLY_SECONDS}-second time limit."
         if blocked is None:
             try:
                 # The full batch passed preflight. Recheck this grant before its own request too.
-                identity = _identity(gh, grant.repo, grant.owner, grant.github_id, approved.recipient)
+                identity = _identity(gh, grant.repo, grant.owner, grant.github_id, approved.recipient,
+                                     deadline=deadline)
                 if identity != (grant.owner_id, grant.owner_type, approved.recipient_id):
                     raise ValueError("GitHub repository owner or recipient identity changed.")
-                _check_no_access(gh, grant, approved.recipient, approved.recipient_id)
+                _check_no_access(gh, grant, approved.recipient, approved.recipient_id, deadline=deadline)
             except (GHError, ValueError) as error:
                 blocked = f"Invitation scope could not be confirmed. {error}"
         if blocked is None:
             try:
                 permission = ROLES[grant.role] if grant.owner_type == "Organization" else None
                 status, invite = gh.invite_collaborator(grant.owner, grant.repo, approved.recipient,
-                                                        permission, allow=allowed)
+                                                        permission, allow=allowed, deadline=deadline)
             except WriteRefused:
-                blocked = "Scope changed or the controller is stopping."
+                blocked = (
+                    f"Invitation apply stopped with less than {REQUEST_TIMEOUT_SECONDS} seconds remaining."
+                    if deadline - time.monotonic() < REQUEST_TIMEOUT_SECONDS
+                    else "Scope changed or the controller is stopping."
+                )
             except GHError as error:
                 outcome = "failed" if 400 <= error.status < 500 else "unconfirmed"
                 result.update(outcome=outcome, detail=str(error))

@@ -298,8 +298,10 @@ without setting a main account.
 4. Review each result. Sign in to GitHub as the recipient and check each repository and role before accepting.
    If a result is unconfirmed, check pending invitations and access in GitHub before retrying.
 
-This action sends real GitHub invitations after confirmation even when routing is in dry run. The CLI has the
-same selection and confirmation steps. See [the command reference](REFERENCE.md#collaborator-invitations).
+This action sends real GitHub invitations after confirmation even when routing is in dry run. The apply phase has
+a 75-second budget and starts no new invitation unless 30 seconds remain for GitHub's response. If the budget runs
+short, the controller stops sending invitations and marks remaining repositories as skipped. The CLI has the same
+selection and confirmation steps. See [the command reference](REFERENCE.md#collaborator-invitations).
 
 ## Troubleshooting
 

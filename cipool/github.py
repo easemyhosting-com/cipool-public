@@ -134,7 +134,7 @@ class TokenProvider:
 
     REFUSED = object()
 
-    def resolve(self, owner, purpose="repo"):
+    def resolve(self, owner, purpose="repo", *, deadline=None):
         """Return (kind, token) with kind in pat|app|gh|refused|none. Tokens are never logged.
 
         A token file is an explicit override. When its permissions are refused the owner gets no
@@ -155,7 +155,12 @@ class TokenProvider:
         if purpose == "repo" and not app_configured and self.app and self.app.present():
             return "app-unavailable", None
         if app_configured:
-            t = self.app.user_token(owner) if purpose in ("plan", "user") else self.app.installation_token(owner)
+            if purpose in ("plan", "user"):
+                t = self.app.user_token(owner)
+            elif deadline is None:
+                t = self.app.installation_token(owner)
+            else:
+                t = self.app.installation_token(owner, deadline=deadline)
             if t:
                 return "app", t
             # Account-scoped reads and actions intentionally retain their
@@ -196,6 +201,7 @@ class WriteRefused(Exception):
 
 
 LEDGER_HEADROOM = 0.2  # bulk ledger reads stop while less than this share of the hourly limit remains
+REQUEST_TIMEOUT_SECONDS = 30
 
 
 def _number(value, default=0.0):
@@ -225,16 +231,41 @@ class _ApiRedirect(urllib.request.HTTPRedirectHandler):
 _api_opener = urllib.request.build_opener(_ApiRedirect())
 
 
-def _urllib_transport(method, url, headers, body):
+def _read_response(response, deadline=None):
+    if deadline is None:
+        return response.read()
+    body = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("GitHub request deadline reached")
+        sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+        if sock is None:
+            raise TimeoutError("GitHub response has no deadline-aware socket")
+        sock.settimeout(min(REQUEST_TIMEOUT_SECONDS, remaining))
+        chunk = response.read1(65536)
+        if not chunk:
+            return bytes(body)
+        body.extend(chunk)
+
+
+def _urllib_transport(method, url, headers, body, *, timeout=REQUEST_TIMEOUT_SECONDS, deadline=None):
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise GHError(0, "invitation apply time limit reached")
     try:
-        with _api_opener.open(req, timeout=30) as r:
-            return r.status, dict(r.headers), r.read()
+        with _api_opener.open(req, timeout=timeout) as r:
+            return r.status, dict(r.headers), _read_response(r, deadline)
     except urllib.error.HTTPError as e:
-        with e:
-            return e.code, dict(e.headers or {}), e.read()
+        try:
+            with e:
+                return e.code, dict(e.headers or {}), _read_response(e, deadline)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise GHError(0, "GitHub request timed out") from None
     except (urllib.error.URLError, TimeoutError, OSError):
-        raise GHError(0, "GitHub connection failed") from None
+        raise GHError(0, "GitHub request timed out" if deadline is not None else "GitHub connection failed") from None
 
 
 class GH:
@@ -249,11 +280,14 @@ class GH:
         self.backoff_until = {}  # rate-limit bucket -> epoch
         self.token_failures = {}  # owner -> fixed reason from the last failed check_token (never a token or path)
 
-    def _credential(self, owner, purpose):
+    def _credential(self, owner, purpose, deadline=None):
         """Return (token, rate-limit bucket, source kind), including failure kind."""
         resolve = getattr(self.tokens, "resolve", None)
         if resolve:
-            kind, tok = resolve(owner, purpose)
+            if deadline is not None and isinstance(self.tokens, TokenProvider):
+                kind, tok = resolve(owner, purpose, deadline=deadline)
+            else:
+                kind, tok = resolve(owner, purpose)
         else:  # A provider without resolve(): take the kind it reports alongside its token.
             tok = self.tokens.token(owner, purpose)
             kind = (self.tokens.kind(owner, purpose) if hasattr(self.tokens, "kind") else "pat") if tok else None
@@ -271,14 +305,18 @@ class GH:
         return self._credential(owner, purpose)[1]
 
     def request(self, owner, method, path, body=None, use_etag=False, purpose="repo", backoff=None, before_send=None,
-                expect_kind=None):
+                expect_kind=None, deadline=None):
         """`backoff="ledger"` marks bulk reads that must leave rate-limit headroom for routing and dispatch.
 
         `before_send` runs after the credential is resolved, which can take minutes while an App token renews,
         and just before the request goes out; when it returns False nothing is sent and WriteRefused is raised.
         """
         url = _api_url(API + path if path.startswith("/") and not path.startswith("//") else path)
-        tok, credential, kind = self._credential(owner, purpose)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise GHError(0, "invitation apply time limit reached")
+        tok, credential, kind = self._credential(owner, purpose, deadline=deadline)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise GHError(0, "invitation apply time limit reached")
         if not tok:
             if kind == "app-unavailable":
                 raise GHError(0, APP_UNAVAILABLE_REASON)
@@ -303,9 +341,26 @@ class GH:
         if body is not None:
             data = json.dumps(body).encode()
             h["Content-Type"] = "application/json"
+        if deadline is not None and time.monotonic() >= deadline:
+            if before_send is not None:
+                raise WriteRefused()
+            raise GHError(0, "invitation apply time limit reached")
         if before_send is not None and not before_send():
             raise WriteRefused()
-        status, rh, raw = self.transport(method, url, h, data)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (before_send is not None and remaining < REQUEST_TIMEOUT_SECONDS):
+                if before_send is not None:
+                    raise WriteRefused()
+                raise GHError(0, "invitation apply time limit reached")
+            if self.transport is _urllib_transport:
+                timeout = (REQUEST_TIMEOUT_SECONDS if before_send is not None
+                           else min(REQUEST_TIMEOUT_SECONDS, remaining))
+                status, rh, raw = self.transport(method, url, h, data, timeout=timeout, deadline=deadline)
+            else:
+                status, rh, raw = self.transport(method, url, h, data)
+        else:
+            status, rh, raw = self.transport(method, url, h, data)
         rh = {k.lower(): v for k, v in rh.items()}
         if "x-ratelimit-remaining" in rh:
             remaining, reset = _number(rh["x-ratelimit-remaining"]), _number(rh.get("x-ratelimit-reset"))
@@ -361,14 +416,15 @@ class GH:
                 self.token_failures[owner] = APP_UNAVAILABLE_REASON
             return e.status, ""
 
-    def paged(self, owner, path, key=None, purpose="repo", use_etag=False, expect_kind=None):
+    def paged(self, owner, path, key=None, purpose="repo", use_etag=False, expect_kind=None, deadline=None):
         out = []
         sep = "&" if "?" in path else "?"
         for page in range(1, 101):
             query = f"{path}{sep}per_page=100"
             if page > 1:
                 query += f"&page={page}"
-            _, data = self.request(owner, "GET", query, purpose=purpose, use_etag=use_etag, expect_kind=expect_kind)
+            _, data = self.request(owner, "GET", query, purpose=purpose, use_etag=use_etag,
+                                   expect_kind=expect_kind, deadline=deadline)
             items = data.get(key) if key and isinstance(data, dict) else data
             if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
                 raise GHError(0, "unexpected GitHub collection response")
@@ -385,12 +441,12 @@ class GH:
             return self.paged(owner, "/installation/repositories", key="repositories", expect_kind="app")
         return self.paged(owner, "/user/repos?affiliation=owner&sort=pushed", expect_kind=kind)
 
-    def require_private_repo(self, owner, repo, github_id=None):
+    def require_private_repo(self, owner, repo, github_id=None, *, deadline=None):
         """Confirm the repository is private and active and, when its GitHub ID is known, the same repository."""
         login, _, name = repo.partition("/")
         if not name or login.casefold() != owner.casefold():
             raise GHError(0, "repository owner mismatch")
-        _, data = self.request(owner, "GET", f"/repos/{repo}")
+        _, data = self.request(owner, "GET", f"/repos/{repo}", deadline=deadline)
         if (not isinstance(data, dict) or data.get("private") is not True or data.get("archived") is not False
                 or str(data.get("full_name", "")).casefold() != repo.casefold()):
             raise GHError(0, "repository is not confirmed private and active")
@@ -457,17 +513,17 @@ class GH:
         return d.get("encoded_jit_config"), d["runner"]["id"]
 
     # --- optional collaborator invitations ---------------------------------
-    def collaborator_recipient_id(self, owner, user):
-        _, data = self.request(owner, "GET", f"/users/{user}")
+    def collaborator_recipient_id(self, owner, user, *, deadline=None):
+        _, data = self.request(owner, "GET", f"/users/{user}", deadline=deadline)
         if (not isinstance(data, dict) or data.get("type") != "User"
                 or str(data.get("login", "")).lower() != user.lower()
                 or type(data.get("id")) is not int or data["id"] <= 0):
             raise GHError(0, "GitHub did not confirm the recipient's user identity")
         return data["id"]
 
-    def collaborator_permission(self, owner, repo, user):
+    def collaborator_permission(self, owner, repo, user, *, deadline=None):
         try:
-            _, data = self.request(owner, "GET", f"/repos/{repo}/collaborators/{user}/permission")
+            _, data = self.request(owner, "GET", f"/repos/{repo}/collaborators/{user}/permission", deadline=deadline)
         except GHError as error:
             if error.status == 404:
                 return "none", False
@@ -480,12 +536,13 @@ class GH:
             raise GHError(0, "GitHub did not confirm the collaborator permission")
         return data["permission"], bool(permissions.get("push"))
 
-    def repo_invitations(self, owner, repo):
-        return self.paged(owner, f"/repos/{repo}/invitations")
+    def repo_invitations(self, owner, repo, *, deadline=None):
+        return self.paged(owner, f"/repos/{repo}/invitations", deadline=deadline)
 
-    def invite_collaborator(self, owner, repo, user, permission, *, allow=None):
+    def invite_collaborator(self, owner, repo, user, permission, *, allow=None, deadline=None):
         body = {"permission": permission} if permission is not None else None
-        return self.request(owner, "PUT", f"/repos/{repo}/collaborators/{user}", body, before_send=allow)
+        return self.request(owner, "PUT", f"/repos/{repo}/collaborators/{user}", body,
+                            before_send=allow, deadline=deadline)
 
     def delete_runner(self, owner, repo, runner_id):
         try:

@@ -112,8 +112,9 @@ eligible repositories and roles.
 The dashboard reads candidates with `GET /api/v1/collaborator-invitations`. A POST to the same endpoint with
 `grants` (each with `repo`, `github_id`, and `role`) returns the exact preview and a five-minute token.
 POST `{action, preview}`, where `action` is `apply` or `cancel`, to consume the token. Apply returns a result
-for each selected repository, and a scope conflict before any invitation is sent returns HTTP 409. POSTs use the
-standard dashboard origin and `X-CiPool` checks.
+for each selected repository, and a scope conflict before any invitation is sent returns HTTP 409. If GitHub
+cannot confirm the approved scope within the 75-second apply budget, the controller sends no invitation and
+returns HTTP 409. All POSTs use the standard dashboard origin and `X-CiPool` checks.
 
 ## Readiness report
 
