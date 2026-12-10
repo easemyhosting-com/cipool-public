@@ -31,12 +31,13 @@ export function CollaboratorInvitations() {
   const chooseRepositories = useRef<HTMLButtonElement>(null);
   const reviewHeading = useRef<HTMLHeadingElement>(null);
   const resultsHeading = useRef<HTMLHeadingElement>(null);
+  const failedSubmission = step.kind === "submitted" && !busy && error !== "";
   const restoreChooseFocus = step.kind === "closed" && step.restoreFocus && !busy;
 
   useEffect(() => {
-    if (step.kind === "review") reviewHeading.current?.focus();
+    if (step.kind === "review" || failedSubmission) reviewHeading.current?.focus();
     if (step.kind === "results") resultsHeading.current?.focus();
-  }, [step.kind]);
+  }, [step.kind, failedSubmission]);
 
   useEffect(() => {
     if (restoreChooseFocus) chooseRepositories.current?.focus();
@@ -120,7 +121,11 @@ export function CollaboratorInvitations() {
             <p>Approving this plan writes to GitHub even in dry run.</p>
             <p>GitHub may create a pending invitation, or grant access immediately to a member of a selected repository's organization or an Enterprise Managed User in the same enterprise.</p>
           </>
-        ) : <p>Reviewed GitHub access changes for <strong>{approved.recipient}</strong>.</p>}
+        ) : (
+          <h3 ref={reviewHeading} tabIndex={-1}>
+            Reviewed GitHub access changes for <strong>{approved.recipient}</strong>.
+          </h3>
+        )}
         <ul className="grid gap-1 break-all">
           {approved.grants.map(({ repo, role }) => <li key={repo}>{repo} · {ROLE_LABEL[role]}</li>)}
         </ul>

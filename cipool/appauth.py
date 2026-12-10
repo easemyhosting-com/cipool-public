@@ -13,7 +13,7 @@ can read is refused, as for token files (see cipool.github.token_file_problem):
 Nothing here is ever logged or stored in the SQLite database. The RS256 signature is made with the
 `openssl` command line tool so the project stays stdlib-only.
 """
-import base64, fcntl, html, json, os, re, secrets, subprocess, tempfile, threading, time, urllib.parse, webbrowser
+import base64, datetime, fcntl, html, json, os, re, secrets, subprocess, tempfile, threading, time, urllib.parse, webbrowser
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -256,16 +256,23 @@ class AppAuth:
                 return None
             s, d = self._api("POST", f"/app/installations/{iid}/access_tokens",
                              self.jwt(deadline=deadline), deadline=deadline)
+            if s != 201:
+                if s in (401, 403, 404):
+                    self.invalidate_installation(owner)
+                return None
+            token, expires_at = d["token"], d["expires_at"]
+            if not isinstance(token, str) or not token.strip():
+                return None
+            expiry = datetime.datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            if expiry.tzinfo is None:
+                return None
+            exp = expiry.timestamp()
+            if exp <= self.now():
+                return None
         except Exception:
             return None
-        if s != 201:
-            if s in (401, 403, 404):
-                self.invalidate_installation(owner)
-            return None
-        import datetime
-        exp = datetime.datetime.fromisoformat(d["expires_at"].replace("Z", "+00:00")).timestamp()
-        self._inst_tok[owner] = (d["token"], exp)
-        return d["token"]
+        self._inst_tok[owner] = (token, exp)
+        return token
 
     def installations(self):
         s, d = self._api("GET", "/app/installations", self.jwt())

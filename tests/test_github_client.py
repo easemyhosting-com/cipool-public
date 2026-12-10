@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from cipool import github as gh_mod
+from cipool.appauth import AppAuth
 from cipool.github import (GH, GHError, RateLimited, TokenProvider, WriteRefused, _env_key, _urllib_transport, token_dir,
                            ts)
 
@@ -28,6 +29,23 @@ class Transport:
         self.calls.append(SimpleNamespace(method=method, url=url, headers=headers,
                                           body=json.loads(body) if body else None))
         return self.responses.pop(0)
+
+
+class InstallationTokenExchange(unittest.TestCase):
+    def test_malformed_201_returns_no_token_and_valid_201_is_cached(self):
+        transport = Transport()
+        expiry = "2030-01-01T00:00:00Z"
+        for response in ({"token": "fake"}, {"expires_at": expiry},
+                         {"token": "fake", "expires_at": "invalid"},
+                         {"token": "fake", "expires_at": expiry}):
+            transport.push(201, response)
+        app = AppAuth(http=transport, now=lambda: 0)
+        with patch.object(app, "installation_id", return_value=1), patch.object(app, "jwt", return_value="fake-jwt"):
+            for _ in range(3):
+                self.assertIsNone(app.installation_token("example"))
+            self.assertEqual(app.installation_token("example"), "fake")
+            self.assertEqual(app.installation_token("example"), "fake")
+        self.assertEqual(len(transport.calls), 4)
 
 
 class PurposeTokens:
@@ -306,6 +324,7 @@ class Loopback:
         self.addresses = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", self.port))]
         self.conn = None
         self.closed = False
+        self._lock = threading.Lock()
         self.accepted = threading.Event()
         self.first_bytes = threading.Event()
         self.eof = threading.Event()
@@ -323,7 +342,10 @@ class Loopback:
 
     def _run(self):
         self.listener.settimeout(0.2)
-        while not self.closed:
+        while True:
+            with self._lock:
+                if self.closed:
+                    return
             try:
                 conn, _ = self.listener.accept()
                 break
@@ -331,15 +353,13 @@ class Loopback:
                 continue
             except OSError:
                 return
-        else:
-            return
-        if self.closed:
-            conn.close()
-            return
         with conn:
-            conn.settimeout(10)
-            self.conn = conn
-            self.accepted.set()
+            with self._lock:
+                if self.closed:
+                    return
+                conn.settimeout(10)
+                self.conn = conn
+                self.accepted.set()
             try:
                 self.serve(self, conn)
             except OSError:
@@ -369,9 +389,11 @@ class Loopback:
         self.eof.set()
 
     def close(self):
-        if self.closed:
-            return
-        self.closed = True
+        with self._lock:
+            if self.closed:
+                return
+            self.closed = True
+            conn = self.conn
         # Closing a listening socket from another thread does not wake accept() on every platform. Make one local
         # connection first; _run sees self.closed and closes it without calling the scripted handler.
         try:
@@ -384,12 +406,12 @@ class Loopback:
         except OSError:
             pass
         self.listener.close()
-        if self.conn is not None:
+        if conn is not None:
             try:
-                self.conn.shutdown(socket.SHUT_RDWR)
+                conn.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            self.conn.close()
+            conn.close()
         self.thread.join(2)
         self.test.assertFalse(self.thread.is_alive(), "loopback server thread did not stop")
 
@@ -523,7 +545,7 @@ class DeadlineTransport(unittest.TestCase):
         conn = gh_mod._DeadlineConnection("example.invalid", deadline=time.monotonic() + 10,
                                           before_send=None, cap=1024)
         self.addCleanup(conn.close)
-        with patch.object(gh_mod, "_Setup") as setup_class, patch.object(gh_mod.threading, "Thread"):
+        with patch.object(gh_mod, "_Setup") as setup_class:
             setup = setup_class.return_value
             setup.wait.side_effect = KeyboardInterrupt
             with self.assertRaises(KeyboardInterrupt):
@@ -614,6 +636,37 @@ class DeadlineTransport(unittest.TestCase):
         server.close()
         self.assertEqual(held_during_setup, [False, False], "the send gate was held during connection setup")
         self.assertEqual(bytes(server.received), b"", "an abandoned connection setup sent bytes")
+
+    def test_setup_limit_refuses_new_workers_until_abandoned_workers_finish(self):
+        release = threading.Event()
+        resolved = []
+
+        def stalled(conn):
+            resolved.append(conn)
+            release.wait(10)
+            return []
+
+        def connect(*, write=False):
+            budget = gh_mod.write_budget_seconds() if write else 0
+            return gh_mod._DeadlineConnection("example.invalid", deadline=time.monotonic() + budget + 0.1,
+                                              before_send=(lambda: True) if write else None, cap=1024)
+
+        with patch.object(gh_mod._DeadlineConnection, "_addresses", stalled):
+            try:
+                for _ in range(gh_mod._MAX_SETUP_WORKERS):
+                    with self.assertRaises(TimeoutError):
+                        connect().connect()
+                with self.assertRaisesRegex(GHError, "busy; retry"):
+                    connect().connect()
+                with self.assertRaises(WriteRefused):
+                    connect(write=True).connect()
+                self.assertEqual(len(resolved), gh_mod._MAX_SETUP_WORKERS)
+            finally:
+                release.set()
+                self.join_connect_workers()
+            with self.assertRaisesRegex(OSError, "has no address"):
+                connect().connect()
+            self.join_connect_workers()
 
     def test_stalled_tls_handshake_after_a_slow_resolver_ends_at_the_deadline(self):
         server = self.serve(Loopback.drain)  # accepts TCP and never answers the TLS ClientHello

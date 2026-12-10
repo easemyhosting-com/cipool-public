@@ -14,7 +14,8 @@ test("reviews exact roles, cancels, refuses drift, and reports partial invitatio
   await page.goto("/repositories/");
   const panel = page.getByRole("region", { name: "Collaborator invitations" });
   const choose = async () => {
-    await panel.getByRole("button", { name: "Choose repositories" }).click();
+    // After a failed apply the panel offers "Start another invitation batch" instead of "Choose repositories".
+    await panel.getByRole("button", { name: /^(Choose repositories|Start another invitation batch)$/ }).click();
     await expect(panel.getByRole("button", { name: "Preview invitations" })).toBeDisabled();
     await expect(panel.getByRole("combobox", { name: "alice/web" })).toHaveCount(0);
     await expect(panel.getByRole("combobox", { name: "bob/docs" })).toHaveCount(0);
