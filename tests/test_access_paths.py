@@ -101,6 +101,13 @@ class Access(unittest.TestCase):
     def preview(self, *grants):
         return access.preview(self.gh, self.db, RECIPIENT, list(grants))
 
+    def test_preview_uses_default_deadline(self):
+        started = time.monotonic()
+        with patch.object(access, "_eligible", wraps=access._eligible) as eligible:
+            self.preview(READ)
+        deadline = eligible.call_args.kwargs["deadline"]
+        self.assertGreaterEqual(deadline, started + access.MAX_PREVIEW_SECONDS)
+
     def test_candidates_exclude_nonadmitted_and_ineligible(self):
         for name, changes in (
             ("alice/disabled", "enabled=0"), ("alice/archive", "archived=1"), ("alice/public", "private=0"),
@@ -156,8 +163,8 @@ class Access(unittest.TestCase):
 
         holder = threading.Thread(target=hold_database_lock)
         holder.start()
-        self.assertTrue(locked.wait(1))
         try:
+            self.assertTrue(locked.wait(1))
             before = time.monotonic()
             with self.assertRaisesRegex(GHError, "inventory could not be confirmed"):
                 access.preview(self.gh, self.db, RECIPIENT, [READ], deadline=before + 0.03)
@@ -166,6 +173,15 @@ class Access(unittest.TestCase):
             release.set()
             holder.join(1)
             self.assertFalse(holder.is_alive())
+
+    def test_database_query_execution_respects_deadline_and_clears_handler(self):
+        started = time.monotonic()
+        query = ("WITH RECURSIVE numbers(n) AS (VALUES(0) UNION ALL "
+                 "SELECT n+1 FROM numbers WHERE n<100000000) SELECT sum(n) FROM numbers")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted|deadline"):
+            self.db.q(query, deadline=started + 0.02)
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(self.db.q("SELECT 1 AS value"), [{"value": 1}])
 
     def test_database_scope_failure_preserves_earlier_invitation_results(self):
         approved = self.preview(READ, WRITE)
@@ -329,6 +345,12 @@ class Access(unittest.TestCase):
              "detail": "HTTP 0 GitHub response was incomplete"},
         ])
 
+    def test_unreadable_201_stops_the_remaining_batch(self):
+        self.transport.write_responses[READ["repo"]] = GHError(201, "GitHub returned invalid JSON")
+        results = access.apply(self.gh, self.db, RECIPIENT, self.preview(READ, WRITE))
+        self.assertEqual([row["outcome"] for row in results], ["unconfirmed", "skipped"])
+        self.assertEqual([name for name, _ in self.transport.writes], [READ["repo"]])
+
     def test_204_with_verified_role_is_a_direct_grant(self):
         def grant_directly(name, permission, role_name, user_id, push):
             def write():
@@ -355,6 +377,17 @@ class Access(unittest.TestCase):
         self.transport.write_responses[READ["repo"]] = (204, None)
         self.transport.on_write = lambda: self.transport.permission_failures.__setitem__(READ["repo"], 502)
         self.assertEqual(access.apply(self.gh, self.db, RECIPIENT, self.preview(READ))[0]["outcome"], "unconfirmed")
+
+    def test_204_with_a_replaced_repository_is_unconfirmed(self):
+        original = self.repos[READ["repo"]].copy()
+        for change in ({"id": 999}, {"owner": original["owner"] | {"id": 999}}):
+            with self.subTest(change=change):
+                self.transport.reset()
+                self.repos[READ["repo"]] = original.copy() | {"owner": original["owner"].copy()}
+                self.transport.write_responses[READ["repo"]] = (204, None)
+                self.transport.on_write = lambda change=change: self.repos[READ["repo"]].update(change)
+                result = access.apply(self.gh, self.db, RECIPIENT, self.preview(READ))
+                self.assertEqual(result[0]["outcome"], "unconfirmed")
 
     def test_unconfirmed_201_stops_the_rest_of_the_batch(self):
         last = {"repo": "bob/extra", "role": "write", "github_id": 103}

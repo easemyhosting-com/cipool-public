@@ -65,6 +65,7 @@ export function CollaboratorInvitations() {
                 <span className="break-all">{repo}</span>
                 <select className={INPUT} value={roles[repo] ?? ""} disabled={busy} onChange={(event) => {
                   const role = CollaboratorRoleSchema.safeParse(event.target.value);
+                  setError("");
                   setRoles((previous) => {
                     const next = { ...previous };
                     if (role.success) next[repo] = role.data;

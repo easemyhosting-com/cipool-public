@@ -115,9 +115,11 @@ The dashboard reads candidates with `GET /api/v1/collaborator-invitations`. A PO
 `grants` (each with `repo`, `github_id`, and `role`) returns the exact preview and a five-minute token.
 POST `{action, preview}`, where `action` is `apply` or `cancel`, to consume the token. Apply returns a result
 for each selected repository with the same outcomes as the CLI, and a scope conflict before any invitation is sent
-returns HTTP 409. A stopping controller answers HTTP 503 and starts no preview or apply. If GitHub
-cannot confirm the approved scope within the 75-second apply budget, the controller sends no invitation and
-returns HTTP 409. All POSTs use the standard dashboard origin and `X-CiPool` checks.
+returns HTTP 409. A stopping controller answers HTTP 503 and starts no preview or apply. If the first scope check
+times out before any invitation is sent, the endpoint returns HTTP 409 and sends nothing. If a later check times out
+after earlier invitations were confirmed, the endpoint returns HTTP 200 with those results and marks unsent grants
+as `skipped`. If a transmitted request times out without confirmation, its repository is `unconfirmed`. API clients
+must inspect per-repository results before retrying. All POSTs use the standard dashboard origin and `X-CiPool` checks.
 
 ## Readiness report
 

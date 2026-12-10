@@ -306,11 +306,15 @@ without setting a main account.
      role, CIPool sends nothing more from the batch and marks the rest as skipped.
    - **Failed** or **Skipped**: nothing was granted for that repository.
 
-This action sends real GitHub invitations after confirmation even when routing is in dry run. The apply phase has
-a 75-second budget and starts no new invitation unless 30 seconds remain for GitHub's response. If the budget runs
-short, the controller stops sending invitations and marks remaining repositories as skipped. A controller that is
-stopping refuses new previews and applies and sends no further invitation from a batch in progress; its stop grace
-period (`stop_grace_s`) waits for that batch to report. The CLI has the same selection and confirmation steps. See [the command reference](REFERENCE.md#collaborator-invitations).
+This action sends real GitHub invitations after confirmation even when routing is in dry run. Preview checks and
+apply each have a 75-second budget; the time you spend at the CLI's `INVITE` prompt is outside both budgets. Apply
+starts no new invitation unless 30 seconds remain for GitHub's response. If scope times out before the first send,
+the dashboard returns HTTP 409 with no invitation sent. If a later check times out after earlier results, the
+dashboard returns those per-repository results and marks unsent repositories as skipped. If a sent request times
+out before GitHub confirms it, that repository is unconfirmed; check GitHub before retrying. A stopping controller
+refuses new dashboard previews and applies, and its stop grace period (`stop_grace_s`) waits for active dashboard
+applies to report. CLI applies do not receive the controller's drain state or send gate, so stop or wait for separate
+CLI batches before stopping the controller. See [the command reference](REFERENCE.md#collaborator-invitations).
 
 ## Troubleshooting
 

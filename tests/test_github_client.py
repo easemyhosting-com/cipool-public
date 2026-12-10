@@ -298,16 +298,17 @@ class Loopback:
     """A real TCP server on 127.0.0.1 for one connection; `serve(server, conn)` scripts the reply."""
 
     def __init__(self, test, serve):
+        self.test = test
         self.listener = socket.create_server(("127.0.0.1", 0))
         self.port = self.listener.getsockname()[1]
         self.received = bytearray()
         self.serve = serve
         self.addresses = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", self.port))]
         self.conn = None
+        self.closed = False
         self.accepted = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
-        test.addCleanup(self.close)
         # Resolve api.github.com to this listener and skip the TLS layer; the connect worker, deadlines and the
         # http.client/urllib request and response stack are the real client.
         for name, replacement in (("_addresses", lambda conn: self.addresses),
@@ -315,12 +316,23 @@ class Loopback:
             patcher = patch.object(gh_mod._DeadlineConnection, name, replacement)
             patcher.start()
             test.addCleanup(patcher.stop)
+        # unittest cleanups run in reverse order. Stop the server before restoring its resolver/TLS patches.
+        test.addCleanup(self.close)
 
     def _run(self):
-        self.listener.settimeout(10)
-        try:
-            conn, _ = self.listener.accept()
-        except OSError:
+        self.listener.settimeout(0.2)
+        while not self.closed:
+            try:
+                conn, _ = self.listener.accept()
+                break
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+        else:
+            return
+        if self.closed:
+            conn.close()
             return
         with conn:
             conn.settimeout(10)
@@ -353,8 +365,29 @@ class Loopback:
             self.received += chunk
 
     def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        # Closing a listening socket from another thread does not wake accept() on every platform. Make one local
+        # connection first; _run sees self.closed and closes it without calling the scripted handler.
+        try:
+            wake = socket.create_connection(("127.0.0.1", self.port), timeout=0.2)
+            wake.close()
+        except OSError:
+            pass
+        try:
+            self.listener.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         self.listener.close()
-        self.thread.join(10)
+        if self.conn is not None:
+            try:
+                self.conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.conn.close()
+        self.thread.join(2)
+        self.test.assertFalse(self.thread.is_alive(), "loopback server thread did not stop")
 
 
 def reply(status, body=b"", headers=()):
@@ -371,6 +404,9 @@ class DeadlineTransport(unittest.TestCase):
 
     def setUp(self):
         # Only the loopback listener is reachable: a test that forgot it fails instead of resolving api.github.com.
+        proxy_patcher = patch.object(gh_mod.urllib.request, "getproxies", return_value={})
+        proxy_patcher.start()
+        self.addCleanup(proxy_patcher.stop)
         for target, name in ((gh_mod.http.client.HTTPSConnection, "connect"),
                              (gh_mod._DeadlineConnection, "_addresses"), (gh_mod._DeadlineConnection, "_secure")):
             patcher = patch.object(target, name, side_effect=AssertionError("network access in a loopback test"))
@@ -461,14 +497,16 @@ class DeadlineTransport(unittest.TestCase):
 
     def test_slow_connect_leaves_no_time_for_the_response_so_put_is_not_sent(self):
         server = self.serve(Loopback.drain)
-        with patch.object(gh_mod, "REQUEST_TIMEOUT_SECONDS", 1.0), self.slow_resolver(server, 0.6):
-            started = time.monotonic()
-            with self.assertRaises(WriteRefused):
-                self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: True, deadline=started + 1.4)
-            # The write needs a full REQUEST_TIMEOUT_SECONDS for its response, so its connect gives up at +0.4.
-            self.assertLess(time.monotonic() - started, 0.4 + self.MARGIN)
-            self.join_connect_workers()
-        server.close()
+        try:
+            with patch.object(gh_mod, "REQUEST_TIMEOUT_SECONDS", 1.0), self.slow_resolver(server, 0.6):
+                started = time.monotonic()
+                with self.assertRaises(WriteRefused):
+                    self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: True, deadline=started + 1.4)
+                # The write needs a full REQUEST_TIMEOUT_SECONDS for its response, so its connect gives up at +0.4.
+                self.assertLess(time.monotonic() - started, 0.4 + self.MARGIN)
+                self.join_connect_workers()
+        finally:
+            server.close()
         self.assertEqual(bytes(server.received), b"")
 
     def test_send_check_after_connection_setup_refuses_late_put(self):
@@ -482,13 +520,15 @@ class DeadlineTransport(unittest.TestCase):
 
     def test_slow_connect_for_a_read_ends_at_the_deadline(self):
         server = self.serve(Loopback.drain)
-        with self.slow_resolver(server, 0.5):
-            started = time.monotonic()
-            with self.assertRaisesRegex(GHError, "timed out"):
-                self.gh().request("o", "GET", "/user", deadline=started + 0.3)
-            self.assertLess(time.monotonic() - started, 0.3 + self.MARGIN)
-            self.join_connect_workers()
-        server.close()
+        try:
+            with self.slow_resolver(server, 0.5):
+                started = time.monotonic()
+                with self.assertRaisesRegex(GHError, "timed out"):
+                    self.gh().request("o", "GET", "/user", deadline=started + 0.3)
+                self.assertLess(time.monotonic() - started, 0.3 + self.MARGIN)
+                self.join_connect_workers()
+        finally:
+            server.close()
         self.assertEqual(bytes(server.received), b"")
 
     def test_stalled_resolver_returns_by_the_deadline_and_never_sends_later(self):
@@ -498,6 +538,11 @@ class DeadlineTransport(unittest.TestCase):
         server = self.serve(Loopback.drain)
         release, gate = threading.Event(), threading.Lock()
         held_during_setup = []
+
+        def release_resolver():
+            release.set()
+            self.join_connect_workers()
+        self.addCleanup(release_resolver)
 
         @contextlib.contextmanager
         def admit():
@@ -526,12 +571,15 @@ class DeadlineTransport(unittest.TestCase):
 
     def test_stalled_tls_handshake_after_a_slow_resolver_ends_at_the_deadline(self):
         server = self.serve(Loopback.drain)  # accepts TCP and never answers the TLS ClientHello
-        with self.slow_resolver(server, 0.15), patch.object(gh_mod._DeadlineConnection, "_secure", REAL_SECURE):
-            started = time.monotonic()
-            with self.assertRaisesRegex(GHError, "timed out"):
-                self.gh().request("o", "GET", "/user", deadline=started + 0.3)
-            self.assertLess(time.monotonic() - started, 0.3 + self.MARGIN)
-            self.join_connect_workers()
+        try:
+            with self.slow_resolver(server, 0.15), patch.object(gh_mod._DeadlineConnection, "_secure", REAL_SECURE):
+                started = time.monotonic()
+                with self.assertRaisesRegex(GHError, "timed out"):
+                    self.gh().request("o", "GET", "/user", deadline=started + 0.3)
+                self.assertLess(time.monotonic() - started, 0.3 + self.MARGIN)
+                self.join_connect_workers()
+        finally:
+            server.close()
         server.thread.join(2)
         self.assertFalse(server.thread.is_alive(), "the handshake socket was left open")
         self.assertNotIn(b"GET /user", bytes(server.received))
@@ -546,14 +594,19 @@ class DeadlineTransport(unittest.TestCase):
                 conn.connect()
             except Exception as error:
                 failed.append(error)
-        with patch.object(gh_mod._DeadlineConnection, "_secure", REAL_SECURE):
-            worker = threading.Thread(target=connect)
-            worker.start()
-            self.assertTrue(server.accepted.wait(5))
-            time.sleep(0.1)  # the TLS handshake is now waiting on a silent server, with a 30-second socket timeout
-            started = time.monotonic()
+        worker = threading.Thread(target=connect)
+        try:
+            with patch.object(gh_mod._DeadlineConnection, "_secure", REAL_SECURE):
+                worker.start()
+                self.assertTrue(server.accepted.wait(5))
+                time.sleep(0.1)  # the TLS handshake is now waiting on a silent server, with a 30-second socket timeout
+                started = time.monotonic()
+                conn.close()
+                worker.join(2)
+        finally:
             conn.close()
             worker.join(2)
+            server.close()
         self.assertFalse(worker.is_alive(), "close() did not interrupt the connection setup")
         self.assertLess(time.monotonic() - started, 1)
         self.assertEqual(len(failed), 1)

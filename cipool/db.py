@@ -489,10 +489,16 @@ class DB:
                 raise sqlite3.OperationalError("database query deadline reached")
             if self._mem is None:
                 c.execute(f"PRAGMA busy_timeout={int(remaining * 1000)}")
-            return [dict(r) for r in c.execute(sql, args).fetchall()]
+            c.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            rows = [dict(r) for r in c.execute(sql, args).fetchall()]
+            if time.monotonic() >= deadline:
+                raise sqlite3.OperationalError("database query deadline reached")
+            return rows
         finally:
-            if c is not None and self._mem is None:
-                c.close()
+            if c is not None:
+                c.set_progress_handler(None, 0)
+                if self._mem is None:
+                    c.close()
             self._lock.release()
 
     def one(self, sql, args=()):

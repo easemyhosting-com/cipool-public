@@ -2487,6 +2487,17 @@ class ServiceDrain(unittest.TestCase):
         self.assertTrue(started.wait(5))
         self.assertEqual(svc.stop(), ["discover"])
 
+    def test_stop_signals_loops_before_waiting_for_drain_send_lock(self):
+        e, svc = self._service(0, lambda: None)
+        begin_drain = e.begin_drain
+
+        def check_signal(deadline=None):
+            self.assertTrue(svc.stop_ev.is_set())
+            return begin_drain(deadline=deadline)
+
+        with mock.patch.object(e, "begin_drain", side_effect=check_signal):
+            self.assertEqual(svc.stop(), [])
+
     def _apply_in_flight(self, e, release):
         started, finished = threading.Event(), threading.Event()
 
