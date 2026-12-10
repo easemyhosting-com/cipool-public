@@ -294,14 +294,23 @@ without setting a main account.
    that repository in GitHub before trying again.
 3. Choose **Cancel** to discard the preview, or **Send invitations** to approve the displayed batch. CIPool rechecks
    the entire batch before sending any invitation. The dashboard preview is single-use and expires after five
-   minutes. If scope has changed, start a fresh selection.
-4. Review each result. Sign in to GitHub as the recipient and check each repository and role before accepting.
-   If a result is unconfirmed, check pending invitations and access in GitHub before retrying.
+   minutes. If scope has changed, start a fresh selection. If the recipient is a member of a repository's
+   organization or an Enterprise Managed User, GitHub grants access immediately instead of sending an invitation.
+4. Review each result:
+   - **Invited, awaiting acceptance**: GitHub created an invitation. Sign in to GitHub as the recipient and check
+     the repository and role before accepting.
+   - **Access granted**: GitHub gave access directly, and CIPool confirmed the recipient now has the approved role.
+     There is nothing to accept.
+   - **Unconfirmed**: CIPool could not confirm what GitHub did. Check pending invitations and access in GitHub
+     before retrying. If GitHub returned an invitation that did not match the approved repository, recipient and
+     role, CIPool sends nothing more from the batch and marks the rest as skipped.
+   - **Failed** or **Skipped**: nothing was granted for that repository.
 
 This action sends real GitHub invitations after confirmation even when routing is in dry run. The apply phase has
 a 75-second budget and starts no new invitation unless 30 seconds remain for GitHub's response. If the budget runs
-short, the controller stops sending invitations and marks remaining repositories as skipped. The CLI has the same
-selection and confirmation steps. See [the command reference](REFERENCE.md#collaborator-invitations).
+short, the controller stops sending invitations and marks remaining repositories as skipped. A controller that is
+stopping refuses new previews and applies and sends no further invitation from a batch in progress; its stop grace
+period (`stop_grace_s`) waits for that batch to report. The CLI has the same selection and confirmation steps. See [the command reference](REFERENCE.md#collaborator-invitations).
 
 ## Troubleshooting
 

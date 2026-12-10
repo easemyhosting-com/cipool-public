@@ -16,8 +16,23 @@ The 2026-12-05 source review identified the following open risks. The [roadmap](
   in-memory preview once and revalidates the whole batch before sending. CIPool rechecks each grant again before
   writing. GitHub has no documented conditional invitation write, so a concurrent change can still race the
   last check. On organization repositories, the invitation endpoint can change a collaborator's role if that user
-  gains access between the final check and the write. GitHub carries out acceptance. App credential and role behavior
-  on real repositories needs fixture verification.
+  gains access between the final check and the write. GitHub carries out acceptance. For an organization member or
+  an Enterprise Managed User, GitHub grants access directly (HTTP 204) without an invitation to accept; CIPool then
+  reads the recipient's permission and reports `granted` only when it equals the approved role. An invitation
+  response that names a different repository, recipient or role stops the rest of the batch. App credential and
+  role behavior on real repositories needs fixture verification.
+- Sending a collaborator invitation is a privileged effect: it grants repository access with the repository
+  credential, in dry run too. The dashboard route that sends it has the same protection as every dashboard POST:
+  the loopback bind plus the Host, Origin and `X-CiPool` checks, with no per-user authentication. Any local process
+  that can reach the loopback listener (or, with the opt-in remote profile, any user the sign-in proxy admits) can
+  preview and send an invitation batch for the configured `main_account`. The CLI action needs the local OS user that
+  can read the database and credentials. A stopping controller refuses new previews and applies, and its stop grace
+  period waits for an apply already in progress, including writing its results to the browser. An invitation whose
+  final send check has not passed when draining begins is not sent. A send already admitted can finish or fail while
+  draining; if the grace period expires first, GitHub's outcome may be unconfirmed.
+- Each invitation rechecks repository visibility and identity immediately before its PUT. GitHub's collaborator API
+  does not provide an atomic visibility precondition, so a repository that becomes public between that check and the
+  PUT may still accept the invitation. This narrow GitHub-side race needs confirmation on a disposable repository.
 - Live entry requires every check for the single configured repository and rootless Linux Docker worker and explicit owner-approved confirmation. Startup rechecks saved approval and fresh evidence before dispatch and routing can write. An unavailable or unknown required check keeps startup dry. The gate currently lacks fresh registry pull evidence and has simulated coverage. GitHub may assign an already registered runner any matching job in its scope, so workflow lint alone does not enforce assignment.
 - Routing health is fleet-wide while placement checks repository allow-lists. Persisting unknown workloads can occupy capacity. Report blocked capacity without treating unknown workloads as available or assuming ownership for cleanup.
 
@@ -264,7 +279,7 @@ Overview
 
 **System.** cipool is a single-host Python control plane (router, dispatcher, loopback dashboard/CLI) that polls GitHub for queued Actions jobs on enabled private repos, mints just-in-time runners with the owner's GitHub credentials, and starts one-shot Docker containers locally or over SSH on tailnet machines. There is no webhook or public endpoint.
 
-**Defining risk.** By design it processes GitHub-controlled data (job labels, run events, head repo names, job names, billing JSON) and the workflows of enabled repos. The privileged effects it drives are minting JIT runner credentials with owner tokens, running containers on operator machines through docker and ssh, and writing the CI\_RUNNER repo variable that routes jobs onto the pool. The main exposures are workflow code from an enabled repo running on shared fleet machines, and the loopback dashboard being the sole control plane. Its POST routes have no authentication beyond Host, Origin and a custom header.
+**Defining risk.** By design it processes GitHub-controlled data (job labels, run events, head repo names, job names, billing JSON) and the workflows of enabled repos. The privileged effects it drives are minting JIT runner credentials with owner tokens, running containers on operator machines through docker and ssh, writing the CI\_RUNNER repo variable that routes jobs onto the pool, and, when an operator approves a batch, sending collaborator invitations that grant repository access. The main exposures are workflow code from an enabled repo running on shared fleet machines, and the loopback dashboard being the sole control plane. Its POST routes have no authentication beyond Host, Origin and a custom header.
 
 Architecture
 ------------
@@ -319,7 +334,7 @@ Component map
 | Billing router | `cipool/router.py` | \[config\] router loop in Service | Decides hosted vs fleet and writes the CI\_RUNNER variable | Timer loop; dashboard 'router' route is a dry run only |
 | CLI | `cipool/cli.py, cipool/__main__.py` | \[config\] /usr/local/bin/cipool | Operator commands that write the same SQLite file | Local OS user |
 | GitHub App auth and manifest flow | `cipool/appauth.py, cipool/server.py, docs/GITHUB_APP.md, deploy/github-app-manifest.json` | \[inferred\] optional, used when an App is configured | App JWT via openssl; dashboard callback uses configured `CIPOOL_DASHBOARD_URL` behind an authenticating proxy; terminal creation uses a loopback callback; both validate state | Browser through the authenticated dashboard or the operator's local CLI browser |
-| Collaborator access | `cipool/access.py` | Optional authenticated dashboard or CLI action | Invite the configured user with the approved role to an admitted private repository | Trusted operator and repository-scoped GitHub credential |
+| Collaborator access | `cipool/access.py` | Optional dashboard action (loopback with Host, Origin and X-CiPool checks, no per-user authentication; remote only through the opt-in sign-in proxy) or local CLI action | Invite the configured user with the approved role to an admitted private repository | Trusted operator and repository-scoped GitHub credential |
 | DB, maintenance, observations, telemetry | `cipool/db.py, cipool/maint.py, cipool/observations.py, cipool/telemetry.py` | \[config\] telemetry bound via CIPOOL\_METRICS\_\* in workload.yaml; maintain via deploy/cipool-maintain.timer | SQLite state; image pull and prune; FleetHub memory reports; Prometheus and OTLP | Local, loopback metrics port, outbound |
 | Deployment packaging | `Dockerfile, deploy/**, .github/workflows/verify.yml` | \[config\] systemd unit and K8s manifest | Non-root hardened control plane image and pod | Operator |
 | Runner image | `runner/Dockerfile, runner/cipool-runner, .github/workflows/runner-image.yml` | \[config\] published to GHCR by CI, pinned by digest in `[runner]` | Official actions-runner image plus the stdin bootstrap; other images need owner approval | Executes workflow code |
@@ -372,7 +387,7 @@ Security properties
 | Shell injection into the docker/ssh command is prevented | Name regex, shlex.quote on all parts, ssh user and host regexes, and `--` before the target | Command execution on the control or worker host | `cipool/machines.py:174-190,232-243` \[code\] |
 | SSH host keys are verified | StrictHostKeyChecking=yes | Man-in-the-middle capture of the JIT payload | `cipool/machines.py:239-242` \[code\] |
 | Credentials are bound to the owner | The owner regex gates PAT lookup. require\_private\_repo requires the repo owner to equal the token owner | Cross-account token use or path traversal in the token dir | `cipool/github.py:62-70,218-221` \[code\] |
-| Per-user authentication on the dashboard | Not provided. Any local process on the loopback interface can send a request with the right headers, and the CLI can write the DB directly | Another local user or a container sharing the network namespace can change mode and config | None found \[code\]. The trust boundary is host/loopback access. |
+| Per-user authentication on the dashboard | Not provided. Any local process on the loopback interface can send a request with the right headers, and the CLI can write the DB directly | Another local user or a container sharing the network namespace can change mode and config, or send an invitation batch for the configured collaborator | None found \[code\]. The trust boundary is host/loopback access. |
 | Job isolation between repos on a shared host | Not provided beyond container limits. Jobs from different repos and owners share worker machines, docker daemons and the host kernel | A malicious verified workflow attacks a co-tenant job or the host | None found beyond the container hardening above \[code\] |
 
 ### Gaps
@@ -444,7 +459,7 @@ Components
 
 #### Entry points
 
-`cipool/server.py:128-143` GET /, /api/state, /healthz. `cipool/server.py:145-203` POST /api/{repo,machine,owner,mode,discover,router,alert-resolve,priority,check-machine}. Authentication: none beyond the checks in Invariants. The listener is built at `cipool/server.py:207-210`.
+`cipool/server.py:128-143` GET /, /api/state, /healthz. `cipool/server.py:145-203` POST /api/{repo,machine,owner,mode,discover,router,alert-resolve,priority,check-machine}. Later additions include `GET`/`POST /api/v1/collaborator-invitations`, whose apply sends GitHub invitations. Authentication: none beyond the checks in Invariants. The listener is built at `cipool/server.py:207-210`.
 
 #### Identity and tenant
 

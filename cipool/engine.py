@@ -6,7 +6,7 @@ labels, the dispatcher mints a just-in-time (JIT) ephemeral runner for THAT repo
 it as a container on a machine with a free slot. Priority decides whose job gets the next
 free slot. Runners connect outbound to GitHub; there is no webhook and no public endpoint.
 """
-import json, os, queue, re, secrets, sqlite3, sys, threading, time, traceback, urllib.request
+import contextlib, json, os, queue, re, secrets, sqlite3, sys, threading, time, traceback, urllib.request
 
 from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
@@ -159,8 +159,15 @@ class Engine:
         # Set when the service starts stopping: no new GitHub, container or dashboard change starts after it.
         self.draining = threading.Event()
         # Held while drain is checked and the launch gate is opened, and while drain begins (begin_drain), so a drain
-        # that begins before a gate opens keeps it shut. Only the gate line is written under it, never the payload.
+        # that begins before a gate opens keeps it shut. Invitation sends enter this lock only for the final decision.
         self._gate_lock = threading.Lock()
+        # Invitation transmissions have their own lock so Service.stop never waits for socket sends while holding the
+        # launch-gate lock. The send lock is held only around headers and body, not connection setup or response reads.
+        self._invitation_send_lock = threading.Lock()
+        # Dashboard collaborator-invitation applies in progress. Registered under the gate lock, so once begin_drain
+        # returns no new apply starts and stop() can wait for the ones that did (invitation_apply).
+        self._invitation_applies = threading.Condition()
+        self._active_invitation_applies = 0
         # Launch monitor threads report outcomes here; the controller tick owns all database changes.
         self.launch_failures = queue.SimpleQueue()
         # Events taken off launch_failures whose launch window is not yet persisted (a database error is retried on the
@@ -176,10 +183,59 @@ class Engine:
         self.routing_preview = RoutingPreview(self)
         self._ensure_launch_columns()
 
-    def begin_drain(self):
-        """Start draining. Taken under the launch-gate lock: a launch whose gate has not opened yet stays shut."""
+    def begin_drain(self, deadline=None):
+        """Atomically stop new launches and invitation sends, bounding a wait for an admitted invitation PUT."""
         with self._gate_lock:
-            self.draining.set()
+            if deadline is None:
+                self._invitation_send_lock.acquire()
+                acquired = True
+            else:
+                acquired = self._invitation_send_lock.acquire(timeout=max(0.0, deadline - time.monotonic()))
+            try:
+                self.draining.set()
+            finally:
+                if acquired:
+                    self._invitation_send_lock.release()
+            return acquired
+
+    @contextlib.contextmanager
+    def invitation_send_gate(self):
+        """Serialize invitation bytes and check drain atomically with begin_drain."""
+        with self._gate_lock:
+            admitted = not self.draining.is_set() and self._invitation_send_lock.acquire(blocking=False)
+        if not admitted:
+            yield False
+            return
+        try:
+            yield admitted
+        finally:
+            self._invitation_send_lock.release()
+
+    @contextlib.contextmanager
+    def invitation_apply(self):
+        """Register one collaborator-invitation apply for stop() to wait for.
+
+        Yields the drain lock for its send decisions and transmissions (cipool.access.apply's `gate`), or None when
+        draining has begun and the apply must not start. The caller keeps the context open until its HTTP response is
+        written, so stop() also waits for the results to reach the browser."""
+        with self._gate_lock:
+            admitted = not self.draining.is_set()
+            if admitted:
+                with self._invitation_applies:
+                    self._active_invitation_applies += 1
+        try:
+            yield self.invitation_send_gate if admitted else None
+        finally:
+            if admitted:
+                with self._invitation_applies:
+                    self._active_invitation_applies -= 1
+                    self._invitation_applies.notify_all()
+
+    def wait_invitation_applies(self, deadline):
+        """Wait until no invitation apply is running or the monotonic deadline passes; True when none is running."""
+        with self._invitation_applies:
+            return self._invitation_applies.wait_for(lambda: self._active_invitation_applies == 0,
+                                                     max(0.0, deadline - time.monotonic()))
 
     # --- durable launch markers ---------------------------------------------
     def _ensure_launch_columns(self):
@@ -825,8 +881,8 @@ class Engine:
                 except sqlite3.Error:
                     gate_closed.append(True)
                     raise
-                # Drain is checked once more and the gate opened under the lock begin_drain takes: a drain that begins
-                # before the gate opens keeps it shut, and one that begins later finds the launch already started.
+                # Drain is checked once more and the gate opened under the lock begin_drain takes. Passing this check
+                # admits the launch; a drain that starts later lets the in-flight gate operation finish.
                 with self._gate_lock:
                     if not admitted or self.draining.is_set():
                         raise _AdmissionWithdrawn()
@@ -1795,7 +1851,8 @@ class Service:
     Cycles that raise are not hangs: they raise an alert and the loop carries on.
 
     stop() drains: no new cycle starts, running cycles start no new GitHub write, runner launch or reap, and
-    stop() waits up to stop_grace_s for those cycles to finish before the process exits.
+    stop() waits up to stop_grace_s for those cycles, and for dashboard invitation applies already running, to finish
+    before the process exits.
     """
 
     def __init__(self, engine, hang_limit_s=900, watch_every_s=30, exit=os._exit, stop_grace_s=None):
@@ -1867,12 +1924,16 @@ class Service:
         after stop_grace_s is cut off when the process exits; an unfinished launch can leave a reservation in 'starting'. On restart,
         reconciliation and reap can wait for the normal spawn grace before retrying cleanup.
         """
-        self.e.begin_drain()
-        self.stop_ev.set()
         deadline = time.monotonic() + max(0, self.stop_grace_s)
+        self.e.begin_drain(deadline=deadline)
+        self.stop_ev.set()
         preview = self.e.routing_preview.worker()
         threads = [*self.threads, preview] if preview and preview.ident is not None else self.threads
         for t in threads:
             if t is not threading.current_thread():
                 t.join(max(0.0, deadline - time.monotonic()))
-        return [t.name for t in threads if t.is_alive() and t.name != "watchdog"]
+        unfinished = [t.name for t in threads if t.is_alive() and t.name != "watchdog"]
+        # Dashboard invitation applies share the same grace period: a sent invitation can still be confirmed.
+        if not self.e.wait_invitation_applies(deadline):
+            unfinished.append("collaborator invitations")
+        return unfinished

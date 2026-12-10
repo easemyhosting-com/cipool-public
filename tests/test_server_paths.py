@@ -2,7 +2,7 @@
 
 No network beyond 127.0.0.1, no GitHub, Docker or SSH. GitHub App onboarding is replaced by a fake.
 """
-import http.client, io, json, os, sys, tempfile, threading, unittest
+import http.client, io, json, os, sys, tempfile, threading, time, unittest
 from contextlib import closing
 from email.message import Message
 from http.server import ThreadingHTTPServer
@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from test_access_paths import InvitationGitHub, READ, RECIPIENT, WRITE
 from test_cipool import add_machine, add_repo, make_engine
 from cipool import server
+from cipool.github import GHError
 from cipool.server import WEB_CSP, apply_change, make_handler, resolve_bind, resolve_web_file, serve
 
 JSON = {"Content-Type": "application/json", "X-CiPool": "1"}
@@ -652,12 +653,129 @@ class CollaboratorInvitations(Base):
         self.assertEqual(self.post(self.path, body)[0], 409)
         self.assertEqual(self.github.writes, [])
 
+    def test_drain_beginning_while_the_body_is_read_refuses_preview_and_apply(self):
+        approved = self.preview(READ)
+        real_loads = server.json.loads
+
+        def drain_then_parse(raw, *args, **kwargs):
+            self.e.begin_drain()
+            return real_loads(raw, *args, **kwargs)
+        for body in ({"grants": [READ]}, {"preview": approved["preview"], "action": "apply"}):
+            with self.subTest(body=body), patch.object(server.json, "loads", side_effect=drain_then_parse):
+                self.e.draining.clear()
+                code, response = self.post(self.path, body)
+                self.assertEqual((code, response), (503, {"error": "controller is stopping"}))
+        self.assertEqual(self.github.writes, [])
+
+    def test_apply_is_refused_once_drain_begins_and_registered_until_done(self):
+        approved = self.preview(READ)
+        seen = []
+        self.github.on_write = lambda: seen.append(self.e._active_invitation_applies)
+        code, response = self.post(self.path, {"preview": approved["preview"], "action": "apply"})
+        self.assertEqual(code, 200, response)
+        self.assertEqual(seen, [1])
+        self.assertEqual(self.e._active_invitation_applies, 0)
+        self.github.writes.clear()
+        approved = self.preview(WRITE)
+        real_apply = self.e.invitation_apply
+
+        def drain_first():
+            self.e.begin_drain()  # drain begins after the request passed the server's drain checks
+            return real_apply()
+        with patch.object(self.e, "invitation_apply", side_effect=drain_first):
+            code, response = self.post(self.path, {"preview": approved["preview"], "action": "apply"})
+        self.assertEqual((code, response), (503, {"error": "controller is stopping"}))
+        self.assertEqual(self.github.writes, [])
+        self.assertEqual(self.e._active_invitation_applies, 0)
+
+    def test_stop_waits_for_the_apply_response_to_be_written(self):
+        # Codex on the Opus change: the apply was unregistered before its response was written, so with the response
+        # write blocked Service.stop() saw nothing running and returned [] at once.
+        from cipool.engine import Service
+        previews = [self.preview(READ), self.preview(WRITE)]
+        handler = self.server.RequestHandlerClass
+        real_send = handler._send
+        writing, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        class BlockedWriter:
+            def __init__(self, wfile):
+                self._wfile = wfile
+
+            def __getattr__(self, name):
+                return getattr(self._wfile, name)
+
+            def write(self, data):
+                if b'"results"' in data:  # the apply's response body
+                    writing.set()
+                    release.wait(5)
+                return self._wfile.write(data)
+
+        def send(h, *args, **kwargs):
+            h.wfile = BlockedWriter(h.wfile)
+            return real_send(h, *args, **kwargs)
+
+        def apply(approved):
+            responses = []
+            poster = threading.Thread(target=lambda: responses.append(
+                self.post(self.path, {"preview": approved["preview"], "action": "apply"})))
+            poster.start()
+            self.assertTrue(writing.wait(5), "the apply response was not written")
+            self.assertEqual(self.e._active_invitation_applies, 1)
+            return poster, responses
+
+        with patch.object(handler, "_send", send):
+            # Released within the grace period: stop() returns once the response has been written.
+            poster, responses = apply(previews[0])
+            stop_results, stopped = [], threading.Event()
+            stopper = threading.Thread(target=lambda: (stop_results.extend(Service(self.e, stop_grace_s=5).stop()),
+                                                         stopped.set()))
+            stopper.start()
+            self.assertFalse(stopped.wait(0.1), "stop returned while the response was blocked")
+            release.set()
+            stopper.join(5)
+            self.assertTrue(stopped.is_set())
+            self.assertEqual(stop_results, [])
+            poster.join(5)
+            self.assertEqual(responses[0][0], 200)
+            self.assertEqual(responses[0][1]["results"][0]["outcome"], "invited")
+            # Still blocked when the grace period ends: stop() names the apply instead of returning [].
+            self.e.draining.clear()
+            writing.clear()
+            release.clear()
+            poster, responses = apply(previews[1])
+            stop_results, stopped = [], threading.Event()
+            stopper = threading.Thread(target=lambda: (stop_results.extend(
+                Service(self.e, stop_grace_s=0.3).stop()), stopped.set()))
+            stopper.start()
+            self.assertFalse(stopped.wait(0.1), "stop returned before the grace period elapsed")
+            self.assertTrue(stopped.wait(2))
+            self.assertEqual(stop_results, ["collaborator invitations"])
+            self.assertEqual(self.e._active_invitation_applies, 1)
+            release.set()
+            poster.join(5)
+            stopper.join(5)
+        self.assertEqual(responses[0][0], 200)
+        self.assertEqual(self.e._active_invitation_applies, 0)
+
+    def test_fixture_reset_route_is_not_in_the_controller(self):
+        self.assertEqual(self.post("/__fixture__/collaborator-invitations/reset", {})[0], 404)
+
     def test_github_read_failure_cannot_create_preview(self):
         self.github.permission_failures[READ["repo"]] = 403
         code, response = self.post(self.path, {"grants": [READ]})
         self.assertEqual(code, 502)
         self.assertEqual(response, {"error": "HTTP 403"})
         self.assertEqual(self.github.writes, [])
+
+    def test_preview_has_a_deadline_and_stores_nothing_when_preflight_fails(self):
+        with patch.object(server.access, "preview", side_effect=GHError(0, "GitHub request timed out")) as preview, \
+                patch.object(server.access.PendingPreviews, "store") as store:
+            code, response = self.post(self.path, {"grants": [READ]})
+        self.assertEqual(code, 502)
+        self.assertIn("timed out", response["error"])
+        self.assertGreater(preview.call_args.kwargs["deadline"], time.monotonic())
+        store.assert_not_called()
 
 
 class Onboarding(Base):

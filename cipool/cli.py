@@ -332,6 +332,8 @@ def cmd_access(e, a):
         _table(approved.display()["grants"], ["repo", "role"])
         if a.action == "plan":
             return
+        print("GitHub grants access immediately, without an invitation to accept, when the recipient is a member of "
+              "the repository's organization or an Enterprise Managed User.")
         try:
             confirmed = input("Type INVITE to send these invitations: ").strip() == "INVITE"
         except (EOFError, KeyboardInterrupt):
@@ -341,7 +343,11 @@ def cmd_access(e, a):
             return
         results = acc.apply(e.gh, e.db, e.cfg["main_account"], approved)
         _table(results, ["repo", "role", "outcome", "invitation", "detail"])
-        if any(result["outcome"] != "invited" for result in results):
+        if any(result["outcome"] == "invited" for result in results):
+            print("invited: the recipient must accept the invitation in GitHub before access starts.")
+        if any(result["outcome"] == "granted" for result in results):
+            print("granted: GitHub gave access directly (organization member or Enterprise Managed User).")
+        if any(result["outcome"] not in ("invited", "granted") for result in results):
             sys.exit("Some invitations were not confirmed. Review the results and GitHub before retrying.")
     except (ValueError, GHError) as error:
         sys.exit(str(error))

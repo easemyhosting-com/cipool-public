@@ -16,6 +16,9 @@ export const InvitationPreviewSchema = z.object({
 export const InvitationResultsSchema = z.object({
   results: z.array(z.discriminatedUnion("outcome", [
     GrantSchema.extend({ outcome: z.literal("invited"), invitation: z.number().int().positive() }),
+    // HTTP 204, then the recipient's permission was verified: access without an invitation (organization member or
+    // Enterprise Managed User).
+    GrantSchema.extend({ outcome: z.literal("granted") }),
     GrantSchema.extend({ outcome: z.enum(["failed", "unconfirmed", "skipped"]), detail: z.string() }),
   ])),
 });

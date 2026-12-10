@@ -2487,6 +2487,53 @@ class ServiceDrain(unittest.TestCase):
         self.assertTrue(started.wait(5))
         self.assertEqual(svc.stop(), ["discover"])
 
+    def _apply_in_flight(self, e, release):
+        started, finished = threading.Event(), threading.Event()
+
+        def apply():
+            with e.invitation_apply() as gate:
+                self.assertTrue(callable(gate))
+                started.set()
+                release.wait(5)
+                finished.set()
+        threading.Thread(target=apply, daemon=True).start()
+        self.assertTrue(started.wait(5))
+        return finished
+
+    def test_stop_waits_for_a_running_invitation_apply(self):
+        release = threading.Event()
+        e, svc = self._service(5, lambda: None)
+        svc.start()
+        finished = self._apply_in_flight(e, release)
+        threading.Timer(0.2, release.set).start()
+        self.assertEqual(svc.stop(), [])
+        self.assertTrue(finished.is_set(), "stop() returned before the invitation apply finished")
+        with e.invitation_apply() as gate:
+            self.assertIsNone(gate, "an apply started after drain began")
+
+    def test_stop_names_an_invitation_apply_still_running_after_grace(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        e, svc = self._service(0.1, lambda: None)
+        svc.start()
+        finished = self._apply_in_flight(e, release)
+        started = time.monotonic()
+        self.assertEqual(svc.stop(), ["collaborator invitations"])
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertFalse(finished.is_set())
+
+    def test_stop_grace_includes_waiting_for_the_invitation_send_gate(self):
+        e, svc = self._service(0.1, lambda: None)
+        with e.invitation_apply() as send_gate:
+            with send_gate() as admitted:
+                self.assertTrue(admitted)
+                results, finished = [], threading.Event()
+                worker = threading.Thread(target=lambda: (results.extend(svc.stop()), finished.set()))
+                worker.start()
+                self.assertTrue(finished.wait(0.3), "stop waited beyond its grace deadline for a live send")
+                worker.join(1)
+                self.assertEqual(results, ["collaborator invitations"])
+
     def test_grace_comes_from_config_and_is_validated(self):
         e, *_ = make_engine(live=False)
         self.assertEqual(Service(e).stop_grace_s, 20)

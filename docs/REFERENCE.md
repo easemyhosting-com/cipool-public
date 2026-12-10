@@ -105,14 +105,17 @@ cipool access apply --grant example-org/project=read
 ```
 
 `apply` displays the checked preview and waits for you to type `INVITE`. Cancel or close the prompt to abandon it.
-The CLI reports outcomes per repository and exits with an error if any invitation remains unconfirmed or failed.
+The CLI reports an outcome per repository: `invited` (the recipient accepts it in GitHub), `granted` (GitHub gave an
+organization member or Enterprise Managed User access directly, and CIPool verified the approved role), `failed`,
+`unconfirmed` or `skipped`. It exits with an error unless every outcome is `invited` or `granted`.
 Accept individual invitations in GitHub. See [Onboarding](ONBOARDING.md#optional-collaborator-invitations) for
 eligible repositories and roles.
 
 The dashboard reads candidates with `GET /api/v1/collaborator-invitations`. A POST to the same endpoint with
 `grants` (each with `repo`, `github_id`, and `role`) returns the exact preview and a five-minute token.
 POST `{action, preview}`, where `action` is `apply` or `cancel`, to consume the token. Apply returns a result
-for each selected repository, and a scope conflict before any invitation is sent returns HTTP 409. If GitHub
+for each selected repository with the same outcomes as the CLI, and a scope conflict before any invitation is sent
+returns HTTP 409. A stopping controller answers HTTP 503 and starts no preview or apply. If GitHub
 cannot confirm the approved scope within the 75-second apply budget, the controller sends no invitation and
 returns HTTP 409. All POSTs use the standard dashboard origin and `X-CiPool` checks.
 

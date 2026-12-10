@@ -99,7 +99,8 @@ flowchart LR
     needs repository Administration write. The optional collaborator flow uses the repository credential and
     checks the recorded admission and live GitHub repo, owner and recipient IDs. The dashboard keeps the exact
     preview in process memory for up to five minutes. Apply consumes it and rechecks the batch before sending.
-    The recipient reviews and accepts individual invitations in GitHub.
+    The recipient reviews and accepts individual invitations in GitHub. Organization members and Enterprise Managed
+    Users get access directly; CIPool verifies the role after GitHub's HTTP 204 and reports `granted`.
   - *App user tokens* come from each personal account's Device Flow sign-in, limited to `Plan: read`, and read
     billing usage.
   - Organizations never sign in. Their installation token also reads the organization's billing usage, which needs

@@ -572,11 +572,62 @@ class AccessTests(CLITestCase):
             code, _, _ = self.run_cli("access", "apply", *self.grant)
             self.assertEqual(code, "No invitations sent.")
 
+    def test_access_apply_reports_direct_grants_as_success(self):
+        results = [{"repo": "acct-two/app", "role": "write", "outcome": "granted"}]
+        with mock.patch.object(cli.acc, "preview", return_value=self.preview), \
+                mock.patch.object(cli.acc, "apply", return_value=results), \
+                mock.patch("builtins.input", return_value="INVITE"):
+            code, out, _ = self.run_cli("access", "apply", *self.grant)
+        self.assertEqual(code, 0)
+        self.assertIn("Enterprise Managed User", out.split("acct-two/app")[1])  # shown before the confirmation
+        self.assertRegex(out, r"acct-two/app\s+write\s+granted")
+        self.assertIn("granted: GitHub gave access directly", out)
+        self.assertNotIn("must accept", out)
+
     def test_old_bulk_commands_are_rejected(self):
         for args in (("apply", "--yes"), ("accept",), ("verify",)):
             with self.subTest(args=args):
                 code, _, _ = self.run_cli("access", *args)
                 self.assertEqual(code, 2)
+
+
+class AccessIntegrationTests(CLITestCase):
+    """The real access.preview/apply and GitHub client behind the CLI; only GitHub's REST API is simulated."""
+
+    def setUp(self):
+        super().setUp()
+        from cipool.github import GH
+        from test_access_paths import InvitationGitHub, READ, RECIPIENT, WRITE
+        from test_cipool import FakeTokens as RepoTokens
+
+        self.write_config(f'main_account = "{RECIPIENT}"\n')
+        db = self.db()
+        for owner in ("alice", "bob"):
+            db.x("INSERT INTO owners(login, enabled) VALUES(?,1)", (owner,))
+        self.github = InvitationGitHub(db)
+        self.gh = GH(RepoTokens(), transport=self.github)
+        self.grants = ["--grant", f"{READ['repo']}=read", "--grant", f"{WRITE['repo']}=write"]
+        self.read, self.write = READ["repo"], WRITE["repo"]
+
+    def test_plan_accepts_repo_and_role_without_github_id(self):
+        code, out, _ = self.run_cli("access", "plan", *self.grants)
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, rf"{self.read}\s+read")
+        self.assertRegex(out, rf"{self.write}\s+write")
+        self.assertEqual(self.github.writes, [])
+
+    def test_apply_sends_the_reviewed_invitations(self):
+        with mock.patch("builtins.input", return_value="INVITE"):
+            code, out, _ = self.run_cli("access", "apply", *self.grants)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.github.writes, [(self.read, {"permission": "pull"}), (self.write, None)])
+        self.assertRegex(out, rf"{self.read}\s+read\s+invited\s+1")
+        self.assertIn("must accept the invitation", out)
+
+    def test_unknown_repository_is_refused_before_any_request(self):
+        code, _, _ = self.run_cli("access", "plan", "--grant", "alice/unknown=write")
+        self.assertIn("no longer an eligible admitted repository", code)
+        self.assertEqual(self.github.writes, [])
 
 
 class WorkflowTests(CLITestCase):

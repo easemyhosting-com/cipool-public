@@ -7,7 +7,8 @@ Token lookup order per owner (first hit wins):
   3. `gh auth token --user <owner>`  (never `gh auth switch`)
 Accounts are discovered from `gh auth status` plus the token directory.
 """
-import hashlib, json, os, re, stat, subprocess, time, urllib.request, urllib.error, urllib.parse
+import contextlib, functools, hashlib, http.client, io, json, os, re, socket, stat, subprocess, threading, time
+import urllib.request, urllib.error, urllib.parse
 from pathlib import Path
 
 API = "https://api.github.com"
@@ -63,8 +64,8 @@ class TokenProvider:
         self.refused = {}  # owner -> reason a token file was refused (no path or token value)
 
     @staticmethod
-    def _default_run(cmd):
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    def _default_run(cmd, timeout=20):
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
 
     def accounts(self):
         names = []
@@ -122,10 +123,36 @@ class TokenProvider:
             self.refused.pop(owner, None)
             return f.read().strip() or None
 
-    def _gh(self, owner):
+    def _gh(self, owner, deadline=None):
         t = None
         try:
-            r = self._run(["gh", "auth", "token", "--user", owner])  # never `gh auth switch`
+            cmd = ["gh", "auth", "token", "--user", owner]  # never `gh auth switch`
+            if deadline is None:
+                r = self._run(cmd)
+            else:
+                remaining = min(20.0, deadline - time.monotonic())
+                if remaining <= 0:
+                    return None
+                if self._run is TokenProvider._default_run:
+                    r = self._run(cmd, timeout=remaining)
+                else:
+                    # Keep custom runners used by embeddings from extending the absolute apply deadline.
+                    finished, result = threading.Event(), []
+
+                    def run():
+                        try:
+                            result.append(self._run(cmd))
+                        except Exception as error:
+                            result.append(error)
+                        finally:
+                            finished.set()
+
+                    threading.Thread(target=run, name="cipool-gh-token", daemon=True).start()
+                    if not finished.wait(remaining):
+                        return None
+                    r = result[0]
+                    if isinstance(r, Exception):
+                        raise r
             if r.returncode == 0:
                 t = (r.stdout or "").strip() or None
         except Exception:
@@ -146,7 +173,7 @@ class TokenProvider:
         if t:
             return "pat", t
         if purpose == "user":
-            t = self._gh(owner)
+            t = self._gh(owner, deadline=deadline)
             if t:
                 return "gh", t
         app_configured = bool(self.app and self.app.configured())
@@ -168,7 +195,7 @@ class TokenProvider:
             # within the configured App identity, including reads used for routing decisions.
             if purpose == "repo":
                 return "app-unavailable", None
-        t = self._gh(owner)
+        t = self._gh(owner, deadline=deadline)
         if t:
             return "gh", t
         return "none", None
@@ -202,6 +229,7 @@ class WriteRefused(Exception):
 
 LEDGER_HEADROOM = 0.2  # bulk ledger reads stop while less than this share of the hourly limit remains
 REQUEST_TIMEOUT_SECONDS = 30
+GATED_SEND_SECONDS = 5  # longest a write's request transmission may hold its send gate
 
 
 def _number(value, default=0.0):
@@ -231,41 +259,329 @@ class _ApiRedirect(urllib.request.HTTPRedirectHandler):
 _api_opener = urllib.request.build_opener(_ApiRedirect())
 
 
-def _read_response(response, deadline=None):
-    if deadline is None:
-        return response.read()
-    body = bytearray()
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+def _deadline_left(deadline, cap):
+    """Seconds the next network step may take, capped by `cap`. Raises TimeoutError once the deadline passes."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("GitHub request deadline reached")
+    return min(cap, remaining)
+
+
+class _DeadlineReader(io.RawIOBase):
+    """Socket reader that bounds every receive by the request's absolute deadline, not only by a per-read timeout.
+
+    A server that sends headers or body a byte at a time cannot keep the request open past the deadline.
+    """
+
+    def __init__(self, sock, deadline, cap):
+        super().__init__()
+        self._sock, self._deadline, self._cap = sock, deadline, cap
+        self._raw = sock.makefile("rb", buffering=0)  # holds a reference, so urllib closing the socket waits for us
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self._sock.settimeout(_deadline_left(self._deadline, self._cap))
+        return self._raw.readinto(buffer)
+
+    def close(self):
+        if not self.closed:
+            self._raw.close()
+        super().close()
+
+
+class _DeadlineSocket:
+    def __init__(self, sock, deadline, cap):
+        self._sock, self._deadline, self._cap = sock, deadline, cap
+
+    def makefile(self, mode, *args, **kwargs):
+        return io.BufferedReader(_DeadlineReader(self._sock, self._deadline, self._cap))
+
+
+class _DeadlineResponse(http.client.HTTPResponse):
+    def __init__(self, sock, *args, deadline, cap, **kwargs):
+        super().__init__(_DeadlineSocket(sock, deadline, cap), *args, **kwargs)
+
+
+class _Setup:
+    """One connection setup running on a worker thread, which the caller can abandon at its deadline.
+
+    The worker registers each socket before it blocks on it. Abandoning shuts down the registered socket, which wakes a
+    blocked connect, proxy read or TLS handshake, and makes the worker close every socket it has or later opens.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        self._abandoned = False
+        self._sock = None  # the socket being set up
+        self._ready = None  # the finished socket, until the caller takes it
+        self._error = None
+
+    def track(self, sock):
+        """Register the socket the next blocking step uses. Closes it and raises once the caller has given up."""
+        with self._lock:
+            if not self._abandoned:
+                self._sock = sock
+                return
+            sock.close()
+        raise TimeoutError("GitHub connection setup abandoned at the request deadline")
+
+    def discard(self, sock):
+        with self._lock:
+            if self._sock is sock:
+                self._sock = None
+            sock.close()
+
+    def finish(self, sock):
+        with self._lock:
+            self._sock = None
+            if self._abandoned:
+                sock.close()
+            else:
+                self._ready = sock
+            self._done.set()
+
+    def fail(self, error):
+        with self._lock:
+            if self._sock is not None:
+                self._sock.close()
+                self._sock = None
+            self._error = error
+            self._done.set()
+
+    def wait(self, timeout):
+        """The ready socket, or None once `timeout` passes (the setup is then abandoned). Re-raises a setup error."""
+        self._done.wait(max(0.0, timeout))
+        with self._lock:
+            if self._ready is not None:
+                sock, self._ready = self._ready, None
+                return sock
+            error = self._error
+        if error is not None:
+            raise error
+        self.abandon()
+        return None
+
+    def abandon(self):
+        with self._lock:
+            self._abandoned = True
+            if self._ready is not None:
+                self._ready.close()
+                self._ready = None
+            if self._sock is not None:
+                try:  # the worker owns the socket and closes it once its blocked call returns
+                    socket.socket.shutdown(self._sock, socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+
+class _DeadlineConnection(http.client.HTTPSConnection):
+    """HTTPS connection whose connect, send, response headers and body all end at one absolute deadline.
+
+    The connection (DNS, TCP, proxy tunnel, TLS) is set up on a daemon thread that connect() abandons at the deadline,
+    because getaddrinfo, trying several addresses and the TLS handshake are not bounded by one socket timeout. The
+    request itself is only ever sent from the caller's thread, after connect() returns.
+
+    A write (`before_send` or `send_gate`) needs a full REQUEST_TIMEOUT_SECONDS left for the response, so its connect
+    waits only until then. Once connected, the final check is taken and the complete request headers and body are
+    sent while `send_gate()` is entered (or after `before_send()` allows it); otherwise WriteRefused is raised and
+    nothing is sent.
+    """
+
+    def __init__(self, host, *, deadline, before_send, cap, send_gate=None, **kwargs):
+        super().__init__(host, **kwargs)
+        self._deadline, self._before_send, self._send_gate, self._cap = deadline, before_send, send_gate, cap
+        self._writes = before_send is not None or send_gate is not None
+        self._admitted = False
+        self._gated_deadline = None
+        self._setup = None
+        self.response_class = functools.partial(_DeadlineResponse, deadline=deadline, cap=cap)
+
+    def _time_for_response(self):
+        return self._deadline - time.monotonic() >= REQUEST_TIMEOUT_SECONDS
+
+    def connect(self):
+        limit = self._deadline - (REQUEST_TIMEOUT_SECONDS if self._writes else 0)
+        if limit - time.monotonic() <= 0:
+            if self._writes:
+                raise WriteRefused()
             raise TimeoutError("GitHub request deadline reached")
-        sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
-        if sock is None:
-            raise TimeoutError("GitHub response has no deadline-aware socket")
-        sock.settimeout(min(REQUEST_TIMEOUT_SECONDS, remaining))
-        chunk = response.read1(65536)
-        if not chunk:
-            return bytes(body)
-        body.extend(chunk)
+        setup = self._setup = _Setup()
+        threading.Thread(target=self._establish, args=(setup,), name="cipool-github-connect", daemon=True).start()
+        try:
+            sock = setup.wait(limit - time.monotonic())
+        finally:
+            self._setup = None
+        if sock is None:  # abandoned: the worker can still finish resolving, but closes whatever it opens
+            if self._writes:
+                raise WriteRefused()
+            raise TimeoutError("GitHub connection setup reached the request deadline")
+        self.sock = sock
+
+    def close(self):
+        setup, self._setup = self._setup, None
+        if setup is not None:
+            setup.abandon()
+        super().close()
+
+    # --- connection setup, on the worker thread: it never sends the request --------------------------------
+    def _establish(self, setup):
+        try:
+            sock = self._connect_any(self._addresses(), setup)
+            if self._tunnel_host:
+                setup.track(sock)
+                self._open_tunnel(sock)
+            setup.track(sock)
+            setup.finish(self._secure(sock, setup))
+        except BaseException as error:
+            setup.fail(error)
+
+    def _addresses(self):
+        return socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+
+    def _connect_any(self, addresses, setup):
+        error = OSError("GitHub API host has no address")
+        for family, kind, proto, _, address in addresses:
+            sock = socket.socket(family, kind, proto)
+            setup.track(sock)
+            try:
+                sock.settimeout(_deadline_left(self._deadline, self._cap))
+                if self.source_address:
+                    sock.bind(self.source_address)
+                sock.connect(address)
+            except OSError as failure:
+                setup.discard(sock)
+                error = failure
+                continue
+            if family in (socket.AF_INET, socket.AF_INET6):
+                with contextlib.suppress(OSError):  # headers and body leave together, without Nagle's delay
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return sock
+        raise error
+
+    def _open_tunnel(self, sock):
+        """CONNECT through the proxy urllib chose from the environment. Sends only the proxy handshake."""
+        target = f"{self._tunnel_host}:{self._tunnel_port}"
+        headers = dict(self._tunnel_headers)
+        if not any(name.lower() == "host" for name in headers):
+            headers["Host"] = target
+        lines = [f"CONNECT {target} HTTP/1.1", *(f"{name}: {value}" for name, value in headers.items())]
+        sock.settimeout(_deadline_left(self._deadline, self._cap))
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+        head = b""
+        while not head.endswith(b"\r\n\r\n"):  # one byte at a time: the TLS handshake follows on this socket
+            sock.settimeout(_deadline_left(self._deadline, self._cap))
+            byte = sock.recv(1)
+            if not byte or len(head) > 65536:
+                raise OSError("GitHub API proxy tunnel failed")
+            head += byte
+        if not re.match(rb"HTTP/1\.[01] 200[ \r]", head):
+            raise OSError("GitHub API proxy tunnel failed")
+
+    def _secure(self, sock, setup):
+        tls = self._context.wrap_socket(sock, server_hostname=self._tunnel_host or self.host,
+                                        do_handshake_on_connect=False)
+        setup.track(tls)
+        tls.settimeout(_deadline_left(self._deadline, self._cap))
+        tls.do_handshake()
+        return tls
+
+    # --- the request, on the caller's thread --------------------------------------------------------------
+    def endheaders(self, message_body=None, *, encode_chunked=False):
+        if self.sock is None:
+            self.connect()  # outside any send gate: DNS and TLS never hold up a drain
+        if not self._writes:
+            return super().endheaders(message_body, encode_chunked=encode_chunked)
+        if not self._time_for_response():
+            raise WriteRefused()
+        # The gate stays entered from the final check until the whole request is sent, so a drain that begins in
+        # between waits for the transmission instead of finding the write already decided but not yet sent.
+        gate = self._send_gate() if self._send_gate is not None else contextlib.nullcontext(True)
+        with gate as admitted:
+            if admitted and self._before_send is not None:
+                admitted = self._before_send()
+            if not admitted or not self._time_for_response():
+                raise WriteRefused()
+            self._admitted = True
+            self._gated_deadline = min(self._deadline, time.monotonic() + GATED_SEND_SECONDS)
+            try:
+                super().endheaders(message_body, encode_chunked=encode_chunked)
+            finally:
+                self._admitted = False
+                self._gated_deadline = None
+
+    def send(self, data):
+        if self._writes and not self._admitted:
+            raise WriteRefused()  # every byte of a write goes out from endheaders, under its final check
+        if self.sock is None:
+            raise TimeoutError("GitHub connection is not set up")
+        # A write sends while holding its gate (the controller's drain lock), so a stalled send must end soon.
+        if self._writes:
+            self.sock.settimeout(_deadline_left(self._gated_deadline, min(self._cap, GATED_SEND_SECONDS)))
+        else:
+            self.sock.settimeout(_deadline_left(self._deadline, self._cap))
+        super().send(data)
 
 
-def _urllib_transport(method, url, headers, body, *, timeout=REQUEST_TIMEOUT_SECONDS, deadline=None):
+class _DeadlineHTTPS(urllib.request.HTTPSHandler):
+    def __init__(self, deadline, before_send, cap, send_gate=None):
+        super().__init__()
+        self._connection = functools.partial(_DeadlineConnection, deadline=deadline, before_send=before_send, cap=cap,
+                                             send_gate=send_gate)
+
+    def do_open(self, http_class, req, **kwargs):
+        return super().do_open(self._connection, req, **kwargs)
+
+
+def _read_response(response, deadline=None):
+    """Read a whole response body. With a deadline the response must come from a _DeadlineConnection."""
+    if response is None:
+        return b""
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("GitHub request deadline reached")
+    return response.read()
+
+
+# Connection, timeout and framing failures (truncated body, bad chunk size). Messages stay fixed: never a body.
+_TRANSPORT_ERRORS = (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError)
+
+
+def _urllib_transport(method, url, headers, body, *, timeout=REQUEST_TIMEOUT_SECONDS, deadline=None, before_send=None,
+                      send_gate=None):
+    """`send_gate` (a write with a deadline only) is entered for the final check and held while the request is sent."""
     req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    opener = _api_opener
     if deadline is not None:
-        timeout = min(timeout, deadline - time.monotonic())
-        if timeout <= 0:
+        if deadline - time.monotonic() <= 0:
+            if before_send is not None or send_gate is not None:
+                raise WriteRefused()
             raise GHError(0, "invitation apply time limit reached")
+        timeout = min(timeout, deadline - time.monotonic())
+        opener = urllib.request.build_opener(_ApiRedirect(), _DeadlineHTTPS(deadline, before_send, timeout, send_gate))
     try:
-        with _api_opener.open(req, timeout=timeout) as r:
+        with opener.open(req, timeout=timeout) as r:
             return r.status, dict(r.headers), _read_response(r, deadline)
     except urllib.error.HTTPError as e:
         try:
-            with e:
-                return e.code, dict(e.headers or {}), _read_response(e, deadline)
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raise GHError(0, "GitHub request timed out") from None
-    except (urllib.error.URLError, TimeoutError, OSError):
-        raise GHError(0, "GitHub request timed out" if deadline is not None else "GitHub connection failed") from None
+            with e:  # HTTPError wraps the response: read its body from e.fp, keep its status and headers
+                return e.code, dict(e.headers or {}), _read_response(e.fp, deadline)
+        except _TRANSPORT_ERRORS as error:
+            raise GHError(0, _transport_failure(error, deadline)) from None
+    except _TRANSPORT_ERRORS as error:
+        raise GHError(0, _transport_failure(error, deadline)) from None
+
+
+def _transport_failure(error, deadline):
+    if isinstance(error, (http.client.HTTPException, ValueError)):
+        return "GitHub response was incomplete"
+    timeout = isinstance(error, TimeoutError)
+    if isinstance(error, urllib.error.URLError):
+        timeout = timeout or isinstance(error.reason, TimeoutError)
+    if deadline is not None and time.monotonic() >= deadline:
+        timeout = True
+    return "GitHub request timed out" if timeout else "GitHub connection failed"
 
 
 class GH:
@@ -305,18 +621,24 @@ class GH:
         return self._credential(owner, purpose)[1]
 
     def request(self, owner, method, path, body=None, use_etag=False, purpose="repo", backoff=None, before_send=None,
-                expect_kind=None, deadline=None):
+                expect_kind=None, deadline=None, send_gate=None):
         """`backoff="ledger"` marks bulk reads that must leave rate-limit headroom for routing and dispatch.
 
         `before_send` runs after the credential is resolved, which can take minutes while an App token renews,
         and just before the request goes out; when it returns False nothing is sent and WriteRefused is raised.
+
+        `send_gate` (a write) is a context-manager factory for the final send decision: entering it yields whether the
+        write may go out, and it stays entered until the whole request is transmitted. With the urllib transport and
+        a deadline it is entered after the connection is set up and left before the response is read; with any other
+        transport it is held for the whole transport call.
         """
+        write = before_send or send_gate
         url = _api_url(API + path if path.startswith("/") and not path.startswith("//") else path)
         if deadline is not None and time.monotonic() >= deadline:
-            raise GHError(0, "invitation apply time limit reached")
+            self._deadline_reached(write)
         tok, credential, kind = self._credential(owner, purpose, deadline=deadline)
         if deadline is not None and time.monotonic() >= deadline:
-            raise GHError(0, "invitation apply time limit reached")
+            self._deadline_reached(write)
         if not tok:
             if kind == "app-unavailable":
                 raise GHError(0, APP_UNAVAILABLE_REASON)
@@ -342,22 +664,23 @@ class GH:
             data = json.dumps(body).encode()
             h["Content-Type"] = "application/json"
         if deadline is not None and time.monotonic() >= deadline:
-            if before_send is not None:
-                raise WriteRefused()
-            raise GHError(0, "invitation apply time limit reached")
+            self._deadline_reached(write)
         if before_send is not None and not before_send():
             raise WriteRefused()
         if deadline is not None:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or (before_send is not None and remaining < REQUEST_TIMEOUT_SECONDS):
-                if before_send is not None:
+            if remaining <= 0 or (write is not None and remaining < REQUEST_TIMEOUT_SECONDS):
+                self._deadline_reached(write)
+        if deadline is not None and self.transport is _urllib_transport:
+            # The connection checks the deadline and `send_gate` (or `before_send`) again once it is set up, holds the
+            # gate while it transmits, and ends the response read at the deadline.
+            timeout = REQUEST_TIMEOUT_SECONDS if write is not None else min(REQUEST_TIMEOUT_SECONDS, remaining)
+            status, rh, raw = self.transport(method, url, h, data, timeout=timeout, deadline=deadline,
+                                             before_send=before_send, send_gate=send_gate)
+        elif send_gate is not None:
+            with send_gate() as admitted:
+                if not admitted:
                     raise WriteRefused()
-                raise GHError(0, "invitation apply time limit reached")
-            if self.transport is _urllib_transport:
-                timeout = (REQUEST_TIMEOUT_SECONDS if before_send is not None
-                           else min(REQUEST_TIMEOUT_SECONDS, remaining))
-                status, rh, raw = self.transport(method, url, h, data, timeout=timeout, deadline=deadline)
-            else:
                 status, rh, raw = self.transport(method, url, h, data)
         else:
             status, rh, raw = self.transport(method, url, h, data)
@@ -391,6 +714,13 @@ class GH:
         if use_etag and rh.get("etag"):
             self.etags[key] = (rh["etag"], parsed)
         return status, parsed
+
+    @staticmethod
+    def _deadline_reached(write):
+        """Nothing was sent. A write reports a refusal (WriteRefused); a read reports a failed request."""
+        if write is not None:
+            raise WriteRefused()
+        raise GHError(0, "invitation apply time limit reached")
 
     # --- helpers ----------------------------------------------------------
     def _kind(self, owner, purpose="repo"):
@@ -526,23 +856,28 @@ class GH:
             _, data = self.request(owner, "GET", f"/repos/{repo}/collaborators/{user}/permission", deadline=deadline)
         except GHError as error:
             if error.status == 404:
-                return "none", False
+                return "none", None
             raise
-        if not isinstance(data, dict) or not isinstance(data.get("permission"), str):
+        if not isinstance(data, dict) or not isinstance(data.get("role_name"), str):
             raise GHError(0, "GitHub did not confirm the collaborator permission")
+        if data["role_name"] == "none":
+            return "none", None
         user_data = data.get("user") or {}
-        permissions = user_data.get("permissions", {}) if isinstance(user_data, dict) else None
-        if not isinstance(permissions, dict):
+        if not isinstance(user_data, dict):
             raise GHError(0, "GitHub did not confirm the collaborator permission")
-        return data["permission"], bool(permissions.get("push"))
+        user_id = user_data.get("id")
+        if type(user_id) is not int or user_id <= 0:
+            raise GHError(0, "GitHub did not confirm the collaborator identity")
+        return data["role_name"], user_id
 
     def repo_invitations(self, owner, repo, *, deadline=None):
         return self.paged(owner, f"/repos/{repo}/invitations", deadline=deadline)
 
-    def invite_collaborator(self, owner, repo, user, permission, *, allow=None, deadline=None):
+    def invite_collaborator(self, owner, repo, user, permission, *, allow=None, deadline=None, gate=None):
+        """`allow` is checked before the request is prepared; `gate` is GH.request's `send_gate`."""
         body = {"permission": permission} if permission is not None else None
         return self.request(owner, "PUT", f"/repos/{repo}/collaborators/{user}", body,
-                            before_send=allow, deadline=deadline)
+                            before_send=allow, deadline=deadline, send_gate=gate)
 
     def delete_runner(self, owner, repo, runner_id):
         try:

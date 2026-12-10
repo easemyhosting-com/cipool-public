@@ -15,7 +15,10 @@ type Step =
   | { kind: "results"; report: InvitationResults };
 
 const ROLE_LABEL = { read: "Read", write: "Write" };
-const OUTCOME_LABEL = { invited: "Invited", failed: "Failed", unconfirmed: "Unconfirmed", skipped: "Skipped" };
+const OUTCOME_LABEL = {
+  invited: "Invited, awaiting acceptance", granted: "Access granted", failed: "Failed", unconfirmed: "Unconfirmed",
+  skipped: "Skipped",
+};
 
 export function CollaboratorInvitations() {
   const [step, setStep] = useState<Step>({ kind: "closed" });
@@ -54,7 +57,7 @@ export function CollaboratorInvitations() {
     const count = Object.keys(roles).length;
     content = (
       <>
-        <p>Choose a role for each repository that should invite <strong>{candidates.recipient}</strong>.</p>
+        <p>Choose a role to grant on each repository to <strong>{candidates.recipient}</strong>.</p>
         {candidates.repositories.length ? (
           <div className="grid max-h-72 gap-2 overflow-y-auto">
             {candidates.repositories.map(({ repo, roles: availableRoles }) => (
@@ -93,7 +96,8 @@ export function CollaboratorInvitations() {
     const { approved } = step;
     content = (
       <>
-        <p>Review invitations for <strong>{approved.recipient}</strong>. Sending creates GitHub invitations even in dry run.</p>
+        <p>Review the GitHub access changes for <strong>{approved.recipient}</strong>. Approving this plan writes to GitHub even in dry run.</p>
+        <p>GitHub may create a pending invitation, or grant access immediately to a member of a selected repository's organization or an Enterprise Managed User in the same enterprise.</p>
         <ul className="grid gap-1 break-all">
           {approved.grants.map(({ repo, role }) => <li key={repo}>{repo} · {ROLE_LABEL[role]}</li>)}
         </ul>
@@ -117,7 +121,7 @@ export function CollaboratorInvitations() {
           {step.report.results.map((result) => (
             <li key={result.repo}>
               {result.repo} · {ROLE_LABEL[result.role]} · {OUTCOME_LABEL[result.outcome]}
-              {result.outcome === "invited" ? ` (#${result.invitation})` : ` · ${result.detail}`}
+              {result.outcome === "invited" ? ` (#${result.invitation})` : result.outcome === "granted" ? "" : ` · ${result.detail}`}
             </li>
           ))}
         </ul>
@@ -132,7 +136,7 @@ export function CollaboratorInvitations() {
     <section aria-labelledby="collaborator-invitations" className="grid gap-3 rounded-lg border border-line p-4 text-sm">
       <div className="grid gap-1">
         <h2 id="collaborator-invitations" className="text-base font-semibold">Collaborator invitations</h2>
-        <p className="text-slate">Optional GitHub access for the configured main account. Invitations are accepted in GitHub.</p>
+        <p className="text-slate">Optional GitHub access for the configured main account. Some recipients must accept an invitation in GitHub; organization members and same-enterprise Enterprise Managed Users can receive access directly.</p>
       </div>
       <div className="grid justify-items-start gap-3">
         {content}
