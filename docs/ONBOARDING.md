@@ -314,7 +314,7 @@ Confirming this action writes to GitHub even when routing is in dry run. Preview
 If scope times out before the first send, the dashboard returns HTTP 409 with no invitation sent. If a later check
 times out after earlier results, the dashboard reports those results and marks unsent repositories as skipped.
 If a sent request times out before GitHub confirms it, that repository is unconfirmed. The dashboard keeps the
-reviewed recipient and repositories visible if it cannot confirm the apply result. Check GitHub before retrying.
+recipient and affected repositories visible until you acknowledge the unconfirmed result. Check GitHub before starting another batch.
 
 A stopping controller refuses new dashboard previews and applies. The stop grace period (`stop_grace_s`) bounds how
 long it waits for an admitted send and for active dashboard applies to report. If shutdown interrupts an apply

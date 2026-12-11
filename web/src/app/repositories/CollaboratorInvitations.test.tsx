@@ -215,6 +215,10 @@ describe("optional collaborator invitations", () => {
     expect(results).toHaveTextContent("alice/api · Read · Access granted");
     expect(results).not.toHaveTextContent("awaiting acceptance");
     expect(screen.getByText("bob/worker · Write · Unconfirmed · GitHub did not confirm the approved access.")).toBeVisible();
+    const toCheck = screen.getByRole("list", { name: "Repositories to check" });
+    expect(toCheck).toHaveTextContent("bob/worker");
+    expect(toCheck).not.toHaveTextContent("alice/api");
+    expect(button("Start another invitation batch")).toBeDisabled();
   });
 
   it("displays a scope conflict and discards the spent preview", async () => {
@@ -252,31 +256,26 @@ describe("optional collaborator invitations", () => {
     expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
   });
 
-  it("keeps the unconfirmed warning while loading another batch", async () => {
-    render(<CollaboratorInvitations />);
+  it("retains the original scope after the main account is removed and requires acknowledgement", async () => {
+    const { rerender } = render(<CollaboratorInvitations />);
     await review();
     vi.mocked(fetch).mockRejectedValueOnce(new TypeError("apply response lost"));
     await userEvent.click(button("Send invitations"));
     expect(await screen.findByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
+    expect(button("Start another invitation batch")).toBeDisabled();
 
+    rerender(<CollaboratorInvitations accountConfigured={false} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("Recipient: main-user");
+    expect(screen.getByRole("list", { name: "Repositories to check" })).toHaveTextContent("alice/api");
+    expect(screen.getByRole("list", { name: "Repositories to check" })).toHaveTextContent("bob/worker");
+    expect(screen.queryByRole("button", { name: "Start another invitation batch" })).not.toBeInTheDocument();
+
+    rerender(<CollaboratorInvitations />);
+    await userEvent.click(button("Acknowledge unconfirmed result"));
+    expect(screen.queryByText(UNCONFIRMED_INVITATION_RESULT)).not.toBeInTheDocument();
     controller.routes[path] = { body: candidates };
     await userEvent.click(button("Start another invitation batch"));
-
     expect(await screen.findByRole("heading", { name: "Choose repositories" })).toBeVisible();
-    expect(screen.getByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
-  });
-
-  it("keeps the unconfirmed warning if loading another batch fails", async () => {
-    render(<CollaboratorInvitations />);
-    await review();
-    vi.mocked(fetch).mockRejectedValueOnce(new TypeError("apply response lost"));
-    await userEvent.click(button("Send invitations"));
-    expect(await screen.findByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
-
-    vi.mocked(fetch).mockRejectedValueOnce(new TypeError("candidate request failed"));
-    await userEvent.click(button("Start another invitation batch"));
-    expect(await screen.findByText("Could not complete the request. Try again.")).toBeVisible();
-    expect(screen.getByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
   });
 
   it.each(["success", "unconfirmed"] as const)(

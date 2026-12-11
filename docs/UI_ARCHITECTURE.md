@@ -97,7 +97,7 @@ Implemented endpoints. Integration and onboarding status values come from the sn
 | `GET /api/v1/onboarding` | Six steps with state (`done`, `active`, `todo`, `locked`) and the dry-run acceptance checks |
 | `POST /api/v1/<action>` | Same actions and validation as `POST /api/<action>`. The new UI uses every one: `machine` (enable, slots, class, allow-list, login), `repo` (enable, priority, max slots, expected minutes, concurrent jobs), `owner` (enable, allowance, reserve, hysteresis, usage mode), `priority`, `discover`, `add-worker`, `check-machine`, `alert-resolve`, `router` (dry-run router pass: reads usage, writes nothing), `mode` (requires typed approval and passing scoped readiness before going live, and returns the report on HTTP 409), `github-app` and `github-billing`. |
 | `GET /api/v1/collaborator-invitations` | The configured recipient and locally eligible repositories with recorded GitHub IDs and available roles |
-| `POST /api/v1/collaborator-invitations` | Verify a selection in GitHub and return its single-use preview token, or apply or cancel that preview. Apply rechecks scope before sending and reports each result. |
+| `POST /api/v1/collaborator-invitations` | Send `grants` with `repo`, `github_id` from GET, and `role` to get a single-use preview token. Send `preview` with `action` set to `apply` or `cancel` to use it. See the [request and response contract](REFERENCE.md#collaborator-invitations). |
 | `GET /api/v1/recommendations?days=N` | Read-only advice from the usage ledger (`cipool/recommend.py`), shown on the Recommendations screen |
 | `GET /github/app/callback` | Finishes App creation, then redirects to `/get-started/` on the current origin (a plain-text confirmation when the dashboard isn't built). Dashboard creation behind a proxy builds the callback from `CIPOOL_DASHBOARD_URL`; the terminal flow uses its loopback callback server. |
 | `GET /` without a build | 503, plain text: build `web/` or use the published image |
@@ -121,8 +121,8 @@ allow-list, runners, latest heartbeat, failed probes in the last hour and stuck 
 `check-machine` returns `{"connection": {"status", "checked_at", "container_runtime"}}`. The runtime is empty until the check identifies it.
 Routing confirmations in dry run say that the controller records the change without starting runners or
 writing routing variables. The separate, optional collaborator preview on Repositories explains that confirming
-the batch writes to GitHub even in dry run: it sends a pending invitation to an outside collaborator, or grants access
-immediately when the recipient is a member of the repository's organization or an Enterprise Managed User in the same enterprise. Stuck runners show the `cipool unblock` command: there
+the batch can write to GitHub even in dry run. If the final scope checks pass, GitHub may send a pending invitation
+or grant access immediately to an organization member or an Enterprise Managed User in the same enterprise. Stuck runners show the `cipool unblock` command: there
 is no unblock endpoint. Health settings
 (`health_settings` in the snapshot, with each value's source, and each worker's `health_override`) are shown
 read-only with the `cipool settings` command: there is no write endpoint for them, and placement, pool labels and

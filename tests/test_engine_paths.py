@@ -1848,6 +1848,27 @@ class Discovery(unittest.TestCase):
         from cipool.access import candidates
         self.assertEqual(candidates(db, "main-user")["repositories"][0]["roles"], ["read", "write"])
 
+    def test_discovery_initializes_late_organization_allowance_unless_edited(self):
+        from cipool.server import apply_change
+
+        for edited in (False, True):
+            with self.subTest(edited=edited):
+                e, db, _, _ = make_engine()
+                e.cfg["organization_allowance_minutes"] = 500
+                e.gh.tokens.accounts = lambda: ["org"]
+                e.gh.check_token = lambda _login: (200, "")
+                e.gh.list_repos = mock.Mock(side_effect=GHError(502))
+                e.discover()
+                if edited:
+                    self.assertIsNone(apply_change(db, "owner", {"login": "org", "allowance_minutes": 2000}))
+                e.gh.list_repos = lambda _login: [{
+                    "owner": {"login": "org", "type": "Organization"},
+                    "full_name": "org/private", "name": "private", "private": True,
+                }]
+                e.discover()
+                self.assertEqual(db.one("SELECT allowance_minutes, allowance_pending FROM owners WHERE login='org'"),
+                                 {"allowance_minutes": 2000 if edited else 500, "allowance_pending": 0})
+
 
 class TokenFailureReasons(unittest.TestCase):
     """SIMULATED: a fake token source and GitHub transport drive the real GH.check_token and Engine._discover."""
@@ -2547,6 +2568,7 @@ class ServiceDrain(unittest.TestCase):
         release, waiting, stopped = threading.Event(), threading.Event(), threading.Event()
         self.addCleanup(release.set)
         e, svc = self._service(5, lambda: None)
+        svc.start()
         finished = self._apply_in_flight(e, release)
         real_wait = e.wait_invitation_applies
         results = []
@@ -2579,7 +2601,6 @@ class ServiceDrain(unittest.TestCase):
         release = threading.Event()
         self.addCleanup(release.set)
         e, svc = self._service(0.1, lambda: None)
-        svc.start()
         finished = self._apply_in_flight(e, release)
         started = time.monotonic()
         self.assertEqual(svc.stop(), ["collaborator invitations"])

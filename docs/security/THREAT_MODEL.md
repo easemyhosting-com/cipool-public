@@ -34,7 +34,8 @@ The 2026-12-05 source review identified the following open risks. The [roadmap](
   can read the database and credentials. A stopping controller refuses new previews and applies, and its stop grace
   period waits for an apply already in progress, including writing its results to the browser. An invitation whose
   final send check has not passed when draining begins is not sent. A send already admitted can finish or fail while
-  draining; if the grace period expires first, GitHub's outcome may be unconfirmed.
+  draining. If the grace period expires first, GitHub's outcome may be unconfirmed. Access may already have changed.
+  Check pending invitations and access in GitHub before retrying.
 - Each invitation rechecks repository visibility and identity before preparing its PUT. Credential resolution and
   connection setup happen after that last GitHub check and can extend the interval before transmission, up to the apply
   deadline. GitHub's collaborator API does not provide an atomic visibility precondition, so a repository that becomes
