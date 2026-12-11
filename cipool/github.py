@@ -467,8 +467,6 @@ class _DeadlineConnection(http.client.HTTPSConnection):
             except RuntimeError as error:  # no thread could be started; its slot is already released
                 raise NotSent(0, "GitHub connection setup could not start; retry") from error
             if not started:
-                if self._writes:
-                    raise WriteRefused()
                 raise NotSent(0, "GitHub connection setup is busy; retry")
             try:
                 sock = setup.wait(limit - time.monotonic())
@@ -639,7 +637,9 @@ def _urllib_transport(method, url, headers, body, *, timeout=REQUEST_TIMEOUT_SEC
             with e:  # HTTPError wraps the response: read its body from e.fp, keep its status and headers
                 return e.code, dict(e.headers or {}), _read_response(e.fp, deadline)
         except _TRANSPORT_ERRORS:
-            return e.code, dict(e.headers or {}), b""
+            # Preserve that the body was incomplete. A truncated 403 must take
+            # the conservative rate-limit path even when it lacks headers.
+            return e.code, dict(e.headers or {}), None
     except _TRANSPORT_ERRORS as error:
         raise GHError(0, _transport_failure(error, deadline)) from None
 
@@ -766,7 +766,7 @@ class GH:
             self.rate[owner] = {"remaining": int(remaining), "reset": int(reset)}
             self.limits[credential] = {"remaining": remaining, "reset": reset,
                                        "limit": _number(rh.get("x-ratelimit-limit"), 5000.0)}
-        secondary = status == 403 and b"secondary rate limit" in (raw or b"").lower()
+        secondary = status == 403 and (raw is None or b"secondary rate limit" in (raw or b"").lower())
         if status in (403, 429) and ("retry-after" in rh or rh.get("x-ratelimit-remaining") == "0" or status == 429
                                      or secondary):
             now = time.time()

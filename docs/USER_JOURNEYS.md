@@ -262,7 +262,8 @@ and role. A repository that becomes public between the final identity read and t
 GitHub-side race because the API offers no visibility precondition. The dashboard and CLI work independently of setup.
 A controller-wide mutation audit trail remains tracked under F14.
 **Complete when:** a disposable fixture confirms the approved recipient, repository and role for both pending
-invitations and direct grants. Archived, foreign, identity-changed and unadmitted repositories are excluded.
+invitations and direct grants. Archived, foreign, identity-changed and unadmitted repositories are excluded when the
+final checks observe the change; see [the threat model](security/THREAT_MODEL.md) for changes after the last check.
 GitHub can still accept a request if a repository becomes public after the final identity read, and the fixture must
 confirm refusal when the final check sees a public repository.
 **Epics:** F05

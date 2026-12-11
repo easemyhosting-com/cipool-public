@@ -1828,17 +1828,21 @@ class Discovery(unittest.TestCase):
     def test_repository_owner_type_confirms_org_when_installations_are_unavailable(self):
         e, db, _, _ = make_engine()
         e.cfg["auto_enable_private"] = True
+        e.cfg["organization_allowance_minutes"] = 3600
         e.gh.tokens.accounts = lambda: ["org"]
         e.gh.check_token = lambda _login: (200, "")
-        e.gh.list_repos = lambda _login: [{
-            "owner": {"login": "org", "type": "Organization"},
-            "full_name": "org/private", "name": "private", "private": True,
-            "id": 81, "archived": False,
+        e.gh.list_repos = lambda _login: [
+            {"owner": {"login": "org", "type": []}, "full_name": "org/malformed",
+             "name": "malformed", "private": True, "id": 82, "archived": False},
+            {"owner": {"login": "org", "type": "Organization"},
+             "full_name": "org/private", "name": "private", "private": True,
+             "id": 81, "archived": False,
         }]
 
         e.discover()
 
         self.assertEqual(db.one("SELECT account_type FROM owners WHERE login='org'")["account_type"], "organization")
+        self.assertEqual(db.one("SELECT allowance_minutes FROM owners WHERE login='org'")["allowance_minutes"], 3600)
         self.assertEqual(db.one("SELECT enabled FROM repos WHERE full_name='org/private'")["enabled"], 0)
         db.x("UPDATE repos SET enabled=1 WHERE full_name='org/private'")
         from cipool.access import candidates
@@ -2543,7 +2547,6 @@ class ServiceDrain(unittest.TestCase):
         release, waiting, stopped = threading.Event(), threading.Event(), threading.Event()
         self.addCleanup(release.set)
         e, svc = self._service(5, lambda: None)
-        svc.start()
         finished = self._apply_in_flight(e, release)
         real_wait = e.wait_invitation_applies
         results = []
