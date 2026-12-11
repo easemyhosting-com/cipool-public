@@ -57,7 +57,7 @@ class InvitationGitHub:
         self.calls.append((method, path))
         if method == "GET":
             self.on_read()
-        if path == f"/users/{RECIPIENT}":
+        if path == f"/users/{RECIPIENT}" and method == "GET":
             return self.reply(200, self.recipient)
         for name, repo in self.repos.items():
             base = f"/repos/{name}"
@@ -66,9 +66,9 @@ class InvitationGitHub:
             assert headers["Authorization"] == "Bearer tok-" + name.split("/")[0]
             if path == base and method == "GET":
                 return self.reply(200, repo)
-            if path == base + "/invitations":
+            if path == base + "/invitations" and method == "GET":
                 return self.reply(200, self.pending.get(name, []))
-            if path == base + f"/collaborators/{RECIPIENT}/permission":
+            if path == base + f"/collaborators/{RECIPIENT}/permission" and method == "GET":
                 return self.reply(self.permission_failures.get(name, 200),
                                   self.permissions.get(name, {"permission": "none", "role_name": "none"}))
             if path == base + f"/collaborators/{RECIPIENT}" and method == "PUT":
@@ -132,6 +132,7 @@ class Access(unittest.TestCase):
             with self.subTest(repo=repo), self.assertRaisesRegex((ValueError, GHError), "eligible|owner mismatch"):
                 self.preview({"repo": repo, "role": "write"})
         self.assertEqual(self.transport.writes, [])
+        self.assertTrue(all(method == "GET" for method, _ in self.transport.calls))
 
     def test_candidates_offer_write_only_for_unconfirmed_owner(self):
         self.db.x("UPDATE owners SET account_type='user' WHERE login='alice'")
@@ -283,7 +284,7 @@ class Access(unittest.TestCase):
             outside = sqlite3.connect(path, isolation_level=None)
             self.addCleanup(outside.close)
             outside.execute("BEGIN IMMEDIATE")
-            entered, leave, errors = threading.Event(), threading.Event(), []
+            entered, leave, errors, busy_retry = threading.Event(), threading.Event(), [], threading.Event()
 
             def guard():
                 try:
@@ -296,7 +297,8 @@ class Access(unittest.TestCase):
             thread = threading.Thread(target=guard)
             thread.start()
             try:
-                time.sleep(0.1)  # let the guard start waiting for the outside writer
+                with patch("cipool.db.time.sleep", side_effect=lambda _: busy_retry.set()):
+                    self.assertTrue(busy_retry.wait(2), "guard did not retry the held SQLite write lock")
                 self.assertFalse(entered.is_set())
                 before = time.monotonic()
                 self.assertEqual(db.q("SELECT 1 AS one"), [{"one": 1}])
@@ -796,7 +798,8 @@ class Access(unittest.TestCase):
         self.db.x("UPDATE repos SET github_id=? WHERE full_name=?", (last["github_id"], last["repo"]))
         self.repos[last["repo"]] = self.repos[WRITE["repo"]] | {"id": last["github_id"], "full_name": last["repo"]}
         mismatch = {"id": 5, "repository": {"id": 999}, "invitee": {"id": 30}, "permissions": "write"}
-        for response in ((201, mismatch), (201, mismatch | {"invitee": {"id": 31}}),
+        for response in ((201, mismatch),
+                         (201, mismatch | {"repository": {"id": 102}, "invitee": {"id": 31}}),
                          (201, mismatch | {"repository": {"id": 102}, "permissions": "read"}), (201, [])):
             with self.subTest(response=response):
                 self.transport.reset()

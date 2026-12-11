@@ -252,6 +252,20 @@ describe("optional collaborator invitations", () => {
     expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
   });
 
+  it("keeps the unconfirmed warning while loading another batch", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    vi.mocked(fetch).mockRejectedValueOnce(new TypeError("apply response lost"));
+    await userEvent.click(button("Send invitations"));
+    expect(await screen.findByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
+
+    controller.routes[path] = { body: candidates };
+    await userEvent.click(button("Start another invitation batch"));
+
+    expect(await screen.findByRole("heading", { name: "Choose repositories" })).toBeVisible();
+    expect(screen.getByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
+  });
+
   it("keeps the unconfirmed warning if loading another batch fails", async () => {
     render(<CollaboratorInvitations />);
     await review();
@@ -261,7 +275,6 @@ describe("optional collaborator invitations", () => {
 
     vi.mocked(fetch).mockRejectedValueOnce(new TypeError("candidate request failed"));
     await userEvent.click(button("Start another invitation batch"));
-
     expect(await screen.findByText("Could not complete the request. Try again.")).toBeVisible();
     expect(screen.getByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
   });

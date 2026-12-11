@@ -128,12 +128,13 @@ class Provider(EnvCase):
         path = Path(self.tmp.name, "demo-owner")
         path.write_bytes(b"\xff\xfe not utf-8")
         path.chmod(0o600)
-        runner = lambda cmd, timeout=20: self.fail("fell back to a gh login")  # noqa: E731
+        runner = unittest.mock.Mock()
         transport = Transport()
         gh = GH(TokenProvider(runner=runner, app=FakeApp()), transport=transport)
         with self.assertRaisesRegex(gh_mod.NotSent, "credential unavailable"):
             gh.request("demo-owner", "PUT", "/repos/demo-owner/r/collaborators/u", {"permission": "push"})
         self.assertEqual(transport.calls, [])
+        runner.assert_not_called()
         self.token_file("demo-owner", "tok-file\n")
         transport.push(204)
         gated = []
@@ -356,6 +357,15 @@ class UrllibTransport(unittest.TestCase):
         with patch("cipool.github._api_opener.open", side_effect=err):
             self.assertEqual(_urllib_transport("GET", "https://api.example.invalid/u", {}, None), (500, {}, b""))
 
+    def test_truncated_http_error_body_is_marked_incomplete(self):
+        class Incomplete(io.BytesIO):
+            def read(self, *args, **kwargs):
+                raise OSError("connection reset")
+
+        err = urllib.error.HTTPError("u", 403, "forbidden", {}, Incomplete())
+        with patch("cipool.github._api_opener.open", side_effect=err):
+            self.assertEqual(_urllib_transport("GET", "https://api.example.invalid/u", {}, None), (403, {}, None))
+
     def test_connection_errors_become_ghError_zero(self):
         for exc in (urllib.error.URLError("dns"), TimeoutError(), OSError("reset")):
             with patch("cipool.github._api_opener.open", side_effect=exc):
@@ -372,9 +382,11 @@ class UrllibTransport(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self, *args): return False
 
-        gh = GH(StaticTokens(), _urllib_transport)
-        with patch("cipool.github._api_opener.open", return_value=Resp()):
-            self.assertEqual(gh.check_token("demo-owner"), (0, ""))
+        for kind in ("pat", "app"):
+            with self.subTest(kind=kind):
+                gh = GH(StaticTokens(kind=kind), _urllib_transport)
+                with patch("cipool.github._api_opener.open", return_value=Resp()):
+                    self.assertEqual(gh.check_token("demo-owner"), (0, ""))
 
 
 class Loopback:
@@ -728,7 +740,7 @@ class DeadlineTransport(unittest.TestCase):
                         connect().connect()
                 with self.assertRaisesRegex(GHError, "busy; retry"):
                     connect().connect()
-                with self.assertRaises(WriteRefused):
+                with self.assertRaisesRegex(gh_mod.NotSent, "busy; retry"):
                     connect(write=True).connect()
                 self.assertEqual(len(resolved), gh_mod._MAX_SETUP_WORKERS)
             finally:
@@ -1077,6 +1089,19 @@ class Request(unittest.TestCase):
         with self.assertRaises(RateLimited):
             gh.request("o", "GET", "/runs", backoff="ledger")
         self.assertEqual(len(t.calls), 1)
+
+    def test_truncated_403_body_uses_conservative_backoff(self):
+        class Incomplete(io.BytesIO):
+            def read(self, *args, **kwargs):
+                raise OSError("connection reset")
+
+        err = urllib.error.HTTPError("u", 403, "forbidden", {}, Incomplete())
+        gh = GH(StaticTokens(), _urllib_transport)
+        with patch("cipool.github._api_opener.open", side_effect=err), \
+                patch("cipool.github.time.time", return_value=1000.0):
+            with self.assertRaises(RateLimited):
+                gh.request("o", "GET", "/runs", backoff="ledger")
+        self.assertEqual(gh.backoff_until[gh.bucket("o")], 1060.0)
 
     def test_exhausted_primary_limit_pauses_every_caller_of_the_token(self):
         for tokens, shared in ((PurposeTokens(), False), (StaticTokens(), True)):  # App tokens vs one PAT

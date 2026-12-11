@@ -395,19 +395,24 @@ class Engine:
                 self.db.x("UPDATE owners SET token_note=? WHERE login=?", (f"repo list failed: {e}", login))
                 continue
             if account_type is None:
-                observed_types = {
-                    {"Organization": "organization", "User": "user"}.get(
-                        (repo.get("owner") or {}).get("type")
-                    )
-                    for repo in repos
-                    if isinstance(repo, dict)
-                    and isinstance(repo.get("owner"), dict)
-                    and str(repo["owner"].get("login", "")).casefold() == login.casefold()
-                }
+                observed_types = set()
+                for repo in repos:
+                    owner = repo.get("owner") if isinstance(repo, dict) else None
+                    if not isinstance(owner, dict) or str(owner.get("login", "")).casefold() != login.casefold():
+                        continue
+                    owner_type = owner.get("type")
+                    observed = {"Organization": "organization", "User": "user"}.get(owner_type) \
+                        if isinstance(owner_type, str) else None
+                    if observed:
+                        observed_types.add(observed)
                 observed_types.discard(None)
                 if len(observed_types) == 1:
                     account_type = observed_types.pop()
                     self.db.x("UPDATE owners SET account_type=? WHERE login=?", (account_type, login))
+                    if inserted and account_type == "organization":
+                        self.db.x("UPDATE owners SET allowance_minutes=? WHERE login=?",
+                                  (self.cfg.get("organization_allowance_minutes",
+                                                DEFAULTS["organization_allowance_minutes"]), login))
             # The API's repository owner type fills in this value when the App installation list is unavailable.
             # If both sources omit it, keep the owner's stored type.
             organization = self.db.one("SELECT account_type FROM owners WHERE login=?",

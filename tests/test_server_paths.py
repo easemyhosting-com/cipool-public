@@ -654,7 +654,10 @@ class CollaboratorInvitations(Base):
         code, response = self.post(self.path, body)
         self.assertEqual(code, 409)
         self.assertIn("No invitations sent", response["error"])
-        self.assertEqual(self.post(self.path, body)[0], 409)
+        self.github.repos[WRITE["repo"]]["id"] = WRITE["github_id"]
+        replay_code, replay = self.post(self.path, body)
+        self.assertEqual(replay_code, 409)
+        self.assertIn("already used", replay["error"])
         self.assertEqual(self.github.writes, [])
 
     def test_drain_beginning_while_the_body_is_read_refuses_preview_and_apply(self):

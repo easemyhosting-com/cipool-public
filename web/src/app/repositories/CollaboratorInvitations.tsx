@@ -47,7 +47,10 @@ export function CollaboratorInvitations() {
   }, [step.kind, failedSubmission]);
 
   useEffect(() => {
-    if (restoreChooseFocus) chooseRepositories.current?.focus();
+    const section = panel.current;
+    const active = document.activeElement;
+    if (!restoreChooseFocus || !section || (active !== document.body && !section.contains(active))) return;
+    chooseRepositories.current?.focus();
   }, [restoreChooseFocus]);
 
   async function run(work: () => Promise<void>, applying = false) {
@@ -75,7 +78,6 @@ export function CollaboratorInvitations() {
     setError("");
     setNotice("");
     void api.invitationCandidates().then((candidates) => {
-      setApplyWarning("");
       setStep({ kind: "select", candidates });
     }).catch((caught: unknown) => {
       setError(caught instanceof ApiError ? caught.message : "Could not complete the request. Try again.");
