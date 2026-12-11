@@ -56,7 +56,7 @@ What operators pull is current, identified and checkable.
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
 | SUP-01 | Check the pinned runner and published digest against GitHub’s registration and job-execution support windows | P0 | M | PARTIAL | Use the applicable upstream end-of-life schedule. The weekly update check reports stale or unknown support separately. Current source pin matches latest queried upstream |
-| SUP-02 | Update the three Tailscale pins when the maintained release and backend profiles are verified | P2 | S | MAINT | Verify digest, reconnect and peer compatibility. Check both endpoints before claiming hybrid negotiation |
+| SUP-02 | Update the three Tailscale pins when the maintained release and backend profiles are verified | P2 | S | PARTIAL | The Dockerfile CLI and Docker Compose and Kubernetes sidecars use the same pinned 1.106.4 digest, enforced by a static test and CI image build/smoke check. Live reconnect, peer compatibility and hybrid negotiation still need verification on both endpoints |
 | FIX-13 | Runner-image tests work under euid 0 without weakening the production root refusal; fix the stale `server.py` docstring | P2 | S | BUG | The suite passes as root and as non-root |
 | SUP-03 | Verify provenance of the exact selected digest before the canary. Automate verification when this workflow is proven | P0 | M | PARTIAL | Confirm expected signer/workflow identity, digest and architecture. Reject mismatches in the supported verification path |
 | SUP-04 | Image vulnerability scan in CI | P1 | S | NEW | A seeded high finding fails the build |

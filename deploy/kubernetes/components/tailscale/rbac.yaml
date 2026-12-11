@@ -1,6 +1,6 @@
 # Kubernetes API access for the Tailscale sidecar only. The controller container gets no token.
 #
-# containerboot (tailscale/tailscale v1.104.7, cmd/containerboot/settings.go setupKube and
+# containerboot (tailscale/tailscale v1.106.4, cmd/containerboot/settings.go setupKube and
 # kube/kubeclient/client.go CheckSecretPermissions) needs get and update on the TS_KUBE_SECRET Secret and
 # uses patch when it has it (it records the node ID and addresses and removes a consumed auth key).
 # It needs create only when that Secret does not exist yet, and create cannot be limited to a name
