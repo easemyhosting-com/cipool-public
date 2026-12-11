@@ -79,7 +79,7 @@ Everything in the dashboard is also in the CLI:
 | `mode live\|dry` | Global safety switch |
 | `app create\|install\|status` | GitHub App (see [GitHub App setup](GITHUB_APP.md)) |
 | `auth login OWNER\|status\|check` | Billing sign-in for personal accounts, token checks (status codes only) |
-| `access plan\|apply --yes\|accept\|verify` | Make the main account a write collaborator |
+| `access list\|plan\|apply [--grant OWNER/REPO=ROLE ...]` | Preview and confirm optional collaborator invitations |
 | `workflow lint\|patch FILE [--write]` | Add the `CI_RUNNER` contract to workflows |
 | `maintain [--apply]` | Disk report; pull runner image and prune |
 | `stats [--days N]` | Queue and run times, hosted vs pool |
@@ -93,6 +93,41 @@ Everything in the dashboard is also in the CLI:
 
 Use `cipool machine NAME --container-engine docker|podman` to select the CLI on a disabled container worker after
 its active runners have left. See [worker runtime selection](DOCKER.md#choose-a-worker-runtime).
+
+### Collaborator invitations
+
+Set `main_account` in CIPool configuration. `cipool access list` shows eligible repository names.
+Use `--grant OWNER/REPO=ROLE` once per repository, up to five in a batch. For example:
+
+```sh
+cipool access plan --grant example-org/project=read
+cipool access apply --grant example-org/project=read
+```
+
+`apply` displays the checked preview and waits for you to type `INVITE`. If stdin ends or cannot be read,
+the CLI reports that it could not read confirmation and sends nothing. `apply` sends to the `main_account` loaded when
+the command started; to change the recipient, cancel and run the command again.
+The CLI reports an outcome per repository: `invited` (the recipient accepts it in GitHub), `granted` (GitHub gave an
+organization member or Enterprise Managed User in the same enterprise access directly, and CIPool verified the approved role), `failed`,
+`unconfirmed` or `skipped`. It exits with an error unless every outcome is `invited` or `granted`.
+Accept individual invitations in GitHub. See [Onboarding](ONBOARDING.md#optional-collaborator-invitations) for
+eligible repositories and roles.
+
+The dashboard reads candidates with `GET /api/v1/collaborator-invitations`. The response includes `max_grants`, the
+maximum number of repositories per batch. The GET returns HTTP 503 when the repository inventory is unavailable.
+A POST to the same endpoint with `grants` (each with `repo`, `github_id`, and `role`) returns the exact preview and
+a five-minute token.
+POST `{action, preview}`, where `action` is `apply` or `cancel`, to consume the token. Apply returns a result
+for each selected repository with the same outcomes as the CLI, and a scope conflict before any invitation is sent
+returns HTTP 409. A stopping controller answers HTTP 503 and starts no preview or apply. If the first scope check
+times out before any invitation is sent, the endpoint returns HTTP 409 and sends nothing. If a later check times out
+after earlier invitations were confirmed, the endpoint returns HTTP 200 with those results and marks unsent grants
+as `skipped`. Each send requires at least 40 seconds in the apply budget. The reserve covers 5 seconds for
+transmission, 30 for the response, and 5 to verify a direct grant. The apply budget ranges from 75 seconds to
+115 seconds for a batch of five. Direct-grant confirmation reads are included in the batch limit. A transmitted
+request that times out without confirmation is `unconfirmed`. An
+incomplete HTTP 201 response also marks the repository `unconfirmed` and stops the batch. API clients must inspect
+per-repository results before retrying. All POSTs use the standard dashboard origin and `X-CiPool` checks.
 
 ## Readiness report
 

@@ -11,7 +11,7 @@ private key in your protected controller configuration; never share it with unre
 | Write `CI_RUNNER`, list runs, jobs and runners, register runners, invite collaborators | **Installation token** | Made from the App's private key, lasts about 1 hour, refreshed automatically. Limited to the repos each account chose at install time. |
 | Read a personal account's monthly billing usage | **User access token** (device sign-in) | Billing needs the "Plan" *user* permission, which an installation token cannot carry. One sign-in per account; the token expires and is refreshed automatically. |
 | Read an organization's monthly billing usage | **Installation token** | Needs Organization "Administration: read". Nobody signs in: an organization owner approves the permission once when installing. |
-| Accept collaborator invitations as the main account | Your `gh` login | Acting as a person, not as the App. |
+| Accept a collaborator invitation | The recipient’s GitHub session | Review and accept the invitation in GitHub. |
 
 An OAuth App was considered and rejected: its tokens use broad classic scopes (full access to every private repo),
 cannot be limited per repo, and give no short-lived tokens.
@@ -40,7 +40,7 @@ cannot be limited per repo, and give no short-lived tokens.
   reviewed. See the [product direction and SaaS gate](ROADMAP.md#product-direction-decision-recorded-2026-12-04).
 - The dashboard shows the App owner when GitHub metadata is available and links directly to the public installation
   page. Each installer still chooses which repositories the App can access.
-- Set `main_account` in the config to name the account used for collaborator access.
+- Set `main_account` only if you want to send [optional collaborator invitations](ONBOARDING.md#optional-collaborator-invitations).
 
 ## Steps
 

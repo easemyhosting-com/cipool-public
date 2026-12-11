@@ -85,11 +85,11 @@ What operators pull is current, identified and checkable.
 
 ### F05 · Collaborator permission scope
 *fix · P0 · Phase 0 · J-29*
-**Complete when:** collaboration is optional and separate from setup. It shows exact repositories and roles, needs deliberate selection before granting write, reports partial results, and is audited without secrets.
+**Complete when:** collaboration is optional and separate from setup. The operator selects the exact repositories and roles before approval and sees each invitation outcome. GitHub shows pending invitations and current access. Controller-wide mutation auditing is tracked in F14.
 
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
-| FIX-05 | Narrow or retire bulk collaborator access. For any retained flow, select admitted private repos and show explicit roles | P0 | M | BUG | A public or never-admitted repo is excluded, scope is rechecked before invite, cancellation changes nothing, and accepted invitations match approval |
+| FIX-05 | Preview and confirm explicit roles on selected admitted private repositories | P0 | M | IMPLEMENTED | Simulated CLI, API and dashboard checks cover exclusion, scope recheck, cancellation, response identity, apply timeout, direct grants, drain and per-repository results. Review fixes add owner-type discovery fallback, post-read repository identity confirmation, incomplete-success rejection, conservative handling of truncated responses, and UI focus/warning handling. The 2026-12-11 review also bounds final checks by the send reserve, lets unrelated credentials continue after a rate limit, checks SQLite guard deadlines after lock acquisition, caps response bodies at 8 MiB, requires complete chunk trailers, and scopes stored unconfirmed records to their batch. Follow-up simulated coverage includes malformed owner metadata, organization allowance initialization, setup-worker saturation, truncated invitation framing, oversized responses, and stale dashboard completions. The dashboard retains only the recipient and affected repositories plus an opaque batch ID in same-tab session storage until acknowledgement after an unconfirmed result; it never stores the preview token. Batches allow up to five repositories, with direct-grant confirmation reads included in the 115-second maximum. Recipients accept pending invitations; organization members and Enterprise Managed Users in the same enterprise may get direct access. A disposable GitHub fixture must verify recipient, repository and exact role for invitations and direct grants, organization permission responses, managed-user lookup and App permissions. |
 
 ### F06 · Admission and readiness profile
 *fix/extend · P0 · Phase 0-1 · J-01, J-08*
@@ -163,7 +163,7 @@ The CLI reports scoped readiness evidence. Settings, the API, CLI and startup sh
 
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
-| FIX-04 | Use explicitly chosen credential sources. App failure must not switch identity silently | P0 | M | DONE (simulated) | Installation-scoped requests resolve credentials at request time and fail closed if App resolution fails; missing-token reads and writes, JIT and recovery are tested without network access. Explicit user-scoped billing reads and invitation actions retain the documented `gh` path. Real App installation and permission behavior remains unverified |
+| FIX-04 | Use explicitly chosen credential sources. App failure must not switch identity silently | P0 | M | DONE (simulated) | Installation-scoped requests, including collaborator invitations, resolve credentials at request time and fail closed if App resolution fails when an App is configured; missing-token reads and writes, JIT and recovery are tested without network access. The `gh` path remains for account-scoped billing reads and for deployments with no App configured. Real App installation and permission behavior remains unverified |
 | CRED-02 | App private key encrypted at rest (`systemd-creds` or age) | P1 | M | NEW | The key on disk is useless without the host secret |
 | CRED-03 | Zero-downtime App key rotation (up to 25 keys) | P1 | M | NEW | Rehearsed on a test App. Reminder when the key passes a set age |
 | CRED-05 | Tailscale kit: ACL template, tagged single-use ephemeral keys, `doctor` check | P1 | M | NEW | `doctor` fails when a worker can start connections to other tailnet nodes |

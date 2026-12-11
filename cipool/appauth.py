@@ -13,7 +13,7 @@ can read is refused, as for token files (see cipool.github.token_file_problem):
 Nothing here is ever logged or stored in the SQLite database. The RS256 signature is made with the
 `openssl` command line tool so the project stays stdlib-only.
 """
-import base64, fcntl, html, json, os, re, secrets, subprocess, tempfile, threading, time, urllib.parse, webbrowser
+import base64, datetime, fcntl, html, json, os, re, secrets, subprocess, tempfile, threading, time, urllib.parse, webbrowser
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -55,12 +55,17 @@ def _b64(b):
     return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
 
 
-def make_jwt(app_id, pem_path, now=None, run=subprocess.run):
+def make_jwt(app_id, pem_path, now=None, run=subprocess.run, *, deadline=None):
     now = int(now or time.time())
     head = _b64(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
     body = _b64(json.dumps({"iat": now - 60, "exp": now + 540, "iss": str(app_id)}).encode())
     msg = f"{head}.{body}".encode()
-    r = run(["openssl", "dgst", "-sha256", "-sign", pem_path], input=msg, capture_output=True, timeout=15)
+    timeout = 15
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError("GitHub App token deadline reached")
+    r = run(["openssl", "dgst", "-sha256", "-sign", pem_path], input=msg, capture_output=True, timeout=timeout)
     if r.returncode != 0 or not r.stdout:
         raise RuntimeError("openssl could not sign the App JWT (is openssl installed and the key readable?)")
     return f"{head}.{body}.{_b64(r.stdout)}"
@@ -179,11 +184,18 @@ class AppAuth:
         return sorted({name.casefold() for name in names})
 
     # --- raw HTTP -----------------------------------------------------------
-    def _api(self, method, path, bearer, body=None):
+    def _api(self, method, path, bearer, body=None, *, deadline=None):
         h = {"Authorization": f"Bearer {bearer}", "Accept": "application/vnd.github+json",
              "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "cipool"}
         data = json.dumps(body).encode() if body is not None else None
-        s, _, raw = self.http(method, API + path, h, data)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("GitHub App token deadline reached")
+        if deadline is not None and self.http is _urllib_transport:
+            s, _, raw = self.http(method, API + path, h, data, deadline=deadline)
+        else:
+            s, _, raw = self.http(method, API + path, h, data)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("GitHub App token deadline reached")
         return s, (json.loads(raw) if raw else {})
 
     def _form(self, url, fields):
@@ -191,23 +203,27 @@ class AppAuth:
         s, _, raw = self.http("POST", url, h, urllib.parse.urlencode(fields).encode())
         return s, (json.loads(raw) if raw else {})
 
-    def jwt(self):
+    def jwt(self, *, deadline=None):
         if not self.configured():
             raise RuntimeError(self.refused or "no GitHub App configured")
         c = self.config()
-        return make_jwt(c["app_id"], c["pem_path"], self.now(), self.run)
+        token = make_jwt(c["app_id"], c["pem_path"], self.now(), self.run, deadline=deadline)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("GitHub App token deadline reached")
+        return token
 
     # --- installation tokens -------------------------------------------------
-    def installation_id(self, owner):
+    def installation_id(self, owner, *, deadline=None):
         if not isinstance(owner, str) or not GITHUB_LOGIN.fullmatch(owner):
             return None
         if owner in self._inst_id:
             return self._inst_id[owner]
         organization = self.account_type(owner) == "organization"
-        s, d = self._api("GET", f"/{'orgs' if organization else 'users'}/{owner}/installation", self.jwt())
+        s, d = self._api("GET", f"/{'orgs' if organization else 'users'}/{owner}/installation",
+                         self.jwt(deadline=deadline), deadline=deadline)
         if s == 404 and self.account_type(owner) is None:
             # Not listed yet in this process: an organization's installation lives under /orgs.
-            s, d = self._api("GET", f"/orgs/{owner}/installation", self.jwt())
+            s, d = self._api("GET", f"/orgs/{owner}/installation", self.jwt(deadline=deadline), deadline=deadline)
         if s != 200:
             return None
         self._inst_id[owner] = d["id"]
@@ -230,25 +246,33 @@ class AppAuth:
         self._inst_id.pop(owner, None)
         self._inst_tok.pop(owner, None)
 
-    def installation_token(self, owner):
+    def installation_token(self, owner, *, deadline=None):
         cached = self._inst_tok.get(owner)
         if cached and cached[1] - 300 > self.now():
             return cached[0]
         try:
-            iid = self.installation_id(owner)
+            iid = self.installation_id(owner, deadline=deadline)
             if not iid:
                 return None
-            s, d = self._api("POST", f"/app/installations/{iid}/access_tokens", self.jwt())
+            s, d = self._api("POST", f"/app/installations/{iid}/access_tokens",
+                             self.jwt(deadline=deadline), deadline=deadline)
+            if s != 201:
+                if s in (401, 403, 404):
+                    self.invalidate_installation(owner)
+                return None
+            token, expires_at = d["token"], d["expires_at"]
+            if not isinstance(token, str) or not token.strip():
+                return None
+            expiry = datetime.datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            if expiry.tzinfo is None:
+                return None
+            exp = expiry.timestamp()
+            if exp <= self.now():
+                return None
         except Exception:
             return None
-        if s != 201:
-            if s in (401, 403, 404):
-                self.invalidate_installation(owner)
-            return None
-        import datetime
-        exp = datetime.datetime.fromisoformat(d["expires_at"].replace("Z", "+00:00")).timestamp()
-        self._inst_tok[owner] = (d["token"], exp)
-        return d["token"]
+        self._inst_tok[owner] = (token, exp)
+        return token
 
     def installations(self):
         s, d = self._api("GET", "/app/installations", self.jwt())

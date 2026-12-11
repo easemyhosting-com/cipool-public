@@ -8,6 +8,7 @@ import { api, type RepoChanges } from "@/lib/api";
 import { repoBlocker, route } from "@/lib/operations";
 import type { FleetState, Repo } from "@/lib/types";
 import { usePoll } from "@/lib/usePoll";
+import { CollaboratorInvitations } from "./CollaboratorInvitations";
 
 type Action = ReturnType<typeof useAction>;
 const PER_ACCOUNT = 15;
@@ -173,6 +174,7 @@ export default function RepositoriesPage() {
       {error ? <Banner tone="error">Could not load repositories: {error}</Banner> : null}
       {loading && !data ? <p className="text-sm text-slate">Loading repositories…</p> : null}
       <FeedbackLine feedback={action.feedback} />
+      <CollaboratorInvitations accountConfigured={!!data?.main_account} />
       {data && !data.repos.length ? (
         <p className="border-t border-line py-4 text-[13px] text-slate">
           No repositories yet. Install the GitHub App on an account, choose its private repositories, then refresh the inventory.

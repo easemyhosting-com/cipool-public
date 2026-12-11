@@ -1825,6 +1825,50 @@ class Discovery(unittest.TestCase):
         # a failed token check must not mark that owner's repos inaccessible
         self.assertEqual(db.one("SELECT accessible FROM repos WHERE full_name='carol/kept'")["accessible"], 1)
 
+    def test_repository_owner_type_confirms_org_when_installations_are_unavailable(self):
+        e, db, _, _ = make_engine()
+        e.cfg["auto_enable_private"] = True
+        e.cfg["organization_allowance_minutes"] = 3600
+        e.gh.tokens.accounts = lambda: ["org"]
+        e.gh.check_token = lambda _login: (200, "")
+        e.gh.list_repos = lambda _login: [
+            {"owner": {"login": "org", "type": []}, "full_name": "org/malformed",
+             "name": "malformed", "private": True, "id": 82, "archived": False},
+            {"owner": {"login": "org", "type": "Organization"},
+             "full_name": "org/private", "name": "private", "private": True,
+             "id": 81, "archived": False,
+        }]
+
+        e.discover()
+
+        self.assertEqual(db.one("SELECT account_type FROM owners WHERE login='org'")["account_type"], "organization")
+        self.assertEqual(db.one("SELECT allowance_minutes FROM owners WHERE login='org'")["allowance_minutes"], 3600)
+        self.assertEqual(db.one("SELECT enabled FROM repos WHERE full_name='org/private'")["enabled"], 0)
+        db.x("UPDATE repos SET enabled=1 WHERE full_name='org/private'")
+        from cipool.access import candidates
+        self.assertEqual(candidates(db, "main-user")["repositories"][0]["roles"], ["read", "write"])
+
+    def test_discovery_initializes_late_organization_allowance_unless_edited(self):
+        from cipool.server import apply_change
+
+        for edited in (False, True):
+            with self.subTest(edited=edited):
+                e, db, _, _ = make_engine()
+                e.cfg["organization_allowance_minutes"] = 500
+                e.gh.tokens.accounts = lambda: ["org"]
+                e.gh.check_token = lambda _login: (200, "")
+                e.gh.list_repos = mock.Mock(side_effect=GHError(502))
+                e.discover()
+                if edited:
+                    self.assertIsNone(apply_change(db, "owner", {"login": "org", "allowance_minutes": 2000}))
+                e.gh.list_repos = lambda _login: [{
+                    "owner": {"login": "org", "type": "Organization"},
+                    "full_name": "org/private", "name": "private", "private": True,
+                }]
+                e.discover()
+                self.assertEqual(db.one("SELECT allowance_minutes, allowance_pending FROM owners WHERE login='org'"),
+                                 {"allowance_minutes": 2000 if edited else 500, "allowance_pending": 0})
+
 
 class TokenFailureReasons(unittest.TestCase):
     """SIMULATED: a fake token source and GitHub transport drive the real GH.check_token and Engine._discover."""
@@ -2486,6 +2530,121 @@ class ServiceDrain(unittest.TestCase):
         svc.start()
         self.assertTrue(started.wait(5))
         self.assertEqual(svc.stop(), ["discover"])
+
+    def test_stop_closes_admission_while_an_invitation_send_is_in_progress(self):
+        e, svc = self._service(5, lambda: None)
+        results = []
+        worker = threading.Thread(target=lambda: results.append(svc.stop()))
+        try:
+            with e.invitation_send_gate() as admitted:
+                self.assertTrue(admitted)
+                worker.start()
+                self.assertTrue(e.draining.wait(2), "drain stayed open during the send")
+                self.assertTrue(svc.stop_ev.is_set())
+                with e.invitation_apply() as gate:
+                    self.assertIsNone(gate)
+                with e.invitation_send_gate() as next_admitted:
+                    self.assertFalse(next_admitted)
+                self.assertTrue(worker.is_alive(), "stop returned while the send was still in progress")
+        finally:
+            if worker.ident is not None:
+                worker.join(5)
+        self.assertEqual(results, [[]])
+
+    def _apply_in_flight(self, e, release):
+        started, finished = threading.Event(), threading.Event()
+
+        def apply():
+            with e.invitation_apply() as gate:
+                self.assertTrue(callable(gate))
+                started.set()
+                release.wait(5)
+                finished.set()
+        threading.Thread(target=apply, daemon=True).start()
+        self.assertTrue(started.wait(5))
+        return finished
+
+    def test_stop_waits_for_a_running_invitation_apply(self):
+        release, waiting, stopped = threading.Event(), threading.Event(), threading.Event()
+        e, svc = self._service(5, lambda: None)
+        svc.start()
+        self.addCleanup(svc.stop)
+        self.addCleanup(release.set)
+        finished = self._apply_in_flight(e, release)
+        real_wait = e.wait_invitation_applies
+        results = []
+
+        def wait_for_applies(deadline):
+            waiting.set()
+            return real_wait(deadline)
+
+        def stop():
+            results.append(svc.stop())
+            stopped.set()
+
+        stopper = threading.Thread(target=stop)
+        with mock.patch.object(e, "wait_invitation_applies", side_effect=wait_for_applies):
+            stopper.start()
+            try:
+                self.assertTrue(waiting.wait(2), "stop() did not wait for the invitation apply")
+                self.assertFalse(stopped.wait(0.1), "stop() returned while the invitation apply was blocked")
+            finally:
+                release.set()
+                stopper.join(5)
+        self.assertFalse(stopper.is_alive(), "stop() did not finish after the invitation apply completed")
+        self.assertEqual(results, [[]])
+        self.assertTrue(finished.is_set(), "stop() returned before the invitation apply finished")
+        self.assertEqual(e._active_invitation_applies, 0)
+        with e.invitation_apply() as gate:
+            self.assertIsNone(gate, "an apply started after drain began")
+
+    def test_stop_names_an_invitation_apply_still_running_after_grace(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        e, svc = self._service(0.1, lambda: None)
+        finished = self._apply_in_flight(e, release)
+        started = time.monotonic()
+        self.assertEqual(svc.stop(), ["collaborator invitations"])
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertFalse(finished.is_set())
+
+    def test_stop_grace_includes_waiting_for_the_invitation_send_gate(self):
+        e, svc = self._service(0.1, lambda: None)
+        real_drain, real_wait = e.begin_drain, e.wait_invitation_applies
+        deadlines = {}
+
+        def begin_drain(deadline=None):
+            deadlines["drain"] = deadline
+            return real_drain(deadline=deadline)
+
+        def wait_for_applies(deadline):
+            deadlines["applies"] = deadline
+            return real_wait(deadline)
+
+        with e.invitation_apply() as send_gate, \
+                mock.patch.object(e, "begin_drain", side_effect=begin_drain), \
+                mock.patch.object(e, "wait_invitation_applies", side_effect=wait_for_applies):
+            with send_gate() as admitted:
+                self.assertTrue(admitted)
+                results, durations, bounds, finished = [], [], [], threading.Event()
+
+                def stop():
+                    started = time.monotonic()
+                    unfinished = svc.stop()
+                    durations.append(time.monotonic() - started)
+                    bounds.extend((started + svc.stop_grace_s, time.monotonic() + svc.stop_grace_s))
+                    results.extend(unfinished)
+                    finished.set()
+
+                worker = threading.Thread(target=stop, daemon=True)
+                worker.start()
+                self.assertTrue(finished.wait(2), "stop failed to return while the send gate was held")
+                worker.join(1)
+                self.assertLess(durations[0], 0.3, "stop waited beyond its grace deadline for a live send")
+                self.assertEqual(results, ["collaborator invitations"])
+        # The drain and the wait for applies share the one stop deadline rather than each taking a full grace period.
+        self.assertEqual(deadlines["drain"], deadlines["applies"])
+        self.assertTrue(bounds[0] <= deadlines["drain"] <= bounds[1])
 
     def test_grace_comes_from_config_and_is_validated(self):
         e, *_ = make_engine(live=False)

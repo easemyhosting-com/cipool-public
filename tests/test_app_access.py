@@ -1,12 +1,12 @@
-"""GitHub App auth, access invites, stats, workflow patching, maintenance. SIMULATED (fake HTTP, fake shell)."""
+"""GitHub App auth, stats, workflow patching, maintenance. SIMULATED (fake HTTP, fake shell)."""
 import json, os, shutil, stat, subprocess, sys, tempfile, threading, time, unittest, urllib.request, urllib.error, re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(__file__)); sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from test_cipool import FakeGitHub, FakeTokens, NOW, add_machine, add_repo, make_engine
-from cipool import access as acc, maint
+from test_cipool import FakeTokens, NOW, add_machine, add_repo, make_engine
+from cipool import maint
 from cipool.appauth import AppAuth, DashboardOnboarding, make_jwt, app_manifest, convert_manifest_code, run_manifest_flow, make_tokens
 from cipool.github import GH, TokenProvider, GHError
 from cipool.engine import percentile
@@ -368,60 +368,6 @@ class TokenPriority(unittest.TestCase):
             def token(self, o, purpose="repo"): got.append(purpose); return "x"
         GH(T(), transport=lambda *a: (200, {}, b'{"usageItems":[]}')).billing_usage("alice", 2026, 11)
         self.assertEqual(got, ["plan"])
-
-
-class AccessFlow(unittest.TestCase):
-    def setUp(self):
-        self.e, self.db, self.g, self.sh = make_engine()
-        self.db.x("INSERT INTO owners(login,token_ok) VALUES('main',1)")
-        self.perms = {"alice/a": False, "alice/b": True}
-        self.invites = []
-        outer = self
-        class G(FakeGitHub):
-            def __call__(s, method, url, headers, body):
-                path = url.replace("https://api.github.com", "")
-                if path.startswith("/user/repos?"):
-                    owner = {"tok-alice": "alice", "tok-bob": "bob", "tok-main": "main"}.get(headers["Authorization"][7:], "")
-                    if owner == "alice":
-                        repos = [{"full_name": "alice/a", "owner": {"login": "alice"}, "private": True},
-                                 {"full_name": "alice/b", "owner": {"login": "alice"}, "private": True},
-                                 {"full_name": "alice/old", "owner": {"login": "alice"}, "private": True, "archived": True}]
-                    else: repos = []
-                    return 200, {}, json.dumps(repos).encode()
-                if "/collaborators/main/permission" in path:
-                    repo = "/".join(path.split("/")[2:4]); push = outer.perms[repo]
-                    return 200, {}, json.dumps({"permission": "write" if push else "none", "user": {"permissions": {"push": push}}}).encode()
-                if method == "PUT" and "/collaborators/main" in path:
-                    outer.invites.append(path); return 201, {}, b'{"id": 55}'
-                if path.startswith("/user/repository_invitations") and method == "GET":
-                    return 200, {}, json.dumps([{"id": 55, "repository": {"full_name": "alice/a", "owner": {"login": "alice"}}},
-                                                {"id": 56, "repository": {"full_name": "stranger/x", "owner": {"login": "stranger"}}}]).encode()
-                if method == "PATCH" and "/user/repository_invitations/" in path:
-                    outer.invites.append("accept " + path.rsplit("/", 1)[1]); return 204, {}, b""
-                return super().__call__(method, url, headers, body)
-        self.e.gh.transport = G()
-        self.db.x("DELETE FROM owners WHERE login='bob'")
-
-    def test_plan_is_read_only_and_separates_archived(self):
-        p = acc.plan(self.e.gh, self.db, "main")
-        self.assertEqual([r["repo"] for r in p["need"]], ["alice/a"])
-        self.assertEqual([r["repo"] for r in p["ok"]], ["alice/b"])
-        self.assertEqual([r["repo"] for r in p["archived"]], ["alice/old"])
-        self.assertEqual(self.invites, [])
-
-    def test_apply_invites_only_missing_then_accept_skips_strangers(self):
-        p = acc.plan(self.e.gh, self.db, "main")
-        r = acc.apply(self.e.gh, p, "main")
-        self.assertEqual(len(self.invites), 1); self.assertEqual(r[0]["result"], "invited")
-        res = acc.accept(self.e.gh, self.db, "main")
-        self.assertEqual([x["result"] for x in res], ["accepted", "skipped (not a managed owner)"])
-        self.assertIn("accept 55", self.invites); self.assertNotIn("accept 56", self.invites)
-
-    def test_verify_reports_missing(self):
-        v = acc.verify(self.e.gh, self.db, "main")
-        self.assertEqual(v["missing"], ["alice/a"]); self.assertEqual(v["ok"], 1)
-        self.perms["alice/a"] = True
-        self.assertEqual(acc.verify(self.e.gh, self.db, "main")["missing"], [])
 
 
 class StatsAndLogs(unittest.TestCase):

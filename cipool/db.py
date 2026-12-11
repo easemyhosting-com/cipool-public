@@ -6,6 +6,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS owners(
   login TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, allowance_minutes INTEGER DEFAULT 2000,
+  allowance_pending INTEGER NOT NULL DEFAULT 0,
   reserve_minutes INTEGER DEFAULT 200, hysteresis_minutes INTEGER DEFAULT 100,
   token_ok INTEGER DEFAULT 0, token_note TEXT DEFAULT '', last_target TEXT DEFAULT '',
   fail_count INTEGER DEFAULT 0, used REAL, remaining REAL, reserve REAL, checked_at REAL,
@@ -104,7 +105,8 @@ class DB:
         home = default_home() if default_path else None
         self.path = path or os.path.join(home, "cipool.db")
         self._lock = threading.RLock()
-        self._operations = {name: threading.Lock() for name in ("dispatch", "router", "discovery", "mode")}
+        self._operations = {name: threading.Lock() for name in ("dispatch", "router", "discovery", "mode",
+                                                                  "collaborator-invitations")}
         self.live_guard = None
         self._mem = None
         if self.path == ":memory:":
@@ -153,7 +155,9 @@ class DB:
                     "alerts": {"notification_pending": "INTEGER NOT NULL DEFAULT 0"},
                     "usage_calibration": {"repositories": "TEXT", "count_self_hosted": "INTEGER",
                                           "billing_preweighted": "INTEGER"},
-                    "owners": {"usage_mode": "TEXT DEFAULT 'auto'", "usage_source": "TEXT DEFAULT ''",
+                    # Only new rows inserted by discovery opt in. Preserve existing allowances during migration.
+                    "owners": {"allowance_pending": "INTEGER NOT NULL DEFAULT 0",
+                               "usage_mode": "TEXT DEFAULT 'auto'", "usage_source": "TEXT DEFAULT ''",
                                "estimate_used": "REAL", "coverage": "REAL", "hosted_usd": "REAL",
                                "pool_minutes": "REAL", "pool_saved_usd": "REAL", "ledger_synced_at": "REAL",
                                "token_kind": "TEXT DEFAULT ''",
@@ -235,17 +239,77 @@ class DB:
             else:
                 yield True
 
+    @contextmanager
+    def write_guard(self, timeout=15):
+        """Block other writers for a short external write whose scope depends on current database state.
+
+        This holds SQLite's write transaction as well as the in-process lock, so a separate CLI process cannot change
+        admission between the final eligibility query and the bounded request transmission.
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+                raise sqlite3.OperationalError("database write guard timed out")
+            c = None
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise sqlite3.OperationalError("database write guard timed out")
+                # Wait for another process's writer in short attempts, releasing the in-process lock between them so
+                # reads and writes on this instance are not stalled for the whole guard budget.
+                attempt = min(remaining, self._GUARD_ATTEMPT_SECONDS)
+                c = self._conn(timeout=attempt)
+                if self._mem is None:
+                    c.execute(f"PRAGMA busy_timeout={max(1, int(attempt * 1000))}")
+                c.execute("BEGIN IMMEDIATE")
+                if time.monotonic() >= deadline:
+                    raise sqlite3.OperationalError("database write guard timed out")
+            except sqlite3.OperationalError as error:
+                self._end_guard(c)
+                if getattr(error, "sqlite_errorcode", 0) & 0xFF != sqlite3.SQLITE_BUSY:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise sqlite3.OperationalError("database write guard timed out") from error
+                time.sleep(min(self._GUARD_ATTEMPT_SECONDS, max(0.0, deadline - time.monotonic())))
+                continue
+            except BaseException:
+                self._end_guard(c)
+                raise
+            break
+        try:
+            yield
+        finally:
+            self._end_guard(c)
+
+    _GUARD_ATTEMPT_SECONDS = 0.05
+
+    def _end_guard(self, c):
+        if c is not None:
+            if c.in_transaction:
+                try:
+                    c.rollback()  # This guard is read-only; rolling back releases the reserved writer lock.
+                except sqlite3.Error:
+                    pass
+            if self._mem is None:
+                c.close()
+        self._lock.release()
+
     def close(self):
         """Close the in-memory connection. A file-backed store holds no connection between calls."""
         if self._mem is not None:
             self._closer()
 
-    def _conn(self):
+    def _conn(self, timeout=15):
         if self._mem is not None:
             return self._mem
-        c = sqlite3.connect(self.path, timeout=15)
-        c.row_factory = sqlite3.Row
-        c.execute("PRAGMA journal_mode=WAL")
+        c = sqlite3.connect(self.path, timeout=max(0.0, timeout))
+        try:
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA journal_mode=WAL")
+        except BaseException:
+            c.close()
+            raise
         return c
 
     def script(self, sql):
@@ -431,14 +495,40 @@ class DB:
                 if self._mem is None:
                     c.close()
 
-    def q(self, sql, args=()):
-        with self._lock:
-            c = self._conn()
-            try:
-                return [dict(r) for r in c.execute(sql, args).fetchall()]
-            finally:
+    def q(self, sql, args=(), *, deadline=None):
+        if deadline is None:
+            with self._lock:
+                c = self._conn()
+                try:
+                    return [dict(r) for r in c.execute(sql, args).fetchall()]
+                finally:
+                    if self._mem is None:
+                        c.close()
+        budget = max(0.0, deadline - time.monotonic())
+        if budget <= 0 or not self._lock.acquire(timeout=budget):
+            raise sqlite3.OperationalError("database query deadline reached")
+        c = None
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise sqlite3.OperationalError("database query deadline reached")
+            c = self._conn(timeout=remaining)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise sqlite3.OperationalError("database query deadline reached")
+            if self._mem is None:
+                c.execute(f"PRAGMA busy_timeout={int(remaining * 1000)}")
+            c.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+            rows = [dict(r) for r in c.execute(sql, args).fetchall()]
+            if time.monotonic() >= deadline:
+                raise sqlite3.OperationalError("database query deadline reached")
+            return rows
+        finally:
+            if c is not None:
+                c.set_progress_handler(None, 0)
                 if self._mem is None:
                     c.close()
+            self._lock.release()
 
     def one(self, sql, args=()):
         r = self.q(sql, args)

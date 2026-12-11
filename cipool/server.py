@@ -1,12 +1,13 @@
 """Dashboard + JSON API. Binds to the Tailscale IP by default (never 0.0.0.0)."""
-import ipaddress, json, os, threading, time
+import ipaddress, json, os, sqlite3, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from .appauth import DashboardOnboarding
 from .machines import parse_allow_list, parse_extra_labels, valid_ssh_user
 from .router import FENCED, MANUAL_RESTORE, _atomic, record_manual_recovery
-from . import live, setup_status, telemetry
+from . import access, live, setup_status, telemetry
+from .github import GHError
 
 WEB_DIST = os.path.join(os.path.dirname(__file__), "web_dist")
 LEGACY_WEB_PREFIX = "/next"                # where the dashboard lived before it became the default
@@ -188,6 +189,8 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None):
         elif value not in rule:
             return f"invalid {field}"
         changes[field] = value
+    if kind == "owner" and "allowance_minutes" in changes:
+        changes["allowance_pending"] = 0
     if kind == "repo" and restore_hosted:
         # Restore wins over any enable or workflow_verified in the same payload: it only ever disables.
         # The disable, the recovery intent and the restore request on an in-flight routing write commit together,
@@ -287,6 +290,7 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None):
 
 def make_handler(engine, web_root=WEB_DIST):
     discovery = threading.Lock()
+    collaborator_previews = access.PendingPreviews()
     app = getattr(engine.gh.tokens, "app", None)
     onboarding = DashboardOnboarding(app) if app else None
     public_url = os.environ.get("CIPOOL_DASHBOARD_URL", "").rstrip("/")
@@ -355,7 +359,7 @@ def make_handler(engine, web_root=WEB_DIST):
                     onboarding.finish_app(params.get("state", [""])[0], params.get("code", [""])[0])
                 except ValueError as error:
                     return self._send(400, str(error), "text/plain; charset=utf-8")
-                except (RuntimeError, OSError, KeyError):
+                except (RuntimeError, OSError, KeyError, GHError):
                     return self._send(502, "GitHub App setup failed. Return to the dashboard to retry.", "text/plain")
                 # Back to Get started, which shows the next steps. Without a dashboard build, say so in plain text.
                 if resolve_web_file("/get-started/", web_root) is None:
@@ -378,6 +382,14 @@ def make_handler(engine, web_root=WEB_DIST):
                     "billing_setup": state["auth"]["billing_setup"]}))
             elif url.path == "/api/v1/onboarding":
                 self._send(200, json.dumps(setup_status.onboarding(self._state(), engine.cfg)))
+            elif url.path == "/api/v1/collaborator-invitations":
+                try:
+                    result = access.candidates(engine.db, engine.cfg.get("main_account"))
+                except ValueError as error:
+                    return self._send(400, json.dumps({"error": str(error)}))
+                except sqlite3.Error:
+                    return self._send(503, json.dumps({"error": "Repository inventory is unavailable."}))
+                self._send(200, json.dumps(result))
             elif url.path == "/api/v1/router-preview":
                 self._send(200, json.dumps(engine.routing_preview.status()))
             elif url.path == "/api/v1/recommendations":
@@ -438,6 +450,48 @@ def make_handler(engine, web_root=WEB_DIST):
                 return self._send(503, '{"error":"controller is stopping"}')
             return self._send(409, '{"error":"A routing preview is already running."}')
 
+        def _collaborator_invitation(self, data):
+            if (set(data) == {"preview", "action"} and isinstance(data["preview"], str)
+                    and data["action"] == "apply"):
+                # Registered before anything is sent and until the response is written, so stop() waits for this
+                # apply, and for its results to reach the browser, within its grace period.
+                with engine.invitation_apply() as gate:
+                    if gate is None:
+                        return self._send(503, '{"error":"controller is stopping"}')
+                    return self._send(*self._collaborator_result(data, gate))
+            return self._send(*self._collaborator_result(data, None))
+
+        def _collaborator_result(self, data, gate):
+            """The status and JSON body for a preview, cancel or (with the drain `gate`) apply request."""
+            main = engine.cfg.get("main_account")
+            try:
+                if set(data) == {"grants"}:
+                    grants = data["grants"]
+                    if not isinstance(grants, list) or any(
+                            not isinstance(grant, dict) or "github_id" not in grant for grant in grants):
+                        raise ValueError("Select repositories with their GitHub identities and roles.")
+                    deadline = time.monotonic() + access.MAX_PREVIEW_SECONDS
+                    approved = access.preview(engine.gh, engine.db, main, grants, deadline=deadline)
+                    if engine.draining.is_set():
+                        return 503, '{"error":"controller is stopping"}'
+                    result = approved.display() | {"preview": collaborator_previews.store(approved)}
+                elif (set(data) == {"preview", "action"} and isinstance(data["preview"], str)
+                      and data["action"] in ("apply", "cancel")):
+                    if data["action"] == "cancel":
+                        collaborator_previews.take(data["preview"])
+                        result = {"ok": True}
+                    else:
+                        approved = collaborator_previews.take(data["preview"])
+                        result = {"results": access.apply(engine.gh, engine.db, main, approved,
+                                                          stopping=engine.draining.is_set, gate=gate)}
+                else:
+                    raise ValueError("Preview selected grants or apply or cancel a saved preview.")
+            except access.ScopeChanged as error:
+                return 409, json.dumps({"error": str(error)})
+            except (ValueError, GHError) as error:
+                return 400 if isinstance(error, ValueError) else 502, json.dumps({"error": str(error)})
+            return 200, json.dumps(result)
+
         def do_POST(self):
             telemetry.observe(self, "POST", self._do_POST)
 
@@ -457,14 +511,16 @@ def make_handler(engine, web_root=WEB_DIST):
                     raise ValueError
             except (ValueError, TimeoutError):
                 return self._send(400, '{"error":"expected a JSON object"}')
+            if engine.draining.is_set():  # draining can begin while the body is read
+                return self._send(503, '{"error":"controller is stopping"}')
+            if self.path == "/api/v1/collaborator-invitations":
+                return self._collaborator_invitation(d)
             routes = {"repo", "machine", "owner", "mode", "discover", "router", "alert-resolve", "priority",
                       "check-machine", "add-worker", "github-app", "github-billing", "tailscale-connect",
                       "repo-confirm-hosted"}
             prefix, _, kind = self.path.rpartition("/")
             if self.path != "/api/v1/router-preview" and (prefix not in ("/api", "/api/v1") or kind not in routes):
                 return self._send(404, '{"error":"not found"}')
-            if engine.draining.is_set():
-                return self._send(503, '{"error":"controller is stopping"}')
             if kind in ("add-worker", "github-app", "github-billing"):
                 try:
                     if kind == "add-worker":
@@ -484,7 +540,7 @@ def make_handler(engine, web_root=WEB_DIST):
                         result = onboarding.start_billing(d.get("owner"))
                 except ValueError as error:
                     return self._send(400, json.dumps({"error": str(error)}))
-                except (RuntimeError, OSError, KeyError):
+                except (RuntimeError, OSError, KeyError, GHError):
                     return self._send(502, '{"error":"Setup could not start. Check GitHub App settings and try again."}')
                 return self._send(200, json.dumps(result))
             if kind == "discover":
