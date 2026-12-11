@@ -7,9 +7,10 @@ import { CollaboratorInvitations } from "./CollaboratorInvitations";
 import RepositoriesPage from "./page";
 
 const path = "/api/v1/collaborator-invitations";
+const unconfirmedSessionKey = "cipool.unconfirmedCollaboratorInvitation";
 const organization = { repo: "alice/api", github_id: 101, roles: ["read", "write"] };
 const personal = { repo: "bob/worker", github_id: 102, roles: ["write"] };
-const candidates = { recipient: "main-user", max_grants: 7, repositories: [organization, personal] };
+const candidates = { recipient: "main-user", max_grants: 5, repositories: [organization, personal] };
 const preview = {
   recipient: "main-user",
   grants: [{ repo: "alice/api", role: "read" }, { repo: "bob/worker", role: "write" }],
@@ -18,10 +19,14 @@ const preview = {
 let controller: ReturnType<typeof fakeController>;
 
 beforeEach(() => {
+  sessionStorage.removeItem(unconfirmedSessionKey);
   controller = fakeController();
   controller.routes[path] = { body: candidates };
 });
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  sessionStorage.removeItem(unconfirmedSessionKey);
+  vi.unstubAllGlobals();
+});
 
 const button = (name: string) => screen.getByRole("button", { name });
 const choose = () => userEvent.click(button("Choose repositories"));
@@ -219,6 +224,9 @@ describe("optional collaborator invitations", () => {
     expect(toCheck).toHaveTextContent("bob/worker");
     expect(toCheck).not.toHaveTextContent("alice/api");
     expect(button("Start another invitation batch")).toBeDisabled();
+    expect(sessionStorage.getItem(unconfirmedSessionKey)).toBe(
+      JSON.stringify({ recipient: "main-user", repositories: ["bob/worker"] }),
+    );
   });
 
   it("displays a scope conflict and discards the spent preview", async () => {
@@ -277,6 +285,29 @@ describe("optional collaborator invitations", () => {
     controller.routes[path] = { body: candidates };
     await userEvent.click(button("Start another invitation batch"));
     expect(await screen.findByRole("heading", { name: "Choose repositories" })).toBeVisible();
+  });
+
+  it("restores unconfirmed scope after a same-tab reload without storing the preview token", async () => {
+    const first = render(<CollaboratorInvitations />);
+    await review();
+    vi.mocked(fetch).mockRejectedValueOnce(new TypeError("apply response lost"));
+    await userEvent.click(button("Send invitations"));
+    expect(await screen.findByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
+    const saved = sessionStorage.getItem(unconfirmedSessionKey);
+    expect(saved).toBe(JSON.stringify({ recipient: "main-user", repositories: ["alice/api", "bob/worker"] }));
+    expect(saved).not.toContain("preview-token");
+
+    first.unmount();
+    render(<CollaboratorInvitations />);
+    expect(await screen.findByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
+    expect(screen.getByText("Recipient: main-user")).toBeVisible();
+    expect(screen.getByRole("list", { name: "Repositories to check" })).toHaveTextContent("alice/api");
+    expect(button("Choose repositories")).toBeDisabled();
+
+    await userEvent.click(button("Acknowledge unconfirmed result"));
+    expect(sessionStorage.getItem(unconfirmedSessionKey)).toBeNull();
+    expect(screen.queryByText(UNCONFIRMED_INVITATION_RESULT)).not.toBeInTheDocument();
+    expect(button("Choose repositories")).toBeEnabled();
   });
 
   it("keeps completed results when the account is removed during apply", async () => {

@@ -11,11 +11,11 @@ from dataclasses import dataclass
 from .github import GHError, NotSent, WriteRefused, write_budget_seconds
 
 ROLES = {"read": "pull", "write": "push"}
-MAX_GRANTS = 7
+MAX_GRANTS = 5
 MIN_APPLY_SECONDS = 75
-# Allow roughly one second per request for four preflight reads, five final reads, and a PUT per repository.
-# At the batch limit the budget is 110 seconds, below the dashboard's 120-second request timeout.
-APPLY_SECONDS_PER_GRANT = 10
+# Allow roughly one second per request for preflight, final checks, a PUT, and direct-grant confirmation reads.
+# At the batch limit the budget is 115 seconds, below the dashboard's 120-second request timeout.
+APPLY_SECONDS_PER_GRANT = 15
 FINAL_CHECK_SECONDS = 6
 CONFIRM_SECONDS = 5
 MAX_PREVIEW_SECONDS = 75
@@ -64,7 +64,7 @@ def _recipient(main):
 
 
 def _eligible(db, recipient, *, deadline=None):
-    return db.q("""SELECT r.full_name, r.owner, r.github_id, o.account_type FROM repos r
+    return db.q("""SELECT r.full_name, r.owner, r.github_id FROM repos r
                    JOIN owners o ON o.login=r.owner
                    WHERE r.enabled=1 AND r.private=1 AND r.archived=0 AND r.accessible=1
                      AND o.enabled=1 AND typeof(r.github_id)='integer' AND r.github_id>0
@@ -74,8 +74,7 @@ def _eligible(db, recipient, *, deadline=None):
 def candidates(db, main):
     recipient = _recipient(main)
     return {"recipient": recipient, "max_grants": MAX_GRANTS, "repositories": [
-        {"repo": row["full_name"], "github_id": row["github_id"],
-         "roles": list(ROLES) if row["account_type"] == "organization" else ["write"]}
+        {"repo": row["full_name"], "github_id": row["github_id"], "roles": list(ROLES)}
         for row in _eligible(db, recipient)
         if REPO.fullmatch(row["full_name"]) and row["full_name"].split("/")[0].lower() == row["owner"].lower()
     ]}

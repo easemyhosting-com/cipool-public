@@ -256,7 +256,9 @@ The operator opens **Collaborator invitations** on Repositories or uses the CLI.
 repositories and roles, the operator reviews the exact recipient, repositories and roles before confirming or
 canceling. The recipient accepts invitations in GitHub when GitHub creates them; organization members and Enterprise
 Managed Users in the same enterprise may receive access directly.
-**Today:** *Simulated.* The controller rechecks scope before sending and reports each repository result. A disposable
+**Today:** *Simulated.* The controller rechecks scope before sending and reports each repository result. The dashboard
+keeps an unconfirmed recipient and repository list in the current tab's session storage until acknowledgement, even
+after a reload; it does not store the preview token. A disposable
 GitHub fixture still needs to confirm that each invitation or direct grant matches the approved recipient, repository
 and role. A repository that becomes public between the final identity read and the invitation PUT remains a narrow
 GitHub-side race because the API offers no visibility precondition. The dashboard and CLI require a valid

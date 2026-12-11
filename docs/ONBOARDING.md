@@ -289,7 +289,9 @@ without setting a main account.
 
 1. Choose a role for each repository you want to invite the main account to. The list comes from currently enabled,
    accessible, private, unarchived repositories with a recorded GitHub ID and an enabled owner. Select **Read** or
-   **Write** for an organization repository. GitHub only supports **Write** for invitations to personal repositories.
+   **Write** for an organization repository. When the saved owner type is missing or stale, Read may appear for a
+   personal repository; the live preview checks the owner type and refuses that role. GitHub only supports **Write**
+   for invitations to personal repositories.
 2. Select **Preview invitations** and review the recipient and each repository-role pair. CIPool checks current
    access and pending invitations in GitHub. If the recipient already has access or a pending invitation, review
    that repository in GitHub before trying again.
@@ -310,13 +312,14 @@ without setting a main account.
    - **Skipped**: a previous result stopped the batch before this repository was sent. Nothing was granted for it.
 
 Confirming this action writes to GitHub even when routing is in dry run. Preview checks have a 75-second budget.
-Apply has 75 to 110 seconds, depending on batch size, with up to seven repositories. Time spent at the CLI's
+Apply has 75 to 115 seconds, depending on batch size, with up to five repositories. Time spent at the CLI's
 `INVITE` prompt is outside both budgets. Each send requires at least 40 seconds in the apply budget. The reserve
 covers 5 seconds for transmission, 30 for the response, and 5 to verify a direct grant.
 If scope times out before the first send, the dashboard returns HTTP 409 with no invitation sent. If a later check
 times out after earlier results, the dashboard reports those results and marks unsent repositories as skipped.
 If a sent request times out before GitHub confirms it, that repository is unconfirmed. The dashboard keeps the
-recipient and affected repositories visible until you acknowledge the unconfirmed result. Check GitHub before starting another batch.
+recipient and affected repositories in this browser tab's session storage until you acknowledge the result, including
+after a reload in the same tab. It does not store the preview token. Check GitHub before starting another batch.
 
 A stopping controller refuses new dashboard previews and applies. The stop grace period (`stop_grace_s`) bounds how
 long it waits for an admitted send and for active dashboard applies to report. If shutdown interrupts an apply

@@ -22,12 +22,18 @@ export const InvitationResultsSchema = z.object({
     GrantSchema.extend({ outcome: z.enum(["failed", "unconfirmed", "skipped"]), detail: z.string() }),
   ])),
 });
+export const UnconfirmedInvitationSchema = z.object({
+  recipient: z.string().regex(/^(?=.{1,39}$)[a-zA-Z0-9][a-zA-Z0-9-]{0,38}(?:_[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*)?$/i),
+  repositories: z.array(z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,100}$/))
+    .min(1).max(5),
+});
 
 export type CollaboratorRole = z.infer<typeof CollaboratorRoleSchema>;
 export type InvitationSelection = z.infer<typeof RepositoryIdentitySchema> & z.infer<typeof GrantSchema>;
 export type InvitationCandidates = z.infer<typeof InvitationCandidatesSchema>;
 export type InvitationPreview = z.infer<typeof InvitationPreviewSchema>;
 export type InvitationResults = z.infer<typeof InvitationResultsSchema>;
+export type UnconfirmedInvitation = z.infer<typeof UnconfirmedInvitationSchema>;
 
 export const UNCONFIRMED_INVITATION_RESULT =
   "CIPool could not confirm the result. Check pending invitations and access in GitHub before retrying.";

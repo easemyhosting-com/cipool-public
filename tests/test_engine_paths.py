@@ -2566,9 +2566,10 @@ class ServiceDrain(unittest.TestCase):
 
     def test_stop_waits_for_a_running_invitation_apply(self):
         release, waiting, stopped = threading.Event(), threading.Event(), threading.Event()
-        self.addCleanup(release.set)
         e, svc = self._service(5, lambda: None)
         svc.start()
+        self.addCleanup(svc.stop)
+        self.addCleanup(release.set)
         finished = self._apply_in_flight(e, release)
         real_wait = e.wait_invitation_applies
         results = []

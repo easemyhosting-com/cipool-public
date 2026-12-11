@@ -5,8 +5,8 @@ import { INPUT } from "@/components/Operations";
 import { Banner } from "@/components/PageHeader";
 import { api, ApiError } from "@/lib/api";
 import {
-  CollaboratorRoleSchema, UNCONFIRMED_INVITATION_RESULT, type CollaboratorRole, type InvitationCandidates,
-  type InvitationPreview, type InvitationResults,
+  CollaboratorRoleSchema, UNCONFIRMED_INVITATION_RESULT, UnconfirmedInvitationSchema, type CollaboratorRole,
+  type InvitationCandidates, type InvitationPreview, type InvitationResults, type UnconfirmedInvitation,
 } from "@/lib/collaborator-invitations";
 
 type Step =
@@ -21,13 +21,41 @@ const OUTCOME_LABEL = {
   invited: "Invited, awaiting acceptance", granted: "Access granted", failed: "Failed", unconfirmed: "Unconfirmed",
   skipped: "Skipped",
 };
+const UNCONFIRMED_SESSION_KEY = "cipool.unconfirmedCollaboratorInvitation";
+
+function readUnconfirmed(): UnconfirmedInvitation | undefined {
+  try {
+    const raw = window.sessionStorage.getItem(UNCONFIRMED_SESSION_KEY);
+    if (!raw) return undefined;
+    const parsed = UnconfirmedInvitationSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveUnconfirmed(record: UnconfirmedInvitation) {
+  try {
+    window.sessionStorage.setItem(UNCONFIRMED_SESSION_KEY, JSON.stringify(record));
+  } catch {
+    // Keep the in-memory warning if browser storage is unavailable.
+  }
+}
+
+function clearUnconfirmed() {
+  try {
+    window.sessionStorage.removeItem(UNCONFIRMED_SESSION_KEY);
+  } catch {
+    // Acknowledgement still clears the in-memory warning if browser storage is unavailable.
+  }
+}
 
 export function CollaboratorInvitations({ accountConfigured = true }: { accountConfigured?: boolean }) {
   const [step, setStep] = useState<Step>({ kind: "closed" });
   const [roles, setRoles] = useState<Record<string, CollaboratorRole>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [unconfirmed, setUnconfirmed] = useState<{ recipient: string; repositories: string[] }>();
+  const [unconfirmed, setUnconfirmed] = useState<UnconfirmedInvitation>();
   const [notice, setNotice] = useState("");
   const panel = useRef<HTMLElement>(null);
   const panelHeading = useRef<HTMLHeadingElement>(null);
@@ -39,6 +67,11 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
   const resultsHeading = useRef<HTMLHeadingElement>(null);
   const failedSubmission = step.kind === "submitted" && !busy && error !== "";
   const restoreChooseFocus = step.kind === "closed" && step.restoreFocus && !busy;
+
+  useEffect(() => {
+    const recovered = readUnconfirmed();
+    if (recovered) setUnconfirmed(recovered);
+  }, []);
 
   useEffect(() => {
     const section = panel.current;
@@ -72,9 +105,14 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
       await work();
     } catch (caught) {
       if (caught instanceof ApiError) {
+        if (applying) clearUnconfirmed();
         setError(caught.message);
       } else {
-        if (applying) setUnconfirmed({ recipient: applying.recipient, repositories: applying.grants.map(({ repo }) => repo) });
+        if (applying) {
+          const record = { recipient: applying.recipient, repositories: applying.grants.map(({ repo }) => repo) };
+          saveUnconfirmed(record);
+          setUnconfirmed(record);
+        }
         else setError("Could not complete the request. Try again.");
       }
     } finally {
@@ -106,6 +144,7 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
       <>
         <h3 ref={selectHeading} tabIndex={-1}>Choose repositories</h3>
         <p>Choose a role to grant on each repository to <strong>{candidates.recipient}</strong>.</p>
+        <p>Personal repositories support Write only. CIPool checks each repository owner type during preview.</p>
         {candidates.repositories.length ? (
           <div className="grid max-h-72 gap-2 overflow-y-auto">
             {candidates.repositories.map(({ repo, roles: availableRoles }) => (
@@ -165,9 +204,17 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="primary" disabled={busy || step.cancelRequested} onClick={() => void run(async () => {
               setStep({ kind: "submitted", approved });
+              saveUnconfirmed({ recipient: approved.recipient, repositories: approved.grants.map(({ repo }) => repo) });
               const report = await api.applyInvitations(approved);
               const repositories = report.results.filter(({ outcome }) => outcome === "unconfirmed").map(({ repo }) => repo);
-              if (repositories.length) setUnconfirmed({ recipient: approved.recipient, repositories });
+              if (repositories.length) {
+                const record = { recipient: approved.recipient, repositories };
+                saveUnconfirmed(record);
+                setUnconfirmed(record);
+              } else {
+                clearUnconfirmed();
+                setUnconfirmed(undefined);
+              }
               setStep({ kind: "results", approved, report });
             }, approved)}>Send invitations</Button>
             <Button size="sm" disabled={busy} onClick={() => void run(async () => {
@@ -239,6 +286,7 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
           </Banner>
           <Button size="sm" onClick={() => {
             acknowledged.current = true;
+            clearUnconfirmed();
             setUnconfirmed(undefined);
           }}>Acknowledge unconfirmed result</Button>
         </div>

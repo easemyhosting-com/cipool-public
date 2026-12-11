@@ -97,7 +97,7 @@ its active runners have left. See [worker runtime selection](DOCKER.md#choose-a-
 ### Collaborator invitations
 
 Set `main_account` in CIPool configuration. `cipool access list` shows eligible repository names.
-Use `--grant OWNER/REPO=ROLE` once per repository, up to seven in a batch. For example:
+Use `--grant OWNER/REPO=ROLE` once per repository, up to five in a batch. For example:
 
 ```sh
 cipool access plan --grant example-org/project=read
@@ -124,7 +124,8 @@ times out before any invitation is sent, the endpoint returns HTTP 409 and sends
 after earlier invitations were confirmed, the endpoint returns HTTP 200 with those results and marks unsent grants
 as `skipped`. Each send requires at least 40 seconds in the apply budget. The reserve covers 5 seconds for
 transmission, 30 for the response, and 5 to verify a direct grant. The apply budget ranges from 75 seconds to
-110 seconds for a batch of seven. A transmitted request that times out without confirmation is `unconfirmed`. An
+115 seconds for a batch of five. Direct-grant confirmation reads are included in the batch limit. A transmitted
+request that times out without confirmation is `unconfirmed`. An
 incomplete HTTP 201 response also marks the repository `unconfirmed` and stops the batch. API clients must inspect
 per-repository results before retrying. All POSTs use the standard dashboard origin and `X-CiPool` checks.
 
