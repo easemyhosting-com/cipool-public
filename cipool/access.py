@@ -20,7 +20,9 @@ LOGIN = r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}"
 # A GitHub account name, including an Enterprise Managed User's `_shortcode` suffix. Callers bound it to 39 characters.
 ACCOUNT = LOGIN + r"(?:_[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*)?"
 RECIPIENT_LOGIN = re.compile(r"(?=.{1,39}\Z)" + ACCOUNT)
-REPO = re.compile(r"(?=[^/]{1,39}/)" + ACCOUNT + r"/(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,100}")
+# Repository owners exclude Enterprise Managed User shortcodes: the credential layer (PAT and App lookups) cannot
+# authenticate them, and a `_` owner would otherwise fall through to another credential source. Revisit before supporting.
+REPO = re.compile(r"(?=[^/]{1,39}/)" + LOGIN + r"/(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,100}")
 
 
 class ScopeChanged(ValueError):

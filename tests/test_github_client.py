@@ -1446,6 +1446,8 @@ class Helpers(unittest.TestCase):
                          .collaborator_permission("o", "o/r", "main-user"), ("maintain", 7))
         self.assertEqual(self.urls(), [("GET", "/repos/o/r/collaborators/main-user/permission")])
         self.assertEqual(self.gh((200, {"permission": "none", "role_name": "none", "user": None})).collaborator_permission("o", "o/r", "u"), ("none", None))
+        # Personal private repositories answer no access with an empty role name (observed live, 2026-12-11).
+        self.assertEqual(self.gh((200, {"permission": "none", "role_name": "", "user": None})).collaborator_permission("o", "o/r", "u"), ("none", None))
         for status in (403, 404):
             with self.subTest(status=status), self.assertRaisesRegex(GHError, f"HTTP {status}"):
                 self.gh((status, {})).collaborator_permission("o", "o/r", "u")
@@ -1464,6 +1466,7 @@ class Helpers(unittest.TestCase):
                       {"permission": "write", "user": {"id": 1}},
                       {"permission": "read", "role_name": "none", "user": {"id": 30}},
                       {"permission": "none", "role_name": "read", "user": {"id": 30}},
+                      {"permission": "read", "role_name": "", "user": {"id": 30}},
                       {"role_name": "none", "user": None}):
             with self.subTest(value=value), self.assertRaises(GHError):
                 self.gh((200, value)).collaborator_permission("o", "o/r", "u")

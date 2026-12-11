@@ -149,23 +149,22 @@ class Access(unittest.TestCase):
             with self.subTest(login=login), self.assertRaisesRegex(ValueError, "main_account"):
                 access.candidates(self.db, login)
 
-    def test_managed_user_owner_repository_is_a_candidate(self):
+    def test_managed_user_owner_repositories_are_excluded_before_any_credential_lookup(self):
+        # An EMU shortcode owner cannot be authenticated by the PAT or App lookups, so it must not be offered or previewed.
         name = "builder_example/private-tools"
         self.db.x("INSERT INTO owners(login, enabled) VALUES('builder_example', 1)")
         add_repo(self.db, name)
         self.db.x("UPDATE repos SET github_id=301 WHERE full_name=?", (name,))
-        self.assertIn({"repo": name, "github_id": 301, "roles": ["write"]},
-                      access.candidates(self.db, RECIPIENT)["repositories"])
+        self.assertNotIn(name, [r["repo"] for r in access.candidates(self.db, RECIPIENT)["repositories"]])
         with patch.object(access, "_identity", side_effect=ValueError("checked live")) as identity:
-            with self.assertRaisesRegex(ValueError, "checked live"):
+            with self.assertRaisesRegex(ValueError, "owner/repository"):
                 self.preview({"repo": name, "role": "write"})
-        self.assertEqual(identity.call_args.args[1:4], (name, "builder_example", 301))
-        for repo in ("_x/r", "a__b/r", "a" * 40 + "/r", "a" * 38 + "_b/r"):
+        identity.assert_not_called()
+        for repo in ("builder_example/private-tools", "_x/r", "a__b/r", "a" * 40 + "/r", "a" * 38 + "_b/r"):
             with self.subTest(repo=repo):
                 self.assertIsNone(access.REPO.fullmatch(repo))
-                with self.assertRaisesRegex(ValueError, "owner/repository"):
-                    self.preview({"repo": repo, "role": "write"})
         self.assertIsNotNone(access.REPO.fullmatch("a" * 39 + "/r"))
+        self.assertIsNotNone(access.RECIPIENT_LOGIN.fullmatch("builder_example"))
         self.assertEqual(self.transport.writes, [])
 
     def test_rejects_invalid_or_ambiguous_selections_before_any_writes(self):
