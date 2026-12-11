@@ -310,6 +310,23 @@ describe("optional collaborator invitations", () => {
     expect(button("Choose repositories")).toBeEnabled();
   });
 
+  it("keeps a legacy unconfirmed warning visible when session storage cannot save its batch ID", async () => {
+    sessionStorage.setItem(unconfirmedSessionKey, JSON.stringify({
+      recipient: "main-user", repositories: ["alice/api"],
+    }));
+    const originalSetItem = Storage.prototype.setItem;
+    const setItem = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (key === unconfirmedSessionKey) throw new DOMException("Storage is full", "QuotaExceededError");
+      originalSetItem.call(this, key, value);
+    });
+    const view = render(<CollaboratorInvitations />);
+    expect(await screen.findByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
+    expect(screen.getByText("Recipient: main-user")).toBeVisible();
+    expect(screen.getByRole("list", { name: "Repositories to check" })).toHaveTextContent("alice/api");
+    view.unmount();
+    setItem.mockRestore();
+  });
+
   it("keeps completed results when the account is removed during apply", async () => {
     const { rerender } = render(<CollaboratorInvitations />);
     await review();
