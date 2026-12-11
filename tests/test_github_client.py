@@ -1471,6 +1471,16 @@ class Helpers(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(GHError):
                 self.gh((200, value)).collaborator_permission("o", "o/r", "u")
 
+    def test_unreadable_token_store_is_reported_as_not_sent(self):
+        class UnreadableTokens:
+            def resolve(self, owner, purpose="repo", *, deadline=None):
+                raise PermissionError("token directory unreadable")
+
+        transport = Transport((200, {}, b"{}"))
+        with self.assertRaises(gh_mod.NotSent):
+            GH(UnreadableTokens(), transport=transport).request("o", "PUT", "/repos/o/r/collaborators/u", {"permission": "push"})
+        self.assertEqual(transport.calls, [])
+
     def test_delete_runner(self):
         self.gh((204, None)).delete_runner("o", "o/r", 3)
         self.assertEqual(self.urls(), [("DELETE", "/repos/o/r/actions/runners/3")])
