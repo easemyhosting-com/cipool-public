@@ -703,7 +703,11 @@ class GH:
         url = _api_url(API + path if path.startswith("/") and not path.startswith("//") else path)
         if deadline is not None and time.monotonic() >= deadline:
             self._deadline_reached(write)
-        tok, credential, kind = self._credential(owner, purpose, deadline=deadline)
+        try:
+            tok, credential, kind = self._credential(owner, purpose, deadline=deadline)
+        except OSError as error:
+            # An unreadable token store fails before any send. Never fall back to another credential source.
+            raise NotSent(0, "credential unavailable") from error
         if deadline is not None and time.monotonic() >= deadline:
             self._deadline_reached(write)
         if not tok:
