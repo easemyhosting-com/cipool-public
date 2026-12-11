@@ -50,15 +50,21 @@ describe("api client", () => {
     await expect(api.onboarding()).rejects.toThrow("Request failed (HTTP 502)");
   });
 
-  it.each([502, 503, 504])("reports HTTP %i without a controller error as an unconfirmed apply", async (status) => {
-    respond(status, { message: "Upstream unavailable" });
+  it.each([
+    [502, { message: "Upstream unavailable" }],
+    [503, { message: "Upstream unavailable" }],
+    [504, { message: "Upstream unavailable" }],
+    [502, { error: "Bad gateway" }],
+    [504, { error: "Gateway timeout" }],
+  ])("reports HTTP %i with body %j as an unconfirmed apply", async (status, body) => {
+    respond(status, body);
     await expect(api.applyInvitations(approved)).rejects.toThrow(UNCONFIRMED_INVITATION_RESULT);
   });
 
-  it("preserves a controller JSON error on apply", async () => {
-    respond(503, { error: "Invitation service is unavailable." });
+  it("preserves a controller JSON refusal on apply", async () => {
+    respond(409, { error: "Preview expired, was canceled, or was already used." });
     await expect(api.applyInvitations(approved)).rejects.toMatchObject({
-      name: "ApiError", status: 503, message: "Invitation service is unavailable.",
+      name: "ApiError", status: 409, message: "Preview expired, was canceled, or was already used.",
     });
   });
 

@@ -105,7 +105,8 @@ cipool access apply --grant example-org/project=read
 ```
 
 `apply` displays the checked preview and waits for you to type `INVITE`. If stdin ends or cannot be read,
-the CLI reports that it could not read confirmation and sends nothing.
+the CLI reports that it could not read confirmation and sends nothing. `apply` sends to the `main_account` loaded when
+the command started; to change the recipient, cancel and run the command again.
 The CLI reports an outcome per repository: `invited` (the recipient accepts it in GitHub), `granted` (GitHub gave an
 organization member or Enterprise Managed User in the same enterprise access directly, and CIPool verified the approved role), `failed`,
 `unconfirmed` or `skipped`. It exits with an error unless every outcome is `invited` or `granted`.
