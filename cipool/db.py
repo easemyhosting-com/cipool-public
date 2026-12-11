@@ -299,8 +299,12 @@ class DB:
         if self._mem is not None:
             return self._mem
         c = sqlite3.connect(self.path, timeout=max(0.0, timeout))
-        c.row_factory = sqlite3.Row
-        c.execute("PRAGMA journal_mode=WAL")
+        try:
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA journal_mode=WAL")
+        except BaseException:
+            c.close()
+            raise
         return c
 
     def script(self, sql):

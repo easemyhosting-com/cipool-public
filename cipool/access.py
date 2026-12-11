@@ -83,9 +83,9 @@ def _object_id(value):
 
 
 def _private_repo(gh, repo, owner, github_id, *, deadline=None):
-    """Live repository details, refused unless GitHub reports it private (an internal repository is not)."""
+    """Live repository details, refused unless GitHub reports its visibility as private (internal or missing is not)."""
     details = gh.require_private_repo(owner, repo, github_id, deadline=deadline)
-    if details.get("visibility", "private") != "private":
+    if details.get("visibility") != "private":
         raise ValueError(f"{repo} is not private.")
     return details
 
@@ -184,10 +184,13 @@ def _granted(gh, grant, recipient, expected_recipient_id, deadline):
         identity = _identity(gh, grant.repo, grant.owner, grant.github_id, recipient, deadline=deadline)
         if identity != (grant.owner_id, grant.owner_type, expected_recipient_id):
             return False
-        role, observed_recipient_id = gh.collaborator_permission(grant.owner, grant.repo, recipient, deadline=deadline)
+        permission, role, observed_recipient_id = gh.collaborator_access(grant.owner, grant.repo, recipient,
+                                                                         deadline=deadline)
     except (GHError, ValueError):
         return False
-    return role == grant.role and observed_recipient_id == expected_recipient_id
+    # Both the effective permission and the role name must be the approved standard role (a write permission
+    # reported with a read role name is not a read grant).
+    return permission == role == grant.role and observed_recipient_id == expected_recipient_id
 
 
 def _in_scope(db, approved, deadline):

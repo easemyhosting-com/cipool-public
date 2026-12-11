@@ -140,7 +140,20 @@ export function CollaboratorInvitations() {
             }, true)}>Send invitations</Button>
             <Button size="sm" disabled={busy} onClick={() => void run(async () => {
               setStep({ ...step, cancelRequested: true });
-              await api.cancelInvitations(approved.preview);
+              try {
+                await api.cancelInvitations(approved.preview);
+              } catch (caught) {
+                // A controller 409 with a JSON error means the preview was already consumed or expired.
+                // A network failure is not a 409, so it leaves the review and Cancel available for a retry.
+                const previewGone = caught instanceof ApiError && caught.status === 409 && typeof caught.body === "object"
+                  && caught.body !== null && "error" in caught.body;
+                if (!previewGone) throw caught;
+                const candidates = await api.invitationCandidates();
+                setRoles({});
+                setStep({ kind: "select", candidates });
+                setNotice("This review is no longer available. Choose repositories again.");
+                return;
+              }
               setStep({ kind: "closed", restoreFocus: true });
               setNotice("Canceled. No invitations sent.");
             })}>Cancel</Button>

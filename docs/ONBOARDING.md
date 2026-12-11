@@ -296,7 +296,7 @@ without setting a main account.
 3. Choose **Cancel** to discard the preview, or **Send invitations** to approve the displayed batch. CIPool rechecks
    the entire batch before sending any invitation. The dashboard preview is single-use and expires after five
    minutes. If scope has changed, start a fresh selection. If the recipient is a member of a repository's
-   organization or an Enterprise Managed User in the same enterprise, GitHub grants access immediately instead of sending an invitation.
+   organization or an Enterprise Managed User in the same enterprise, GitHub grants access immediately instead of sending an invitation. CIPool reports the approved access as granted and does not claim this request created it.
 4. Review each result:
    - **Invited, awaiting acceptance**: GitHub created an invitation. Sign in to GitHub as the recipient and check
      the repository and role before accepting.
