@@ -920,20 +920,24 @@ class GH:
 
     def collaborator_permission(self, owner, repo, user, *, deadline=None):
         _, data = self.request(owner, "GET", f"/repos/{repo}/collaborators/{user}/permission", deadline=deadline)
-        if not isinstance(data, dict) or not isinstance(data.get("role_name"), str):
+        fields = data if isinstance(data, dict) else {}
+        permission, role = fields.get("permission"), fields.get("role_name")
+        if not isinstance(permission, str) or not isinstance(role, str):
             raise GHError(0, "GitHub did not confirm the collaborator permission")
-        # No access only when both agree: an effective permission can come from a source the role name omits.
-        if (data["role_name"] == "none") != (data.get("permission") == "none"):
+        # GitHub reports no access as permission "none" with role_name "" (personal repositories) or "none". The effective
+        # permission decides; a role name that disagrees with it (for example a custom role named "none" with "read") is refused.
+        no_role = role in ("", "none")
+        if (permission == "none") != no_role:
             raise GHError(0, "GitHub did not confirm the collaborator permission")
-        if data["role_name"] == "none":
+        if permission == "none":
             return "none", None
-        user_data = data.get("user") or {}
+        user_data = fields.get("user") or {}
         if not isinstance(user_data, dict):
             raise GHError(0, "GitHub did not confirm the collaborator permission")
         user_id = user_data.get("id")
         if type(user_id) is not int or user_id <= 0:
             raise GHError(0, "GitHub did not confirm the collaborator identity")
-        return data["role_name"], user_id
+        return role, user_id
 
     def repo_invitations(self, owner, repo, *, deadline=None):
         return self.paged(owner, f"/repos/{repo}/invitations", deadline=deadline)
