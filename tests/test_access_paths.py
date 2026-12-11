@@ -125,7 +125,7 @@ class Access(unittest.TestCase):
             self.db.x(f"UPDATE repos SET github_id=201, {changes} WHERE full_name=?", (name,))
         self.assertEqual(access.candidates(self.db, "MAIN-USER")["repositories"], [
             {"repo": READ["repo"], "github_id": 101, "roles": ["read", "write"]},
-            {"repo": WRITE["repo"], "github_id": 102, "roles": ["write"]},
+            {"repo": WRITE["repo"], "github_id": 102, "roles": ["read", "write"]},
         ])
         for repo in ("alice/disabled", "alice/archive", "alice/public", "alice/unavailable",
                      "alice/legacy", "foreign/repo", "disabled/worker", "main-user/self", "alice/never"):
@@ -134,10 +134,10 @@ class Access(unittest.TestCase):
         self.assertEqual(self.transport.writes, [])
         self.assertTrue(all(method == "GET" for method, _ in self.transport.calls))
 
-    def test_candidates_offer_write_only_for_unconfirmed_owner(self):
+    def test_candidates_offer_read_when_owner_type_may_be_stale(self):
         self.db.x("UPDATE owners SET account_type='user' WHERE login='alice'")
         self.assertEqual(access.candidates(self.db, RECIPIENT)["repositories"][0], {
-            "repo": READ["repo"], "github_id": 101, "roles": ["write"],
+            "repo": READ["repo"], "github_id": 101, "roles": ["read", "write"],
         })
         self.assertEqual(self.preview(READ).grants[0].owner_type, "Organization")
         with self.assertRaisesRegex(ValueError, "write collaborator role"):
@@ -256,6 +256,8 @@ class Access(unittest.TestCase):
             writer = DB(path)
             separate = DB(path)
             started, finished, errors = threading.Event(), threading.Event(), []
+            outside = sqlite3.connect(path, timeout=0, isolation_level=None)
+            self.addCleanup(outside.close)
 
             def update():
                 started.set()
@@ -268,6 +270,8 @@ class Access(unittest.TestCase):
 
             with writer.write_guard():
                 self.assertEqual(writer.q("SELECT value FROM settings WHERE key='guard-test'"), [])
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    outside.execute("BEGIN IMMEDIATE")
                 thread = threading.Thread(target=update)
                 thread.start()
                 self.assertTrue(started.wait(2))
@@ -394,6 +398,29 @@ class Access(unittest.TestCase):
         self.assertEqual(sent_at[0], started + 4 * access.MAX_GRANTS + 5)
         self.assertEqual([row["outcome"] for row in results], ["invited"] * access.MAX_GRANTS)
         self.assertLessEqual(access.apply_seconds(access.MAX_GRANTS), 120 - 5, "dashboard apply request timeout")
+
+    def test_full_batch_with_one_second_direct_grant_checks_fits_apply_budget(self):
+        grants = [READ] + self.add_org_repositories(access.MAX_GRANTS - 1)
+        approved = self.preview(*grants)
+        now = [100.0]
+        self.transport.on_read = lambda: now.__setitem__(0, now[0] + 1)
+        for grant in grants:
+            self.transport.write_responses[grant["repo"]] = (204, None)
+
+        def grant_directly():
+            name = self.transport.writes[-1][0]
+            self.transport.permissions[name] = {
+                "permission": "read", "role_name": "read",
+                "user": {"id": 30, "permissions": {"push": False}},
+            }
+            now[0] += 1
+
+        self.transport.on_write = grant_directly
+        with patch("cipool.access.time.monotonic", side_effect=lambda: now[0]):
+            results = access.apply(self.gh, self.db, RECIPIENT, approved)
+        self.assertEqual([row["outcome"] for row in results], ["granted"] * access.MAX_GRANTS)
+        self.assertEqual(len(self.transport.writes), access.MAX_GRANTS)
+        self.assertLessEqual(now[0] - 100.0, access.apply_seconds(access.MAX_GRANTS))
 
     def test_apply_budget_stops_a_runaway_preflight(self):
         grants = [READ] + self.add_org_repositories(access.MAX_GRANTS - 1)

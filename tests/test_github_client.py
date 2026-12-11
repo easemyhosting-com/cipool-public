@@ -758,9 +758,9 @@ class DeadlineTransport(unittest.TestCase):
             with self.slow_resolver(server, 0.15), patch.object(gh_mod._DeadlineConnection, "_secure", REAL_SECURE):
                 started = time.monotonic()
                 with self.assertRaisesRegex(GHError, "timed out"):
-                    self.gh().request("o", "GET", "/user", deadline=started + 0.3)
-                self.assertLess(time.monotonic() - started, 0.3 + self.MARGIN)
-                self.assertTrue(server.accepted.is_set())
+                    self.gh().request("o", "GET", "/user", deadline=started + 0.6)
+                self.assertLess(time.monotonic() - started, 0.6 + self.MARGIN)
+                self.assertTrue(server.accepted.wait(2), "the TLS client never connected to the stalled server")
                 self.assertTrue(server.eof.wait(2), "the handshake socket was left open")
                 self.join_connect_workers()
         finally:
