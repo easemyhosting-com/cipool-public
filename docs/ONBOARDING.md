@@ -308,8 +308,10 @@ without setting a main account.
      an invitation that did not match the approved repository, recipient and role, or access it could not verify
      after a 204. Check pending invitations and access in GitHub before retrying. CIPool sends nothing more from the
      batch and marks the rest as skipped.
-   - **Failed**: GitHub refused that request and wrote nothing. The batch continues with the next repository.
-   - **Skipped**: a previous result stopped the batch before this repository was sent. Nothing was granted for it.
+   - **Failed**: CIPool could not send the request, or GitHub refused it. Nothing was written. Use the result detail
+     to identify the cause. The batch continues with the next repository.
+   - **Skipped**: an earlier result, timeout, stop or failed scope check prevented this repository from being sent.
+     Nothing was granted for it.
 
 Confirming this action writes to GitHub even when routing is in dry run. Preview checks have a 75-second budget.
 Apply has 75 to 115 seconds, depending on batch size, with up to five repositories. Time spent at the CLI's

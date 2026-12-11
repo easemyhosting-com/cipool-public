@@ -317,6 +317,23 @@ class Access(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             self.assertEqual(errors, [])
 
+    def test_write_guard_rolls_back_if_lock_arrives_after_deadline(self):
+        from cipool.db import DB
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "cipool.db")
+            db = DB(path)
+            outside = sqlite3.connect(path, timeout=0, isolation_level=None)
+            self.addCleanup(outside.close)
+            # The guard computes a deadline at 11, checks it twice before BEGIN, then sees 12 after acquisition.
+            with patch("cipool.db.time.monotonic", side_effect=[10, 10, 10, 12]):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "timed out"):
+                    with db.write_guard(timeout=1):
+                        self.fail("an expired guard must not be yielded")
+            outside.execute("BEGIN IMMEDIATE")
+            outside.execute("ROLLBACK")
+            db.close()
+
     def test_preview_and_apply_uses_only_approved_roles_and_repositories(self):
         approved = self.preview(WRITE, READ)
         self.assertEqual(approved.display(), {"recipient": RECIPIENT, "grants": [
@@ -732,6 +749,17 @@ class Access(unittest.TestCase):
         self.assertEqual(puts, [f"/repos/{READ['repo']}/collaborators/{RECIPIENT}"])
         self.assertIn(f"PUT {puts[0]}".encode(), received)
 
+    def test_complete_invitation_body_without_chunk_trailer_is_unconfirmed(self):
+        invite = {"id": 9, "repository": self.repos[READ["repo"]], "invitee": self.transport.recipient,
+                  "permissions": "read"}
+        raw = (b"HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\n\r\n" +
+               f"{len(json.dumps(invite).encode()):x}\r\n".encode() + json.dumps(invite).encode() + b"\r\n0\r\n")
+        results, puts, received = self.apply_with_truncated_reply(raw, READ, WRITE)
+        self.assertEqual([row["outcome"] for row in results], ["unconfirmed", "skipped"])
+        self.assertEqual(results[0]["detail"], "HTTP 201 GitHub response was incomplete")
+        self.assertEqual(puts, [f"/repos/{READ['repo']}/collaborators/{RECIPIENT}"])
+        self.assertIn(f"PUT {puts[0]}".encode(), received)
+
     def test_truncated_429_pauses_next_grant_for_same_credential(self):
         second = READ | {"repo": "alice/extra", "github_id": 103}
         add_repo(self.db, second["repo"])
@@ -748,6 +776,26 @@ class Access(unittest.TestCase):
         self.assertTrue(all("private-body" not in row["detail"] for row in results))
         self.assertEqual(puts, [f"/repos/{READ['repo']}/collaborators/{RECIPIENT}"])
         self.assertIn(f"PUT {puts[0]}".encode(), received)
+
+    def test_rate_limit_on_one_credential_does_not_block_independent_later_grant(self):
+        second = READ | {"repo": "alice/extra", "github_id": 103}
+        third = WRITE | {"repo": "carol/tools", "github_id": 104}
+        self.db.x("INSERT INTO owners(login, enabled) VALUES('carol', 1)")
+        for grant, owner_id, owner_type in ((second, 10, "Organization"), (third, 40, "Organization")):
+            add_repo(self.db, grant["repo"])
+            self.db.x("UPDATE repos SET github_id=? WHERE full_name=?", (grant["github_id"], grant["repo"]))
+            self.repos[grant["repo"]] = {
+                "id": grant["github_id"], "full_name": grant["repo"], "private": True, "archived": False,
+                "visibility": "private", "owner": {"id": owner_id, "login": grant["repo"].split("/")[0],
+                                                        "type": owner_type},
+            }
+        with patch("cipool.github.time.time", return_value=1000):
+            results, puts, _ = self.apply_with_truncated_reply(
+                b"HTTP/1.1 429 X\r\nContent-Length: 100\r\nRetry-After: 47\r\n\r\nprivate-body",
+                READ, second, third)
+        self.assertEqual([row["outcome"] for row in results], ["failed", "skipped", "invited"])
+        self.assertEqual(puts, [f"/repos/{READ['repo']}/collaborators/{RECIPIENT}",
+                                f"/repos/{third['repo']}/collaborators/{RECIPIENT}"])
 
     def test_204_with_verified_role_is_a_direct_grant(self):
         def grant_directly(name, permission, role_name, user_id, push):

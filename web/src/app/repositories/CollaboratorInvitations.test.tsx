@@ -224,9 +224,9 @@ describe("optional collaborator invitations", () => {
     expect(toCheck).toHaveTextContent("bob/worker");
     expect(toCheck).not.toHaveTextContent("alice/api");
     expect(button("Start another invitation batch")).toBeDisabled();
-    expect(sessionStorage.getItem(unconfirmedSessionKey)).toBe(
-      JSON.stringify({ recipient: "main-user", repositories: ["bob/worker"] }),
-    );
+    expect(JSON.parse(sessionStorage.getItem(unconfirmedSessionKey) ?? "null")).toMatchObject({
+      recipient: "main-user", repositories: ["bob/worker"],
+    });
   });
 
   it("displays a scope conflict and discards the spent preview", async () => {
@@ -294,7 +294,7 @@ describe("optional collaborator invitations", () => {
     await userEvent.click(button("Send invitations"));
     expect(await screen.findByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
     const saved = sessionStorage.getItem(unconfirmedSessionKey);
-    expect(saved).toBe(JSON.stringify({ recipient: "main-user", repositories: ["alice/api", "bob/worker"] }));
+    expect(JSON.parse(saved ?? "null")).toMatchObject({ recipient: "main-user", repositories: ["alice/api", "bob/worker"] });
     expect(saved).not.toContain("preview-token");
 
     first.unmount();
@@ -324,6 +324,50 @@ describe("optional collaborator invitations", () => {
     expect(await screen.findByRole("list", { name: "Invitation results" })).toHaveTextContent("Access granted");
     expect(button("Start another invitation batch")).toBeDisabled();
   });
+
+  it.each(["success", "unconfirmed"] as const)(
+    "does not let an older %s apply replace a newer batch record", async (olderOutcome) => {
+      const first = render(<CollaboratorInvitations />);
+      await review();
+      let finishOlder!: (response: Response) => void;
+      vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>((resolve) => { finishOlder = resolve; }));
+      await userEvent.click(button("Send invitations"));
+      first.unmount();
+
+      const second = render(<CollaboratorInvitations />);
+      expect(await screen.findByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
+      await userEvent.click(button("Acknowledge unconfirmed result"));
+      controller.routes[path] = { body: candidates };
+      await review();
+      let finishNewer!: (response: Response) => void;
+      vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>((resolve) => { finishNewer = resolve; }));
+      await userEvent.click(button("Send invitations"));
+      const newerRecord = JSON.parse(sessionStorage.getItem(unconfirmedSessionKey) ?? "null");
+      expect(newerRecord.batchId).toBeTruthy();
+
+      if (olderOutcome === "success") {
+        finishOlder(new Response(JSON.stringify({ results: [
+          { repo: "alice/api", role: "read", outcome: "granted" },
+          { repo: "bob/worker", role: "write", outcome: "invited", invitation: 12 },
+        ] }), { status: 200 }));
+      } else {
+        finishOlder(new Response("<html>Unavailable</html>", {
+          status: 503, headers: { "Content-Type": "text/html" },
+        }));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(JSON.parse(sessionStorage.getItem(unconfirmedSessionKey) ?? "null")).toEqual(newerRecord);
+
+      finishNewer(new Response("<html>Unavailable</html>", {
+        status: 503, headers: { "Content-Type": "text/html" },
+      }));
+      expect(await screen.findByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
+      expect(JSON.parse(sessionStorage.getItem(unconfirmedSessionKey) ?? "null")).toMatchObject({
+        batchId: newerRecord.batchId, recipient: "main-user", repositories: ["alice/api", "bob/worker"],
+      });
+      second.unmount();
+    },
+  );
 
   it.each(["success", "unconfirmed"] as const)(
     "does not steal Search repositories focus when an apply finishes (%s)", async (outcome) => {
