@@ -252,6 +252,57 @@ describe("optional collaborator invitations", () => {
     expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
   });
 
+  it("keeps the unconfirmed warning if loading another batch fails", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    vi.mocked(fetch).mockRejectedValueOnce(new TypeError("apply response lost"));
+    await userEvent.click(button("Send invitations"));
+    expect(await screen.findByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
+
+    vi.mocked(fetch).mockRejectedValueOnce(new TypeError("candidate request failed"));
+    await userEvent.click(button("Start another invitation batch"));
+
+    expect(await screen.findByText("Could not complete the request. Try again.")).toBeVisible();
+    expect(screen.getByText(UNCONFIRMED_INVITATION_RESULT)).toBeVisible();
+  });
+
+  it.each(["success", "unconfirmed"] as const)(
+    "does not steal Search repositories focus when an apply finishes (%s)", async (outcome) => {
+      render(<>
+        <input type="search" aria-label="Search repositories" />
+        <CollaboratorInvitations />
+      </>);
+      await review();
+      const dispatch = vi.mocked(fetch).getMockImplementation();
+      if (!dispatch) throw new Error("The fake controller fetch handler is missing.");
+      let finishApply!: (response: Response) => void;
+      const applyResponse = new Promise<Response>((resolve) => { finishApply = resolve; });
+      vi.mocked(fetch).mockImplementationOnce((input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.action === "apply") return applyResponse;
+        return dispatch(input, init);
+      });
+
+      await userEvent.click(button("Send invitations"));
+      expect(await screen.findByText("Working…")).toBeVisible();
+      const search = screen.getByRole("searchbox", { name: "Search repositories" });
+      search.focus();
+      if (outcome === "success") {
+        finishApply(new Response(JSON.stringify({ results: [
+          { repo: "alice/api", role: "read", outcome: "granted" },
+          { repo: "bob/worker", role: "write", outcome: "invited", invitation: 12 },
+        ] }), { status: 200 }));
+        await screen.findByRole("list", { name: "Invitation results" });
+      } else {
+        finishApply(new Response("<html>Unavailable</html>", {
+          status: 503, headers: { "Content-Type": "text/html" },
+        }));
+        await screen.findByText(UNCONFIRMED_INVITATION_RESULT);
+      }
+      expect(search).toHaveFocus();
+    },
+  );
+
   it("reports an unrecognized apply result as unconfirmed", async () => {
     render(<CollaboratorInvitations />);
     await review();

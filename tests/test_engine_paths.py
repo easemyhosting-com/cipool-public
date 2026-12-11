@@ -1825,6 +1825,25 @@ class Discovery(unittest.TestCase):
         # a failed token check must not mark that owner's repos inaccessible
         self.assertEqual(db.one("SELECT accessible FROM repos WHERE full_name='carol/kept'")["accessible"], 1)
 
+    def test_repository_owner_type_confirms_org_when_installations_are_unavailable(self):
+        e, db, _, _ = make_engine()
+        e.cfg["auto_enable_private"] = True
+        e.gh.tokens.accounts = lambda: ["org"]
+        e.gh.check_token = lambda _login: (200, "")
+        e.gh.list_repos = lambda _login: [{
+            "owner": {"login": "org", "type": "Organization"},
+            "full_name": "org/private", "name": "private", "private": True,
+            "id": 81, "archived": False,
+        }]
+
+        e.discover()
+
+        self.assertEqual(db.one("SELECT account_type FROM owners WHERE login='org'")["account_type"], "organization")
+        self.assertEqual(db.one("SELECT enabled FROM repos WHERE full_name='org/private'")["enabled"], 0)
+        db.x("UPDATE repos SET enabled=1 WHERE full_name='org/private'")
+        from cipool.access import candidates
+        self.assertEqual(candidates(db, "main-user")["repositories"][0]["roles"], ["read", "write"])
+
 
 class TokenFailureReasons(unittest.TestCase):
     """SIMULATED: a fake token source and GitHub transport drive the real GH.check_token and Engine._discover."""
