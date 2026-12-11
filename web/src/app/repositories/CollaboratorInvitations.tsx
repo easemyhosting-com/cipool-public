@@ -23,12 +23,20 @@ const OUTCOME_LABEL = {
 };
 const UNCONFIRMED_SESSION_KEY = "cipool.unconfirmedCollaboratorInvitation";
 
+function newBatchId() {
+  return globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 function readUnconfirmed(): UnconfirmedInvitation | undefined {
   try {
     const raw = window.sessionStorage.getItem(UNCONFIRMED_SESSION_KEY);
     if (!raw) return undefined;
     const parsed = UnconfirmedInvitationSchema.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : undefined;
+    if (!parsed.success) return undefined;
+    if (parsed.data.batchId) return parsed.data as UnconfirmedInvitation;
+    const migrated = { ...parsed.data, batchId: newBatchId() };
+    window.sessionStorage.setItem(UNCONFIRMED_SESSION_KEY, JSON.stringify(migrated));
+    return migrated;
   } catch {
     return undefined;
   }
@@ -36,17 +44,24 @@ function readUnconfirmed(): UnconfirmedInvitation | undefined {
 
 function saveUnconfirmed(record: UnconfirmedInvitation) {
   try {
+    const current = readUnconfirmed();
+    if (current && current.batchId !== record.batchId) return false;
     window.sessionStorage.setItem(UNCONFIRMED_SESSION_KEY, JSON.stringify(record));
+    return true;
   } catch {
     // Keep the in-memory warning if browser storage is unavailable.
+    return false;
   }
 }
 
-function clearUnconfirmed() {
+function clearUnconfirmed(batchId: string) {
   try {
+    if (readUnconfirmed()?.batchId !== batchId) return false;
     window.sessionStorage.removeItem(UNCONFIRMED_SESSION_KEY);
+    return true;
   } catch {
     // Acknowledgement still clears the in-memory warning if browser storage is unavailable.
+    return false;
   }
 }
 
@@ -97,7 +112,7 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
     else panelHeading.current?.focus();
   }, [unconfirmed]);
 
-  async function run(work: () => Promise<void>, applying?: InvitationPreview) {
+  async function run(work: () => Promise<void>, applying?: UnconfirmedInvitation & { batchId: string }) {
     setBusy(true);
     setError("");
     setNotice("");
@@ -105,13 +120,16 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
       await work();
     } catch (caught) {
       if (caught instanceof ApiError) {
-        if (applying) clearUnconfirmed();
+        if (applying) clearUnconfirmed(applying.batchId);
         setError(caught.message);
       } else {
         if (applying) {
-          const record = { recipient: applying.recipient, repositories: applying.grants.map(({ repo }) => repo) };
-          saveUnconfirmed(record);
-          setUnconfirmed(record);
+          // The batch record was written before the request. Keep it only if this attempt still owns the key.
+          const existing = readUnconfirmed();
+          if (!existing || existing.batchId === applying.batchId) {
+            saveUnconfirmed(applying);
+            setUnconfirmed(applying);
+          }
         }
         else setError("Could not complete the request. Try again.");
       }
@@ -202,21 +220,25 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
         </ul>
         {step.kind === "review" ? (
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="primary" disabled={busy || step.cancelRequested} onClick={() => void run(async () => {
-              setStep({ kind: "submitted", approved });
-              saveUnconfirmed({ recipient: approved.recipient, repositories: approved.grants.map(({ repo }) => repo) });
-              const report = await api.applyInvitations(approved);
-              const repositories = report.results.filter(({ outcome }) => outcome === "unconfirmed").map(({ repo }) => repo);
-              if (repositories.length) {
-                const record = { recipient: approved.recipient, repositories };
-                saveUnconfirmed(record);
-                setUnconfirmed(record);
-              } else {
-                clearUnconfirmed();
-                setUnconfirmed(undefined);
-              }
-              setStep({ kind: "results", approved, report });
-            }, approved)}>Send invitations</Button>
+            <Button size="sm" variant="primary" disabled={busy || step.cancelRequested} onClick={() => {
+              const batchId = newBatchId();
+              const submittedRecord = {
+                batchId, recipient: approved.recipient, repositories: approved.grants.map(({ repo }) => repo),
+              };
+              void run(async () => {
+                setStep({ kind: "submitted", approved });
+                saveUnconfirmed(submittedRecord);
+                const report = await api.applyInvitations(approved);
+                const repositories = report.results.filter(({ outcome }) => outcome === "unconfirmed").map(({ repo }) => repo);
+                if (repositories.length) {
+                  const record = { batchId, recipient: approved.recipient, repositories };
+                  const saved = saveUnconfirmed(record);
+                  const current = readUnconfirmed();
+                  if (saved || !current || current.batchId === batchId) setUnconfirmed(record);
+                } else if (clearUnconfirmed(batchId)) setUnconfirmed(undefined);
+                setStep({ kind: "results", approved, report });
+              }, submittedRecord);
+            }}>Send invitations</Button>
             <Button size="sm" disabled={busy} onClick={() => void run(async () => {
               setStep({ ...step, cancelRequested: true });
               try {
@@ -286,7 +308,7 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
           </Banner>
           <Button size="sm" onClick={() => {
             acknowledged.current = true;
-            clearUnconfirmed();
+            clearUnconfirmed(unconfirmed.batchId ?? "");
             setUnconfirmed(undefined);
           }}>Acknowledge unconfirmed result</Button>
         </div>

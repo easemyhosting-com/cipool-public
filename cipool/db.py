@@ -263,6 +263,8 @@ class DB:
                 if self._mem is None:
                     c.execute(f"PRAGMA busy_timeout={max(1, int(attempt * 1000))}")
                 c.execute("BEGIN IMMEDIATE")
+                if time.monotonic() >= deadline:
+                    raise sqlite3.OperationalError("database write guard timed out")
             except sqlite3.OperationalError as error:
                 self._end_guard(c)
                 if getattr(error, "sqlite_errorcode", 0) & 0xFF != sqlite3.SQLITE_BUSY:

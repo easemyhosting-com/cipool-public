@@ -23,6 +23,7 @@ export const InvitationResultsSchema = z.object({
   ])),
 });
 export const UnconfirmedInvitationSchema = z.object({
+  batchId: z.string().optional(),
   recipient: z.string().regex(/^(?=.{1,39}$)[a-zA-Z0-9][a-zA-Z0-9-]{0,38}(?:_[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*)?$/i),
   repositories: z.array(z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,100}$/))
     .min(1).max(5),

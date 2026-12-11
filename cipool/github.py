@@ -12,6 +12,7 @@ import urllib.request, urllib.error, urllib.parse
 from pathlib import Path
 
 API = "https://api.github.com"
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 
 
 _MAX_GH_RUNNER_WORKERS = 4  # concurrent custom `gh auth token` runner calls bounded by a deadline
@@ -323,6 +324,17 @@ class _DeadlineResponse(http.client.HTTPResponse):
     def __init__(self, sock, *args, deadline, cap, **kwargs):
         super().__init__(_DeadlineSocket(sock, deadline, cap), *args, **kwargs)
 
+    def _read_and_discard_trailer(self):
+        # CPython accepts EOF in place of the final blank line. A write response is not complete without it.
+        while True:
+            line = self.fp.readline(http.client._MAXLINE + 1)
+            if len(line) > http.client._MAXLINE:
+                raise http.client.LineTooLong("trailer line")
+            if line in (b"\r\n", b"\n"):
+                return
+            if not line:
+                raise http.client.IncompleteRead(b"")
+
 
 _MAX_SETUP_WORKERS = 8
 _setup_workers = 0
@@ -601,12 +613,32 @@ class _DeadlineHTTPS(urllib.request.HTTPSHandler):
 
 
 def _read_response(response, deadline=None):
-    """Read a whole response body. With a deadline the response must come from a _DeadlineConnection."""
+    """Read a bounded whole response body. Deadline-bound responses use a _DeadlineConnection."""
     if response is None:
         return b""
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError("GitHub request deadline reached")
-    return response.read()
+    headers = getattr(response, "headers", None)
+    content_length = headers.get("Content-Length") if headers is not None else None
+    declared = None
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except (TypeError, ValueError):
+            # Invalid lengths are rejected by http.client while reading; do not treat them as zero here.
+            pass
+        else:
+            if declared > _MAX_RESPONSE_BYTES:
+                raise ValueError("GitHub response exceeded the size limit")
+    if isinstance(response, (http.client.HTTPResponse, urllib.error.HTTPError)):
+        body = response.read(_MAX_RESPONSE_BYTES + 1)
+    else:  # injected test transports may expose a minimal file-like response
+        body = response.read()
+    if len(body) > _MAX_RESPONSE_BYTES:
+        raise ValueError("GitHub response exceeded the size limit")
+    if declared is not None and len(body) < declared:
+        raise http.client.IncompleteRead(body, declared - len(body))
+    return body
 
 
 # Connection, timeout and framing failures (truncated body, bad chunk size). Messages stay fixed: never a body.
@@ -634,8 +666,8 @@ def _urllib_transport(method, url, headers, body, *, timeout=REQUEST_TIMEOUT_SEC
             return r.status, dict(r.headers), body
     except urllib.error.HTTPError as e:
         try:
-            with e:  # HTTPError wraps the response: read its body from e.fp, keep its status and headers
-                return e.code, dict(e.headers or {}), _read_response(e.fp, deadline)
+            with e:  # HTTPError wraps the response: keep its status and headers while reading the body
+                return e.code, dict(e.headers or {}), _read_response(e, deadline)
         except _TRANSPORT_ERRORS:
             # Preserve that the body was incomplete. A truncated 403 must take
             # the conservative rate-limit path even when it lacks headers.

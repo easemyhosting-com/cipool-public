@@ -547,6 +547,19 @@ class DeadlineTransport(unittest.TestCase):
                                                      deadline=time.monotonic() + 40)
         self.assertEqual((status, data), (201, {"id": 9}))
 
+    def test_oversized_responses_are_rejected_before_json_parsing(self):
+        with patch.object(gh_mod, "_MAX_RESPONSE_BYTES", 16):
+            for headers, body in ((["Content-Length: 17"], b"x" * 17),
+                                  (["Transfer-Encoding: chunked"], b"11\r\n" + b"x" * 17 + b"\r\n0\r\n\r\n")):
+                with self.subTest(headers=headers):
+                    self.serve(lambda s, c, headers=headers, body=body:
+                               (s.request(c), c.sendall(reply(201, body, headers))))
+                    with self.assertRaises(GHError) as caught:
+                        self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: True,
+                                                      deadline=time.monotonic() + 40)
+                    self.assertEqual((caught.exception.status, str(caught.exception)),
+                                     (201, "HTTP 201 GitHub response was incomplete"))
+
     def test_http_errors_keep_status_and_hide_the_body(self):
         self.serve(lambda s, c: (s.request(c), c.sendall(reply(404, self.SECRET, ["X-RateLimit-Remaining: 7"]))))
         gh = self.gh()

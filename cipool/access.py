@@ -8,7 +8,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-from .github import GHError, NotSent, WriteRefused, write_budget_seconds
+from .github import GHError, NotSent, RateLimited, WriteRefused, write_budget_seconds
 
 ROLES = {"read": "pull", "write": "push"}
 MAX_GRANTS = 5
@@ -289,23 +289,28 @@ def _apply(gh, db, main, approved, stopping, deadline, gate, limit):
     blocked = None
     for grant in approved.grants:
         result = {"repo": grant.repo, "role": grant.role}
+        check_deadline = deadline - required
         if blocked is None and time.monotonic() >= deadline:
             blocked = f"Invitation apply exceeded its {limit}-second time limit."
         if blocked is None and stopping():
             blocked = "The controller is stopping."
-        if blocked is None:
+        if blocked is None and time.monotonic() >= check_deadline:
+            result.update(outcome="skipped", detail=f"Invitation apply stopped with less than {required} seconds remaining.")
+        if blocked is None and "outcome" not in result:
             try:
                 # The full batch passed preflight. Recheck this grant before its own request too.
                 identity = _identity(gh, grant.repo, grant.owner, grant.github_id, approved.recipient,
-                                     deadline=deadline)
+                                     deadline=check_deadline)
                 if identity != (grant.owner_id, grant.owner_type, approved.recipient_id):
                     raise ValueError("GitHub repository owner or recipient identity changed.")
-                _check_no_access(gh, grant, approved.recipient, approved.recipient_id, deadline=deadline)
+                _check_no_access(gh, grant, approved.recipient, approved.recipient_id, deadline=check_deadline)
                 # The repository can become public or internal during the checks above, so confirm it is private last.
-                _private_repo(gh, grant.repo, grant.owner, grant.github_id, deadline=deadline)
+                _private_repo(gh, grant.repo, grant.owner, grant.github_id, deadline=check_deadline)
+            except RateLimited as error:
+                result.update(outcome="skipped", detail=str(error))
             except (GHError, ValueError) as error:
                 blocked = f"Invitation scope could not be confirmed. {error}"
-        if blocked is None:
+        if blocked is None and "outcome" not in result:
             try:
                 # GitHub offers no create-only or conditional collaborator write, so a grant added after the last
                 # check above can still be replaced by this PUT. This residual risk is recorded in ROADMAP.md.
