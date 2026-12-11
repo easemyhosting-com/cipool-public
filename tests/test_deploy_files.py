@@ -170,6 +170,10 @@ def compose_tailscale_image():
                      re.M).group(1)
 
 
+def docker_tailscale_cli_image():
+    return re.search(r"^FROM (tailscale/tailscale:\S+) AS tailscale$", read("..", "Dockerfile"), re.M).group(1)
+
+
 class KubernetesTailscaleSources(unittest.TestCase):
     """Checks on the component's files; they need no kubectl."""
 
@@ -181,6 +185,7 @@ class KubernetesTailscaleSources(unittest.TestCase):
     def test_sidecar_image_matches_compose_pin(self):
         image = compose_tailscale_image()
         self.assertRegex(image, r"@sha256:[0-9a-f]{64}$")
+        self.assertEqual(image, docker_tailscale_cli_image())
         self.assertIn(f"image: {image}\n", read(*COMPONENT, "sidecar.yaml"))
 
     def test_base_does_not_include_the_component(self):
