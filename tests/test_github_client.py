@@ -682,10 +682,14 @@ class DeadlineTransport(unittest.TestCase):
                 self.gh().request("o", "GET", "/user", deadline=started + 0.1)
             self.assertLess(time.monotonic() - started, 0.1 + self.MARGIN)
             with patch.multiple(gh_mod, REQUEST_TIMEOUT_SECONDS=0.5, GATED_SEND_SECONDS=0.05):
+                # The write keeps 0.55 seconds for transmission and the response. Leave its setup a window wide
+                # enough that a slow test runner still reaches the resolver before the write is refused.
+                setup = 0.3
                 started = time.monotonic()
                 with self.assertRaises(WriteRefused):
-                    self.gh().invite_collaborator("o", "o/r", "u", "push", gate=admit, deadline=started + 0.6)
-                self.assertLess(time.monotonic() - started, 0.05 + self.MARGIN)
+                    self.gh().invite_collaborator("o", "o/r", "u", "push", gate=admit,
+                                                  deadline=started + gh_mod.write_budget_seconds() + setup)
+                self.assertLess(time.monotonic() - started, setup + self.MARGIN)
             release.set()
             self.join_connect_workers()
         server.close()

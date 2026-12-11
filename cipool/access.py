@@ -12,7 +12,10 @@ from .github import GHError, NotSent, WriteRefused, write_budget_seconds
 
 ROLES = {"read": "pull", "write": "push"}
 MAX_GRANTS = 10
-MAX_APPLY_SECONDS = 75
+MAX_APPLY_SECONDS = 75  # for one grant; each further grant adds APPLY_SECONDS_PER_GRANT
+# About one second for each of the four serial GitHub reads a selected repository needs in the preflight. With
+# MAX_GRANTS the apply budget stays at 111 seconds, under the dashboard's 120-second apply request timeout.
+APPLY_SECONDS_PER_GRANT = 4
 MAX_PREVIEW_SECONDS = 75
 PREVIEW_TTL = 300
 MAX_PREVIEWS = 64
@@ -169,11 +172,17 @@ def apply(gh, db, main, approved, *, stopping=lambda: False, gate=None):
     """Send the approved invitations. The optional controller gate yields admission and holds its send lock through
     transmission. Once drain starts, the gate refuses new sends while shutdown waits for any admitted transmission."""
     gate = gate if gate is not None else contextlib.nullcontext(True)
-    deadline = time.monotonic() + MAX_APPLY_SECONDS
+    limit = apply_seconds(len(approved.grants))
+    deadline = time.monotonic() + limit
     with _batch_operation(db) as acquired:
         if not acquired:
             raise ScopeChanged("Another invitation batch is in progress. Review a new preview.")
-        return _apply(gh, db, main, approved, stopping, deadline, gate)
+        return _apply(gh, db, main, approved, stopping, deadline, gate, limit)
+
+
+def apply_seconds(grants):
+    """The apply time limit for a batch, which grows with the serial GitHub reads its preflight makes."""
+    return MAX_APPLY_SECONDS + max(0, grants - 1) * APPLY_SECONDS_PER_GRANT
 
 
 def _granted(gh, grant, recipient, expected_recipient_id, deadline):
@@ -216,17 +225,18 @@ def _batch_operation(db):
         operation.__exit__(None, None, None)
 
 
-def _apply(gh, db, main, approved, stopping, deadline, gate):
+def _apply(gh, db, main, approved, stopping, deadline, gate, limit):
     selection = [{"repo": grant.repo, "role": grant.role, "github_id": grant.github_id}
                  for grant in approved.grants]
+    write_budget = write_budget_seconds()
+    # The preflight stops early enough to leave the first grant's own checks and its send reserve.
+    preflight_deadline = deadline - write_budget - APPLY_SECONDS_PER_GRANT
     try:
-        current = preview(gh, db, main, selection, deadline=deadline)
+        current = preview(gh, db, main, selection, deadline=preflight_deadline)
     except (ValueError, GHError, sqlite3.Error) as error:
         raise ScopeChanged(f"Invitation scope could not be confirmed. No invitations sent. {error}") from error
     if current != approved:
         raise ScopeChanged("Invitation scope changed. No invitations sent. Review a new preview.")
-
-    write_budget = write_budget_seconds()
 
     def may_send():
         return not stopping() and deadline - time.monotonic() >= write_budget
@@ -272,7 +282,7 @@ def _apply(gh, db, main, approved, stopping, deadline, gate):
     for grant in approved.grants:
         result = {"repo": grant.repo, "role": grant.role}
         if blocked is None and time.monotonic() >= deadline:
-            blocked = f"Invitation apply exceeded its {MAX_APPLY_SECONDS}-second time limit."
+            blocked = f"Invitation apply exceeded its {limit}-second time limit."
         if blocked is None and stopping():
             blocked = "The controller is stopping."
         if blocked is None:
