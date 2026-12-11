@@ -40,10 +40,11 @@ On a host install without containers, use `cipool` directly instead of `cip`.
 
 **On Kubernetes,** items 1-3 above do not apply. Follow the [Kubernetes guide](guides/controller-kubernetes.md)
 instead: the SSH key and `known_hosts` go in the `cipool-ssh` Secret, token files in `cipool-tokens`, and the
-Tailscale key in `cipool-tailscale-auth`. Define the helper against the pod:
+Tailscale key in `cipool-tailscale-auth`. Define the helper against the pod. The `-i` flag forwards input for
+the `cip access apply` confirmation prompt.
 
 ```sh
-cip() { kubectl -n cipool exec deployment/cipool -c cipool -- cipool "$@"; }
+cip() { kubectl -n cipool exec -i deployment/cipool -c cipool -- cipool "$@"; }
 ```
 
 Where a later section says to seed the private volume or runs `docker compose`, use the Kubernetes step it links to:
@@ -128,7 +129,7 @@ Reference: [GitHub App setup](GITHUB_APP.md). Guide: [GitHub App and billing](gu
      organization Administration read. Repository permissions apply only to repositories selected by this account
      owner. Personal billing's `Plan: read` is a separate user authorization, shown at the billing step below.
    - Repository Administration read and write is required. GitHub only lets an App create a repository's
-     just-in-time runners with it, and the collaborator-access feature uses it to invite your main account.
+     just-in-time runners with it. The optional collaborator invitation action also uses it.
      Without it, runner creation fails, jobs stay on GitHub-hosted runners, and nothing is pooled. Repository
      access and billing reads still work. `cip app install` prints the same explanation.
 3. `cip app status` lists one installation per account with `repository_selection: selected`, and its type.
@@ -279,6 +280,54 @@ create a dedicated Docker network on every worker, with firewall rules that let 
 on public addresses, and set `network` to its name. CIPool does not create either for you. Verify the effective
 policy with the [CLI egress probe](REFERENCE.md#worker-egress-probe). Run the canary with
 both on, because some jobs break under a read-only root ([Runner hardening](DOCKER.md#runner-hardening)).
+
+## Optional collaborator invitations
+
+Set the top-level `main_account` to the GitHub login that should receive invitations, then open **Repositories**
+and select **Choose repositories** under **Collaborator invitations**. You can complete setup and run CIPool
+without setting a main account.
+
+1. Choose a role for each repository you want to invite the main account to. The list comes from currently enabled,
+   accessible, private, unarchived repositories with a recorded GitHub ID and an enabled owner. Select **Read** or
+   **Write** for an organization repository. When the saved owner type is missing or stale, Read may appear for a
+   personal repository; the live preview checks the owner type and refuses that role. GitHub only supports **Write**
+   for invitations to personal repositories.
+2. Select **Preview invitations** and review the recipient and each repository-role pair. CIPool checks current
+   access and pending invitations in GitHub. If the recipient already has access or a pending invitation, review
+   that repository in GitHub before trying again.
+3. Choose **Cancel** to discard the preview, or **Send invitations** to approve the displayed batch. CIPool rechecks
+   the entire batch before sending any invitation. The dashboard preview is single-use and expires after five
+   minutes. If scope has changed, start a fresh selection. If the recipient is a member of a repository's
+   organization or an Enterprise Managed User in the same enterprise, GitHub grants access immediately instead of sending an invitation. CIPool reports the approved access as granted and does not claim this request created it.
+4. Review each result:
+   - **Invited, awaiting acceptance**: GitHub created an invitation. Sign in to GitHub as the recipient and check
+     the repository and role before accepting.
+   - **Access granted**: GitHub gave access directly, and CIPool confirmed the recipient now has the approved role.
+     There is nothing to accept.
+   - **Unconfirmed**: CIPool could not confirm what GitHub did, for example after a lost response, a server error,
+     an invitation that did not match the approved repository, recipient and role, or access it could not verify
+     after a 204. Check pending invitations and access in GitHub before retrying. CIPool sends nothing more from the
+     batch and marks the rest as skipped.
+   - **Failed**: CIPool could not send the request, or GitHub refused it. Nothing was written. Use the result detail
+     to identify the cause. The batch continues with the next repository.
+   - **Skipped**: an earlier result, timeout, stop or failed scope check prevented this repository from being sent.
+     Nothing was granted for it.
+
+Confirming this action writes to GitHub even when routing is in dry run. Preview checks have a 75-second budget.
+Apply has 75 to 115 seconds, depending on batch size, with up to five repositories. Time spent at the CLI's
+`INVITE` prompt is outside both budgets. Each send requires at least 40 seconds in the apply budget. The reserve
+covers 5 seconds for transmission, 30 for the response, and 5 to verify a direct grant.
+If scope times out before the first send, the dashboard returns HTTP 409 with no invitation sent. If a later check
+times out after earlier results, the dashboard reports those results and marks unsent repositories as skipped.
+If a sent request times out before GitHub confirms it, that repository is unconfirmed. The dashboard keeps the
+recipient and affected repositories in this browser tab's session storage until you acknowledge the result, including
+after a reload in the same tab. It does not store the preview token. Check GitHub before starting another batch.
+
+A stopping controller refuses new dashboard previews and applies. The stop grace period (`stop_grace_s`) bounds how
+long it waits for an admitted send and for active dashboard applies to report. If shutdown interrupts an apply
+before its results reach the dashboard, check GitHub for pending invitations and verify the recipient's repository
+access before retrying. CLI applies do not receive the controller's drain state or send gate, so stop or wait for
+separate CLI batches before stopping the controller. See [the command reference](REFERENCE.md#collaborator-invitations).
 
 ## Troubleshooting
 

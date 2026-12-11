@@ -1,5 +1,10 @@
 import type { z } from "zod";
 import {
+  InvitationCandidatesSchema, InvitationPreviewSchema, InvitationResultsSchema, UNCONFIRMED_INVITATION_RESULT,
+  validateInvitationResults,
+  type InvitationPreview, type InvitationSelection,
+} from "./collaborator-invitations";
+import {
   AppStartSchema,
   BillingStartSchema,
   CheckMachineSchema,
@@ -31,6 +36,7 @@ const TIMEOUT_MS = 8000;
 const WORKER_CHECK_TIMEOUT_MS = 35000;
 const BOOTSTRAP_TIMEOUT_MS = 15000;
 const LIVE_CHECK_TIMEOUT_MS = 180000;
+const INVITATIONS_TIMEOUT_MS = 120_000;
 
 export function liveReadinessError(error: unknown) {
   if (
@@ -45,9 +51,8 @@ export function liveReadinessError(error: unknown) {
   return LiveReadinessSchema.safeParse(error.body.readiness).data ?? null;
 }
 
-function errorMessage(body: unknown, status: number): string {
+function controllerErrorMessage(body: unknown): string | undefined {
   if (body && typeof body === "object" && "error" in body && typeof body.error === "string") return body.error;
-  return `Request failed (HTTP ${status})`;
 }
 
 async function request<S extends z.ZodType>(path: string, schema: S, init?: RequestInit, timeoutMs = TIMEOUT_MS): Promise<z.infer<S>> {
@@ -58,7 +63,7 @@ async function request<S extends z.ZodType>(path: string, schema: S, init?: Requ
   } catch {
     body = null;
   }
-  if (!response.ok) throw new ApiError(errorMessage(body, response.status), response.status, body);
+  if (!response.ok) throw new ApiError(controllerErrorMessage(body) ?? `Request failed (HTTP ${response.status})`, response.status, body);
   const parsed = schema.safeParse(body);
   if (!parsed.success) throw new ApiError("The controller sent a response this dashboard doesn't understand.", response.status);
   return parsed.data;
@@ -129,6 +134,24 @@ export const api = {
   enableMachine: ({ name, slots }: { name: string; slots: number }) => post("machine", { name, enabled: true, slots }, OkSchema),
   /** One validated change to a worker; the controller applies all fields or none. */
   setMachine: (name: string, changes: MachineChanges) => post("machine", { name, ...changes }, OkSchema),
+  invitationCandidates: () => request("/api/v1/collaborator-invitations", InvitationCandidatesSchema),
+  previewInvitations: (grants: InvitationSelection[]) =>
+    post("collaborator-invitations", { grants }, InvitationPreviewSchema, INVITATIONS_TIMEOUT_MS),
+  applyInvitations: async (approved: InvitationPreview) => {
+    try {
+      const report = await post("collaborator-invitations", { action: "apply", preview: approved.preview },
+        InvitationResultsSchema, INVITATIONS_TIMEOUT_MS);
+      return validateInvitationResults(approved, report);
+    } catch (error) {
+      // Only the controller's own refusals (400, 409) are known to come before any send. Any other failure, including a
+      // gateway's JSON 502 or 504, may follow an accepted grant, so it keeps the unconfirmed-result warning.
+      if (error instanceof ApiError && (error.status === 400 || error.status === 409)
+        && controllerErrorMessage(error.body) !== undefined) throw error;
+      throw new Error(UNCONFIRMED_INVITATION_RESULT, { cause: error });
+    }
+  },
+  cancelInvitations: (preview: string) =>
+    post("collaborator-invitations", { action: "cancel", preview }, OkSchema),
   setRepo: (fullName: string, changes: RepoChanges) => post("repo", { full_name: fullName, ...changes }, RepoSaveSchema),
   /** Read-only on GitHub: verifies the repository ID and CI_RUNNER, then clears a blocked hosted recovery without re-admitting. */
   confirmHosted: (fullName: string, githubId: number | null) =>

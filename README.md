@@ -26,7 +26,11 @@ future open-core and SaaS evaluation.
 Current limits:
 
 - **Dry run is the verified path.** In dry run CIPool reads usage, checks workers and shows what it would do, but
-  starts no runners and writes no repository variables. Dry run has been verified on real GitHub accounts and Linux workers.
+  starts no runners and writes no repository variables. Explicit confirmation still sends a real GitHub invitation
+  in dry run, or grants access directly to members of the repository's organization and same-enterprise Enterprise
+  Managed Users. The CLI and dashboard report either the invitation or the access CIPool verified. A direct grant
+  confirms only that the recipient now has the approved role, which can predate the request. Dry run has been verified on real GitHub accounts and
+  Linux workers. Invitation and direct-grant behavior is simulated only and still needs a disposable GitHub fixture.
 - **The first live profile is gated.** It requires one approved private repository, one rootless Linux Docker worker,
   fresh readiness evidence and explicit owner-approved confirmation. Registry pull evidence is still unavailable.
   Earlier canaries ran private ARM64 jobs on two K3s workers and one rootless Docker worker.
@@ -155,7 +159,7 @@ Building a wheel before the dashboard export exists produces a CLI/API-only pack
 - Per-worker allow-lists, worker heartbeats, stuck-runner detection and report-only alerts in the dashboard. Stuck-runner alerts are local by default. Explicitly configured health modes can send notifications through ntfy, which has simulated coverage.
 - Advice on which jobs suit the pool, with the hosted minutes they would save.
 - Historical queue and execution times for the same workflow job on GitHub-hosted and self-hosted runners.
-- A dashboard bound to loopback, and a CLI that covers the same actions.
+- A dashboard bound to loopback, and a CLI that covers the same actions. Optional [collaborator invitations](docs/ONBOARDING.md#optional-collaborator-invitations) use a reviewed selection of admitted private repositories and roles.
 - Deploy as a systemd service, with Docker Compose and a Tailscale sidecar, or on Kubernetes and K3s.
 - For a tagged tailnet, give the controller its own tag and tag worker VMs at enrollment. The controller reaches
   Docker workers over SSH and Kubernetes workers through the cluster API. Kubernetes job pods use ordinary

@@ -7,10 +7,31 @@ import time
 from pathlib import Path
 
 from test_cipool import add_machine, add_repo, make_engine, queue_job
-from cipool import capacity, kubernetes, usage
+from test_access_paths import InvitationGitHub, RECIPIENT, WRITE
+from cipool import capacity, kubernetes, telemetry, usage
 from cipool.db import DB
 from cipool.router import HOSTED, fleet_value
-from cipool.server import serve
+from cipool.server import DashboardServer, make_handler
+
+# Test-only: resets the simulated collaborator invitations so a retried Playwright test starts clean. The route exists
+# only in this synthetic preview server, never in the controller's own handler (cipool.server).
+INVITATION_RESET = "/__fixture__/collaborator-invitations/reset"
+
+
+def preview_server(fixture, port, invitations):
+    base = make_handler(fixture)
+
+    class PreviewHandler(base):
+        def do_POST(self):
+            if self.path != INVITATION_RESET:
+                return super().do_POST()
+            if invitations is None or not self._local_request() or self.headers.get("X-CiPool") != "1":
+                return self._send(404, '{"error":"not found"}')
+            invitations.reset()
+            return self._send(200, '{"ok":true}')
+
+    telemetry.configure()
+    return DashboardServer(("127.0.0.1", port), PreviewHandler)
 
 
 def seed(e, g, large):
@@ -141,10 +162,16 @@ def main():
         fixture.placement_budget = capacity.limits(capacity.DEFAULTS)
         fixture.cfg['runner']['image'] = ''
         fixture.live_blocker = 'Configure a verified runner image to go live.'
+        invitations = None
         if args.scenario != "empty":
             for login in ("alice", "bob"):
                 fixture.db.x("INSERT INTO owners(login,token_ok) VALUES(?,1)", (login,))
             seed(fixture, github, args.scenario == "scale")
+            if args.scenario == "fleet":
+                invitations = InvitationGitHub(fixture.db, fallback=github)
+                invitations.write_responses[WRITE["repo"]] = (422, {})
+                fixture.gh.transport = invitations
+                fixture.cfg["main_account"] = RECIPIENT
         # Preserve the fixture if Discover is used from the preview.
         fixture.discover = lambda: None
         fixture.connect_tailscale = lambda: {
@@ -152,7 +179,7 @@ def main():
         }
         for name in ("discover", "tick", "router"):
             fixture.loop_health[name] = {"ok": True, "checked_at": now}
-        with serve(fixture, "127.0.0.1", args.port) as server:
+        with preview_server(fixture, args.port, invitations) as server:
             print(f"Synthetic {args.scenario} dashboard on http://127.0.0.1:{server.server_port}", flush=True)
             try:
                 server.serve_forever()

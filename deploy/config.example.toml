@@ -1,5 +1,5 @@
 # ~/.config/cipool/config.toml (all optional; defaults shown)
-main_account = ""   # account that gets write access to the others' repos
+main_account = ""   # optional recipient for explicitly approved invitations to selected private repositories
 fleet_labels = ["self-hosted", "fleet"]
 router_interval_s = 600
 # Seconds a stopping controller waits for running cycles (0-600). Keep the supervisor's stop timeout above it.

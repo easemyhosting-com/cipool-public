@@ -1,12 +1,16 @@
 """GitHub REST client and token provider. SIMULATED: fake transport, fake shell runner, patched clock."""
-import io, json, os, sys, tempfile, unittest, urllib.error
+import contextlib, io, json, os, re, socket, sys, tempfile, threading, time, unittest, urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from cipool import github as gh_mod
-from cipool.github import GH, GHError, RateLimited, TokenProvider, _env_key, _urllib_transport, token_dir, ts
+from cipool.appauth import AppAuth
+from cipool.github import (GH, GHError, RateLimited, TokenProvider, WriteRefused, _env_key, _urllib_transport, token_dir,
+                           ts)
+
+REAL_SECURE = gh_mod._DeadlineConnection._secure  # the real TLS handshake, for tests that stall it on loopback
 
 
 class Transport:
@@ -25,6 +29,23 @@ class Transport:
         self.calls.append(SimpleNamespace(method=method, url=url, headers=headers,
                                           body=json.loads(body) if body else None))
         return self.responses.pop(0)
+
+
+class InstallationTokenExchange(unittest.TestCase):
+    def test_malformed_201_returns_no_token_and_valid_201_is_cached(self):
+        transport = Transport()
+        expiry = "2030-01-01T00:00:00Z"
+        for response in ({"token": "fake"}, {"expires_at": expiry},
+                         {"token": "fake", "expires_at": "invalid"},
+                         {"token": "fake", "expires_at": expiry}):
+            transport.push(201, response)
+        app = AppAuth(http=transport, now=lambda: 0)
+        with patch.object(app, "installation_id", return_value=1), patch.object(app, "jwt", return_value="fake-jwt"):
+            for _ in range(3):
+                self.assertIsNone(app.installation_token("example"))
+            self.assertEqual(app.installation_token("example"), "fake")
+            self.assertEqual(app.installation_token("example"), "fake")
+        self.assertEqual(len(transport.calls), 4)
 
 
 class PurposeTokens:
@@ -103,10 +124,87 @@ class Provider(EnvCase):
         path.write_text(text)
         path.chmod(0o600)
 
+    def test_undecodable_token_file_is_not_sent_and_does_not_fall_back(self):
+        path = Path(self.tmp.name, "demo-owner")
+        path.write_bytes(b"\xff\xfe not utf-8")
+        path.chmod(0o600)
+        runner = unittest.mock.Mock()
+        transport = Transport()
+        gh = GH(TokenProvider(runner=runner, app=FakeApp()), transport=transport)
+        with self.assertRaisesRegex(gh_mod.NotSent, "credential unavailable"):
+            gh.request("demo-owner", "PUT", "/repos/demo-owner/r/collaborators/u", {"permission": "push"})
+        self.assertEqual(transport.calls, [])
+        runner.assert_not_called()
+        self.token_file("demo-owner", "tok-file\n")
+        transport.push(204)
+        gated = []
+
+        @contextlib.contextmanager
+        def gate():
+            gated.append(True)
+            yield True
+
+        self.assertEqual(gh.request("demo-owner", "PUT", "/repos/demo-owner/r/collaborators/u",
+                                    {"permission": "push"}, send_gate=gate), (204, None))
+        self.assertEqual(gated, [True])
+        self.assertEqual(transport.calls[0].headers["Authorization"], "Bearer tok-file")
+
     def test_default_runner_invokes_subprocess_with_timeout(self):
         with patch("subprocess.run", return_value=proc()) as run:
             TokenProvider()._run(["gh", "x"])
         run.assert_called_once_with(["gh", "x"], capture_output=True, text=True, timeout=20)
+
+    def test_gh_credential_fallback_caps_subprocess_timeout_to_apply_deadline(self):
+        with patch("subprocess.run", return_value=proc(stdout="token")) as run, \
+                patch.object(gh_mod.time, "monotonic", return_value=100.0):
+            self.assertEqual(TokenProvider()._gh("demo-owner", deadline=107.0), "token")
+        run.assert_called_once_with(["gh", "auth", "token", "--user", "demo-owner"],
+                                    capture_output=True, text=True, timeout=7.0)
+
+    def test_custom_gh_runner_cannot_hold_credential_lookup_past_deadline(self):
+        started, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def slow_runner(_cmd):
+            started.set()
+            release.wait(5)
+            return proc(stdout="late-token")
+
+        provider = TokenProvider(runner=slow_runner)
+        before = time.monotonic()
+        self.assertIsNone(provider._gh("demo-owner", deadline=before + 0.03))
+        self.assertLess(time.monotonic() - before, 1)
+        self.assertTrue(started.wait(1))
+
+    def test_abandoned_custom_gh_runner_calls_are_bounded(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        workers = lambda: [t for t in threading.enumerate() if t.name == "cipool-gh-token"]
+        for worker in workers():  # earlier tests' released runners
+            worker.join(2)
+        started = threading.Semaphore(0)
+
+        def stuck_runner(_cmd):
+            started.release()
+            release.wait(5)
+            return proc(stdout="late-token")
+
+        provider = TokenProvider(runner=stuck_runner)
+        for _ in range(gh_mod._MAX_GH_RUNNER_WORKERS):
+            self.assertIsNone(provider._gh("demo-owner", deadline=time.monotonic() + 0.02))
+        self.assertEqual(len(workers()), gh_mod._MAX_GH_RUNNER_WORKERS)
+        before = time.monotonic()
+        self.assertIsNone(provider._gh("demo-owner", deadline=time.monotonic() + 5))
+        self.assertLess(time.monotonic() - before, 0.5)  # returned at once rather than waiting for its deadline
+        self.assertEqual(len(workers()), gh_mod._MAX_GH_RUNNER_WORKERS)
+        for _ in range(gh_mod._MAX_GH_RUNNER_WORKERS):
+            self.assertTrue(started.acquire(timeout=2), "credential worker never entered its callback")
+        release.set()
+        for worker in workers():
+            worker.join(2)
+        self.assertEqual(workers(), [])
+        provider = TokenProvider(runner=lambda _cmd: proc(stdout="token"))
+        self.assertEqual(provider._gh("demo-owner", deadline=time.monotonic() + 2), "token")
 
     def test_accounts_merges_sources_dedupes_case_insensitively(self):
         Path(self.tmp.name, "file-owner").write_text("t")
@@ -227,6 +325,14 @@ class Provider(EnvCase):
 
 
 class UrllibTransport(unittest.TestCase):
+    def test_connection_refused_is_not_reported_as_a_timeout(self):
+        self.assertEqual(gh_mod._transport_failure(ConnectionRefusedError(), time.monotonic() + 10),
+                         "GitHub connection failed")
+        self.assertEqual(gh_mod._transport_failure(TimeoutError(), time.monotonic() + 10),
+                         "GitHub request timed out")
+        self.assertEqual(gh_mod._transport_failure(urllib.error.URLError(socket.timeout()),
+                                                   time.monotonic() + 10), "GitHub request timed out")
+
     def test_success_returns_status_headers_body_and_builds_request(self):
         class Resp:
             status, headers = 200, {"ETag": "e1"}
@@ -251,13 +357,653 @@ class UrllibTransport(unittest.TestCase):
         with patch("cipool.github._api_opener.open", side_effect=err):
             self.assertEqual(_urllib_transport("GET", "https://api.example.invalid/u", {}, None), (500, {}, b""))
 
+    def test_truncated_http_error_body_is_marked_incomplete(self):
+        class Incomplete(io.BytesIO):
+            def read(self, *args, **kwargs):
+                raise OSError("connection reset")
+
+        err = urllib.error.HTTPError("u", 403, "forbidden", {}, Incomplete())
+        with patch("cipool.github._api_opener.open", side_effect=err):
+            self.assertEqual(_urllib_transport("GET", "https://api.example.invalid/u", {}, None), (403, {}, None))
+
     def test_connection_errors_become_ghError_zero(self):
         for exc in (urllib.error.URLError("dns"), TimeoutError(), OSError("reset")):
             with patch("cipool.github._api_opener.open", side_effect=exc):
                 with self.assertRaises(GHError) as c:
                     _urllib_transport("GET", "https://api.example.invalid/u", {}, None)
-                self.assertEqual((c.exception.status, str(c.exception)), (0, "HTTP 0 GitHub connection failed"))
+                expected = "GitHub request timed out" if isinstance(exc, TimeoutError) else "GitHub connection failed"
+                self.assertEqual((c.exception.status, str(c.exception)), (0, f"HTTP 0 {expected}"))
                 self.assertIsNone(c.exception.__cause__)
+
+    def test_incomplete_http_200_body_is_not_a_successful_token_check(self):
+        class Resp:
+            status, headers = 200, {}
+            def read(self): raise TimeoutError("body timed out")
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        for kind in ("pat", "app"):
+            with self.subTest(kind=kind):
+                gh = GH(StaticTokens(kind=kind), _urllib_transport)
+                with patch("cipool.github._api_opener.open", return_value=Resp()):
+                    self.assertEqual(gh.check_token("demo-owner"), (0, ""))
+
+
+class Loopback:
+    """A real TCP server on 127.0.0.1 for one connection; `serve(server, conn)` scripts the reply."""
+
+    def __init__(self, test, serve):
+        self.test = test
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.listener.settimeout(0.2)  # before the thread starts, so close() cannot run first
+        self.port = self.listener.getsockname()[1]
+        self.received = bytearray()
+        self.serve = serve
+        self.addresses = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", self.port))]
+        self.conn = None
+        self.closed = False
+        self._lock = threading.Lock()
+        self.accepted = threading.Event()
+        self.first_bytes = threading.Event()
+        self.eof = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        # Resolve api.github.com to this listener and skip the TLS layer; the connect worker, deadlines and the
+        # http.client/urllib request and response stack are the real client.
+        for name, replacement in (("_addresses", lambda conn: self.addresses),
+                                  ("_secure", lambda conn, sock, setup: sock)):
+            patcher = patch.object(gh_mod._DeadlineConnection, name, replacement)
+            patcher.start()
+            test.addCleanup(patcher.stop)
+        # unittest cleanups run in reverse order. Stop the server before restoring its resolver/TLS patches.
+        test.addCleanup(self.close)
+
+    def _run(self):
+        while True:
+            with self._lock:
+                if self.closed:
+                    return
+            try:
+                conn, _ = self.listener.accept()
+                break
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+        with conn:
+            with self._lock:
+                if self.closed:
+                    return
+                conn.settimeout(10)
+                self.conn = conn
+                self.accepted.set()
+            try:
+                self.serve(self, conn)
+            except OSError:
+                pass
+
+    def request(self, conn):
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        head, _, body = data.partition(b"\r\n\r\n")
+        match = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+        while match and len(body) < int(match.group(1)):
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            body += chunk
+        self.received += data[:len(head) + 4] + body if data else b""
+        return head
+
+    def drain(self, conn):
+        while chunk := conn.recv(65536):
+            self.received += chunk
+            self.first_bytes.set()
+        self.eof.set()
+
+    def close(self):
+        with self._lock:
+            if self.closed:
+                return
+            self.closed = True
+            conn = self.conn
+        # Closing a listening socket from another thread does not wake accept() on every platform. Make one local
+        # connection first; _run sees self.closed and closes it without calling the scripted handler.
+        try:
+            wake = socket.create_connection(("127.0.0.1", self.port), timeout=0.2)
+            wake.close()
+        except OSError:
+            pass
+        try:
+            self.listener.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.listener.close()
+        if conn is not None:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            conn.close()
+        self.thread.join(2)
+        self.test.assertFalse(self.thread.is_alive(), "loopback server thread did not stop")
+
+
+def reply(status, body=b"", headers=()):
+    lines = [f"HTTP/1.1 {status} X", *headers, "Connection: close"]
+    if not any(h.lower().startswith("transfer-encoding") for h in headers):
+        lines.append(f"Content-Length: {len(body)}")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+
+
+class DeadlineTransport(unittest.TestCase):
+    """REAL sockets on loopback and the real http.client/urllib stack; only the TLS connect target is replaced."""
+
+    SECRET = b"secret-body-from-github"
+
+    def setUp(self):
+        # Only the loopback listener is reachable: a test that forgot it fails instead of resolving api.github.com.
+        proxy_patcher = patch.object(gh_mod.urllib.request, "getproxies", return_value={})
+        proxy_patcher.start()
+        self.addCleanup(proxy_patcher.stop)
+        for target, name in ((gh_mod.http.client.HTTPSConnection, "connect"),
+                             (gh_mod._DeadlineConnection, "_addresses"), (gh_mod._DeadlineConnection, "_secure")):
+            patcher = patch.object(target, name, side_effect=AssertionError("network access in a loopback test"))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def gh(self):
+        return GH(StaticTokens())
+
+    def serve(self, serve):
+        return Loopback(self, serve)
+
+    def assert_received_through_eof(self, server, expected):
+        self.assertTrue(server.accepted.wait(2), "the loopback server did not accept the connection")
+        self.assertTrue(server.eof.wait(2), "the loopback server did not read through EOF")
+        self.assertEqual(bytes(server.received), expected)
+
+    def test_loopback_drain_records_sent_bytes(self):
+        server = self.serve(Loopback.drain)
+        payload = b"loopback drain control"
+        with socket.create_connection(("127.0.0.1", server.port), timeout=2) as client:
+            client.sendall(payload)
+        self.assert_received_through_eof(server, payload)
+
+    def test_content_length_response_is_read_to_the_end(self):
+        server = self.serve(lambda s, c: (s.request(c), c.sendall(reply(200, b'{"login": "u", "id": 7}'))))
+        status, data = self.gh().request("o", "GET", "/users/u", deadline=time.monotonic() + 10)
+        self.assertEqual((status, data), (200, {"login": "u", "id": 7}))
+        self.assertTrue(server.received.startswith(b"GET /users/u HTTP/1.1"))
+
+    def test_chunked_response(self):
+        body = b'5\r\n{"id"\r\n4\r\n: 9}\r\n0\r\n\r\n'
+        self.serve(lambda s, c: (s.request(c), c.sendall(reply(201, body, ["Transfer-Encoding: chunked"]))))
+        status, data = self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: True,
+                                                     deadline=time.monotonic() + 40)
+        self.assertEqual((status, data), (201, {"id": 9}))
+
+    def test_oversized_responses_are_rejected_before_json_parsing(self):
+        with patch.object(gh_mod, "_MAX_RESPONSE_BYTES", 16):
+            for headers, body in ((["Content-Length: 17"], b"x" * 17),
+                                  (["Transfer-Encoding: chunked"], b"11\r\n" + b"x" * 17 + b"\r\n0\r\n\r\n")):
+                with self.subTest(headers=headers):
+                    self.serve(lambda s, c, headers=headers, body=body:
+                               (s.request(c), c.sendall(reply(201, body, headers))))
+                    with self.assertRaises(GHError) as caught:
+                        self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: True,
+                                                      deadline=time.monotonic() + 40)
+                    self.assertEqual((caught.exception.status, str(caught.exception)),
+                                     (201, "HTTP 201 GitHub response was incomplete"))
+
+    def test_http_errors_keep_status_and_hide_the_body(self):
+        self.serve(lambda s, c: (s.request(c), c.sendall(reply(404, self.SECRET, ["X-RateLimit-Remaining: 7"]))))
+        gh = self.gh()
+        with self.assertRaises(GHError) as caught:
+            gh.collaborator_permission("o", "o/r", "u", deadline=time.monotonic() + 10)
+        self.assertEqual((caught.exception.status, str(caught.exception)), (404, "HTTP 404"))
+        self.assertEqual(gh.rate["o"]["remaining"], 7)
+        self.serve(lambda s, c: (s.request(c), c.sendall(reply(422, self.SECRET))))
+        with self.assertRaises(GHError) as caught:
+            gh.invite_collaborator("o", "o/r", "u", "push", allow=lambda: True, deadline=time.monotonic() + 40)
+        self.assertEqual((caught.exception.status, str(caught.exception)), (422, "HTTP 422"))
+
+    def test_truncated_and_malformed_bodies_keep_response_status(self):
+        for status, raw in (
+                (201, b"HTTP/1.1 201 X\r\nContent-Length: 100\r\n\r\n" + self.SECRET),
+                (201, b"HTTP/1.1 201 X\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n" + self.SECRET),
+                (201, b"HTTP/1.1 201 X\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n" + self.SECRET),
+                (404, b"HTTP/1.1 404 X\r\nContent-Length: 100\r\n\r\n" + self.SECRET)):
+            with self.subTest(raw=raw[:40]):
+                self.serve(lambda s, c, raw=raw: (s.request(c), c.sendall(raw)))
+                with self.assertRaises(GHError) as caught:
+                    self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: True,
+                                                  deadline=time.monotonic() + 40)
+                self.assertEqual(caught.exception.status, status)
+                self.assertNotIn("secret", str(caught.exception))
+                self.assertIsNone(caught.exception.__cause__)
+
+    def test_slow_headers_end_at_the_absolute_deadline(self):
+        request_received = threading.Event()
+
+        def trickle(server, conn):
+            server.request(conn)
+            request_received.set()
+            for byte in reply(200, b"{}"):
+                conn.sendall(bytes([byte]))
+                time.sleep(0.1)
+        server = self.serve(trickle)
+        started = time.monotonic()
+        with self.assertRaisesRegex(GHError, "timed out") as caught:
+            self.gh().request("o", "GET", "/user", deadline=started + 0.6)
+        self.assertEqual(caught.exception.status, 0)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertTrue(request_received.is_set())
+        self.assertIn(b"GET /user", server.received)
+
+    def test_write_timeout_after_transmission_is_unconfirmed_status_zero(self):
+        sent = threading.Event()
+        self.serve(lambda s, c: (s.request(c), sent.set(), time.sleep(2)))
+        with patch.multiple(gh_mod, REQUEST_TIMEOUT_SECONDS=0.5, GATED_SEND_SECONDS=0.05):
+            started = time.monotonic()
+            with self.assertRaises(GHError) as caught:
+                self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: True, deadline=started + 0.8)
+        self.assertTrue(sent.is_set(), "the PUT was transmitted")
+        self.assertEqual(caught.exception.status, 0)
+        self.assertNotIsInstance(caught.exception, gh_mod.NotSent)  # sent, so unconfirmed rather than not sent
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    MARGIN = 0.15  # scheduling slack allowed past a deadline
+
+    def join_connect_workers(self):
+        """Wait for abandoned connection setups to end, so a late connect or send would already have happened."""
+        for thread in threading.enumerate():
+            if thread.name == "cipool-github-connect":
+                thread.join(5)
+                self.assertFalse(thread.is_alive(), "a connection setup worker outlived its request")
+
+    def slow_resolver(self, server, seconds):
+        def addresses(conn):
+            time.sleep(seconds)
+            return server.addresses
+        return patch.object(gh_mod._DeadlineConnection, "_addresses", addresses)
+
+    def test_connect_abandons_setup_when_wait_is_interrupted(self):
+        conn = gh_mod._DeadlineConnection("example.invalid", deadline=time.monotonic() + 10,
+                                          before_send=None, cap=1024)
+        self.addCleanup(conn.close)
+        with patch.object(gh_mod, "_Setup") as setup_class:
+            setup = setup_class.return_value
+            setup.wait.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                conn.connect()
+        setup.abandon.assert_called_once_with()
+        self.assertIsNone(conn._setup)
+
+    def test_slow_connect_leaves_no_time_for_the_response_so_put_is_not_sent(self):
+        server = self.serve(Loopback.drain)
+        resolving, release_resolver = threading.Event(), threading.Event()
+
+        def stalled_resolver(conn):
+            resolving.set()
+            release_resolver.wait(5)
+            return server.addresses
+
+        with patch.multiple(gh_mod, REQUEST_TIMEOUT_SECONDS=1.0, GATED_SEND_SECONDS=0.1), \
+                patch.object(gh_mod._DeadlineConnection, "_addresses", stalled_resolver), \
+                patch.object(socket.socket, "connect", side_effect=AssertionError("unexpected TCP connect")) as connect:
+            try:
+                started = time.monotonic()
+                with self.assertRaises(WriteRefused):
+                    self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: True, deadline=started + 1.4)
+                # Reserve 1 second to respond and 0.1 seconds to transmit.
+                self.assertLess(time.monotonic() - started, 0.3 + self.MARGIN)
+            finally:
+                release_resolver.set()
+                self.join_connect_workers()
+            self.assertTrue(resolving.is_set(), "the connection worker did not reach the resolver")
+            connect.assert_not_called()
+        self.assertEqual(bytes(server.received), b"")
+
+    def test_send_check_after_connection_setup_refuses_late_put(self):
+        server = self.serve(Loopback.drain)
+        answers = iter([True, False])
+        with self.assertRaises(WriteRefused):
+            self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: next(answers),
+                                          deadline=time.monotonic() + 40)
+        self.assert_received_through_eof(server, b"")
+
+    def test_slow_connect_for_a_read_ends_at_the_deadline(self):
+        server = self.serve(Loopback.drain)
+        try:
+            with self.slow_resolver(server, 0.5):
+                started = time.monotonic()
+                with self.assertRaisesRegex(GHError, "timed out"):
+                    self.gh().request("o", "GET", "/user", deadline=started + 0.3)
+                self.assertLess(time.monotonic() - started, 0.3 + self.MARGIN)
+                self.join_connect_workers()
+        finally:
+            server.close()
+        self.assertEqual(bytes(server.received), b"")
+
+    def test_stalled_resolver_returns_by_the_deadline_and_never_sends_later(self):
+        # Codex on the Opus change: a 0.1-second deadline took 0.415 seconds, because the resolver, each address
+        # attempt and the TLS handshake each had their own timeout. A resolver that never returns in time must not
+        # hold the request, and the abandoned setup must not send anything once the resolver does return.
+        server = self.serve(Loopback.drain)
+        release, gate = threading.Event(), threading.Lock()
+        held_during_setup = []
+
+        def release_resolver():
+            release.set()
+            self.join_connect_workers()
+        self.addCleanup(release_resolver)
+
+        @contextlib.contextmanager
+        def admit():
+            with gate:
+                yield True
+
+        def stalled(conn):
+            held_during_setup.append(gate.locked())
+            release.wait(10)
+            return server.addresses
+        with patch.object(gh_mod._DeadlineConnection, "_addresses", stalled):
+            started = time.monotonic()
+            with self.assertRaisesRegex(GHError, "timed out"):
+                self.gh().request("o", "GET", "/user", deadline=started + 0.1)
+            self.assertLess(time.monotonic() - started, 0.1 + self.MARGIN)
+            with patch.multiple(gh_mod, REQUEST_TIMEOUT_SECONDS=0.5, GATED_SEND_SECONDS=0.05):
+                # The write keeps 0.55 seconds for transmission and the response. Leave its setup a window wide
+                # enough that a slow test runner still reaches the resolver before the write is refused.
+                setup = 0.3
+                started = time.monotonic()
+                with self.assertRaises(WriteRefused):
+                    self.gh().invite_collaborator("o", "o/r", "u", "push", gate=admit,
+                                                  deadline=started + gh_mod.write_budget_seconds() + setup)
+                self.assertLess(time.monotonic() - started, setup + self.MARGIN)
+            release.set()
+            self.join_connect_workers()
+        server.close()
+        self.assertEqual(held_during_setup, [False, False], "the send gate was held during connection setup")
+        self.assertEqual(bytes(server.received), b"", "an abandoned connection setup sent bytes")
+
+    def test_setup_limit_refuses_new_workers_until_abandoned_workers_finish(self):
+        release = threading.Event()
+        resolved = threading.Semaphore(0)
+
+        def stalled(conn):
+            resolved.release()
+            release.wait(10)
+            return []
+
+        def connect(*, write=False):
+            budget = gh_mod.write_budget_seconds() if write else 0
+            return gh_mod._DeadlineConnection("example.invalid", deadline=time.monotonic() + budget + 0.1,
+                                              before_send=(lambda: True) if write else None, cap=1024)
+
+        with patch.object(gh_mod._DeadlineConnection, "_addresses", stalled):
+            try:
+                for _ in range(gh_mod._MAX_SETUP_WORKERS):
+                    with self.assertRaises(TimeoutError):
+                        connect().connect()
+                with self.assertRaisesRegex(GHError, "busy; retry"):
+                    connect().connect()
+                with self.assertRaisesRegex(gh_mod.NotSent, "busy; retry"):
+                    connect(write=True).connect()
+                for _ in range(gh_mod._MAX_SETUP_WORKERS):
+                    self.assertTrue(resolved.acquire(timeout=2), "setup worker never entered its resolver")
+            finally:
+                release.set()
+                self.join_connect_workers()
+            with self.assertRaisesRegex(gh_mod.NotSent, "connection failed") as failure:
+                connect().connect()
+            self.assertRegex(str(failure.exception.__cause__), "has no address")
+            self.join_connect_workers()
+
+    def test_stalled_tls_handshake_after_a_slow_resolver_ends_at_the_deadline(self):
+        server = self.serve(Loopback.drain)  # accepts TCP and never answers the TLS ClientHello
+        try:
+            with self.slow_resolver(server, 0.15), patch.object(gh_mod._DeadlineConnection, "_secure", REAL_SECURE):
+                started = time.monotonic()
+                with self.assertRaisesRegex(GHError, "timed out"):
+                    self.gh().request("o", "GET", "/user", deadline=started + 0.6)
+                self.assertLess(time.monotonic() - started, 0.6 + self.MARGIN)
+                self.assertTrue(server.accepted.wait(2), "the TLS client never connected to the stalled server")
+                self.assertTrue(server.eof.wait(2), "the handshake socket was left open")
+                self.join_connect_workers()
+        finally:
+            server.close()
+        self.assertNotIn(b"GET /user", bytes(server.received))
+
+    def test_close_stops_an_established_socket_during_setup(self):
+        server = self.serve(Loopback.drain)
+        conn = gh_mod._DeadlineConnection("api.github.com", deadline=time.monotonic() + 40, before_send=None, cap=30)
+        failed = []
+
+        def connect():
+            try:
+                conn.connect()
+            except Exception as error:
+                failed.append(error)
+        worker = threading.Thread(target=connect)
+        try:
+            with patch.object(gh_mod._DeadlineConnection, "_secure", REAL_SECURE):
+                worker.start()
+                self.assertTrue(server.first_bytes.wait(5), "the silent server did not receive the TLS handshake")
+                started = time.monotonic()
+                conn.close()
+                worker.join(2)
+                self.assertTrue(server.eof.wait(2), "the established socket was left open")
+        finally:
+            conn.close()
+            worker.join(2)
+            server.close()
+        self.assertFalse(worker.is_alive(), "close() did not interrupt the connection setup")
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(len(failed), 1)
+        self.assertIsInstance(failed[0], gh_mod.NotSent)  # setup failed before any request byte was sent
+        self.assertIsInstance(failed[0].__cause__, OSError)
+        self.join_connect_workers()
+
+    def test_drain_beginning_after_the_send_check_waits_for_the_whole_put(self):
+        # Codex on the Opus change: the drain lock was released after the final check and before the PUT was sent, so
+        # a drain could complete in between and the PUT still went out afterwards. Pause just before the first request
+        # byte, start a drain there, and record what had been transmitted when the drain completed.
+        server = self.serve(lambda s, c: (s.request(c), c.sendall(reply(201, b'{"id": 5}'))))
+        gate, draining = threading.Lock(), threading.Event()
+        drain_started = threading.Event()
+        sent, at_drain, drainers = bytearray(), [], []
+
+        @contextlib.contextmanager
+        def admit():
+            with gate:
+                yield not draining.is_set()
+
+        def begin_drain():  # Engine.begin_drain
+            drain_started.set()
+            with gate:
+                draining.set()
+                at_drain.append(bytes(sent))
+
+        self_test = self
+
+        class Recording:
+            def __init__(self, sock):
+                self._sock = sock
+
+            def __getattr__(self, name):
+                return getattr(self._sock, name)
+
+            def sendall(self, data):
+                if not drainers:
+                    drainers.append(threading.Thread(target=begin_drain))
+                    drainers[0].start()
+                    self_test.assertTrue(drain_started.wait(2))
+                    drainers[0].join(0.3)  # long enough for a drain that is not held off to complete
+                self._sock.sendall(data)
+                sent.extend(data)
+        with patch.object(gh_mod._DeadlineConnection, "_secure", lambda conn, sock, setup: Recording(sock)):
+            status, data = self.gh().invite_collaborator("o", "o/r", "u", "push", gate=admit,
+                                                         deadline=time.monotonic() + 40)
+        drainers[0].join(5)
+        self.assertEqual((status, data), (201, {"id": 5}))
+        self.assertTrue(bytes(sent).startswith(b"PUT /repos/o/r/collaborators/u HTTP/1.1"))
+        self.assertTrue(bytes(sent).endswith(b'{"permission": "push"}'))
+        self.assertEqual(at_drain, [bytes(sent)], "request bytes were sent after the drain completed")
+        server.close()
+        self.assertEqual(bytes(server.received), bytes(sent))
+
+    def test_send_gate_is_released_on_every_outcome_and_free_while_the_response_is_read(self):
+        gate = threading.Lock()
+        gate_released = threading.Event()
+        free_while_waiting = []
+
+        def admit_with(answer):
+            @contextlib.contextmanager
+            def admit():
+                try:
+                    with gate:
+                        gate_released.clear()
+                        yield answer
+                finally:
+                    gate_released.set()
+            return admit
+
+        def answer_after_checking_the_gate(server, conn, reply_bytes):
+            server.request(conn)
+            free_while_waiting.append(gate_released.wait(1))
+            if reply_bytes is None:
+                server.drain(conn)  # keep the connection open without sending a response
+            else:
+                conn.sendall(reply_bytes)
+
+        class Failing:
+            def __init__(self, sock):
+                self._sock = sock
+
+            def __getattr__(self, name):
+                return getattr(self._sock, name)
+
+            def sendall(self, data):
+                raise ConnectionResetError("simulated send failure")
+
+        invite = self.gh().invite_collaborator
+        with self.subTest("sent and answered"):
+            self.serve(lambda s, c: answer_after_checking_the_gate(s, c, reply(201, b'{"id": 1}')))
+            self.assertEqual(invite("o", "o/r", "u", "push", gate=admit_with(True), deadline=time.monotonic() + 40),
+                             (201, {"id": 1}))
+            self.assertFalse(gate.locked())
+
+        with self.subTest("refused"):
+            server = self.serve(Loopback.drain)
+            with self.assertRaises(WriteRefused):
+                invite("o", "o/r", "u", "push", gate=admit_with(False), deadline=time.monotonic() + 40)
+            self.assertFalse(gate.locked())
+            self.assert_received_through_eof(server, b"")
+        with self.subTest("socket error while sending"):
+            self.serve(Loopback.drain)
+            with patch.object(gh_mod._DeadlineConnection, "_secure", lambda conn, sock, setup: Failing(sock)):
+                with self.assertRaises(GHError) as caught:
+                    invite("o", "o/r", "u", "push", gate=admit_with(True), deadline=time.monotonic() + 40)
+            self.assertEqual(caught.exception.status, 0)
+            self.assertFalse(gate.locked())
+        with self.subTest("timed out waiting for the response"):
+            gate_released.clear()
+            server = self.serve(lambda s, c: answer_after_checking_the_gate(s, c, None))
+            with patch.multiple(gh_mod, REQUEST_TIMEOUT_SECONDS=0.5, GATED_SEND_SECONDS=0.05):
+                with self.assertRaises(GHError) as caught:
+                    invite("o", "o/r", "u", "push", gate=admit_with(True), deadline=time.monotonic() + 0.8)
+            self.assertEqual(caught.exception.status, 0)
+            self.assertNotIsInstance(caught.exception, gh_mod.NotSent)  # sent, so unconfirmed rather than not sent
+            self.assertFalse(gate.locked())
+            self.assertTrue(server.eof.wait(2), "the timed-out connection was left open")
+        self.assertEqual(free_while_waiting, [True, True], "the send gate was held while the response was read")
+
+    def test_full_transmission_allowance_preserves_response_reserve(self):
+        now = [0]
+        response_timeouts = []
+
+        class TimedSocket:
+            def settimeout(self, timeout):
+                self.timeout = timeout
+
+            def sendall(self, data):
+                now[0] += self.timeout
+
+            def makefile(self, *args, **kwargs):
+                sock = self
+
+                class SlowResponse(io.BytesIO):
+                    def readinto(self, buffer):
+                        response_timeouts.append(sock.timeout)
+                        now[0] = 74.9
+                        return super().readinto(buffer)
+
+                return SlowResponse(reply(201, b'{"id": 5}'))
+
+            def close(self):
+                pass
+
+        @contextlib.contextmanager
+        def gate(admitted_at):
+            now[0] = admitted_at
+            yield True
+
+        with patch.object(gh_mod.time, "monotonic", side_effect=lambda: now[0]):
+            for admitted_at in (41, 40):
+                with self.subTest(admitted_at=admitted_at):
+                    now[0] = 0
+                    conn = gh_mod._DeadlineConnection("api.github.com", deadline=75, before_send=None,
+                                                      cap=30, send_gate=lambda: gate(admitted_at))
+                    conn.sock = TimedSocket()
+                    if admitted_at == 41:
+                        with self.assertRaises(WriteRefused):
+                            conn.request("PUT", "/repo")
+                        self.assertEqual(now[0], 41)
+                    else:
+                        conn.request("PUT", "/repo")
+                        self.assertEqual(now[0], 45)
+                        self.assertEqual(75 - now[0], 30)
+                        response = conn.getresponse()
+                        self.assertEqual((response.status, response.read()), (201, b'{"id": 5}'))
+                        self.assertEqual(now[0], 74.9)
+                        self.assertEqual(response_timeouts, [30])
+
+    def test_send_gate_timeout_is_shared_by_headers_and_body(self):
+        class RecordingSocket:
+            def __init__(self):
+                self.timeouts = []
+                self.sent = []
+
+            def settimeout(self, timeout):
+                self.timeouts.append(timeout)
+
+            def sendall(self, data):
+                self.sent.append(data)
+
+        conn = gh_mod._DeadlineConnection("api.github.com", deadline=110.0, before_send=None,
+                                          cap=30.0, send_gate=lambda: contextlib.nullcontext(True))
+        conn._writes = True
+        conn._admitted = True
+        conn._gated_deadline = 105.0
+        sock = RecordingSocket()
+        conn.sock = sock
+        with patch.object(gh_mod.time, "monotonic", side_effect=[100.0, 104.9]):
+            conn.send(b"headers")
+            conn.send(b"body")
+        self.assertEqual(sock.timeouts[0], 5.0)
+        self.assertAlmostEqual(sock.timeouts[1], 0.1)
+        self.assertEqual(sock.sent, [b"headers", b"body"])
+
+    def test_redirect_off_the_api_origin_is_refused(self):
+        self.serve(lambda s, c: (s.request(c), c.sendall(reply(302, b"", ["Location: http://127.0.0.1:9/steal"]))))
+        with self.assertRaisesRegex(GHError, "invalid GitHub API URL"):
+            self.gh().request("o", "GET", "/user", deadline=time.monotonic() + 10)
 
 
 class Request(unittest.TestCase):
@@ -357,6 +1103,19 @@ class Request(unittest.TestCase):
         with self.assertRaises(RateLimited):
             gh.request("o", "GET", "/runs", backoff="ledger")
         self.assertEqual(len(t.calls), 1)
+
+    def test_truncated_403_body_uses_conservative_backoff(self):
+        class Incomplete(io.BytesIO):
+            def read(self, *args, **kwargs):
+                raise OSError("connection reset")
+
+        err = urllib.error.HTTPError("u", 403, "forbidden", {}, Incomplete())
+        gh = GH(StaticTokens(), _urllib_transport)
+        with patch("cipool.github._api_opener.open", side_effect=err), \
+                patch("cipool.github.time.time", return_value=1000.0):
+            with self.assertRaises(RateLimited):
+                gh.request("o", "GET", "/runs", backoff="ledger")
+        self.assertEqual(gh.backoff_until[gh.bucket("o")], 1060.0)
 
     def test_exhausted_primary_limit_pauses_every_caller_of_the_token(self):
         for tokens, shared in ((PurposeTokens(), False), (StaticTokens(), True)):  # App tokens vs one PAT
@@ -536,6 +1295,11 @@ class Helpers(unittest.TestCase):
         gh = self.gh((200, {"repositories": []}), kind="app")
         self.assertEqual(gh.check_token("Demo-Owner"), (200, "Demo-Owner"))
         self.assertEqual(self.urls(), [("GET", "/installation/repositories?per_page=1")])
+
+    def test_check_token_app_rejects_an_unconfirmed_collection(self):
+        for body in (None, [], {}, {"repositories": {}}, {"repositories": None}):
+            with self.subTest(body=body):
+                self.assertEqual(self.gh((200, body), kind="app").check_token("demo-owner"), (0, ""))
 
     def test_check_token_user_login_must_match(self):
         self.assertEqual(self.gh((200, {"login": "DEMO-owner"})).check_token("demo-owner", "plan"), (200, "DEMO-owner"))
@@ -717,30 +1481,96 @@ class Helpers(unittest.TestCase):
                 self.gh((201, body)).jit_config("o", "o/r", "w", [])
             self.assertEqual(str(c.exception), "HTTP 0 unexpected runner registration response")
 
+    def test_deadline_expiring_during_credential_resolution_sends_nothing(self):
+        now = [0.0]
+
+        class SlowApp:
+            def configured(self):
+                return True
+
+            def installation_token(self, owner, *, deadline=None):
+                self.deadline = deadline
+                now[0] = deadline + 1
+                return "installation-token"
+
+        # No CIPOOL_TOKEN_* variable or token file may supply a PAT first: the real resolver must reach the App.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, {"CIPOOL_TOKEN_DIR": tmp.name}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        app = SlowApp()
+        tokens = TokenProvider(runner=lambda cmd: SimpleNamespace(returncode=1, stdout=""), app=app)
+        transport = Transport((200, {}, b"{}"))
+        gh = GH(tokens, transport=transport)
+        with patch.object(gh_mod.time, "monotonic", side_effect=lambda: now[0]):
+            with self.assertRaisesRegex(GHError, "time limit"):
+                gh.request("owner", "GET", "/user", deadline=10.0)
+        self.assertEqual(app.deadline, 10.0)
+        self.assertEqual(transport.calls, [])
+        now[0] = 0.0
+        app.deadline = None
+        # The deadline must clear the write budget (write_budget_seconds()), so the entry check passes and the write
+        # reaches credential resolution, where SlowApp advances the clock past it.
+        with patch.object(gh_mod.time, "monotonic", side_effect=lambda: now[0]):
+            with self.assertRaises(WriteRefused):
+                gh.invite_collaborator("owner", "owner/repo", "main-user", "push", allow=lambda: True, deadline=100.0)
+        self.assertEqual(app.deadline, 100.0)
+        self.assertEqual(transport.calls, [])
+
+    def test_write_deadline_before_transport_is_refused_not_failed(self):
+        transport = Transport((201, {}, b"{}"))
+        gh = GH(StaticTokens(), transport=transport)
+        now = [100.0]
+        with patch.object(gh_mod.time, "monotonic", side_effect=lambda: now[0]):
+            for deadline in (100.0, 100.0 + gh_mod.REQUEST_TIMEOUT_SECONDS - 1):
+                with self.subTest(deadline=deadline), self.assertRaises(WriteRefused):
+                    gh.invite_collaborator("owner", "owner/repo", "u", None, allow=lambda: True, deadline=deadline)
+            with self.assertRaisesRegex(GHError, "time limit"):
+                gh.request("owner", "GET", "/user", deadline=100.0)
+        self.assertEqual(transport.calls, [])
+
     def test_collaborator_permission(self):
-        gh = self.gh((200, {"permission": "write", "user": {"permissions": {"push": True}}}))
-        self.assertEqual(gh.collaborator_permission("o", "o/r", "main-user"), ("write", True))
+        gh = self.gh((200, {"permission": "write", "role_name": "write", "user": {"id": 7}}))
+        self.assertEqual(gh.collaborator_permission("o", "o/r", "main-user"), ("write", 7))
+        self.assertEqual(self.gh((200, {"permission": "write", "role_name": "maintain", "user": {"id": 7}}))
+                         .collaborator_permission("o", "o/r", "main-user"), ("maintain", 7))
         self.assertEqual(self.urls(), [("GET", "/repos/o/r/collaborators/main-user/permission")])
-        self.assertEqual(self.gh((200, {"user": None})).collaborator_permission("o", "o/r", "u"), ("none", False))
-        self.assertEqual(self.gh((404, {})).collaborator_permission("o", "o/r", "u"), ("none", False))
-        with self.assertRaises(GHError):
-            self.gh((403, {})).collaborator_permission("o", "o/r", "u")
+        self.assertEqual(self.gh((200, {"permission": "none", "role_name": "none", "user": None})).collaborator_permission("o", "o/r", "u"), ("none", None))
+        # Personal private repositories answer no access with an empty role name (observed live, 2026-12-11).
+        self.assertEqual(self.gh((200, {"permission": "none", "role_name": "", "user": None})).collaborator_permission("o", "o/r", "u"), ("none", None))
+        for status in (403, 404):
+            with self.subTest(status=status), self.assertRaisesRegex(GHError, f"HTTP {status}"):
+                self.gh((status, {})).collaborator_permission("o", "o/r", "u")
 
     def test_invite_collaborator(self):
         gh = self.gh((201, {"id": 77}))
-        self.assertEqual(gh.invite_collaborator("o", "o/r", "u"), (201, 77))
+        self.assertEqual(gh.invite_collaborator("o", "o/r", "u", "push"), (201, {"id": 77}))
         self.assertEqual(self.urls(), [("PUT", "/repos/o/r/collaborators/u")])
         self.assertEqual(self.t.calls[0].body, {"permission": "push"})
-        self.assertEqual(self.gh((204, None)).invite_collaborator("o", "o/r", "u", "pull"), (204, None))
-        self.assertEqual(self.t.calls[0].body, {"permission": "pull"})
+        self.assertEqual(self.gh((204, None)).invite_collaborator("o", "o/r", "u", None), (204, None))
+        self.assertIsNone(self.t.calls[0].body)
 
-    def test_invitations_use_user_purpose(self):
-        gh = self.gh((200, [{"id": 1}]), (204, None))
-        self.assertEqual(gh.my_invitations("main-user"), [{"id": 1}])
-        gh.accept_invitation("main-user", 1)
-        self.assertEqual(self.urls(), [("GET", "/user/repository_invitations?per_page=100"),
-                                       ("PATCH", "/user/repository_invitations/1")])
-        self.assertEqual(gh.tokens.asked, [("main-user", "user"), ("main-user", "user")])
+    def test_bad_collaborator_permission_payload(self):
+        for value in ([], {"permission": False}, {"permission": "none", "user": [1]},
+                      {"permission": "none", "role_name": "write", "user": {"id": 0}},
+                      {"permission": "write", "user": {"id": 1}},
+                      {"permission": "read", "role_name": "none", "user": {"id": 30}},
+                      {"permission": "none", "role_name": "read", "user": {"id": 30}},
+                      {"permission": "read", "role_name": "", "user": {"id": 30}},
+                      {"role_name": "none", "user": None}):
+            with self.subTest(value=value), self.assertRaises(GHError):
+                self.gh((200, value)).collaborator_permission("o", "o/r", "u")
+
+    def test_unreadable_token_store_is_reported_as_not_sent(self):
+        class UnreadableTokens:
+            def resolve(self, owner, purpose="repo", *, deadline=None):
+                raise PermissionError("token directory unreadable")
+
+        transport = Transport((200, {}, b"{}"))
+        with self.assertRaises(gh_mod.NotSent):
+            GH(UnreadableTokens(), transport=transport).request("o", "PUT", "/repos/o/r/collaborators/u", {"permission": "push"})
+        self.assertEqual(transport.calls, [])
 
     def test_delete_runner(self):
         self.gh((204, None)).delete_runner("o", "o/r", 3)
