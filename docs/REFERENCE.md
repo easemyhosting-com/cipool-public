@@ -97,7 +97,7 @@ its active runners have left. See [worker runtime selection](DOCKER.md#choose-a-
 ### Collaborator invitations
 
 Set `main_account` in CIPool configuration. `cipool access list` shows eligible repository names.
-Use `--grant OWNER/REPO=ROLE` once per repository, up to ten in a batch. For example:
+Use `--grant OWNER/REPO=ROLE` once per repository, up to seven in a batch. For example:
 
 ```sh
 cipool access plan --grant example-org/project=read
@@ -113,16 +113,18 @@ organization member or Enterprise Managed User in the same enterprise access dir
 Accept individual invitations in GitHub. See [Onboarding](ONBOARDING.md#optional-collaborator-invitations) for
 eligible repositories and roles.
 
-The dashboard reads candidates with `GET /api/v1/collaborator-invitations`. The GET returns HTTP 503 when the
-repository inventory is unavailable. A POST to the same endpoint with `grants` (each with `repo`, `github_id`,
-and `role`) returns the exact preview and a five-minute token.
+The dashboard reads candidates with `GET /api/v1/collaborator-invitations`. The response includes `max_grants`, the
+maximum number of repositories per batch. The GET returns HTTP 503 when the repository inventory is unavailable.
+A POST to the same endpoint with `grants` (each with `repo`, `github_id`, and `role`) returns the exact preview and
+a five-minute token.
 POST `{action, preview}`, where `action` is `apply` or `cancel`, to consume the token. Apply returns a result
 for each selected repository with the same outcomes as the CLI, and a scope conflict before any invitation is sent
 returns HTTP 409. A stopping controller answers HTTP 503 and starts no preview or apply. If the first scope check
 times out before any invitation is sent, the endpoint returns HTTP 409 and sends nothing. If a later check times out
 after earlier invitations were confirmed, the endpoint returns HTTP 200 with those results and marks unsent grants
-as `skipped`. Each send requires at least 35 seconds in the apply budget, including up to 5 seconds
-for transmission. The apply budget is 75 seconds for one repository and grows by 4 seconds per additional repository, up to 111 seconds for the ten-repository limit. If a transmitted request times out without confirmation, its repository is `unconfirmed`. An
+as `skipped`. Each send requires at least 40 seconds in the apply budget. The reserve covers 5 seconds for
+transmission, 30 for the response, and 5 to verify a direct grant. The apply budget ranges from 75 seconds to
+110 seconds for a batch of seven. A transmitted request that times out without confirmation is `unconfirmed`. An
 incomplete HTTP 201 response also marks the repository `unconfirmed` and stops the batch. API clients must inspect
 per-repository results before retrying. All POSTs use the standard dashboard origin and `X-CiPool` checks.
 

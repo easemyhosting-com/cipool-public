@@ -9,7 +9,7 @@ import RepositoriesPage from "./page";
 const path = "/api/v1/collaborator-invitations";
 const organization = { repo: "alice/api", github_id: 101, roles: ["read", "write"] };
 const personal = { repo: "bob/worker", github_id: 102, roles: ["write"] };
-const candidates = { recipient: "main-user", max_grants: 10, repositories: [organization, personal] };
+const candidates = { recipient: "main-user", max_grants: 7, repositories: [organization, personal] };
 const preview = {
   recipient: "main-user",
   grants: [{ repo: "alice/api", role: "read" }, { repo: "bob/worker", role: "write" }],
@@ -268,14 +268,30 @@ describe("optional collaborator invitations", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Recipient: main-user");
     expect(screen.getByRole("list", { name: "Repositories to check" })).toHaveTextContent("alice/api");
     expect(screen.getByRole("list", { name: "Repositories to check" })).toHaveTextContent("bob/worker");
-    expect(screen.queryByRole("button", { name: "Start another invitation batch" })).not.toBeInTheDocument();
+    expect(button("Start another invitation batch")).toBeDisabled();
 
     rerender(<CollaboratorInvitations />);
     await userEvent.click(button("Acknowledge unconfirmed result"));
+    expect(button("Start another invitation batch")).toHaveFocus();
     expect(screen.queryByText(UNCONFIRMED_INVITATION_RESULT)).not.toBeInTheDocument();
     controller.routes[path] = { body: candidates };
     await userEvent.click(button("Start another invitation batch"));
     expect(await screen.findByRole("heading", { name: "Choose repositories" })).toBeVisible();
+  });
+
+  it("keeps completed results when the account is removed during apply", async () => {
+    const { rerender } = render(<CollaboratorInvitations />);
+    await review();
+    let finishApply!: (response: Response) => void;
+    vi.mocked(fetch).mockImplementationOnce(() => new Promise<Response>((resolve) => { finishApply = resolve; }));
+    await userEvent.click(button("Send invitations"));
+    rerender(<CollaboratorInvitations accountConfigured={false} />);
+    finishApply(new Response(JSON.stringify({ results: [
+      { repo: "alice/api", role: "read", outcome: "granted" },
+      { repo: "bob/worker", role: "write", outcome: "invited", invitation: 12 },
+    ] }), { status: 200 }));
+    expect(await screen.findByRole("list", { name: "Invitation results" })).toHaveTextContent("Access granted");
+    expect(button("Start another invitation batch")).toBeDisabled();
   });
 
   it.each(["success", "unconfirmed"] as const)(

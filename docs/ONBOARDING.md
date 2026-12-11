@@ -309,8 +309,10 @@ without setting a main account.
    - **Failed**: GitHub refused that request and wrote nothing. The batch continues with the next repository.
    - **Skipped**: a previous result stopped the batch before this repository was sent. Nothing was granted for it.
 
-Confirming this action writes to GitHub even when routing is in dry run. Preview checks have a 75-second budget. Apply has 75 seconds for one repository, plus 4 seconds for each additional repository (111 seconds at the ten-repository limit). Time spent at the CLI's `INVITE` prompt is outside both budgets. Each send requires at least
-35 seconds in the apply budget, allowing 5 seconds to transmit and reserving 30 seconds for GitHub's response.
+Confirming this action writes to GitHub even when routing is in dry run. Preview checks have a 75-second budget.
+Apply has 75 to 110 seconds, depending on batch size, with up to seven repositories. Time spent at the CLI's
+`INVITE` prompt is outside both budgets. Each send requires at least 40 seconds in the apply budget. The reserve
+covers 5 seconds for transmission, 30 for the response, and 5 to verify a direct grant.
 If scope times out before the first send, the dashboard returns HTTP 409 with no invitation sent. If a later check
 times out after earlier results, the dashboard reports those results and marks unsent repositories as skipped.
 If a sent request times out before GitHub confirms it, that repository is unconfirmed. The dashboard keeps the
