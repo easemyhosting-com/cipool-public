@@ -144,6 +144,44 @@ describe("optional collaborator invitations", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
+  it("clears an expired review when the candidate refetch fails, and Choose repositories retries only that request", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "Preview already used or expired." }), { status: 409 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "Inventory is locked. Try again later." }), { status: 503 }));
+    await userEvent.click(button("Cancel"));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Inventory is locked. Try again later.");
+    expect(screen.queryByText("alice/api · Read")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: /Review the GitHub access changes|Reviewed GitHub access changes/ })).not.toBeInTheDocument();
+
+    const callsBeforeRetry = vi.mocked(fetch).mock.calls.length;
+    controller.routes[path] = { body: candidates };
+    await userEvent.click(button("Choose repositories"));
+    expect(await screen.findByRole("heading", { name: "Choose repositories" })).toHaveFocus();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    const retryCalls = vi.mocked(fetch).mock.calls.slice(callsBeforeRetry);
+    expect(retryCalls).toHaveLength(1);
+    expect(String(retryCalls[0]?.[0])).toBe(path);
+    expect(retryCalls[0]?.[1]?.method ?? "GET").toBe("GET");
+    expect(controller.posts.map(({ body }) => body.action)).toEqual([undefined]);
+  });
+
+  it("focuses the submitted heading while the apply is pending", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    vi.mocked(fetch).mockReturnValueOnce(new Promise<Response>(() => {}));
+    button("Send invitations").focus();
+    await userEvent.keyboard("{Enter}");
+
+    expect(await screen.findByText("Working…")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Reviewed GitHub access changes for main-user." })).toHaveFocus();
+  });
+
   it("applies only the preview token and reports each result", async () => {
     render(<CollaboratorInvitations />);
     await review();

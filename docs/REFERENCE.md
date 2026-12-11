@@ -121,8 +121,8 @@ for each selected repository with the same outcomes as the CLI, and a scope conf
 returns HTTP 409. A stopping controller answers HTTP 503 and starts no preview or apply. If the first scope check
 times out before any invitation is sent, the endpoint returns HTTP 409 and sends nothing. If a later check times out
 after earlier invitations were confirmed, the endpoint returns HTTP 200 with those results and marks unsent grants
-as `skipped`. Each send requires at least 35 seconds in the 75-second apply budget, including up to 5 seconds
-for transmission. If a transmitted request times out without confirmation, its repository is `unconfirmed`. An
+as `skipped`. Each send requires at least 35 seconds in the apply budget, including up to 5 seconds
+for transmission. The apply budget is 75 seconds for one repository and grows by 4 seconds per additional repository, up to 111 seconds for the ten-repository limit. If a transmitted request times out without confirmation, its repository is `unconfirmed`. An
 incomplete HTTP 201 response also marks the repository `unconfirmed` and stops the batch. API clients must inspect
 per-repository results before retrying. All POSTs use the standard dashboard origin and `X-CiPool` checks.
 

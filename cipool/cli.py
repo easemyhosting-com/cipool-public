@@ -348,7 +348,11 @@ def cmd_access(e, a):
         if not confirmed:
             print("Canceled. No invitations sent.")
             return
-        results = acc.apply(e.gh, e.db, e.cfg["main_account"], approved)
+        try:
+            results = acc.apply(e.gh, e.db, e.cfg["main_account"], approved)
+        except KeyboardInterrupt:
+            sys.exit("Interrupted. Some invitations or grants may already have been made. Check the repositories' "
+                     "pending invitations and access in GitHub before retrying.")
         _table(results, ["repo", "role", "outcome", "invitation", "detail"])
         if any(result["outcome"] == "invited" for result in results):
             print("invited: the recipient must accept the invitation in GitHub before access starts.")

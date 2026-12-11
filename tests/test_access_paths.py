@@ -324,12 +324,12 @@ class Access(unittest.TestCase):
     def test_apply_deadline_skips_remaining_invitations(self):
         approved = self.preview(READ, WRITE)
         now = [100.0]
-        self.transport.on_write = lambda: now.__setitem__(0, now[0] + 76)
+        self.transport.on_write = lambda: now.__setitem__(0, now[0] + access.apply_seconds(2) + 1)
         with patch("cipool.access.time.monotonic", side_effect=lambda: now[0]):
             results = access.apply(self.gh, self.db, RECIPIENT, approved)
         self.assertEqual([result["outcome"] for result in results], ["invited", "skipped"])
         self.assertEqual(self.transport.writes, [(READ["repo"], {"permission": "pull"})])
-        self.assertIn("time limit", results[1]["detail"])
+        self.assertIn(f"{access.apply_seconds(2)}-second time limit", results[1]["detail"])
 
     def test_apply_deadline_during_pre_send_check_sends_nothing(self):
         approved = self.preview(READ)
@@ -350,12 +350,53 @@ class Access(unittest.TestCase):
     def test_apply_reserves_time_for_transmission_and_response(self):
         approved = self.preview(READ, WRITE)
         now = [0]
-        self.transport.on_write = lambda: now.__setitem__(0, access.MAX_APPLY_SECONDS - 34)
+        self.transport.on_write = lambda: now.__setitem__(0, access.apply_seconds(2) - 34)
         with patch("cipool.access.time.monotonic", side_effect=lambda: now[0]):
             results = access.apply(self.gh, self.db, RECIPIENT, approved)
         self.assertEqual([row["outcome"] for row in results], ["invited", "skipped"])
         self.assertIn("35 seconds remaining", results[1]["detail"])
         self.assertEqual([name for name, _ in self.transport.writes], [READ["repo"]])
+
+    def add_org_repositories(self, count):
+        """Admit `count` more repositories in the alice organization; returns their read selections."""
+        grants = []
+        for index in range(count):
+            name, github_id = f"alice/extra{index}", 201 + index
+            add_repo(self.db, name)
+            self.db.x("UPDATE repos SET github_id=? WHERE full_name=?", (github_id, name))
+            self.repos[name] = self.repos[READ["repo"]] | {"id": github_id, "full_name": name}
+            grants.append({"repo": name, "github_id": github_id, "role": "read"})
+        return grants
+
+    def test_full_batch_with_slow_reads_reaches_the_first_send(self):
+        grants = [READ] + self.add_org_repositories(access.MAX_GRANTS - 1)
+        now = [100.0]
+        self.transport.on_read = lambda: now.__setitem__(0, now[0] + 1)  # every GitHub read takes one second
+        sent_at = []
+        self.transport.on_write = lambda: sent_at.append(now[0])
+        with patch("cipool.access.time.monotonic", side_effect=lambda: now[0]):
+            approved = self.preview(*grants)
+            self.assertEqual(len(approved.grants), access.MAX_GRANTS)
+            started = now[0]
+            results = access.apply(self.gh, self.db, RECIPIENT, approved)
+        # The preflight makes four reads per repository and the first grant five more before its send.
+        self.assertEqual(sent_at[0], started + 4 * access.MAX_GRANTS + 5)
+        self.assertEqual(results[0]["outcome"], "invited")
+        self.assertLessEqual(access.apply_seconds(access.MAX_GRANTS), 120 - 5, "dashboard apply request timeout")
+
+    def test_apply_budget_stops_a_runaway_preflight(self):
+        grants = [READ] + self.add_org_repositories(access.MAX_GRANTS - 1)
+        approved = self.preview(*grants)
+        now = [100.0]
+        self.transport.on_read = lambda: now.__setitem__(0, now[0] + 10)  # every GitHub read takes ten seconds
+        with patch("cipool.access.time.monotonic", side_effect=lambda: now[0]):
+            with self.assertRaisesRegex(access.ScopeChanged, "No invitations sent"):
+                access.apply(self.gh, self.db, RECIPIENT, approved)
+        self.assertEqual(self.transport.writes, [])
+        # The preflight gave up at its own deadline, which leaves the first grant's checks and its send reserve.
+        preflight_limit = (access.apply_seconds(access.MAX_GRANTS) - github.write_budget_seconds()
+                           - access.APPLY_SECONDS_PER_GRANT)
+        self.assertLessEqual(now[0], 100 + preflight_limit + 10)
 
     def test_organization_can_select_write_explicitly(self):
         approved = self.preview(READ | {"role": "write"})

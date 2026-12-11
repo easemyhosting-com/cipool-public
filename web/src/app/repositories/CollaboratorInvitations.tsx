@@ -37,7 +37,7 @@ export function CollaboratorInvitations() {
 
   useEffect(() => {
     if (step.kind === "select") selectHeading.current?.focus();
-    if (step.kind === "review" || failedSubmission) reviewHeading.current?.focus();
+    if (step.kind === "review" || step.kind === "submitted") reviewHeading.current?.focus();
     if (step.kind === "results") resultsHeading.current?.focus();
   }, [step.kind, failedSubmission]);
 
@@ -148,8 +148,11 @@ export function CollaboratorInvitations() {
                 const previewGone = caught instanceof ApiError && caught.status === 409 && typeof caught.body === "object"
                   && caught.body !== null && "error" in caught.body;
                 if (!previewGone) throw caught;
-                const candidates = await api.invitationCandidates();
+                // The controller has confirmed the review is gone, so clear it before the candidate refetch.
+                // If that refetch fails, the closed step offers Choose repositories, which retries only the refetch.
                 setRoles({});
+                setStep({ kind: "closed", restoreFocus: true });
+                const candidates = await api.invitationCandidates();
                 setStep({ kind: "select", candidates });
                 setNotice("This review is no longer available. Choose repositories again.");
                 return;

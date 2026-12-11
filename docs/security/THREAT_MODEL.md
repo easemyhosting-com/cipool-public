@@ -461,7 +461,7 @@ Components
 
 #### Entry points
 
-`cipool/server.py:128-143` GET /, /api/state, /healthz. `cipool/server.py:145-203` POST /api/{repo,machine,owner,mode,discover,router,alert-resolve,priority,check-machine}. Later additions include `GET`/`POST /api/v1/collaborator-invitations`, whose apply sends GitHub invitations. Authentication: none beyond the checks in Invariants. The listener is built at `cipool/server.py:207-210`.
+`cipool/server.py:128-143` GET /, /api/state, /healthz. `cipool/server.py:145-203` POST /api/{repo,machine,owner,mode,discover,router,alert-resolve,priority,check-machine}. Later additions include `GET`/`POST /api/v1/collaborator-invitations`, whose apply either sends a GitHub invitation that the recipient must accept or grants access directly with no invitation to accept. Authentication: none beyond the checks in Invariants. The listener is built at `cipool/server.py:207-210`.
 
 #### Identity and tenant
 

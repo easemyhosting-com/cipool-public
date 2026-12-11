@@ -571,8 +571,20 @@ class AccessTests(CLITestCase):
                 self.assertEqual(code, 0)
                 self.assertRegex(out, r"acct-two/app\s+write")
                 self.assertIn("Canceled. No invitations sent.", out)
+                self.assertNotIn("may already have been made", out)
                 self.assertEqual(err, "")
                 apply.assert_not_called()
+
+    def test_access_apply_interrupted_while_sending_warns_to_check_github(self):
+        with mock.patch.object(cli.acc, "preview", return_value=self.preview), \
+                mock.patch.object(cli.acc, "apply", side_effect=KeyboardInterrupt) as apply, \
+                mock.patch("builtins.input", return_value="INVITE"):
+            code, out, _ = self.run_cli("access", "apply", *self.grant)
+        apply.assert_called_once()
+        self.assertIsInstance(code, str)  # SystemExit with a message exits with status 1
+        self.assertIn("may already have been made", code)
+        self.assertIn("pending invitations and access in GitHub before retrying", code)
+        self.assertNotIn("Canceled", out)
 
     def test_access_apply_exits_on_unreadable_confirmation(self):
         message = "Could not read confirmation. No invitations sent."
