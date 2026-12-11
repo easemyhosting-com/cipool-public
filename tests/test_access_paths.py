@@ -1,6 +1,7 @@
 """Scoped collaborator invitations. SQLite and REST request encoding are real, GitHub is simulated."""
 import json
 import os
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -148,6 +149,25 @@ class Access(unittest.TestCase):
             with self.subTest(login=login), self.assertRaisesRegex(ValueError, "main_account"):
                 access.candidates(self.db, login)
 
+    def test_managed_user_owner_repository_is_a_candidate(self):
+        name = "builder_example/private-tools"
+        self.db.x("INSERT INTO owners(login, enabled) VALUES('builder_example', 1)")
+        add_repo(self.db, name)
+        self.db.x("UPDATE repos SET github_id=301 WHERE full_name=?", (name,))
+        self.assertIn({"repo": name, "github_id": 301, "roles": ["write"]},
+                      access.candidates(self.db, RECIPIENT)["repositories"])
+        with patch.object(access, "_identity", side_effect=ValueError("checked live")) as identity:
+            with self.assertRaisesRegex(ValueError, "checked live"):
+                self.preview({"repo": name, "role": "write"})
+        self.assertEqual(identity.call_args.args[1:4], (name, "builder_example", 301))
+        for repo in ("_x/r", "a__b/r", "a" * 40 + "/r", "a" * 38 + "_b/r"):
+            with self.subTest(repo=repo):
+                self.assertIsNone(access.REPO.fullmatch(repo))
+                with self.assertRaisesRegex(ValueError, "owner/repository"):
+                    self.preview({"repo": repo, "role": "write"})
+        self.assertIsNotNone(access.REPO.fullmatch("a" * 39 + "/r"))
+        self.assertEqual(self.transport.writes, [])
+
     def test_rejects_invalid_or_ambiguous_selections_before_any_writes(self):
         for selection in (None, [], [READ] * 11, [None], [{"repo": "alice/api"}],
                           [READ, READ], [READ | {"role": "admin"}], [READ | {"role": []}],
@@ -184,6 +204,8 @@ class Access(unittest.TestCase):
                 release.wait()
 
         holder = threading.Thread(target=hold_database_lock)
+        failsafe = threading.Timer(2, release.set)  # a regression fails the test instead of hanging the suite
+        failsafe.start()
         holder.start()
         try:
             self.assertTrue(locked.wait(1))
@@ -192,6 +214,7 @@ class Access(unittest.TestCase):
                 access.preview(self.gh, self.db, RECIPIENT, [READ], deadline=before + 0.03)
             self.assertLess(time.monotonic() - before, 0.15)
         finally:
+            failsafe.cancel()
             release.set()
             holder.join(1)
             self.assertFalse(holder.is_alive())
@@ -248,6 +271,41 @@ class Access(unittest.TestCase):
             self.assertTrue(finished.is_set())
             self.assertEqual(errors, [])
             self.assertEqual(writer.get("guard-test"), "done")
+
+    def test_write_guard_waiting_for_another_writer_does_not_block_reads(self):
+        from cipool.db import DB
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "cipool.db")
+            db = DB(path)
+            outside = sqlite3.connect(path, isolation_level=None)
+            self.addCleanup(outside.close)
+            outside.execute("BEGIN IMMEDIATE")
+            entered, leave, errors = threading.Event(), threading.Event(), []
+
+            def guard():
+                try:
+                    with db.write_guard(timeout=2):
+                        entered.set()
+                        leave.wait(2)
+                except Exception as error:
+                    errors.append(error)
+
+            thread = threading.Thread(target=guard)
+            thread.start()
+            try:
+                time.sleep(0.1)  # let the guard start waiting for the outside writer
+                self.assertFalse(entered.is_set())
+                before = time.monotonic()
+                self.assertEqual(db.q("SELECT 1 AS one"), [{"one": 1}])
+                self.assertLess(time.monotonic() - before, 0.5)
+                outside.execute("ROLLBACK")
+                self.assertTrue(entered.wait(1.5))
+            finally:
+                leave.set()
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
 
     def test_preview_and_apply_uses_only_approved_roles_and_repositories(self):
         approved = self.preview(WRITE, READ)
@@ -321,6 +379,38 @@ class Access(unittest.TestCase):
                 remote[field] = old
         self.assertEqual(self.transport.writes, [])
 
+    def test_visibility_change_after_permission_check_refuses_the_write(self):
+        permission = f"/collaborators/{RECIPIENT}/permission"
+        for changed, outcomes in ((READ["repo"], None), (WRITE["repo"], ["invited", "skipped"])):
+            with self.subTest(changed=changed):
+                self.transport.reset()
+                approved = self.preview(READ, WRITE)
+                paths, permission_reads = [], [0]
+
+                def transport(method, url, headers, body, changed=changed):
+                    path = urlsplit(url).path
+                    previous = paths[-1] if paths else None
+                    paths.append(path)
+                    if path.endswith(permission):
+                        permission_reads[0] += 1
+                    # Apply's own preflight reads two permissions; later ones are the per-grant checks.
+                    if (method == "GET" and path == f"/repos/{changed}" and permission_reads[0] > 2
+                            and previous == f"/repos/{changed}{permission}"):
+                        return self.transport.reply(200, self.repos[changed] | {"visibility": "internal"})
+                    return self.transport(method, url, headers, body)
+
+                self.gh.transport = transport
+                if outcomes is None:
+                    with self.assertRaisesRegex(access.ScopeChanged, "No invitations sent.*not private"):
+                        access.apply(self.gh, self.db, RECIPIENT, approved)
+                    self.assertEqual(self.transport.writes, [])
+                else:
+                    results = access.apply(self.gh, self.db, RECIPIENT, approved)
+                    self.assertEqual([row["outcome"] for row in results], outcomes)
+                    self.assertIn("not private", results[1]["detail"])
+                    self.assertEqual(self.transport.writes, [(READ["repo"], {"permission": "pull"})])
+                self.gh.transport = self.transport
+
     def test_local_drift_aborts_whole_batch(self):
         for field, value in (("enabled", 0), ("accessible", 0), ("private", 0), ("archived", 1), ("github_id", 800)):
             with self.subTest(field=field):
@@ -365,6 +455,15 @@ class Access(unittest.TestCase):
         base = f"/repos/{READ['repo']}"
         self.assertEqual(paths[-2:], [f"{base}/invitations", f"{base}/collaborators/{RECIPIENT}/permission"])
 
+    def test_effective_permission_without_a_role_name_refuses_preview_and_apply(self):
+        approved = self.preview(READ, WRITE)
+        self.transport.permissions[WRITE["repo"]] = {"permission": "read", "role_name": "none", "user": {"id": 30}}
+        with self.assertRaisesRegex(GHError, "did not confirm the collaborator permission"):
+            self.preview(READ, WRITE)
+        with self.assertRaisesRegex(access.ScopeChanged, "No invitations sent"):
+            access.apply(self.gh, self.db, RECIPIENT, approved)
+        self.assertEqual(self.transport.writes, [])
+
     def test_pending_checks_and_no_permission_to_preview(self):
         repo = READ["repo"]
         self.transport.pending[repo] = [{"invitee": {"id": 30}, "expired": True}, {"invitee": {"id": 31}}]
@@ -385,6 +484,55 @@ class Access(unittest.TestCase):
         self.assertEqual([result["outcome"] for result in results], ["failed", "invited"])
         self.assertEqual([result["role"] for result in results], ["read", "write"])
         self.assertEqual(self.transport.writes, [(READ["repo"], {"permission": "pull"}), (WRITE["repo"], None)])
+
+    def three_grants(self):
+        last = {"repo": "bob/extra", "role": "write", "github_id": 103}
+        add_repo(self.db, last["repo"])
+        self.db.x("UPDATE repos SET github_id=? WHERE full_name=?", (last["github_id"], last["repo"]))
+        self.repos[last["repo"]] = self.repos[WRITE["repo"]] | {"id": last["github_id"], "full_name": last["repo"]}
+        return self.preview(READ, WRITE, last), last
+
+    def test_connection_setup_failure_before_sending_continues_the_batch(self):
+        approved, last = self.three_grants()
+
+        def transport(method, url, headers, body):
+            if method == "PUT" and urlsplit(url).path.startswith(f"/repos/{WRITE['repo']}/"):
+                return github._urllib_transport(method, url, headers, body, deadline=time.monotonic() + 60)
+            return self.transport(method, url, headers, body)
+
+        self.gh.transport = transport
+        with patch.object(github.urllib.request, "getproxies", return_value={}), \
+                patch.object(github._DeadlineConnection, "_addresses",
+                             side_effect=socket.gaierror(socket.EAI_NONAME, "unknown host")):
+            results = access.apply(self.gh, self.db, RECIPIENT, approved)
+        self.assertEqual([row["outcome"] for row in results], ["invited", "failed", "invited"])
+        self.assertEqual(results[1]["detail"], "HTTP 0 GitHub connection failed")
+        self.assertEqual(self.transport.writes, [(READ["repo"], {"permission": "pull"}), (last["repo"], None)])
+
+    def test_unavailable_credential_for_a_write_continues_the_batch(self):
+        approved, last = self.three_grants()
+
+        class Tokens(FakeTokens):
+            unavailable = False
+
+            def token(self, owner, purpose="repo"):
+                return None if self.unavailable else super().token(owner, purpose)
+
+        self.gh.tokens = tokens = Tokens()
+        invite = self.gh.invite_collaborator
+
+        def invite_without_credential(owner, repo, *args, **kwargs):
+            tokens.unavailable = repo == WRITE["repo"]
+            try:
+                return invite(owner, repo, *args, **kwargs)
+            finally:
+                tokens.unavailable = False
+
+        with patch.object(self.gh, "invite_collaborator", side_effect=invite_without_credential):
+            results = access.apply(self.gh, self.db, RECIPIENT, approved)
+        self.assertEqual([row["outcome"] for row in results], ["invited", "failed", "invited"])
+        self.assertEqual(results[1]["detail"], "HTTP 0 credential unavailable")
+        self.assertEqual(self.transport.writes, [(READ["repo"], {"permission": "pull"}), (last["repo"], None)])
 
     def test_apply_stops_after_an_unconfirmed_invitation_error(self):
         for response in ((503, {}), GHError(0, "GitHub connection failed"),

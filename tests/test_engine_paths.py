@@ -2566,15 +2566,29 @@ class ServiceDrain(unittest.TestCase):
 
     def test_stop_grace_includes_waiting_for_the_invitation_send_gate(self):
         e, svc = self._service(0.1, lambda: None)
-        with e.invitation_apply() as send_gate:
+        real_drain, real_wait = e.begin_drain, e.wait_invitation_applies
+        deadlines = {}
+
+        def begin_drain(deadline=None):
+            deadlines["drain"] = deadline
+            return real_drain(deadline=deadline)
+
+        def wait_for_applies(deadline):
+            deadlines["applies"] = deadline
+            return real_wait(deadline)
+
+        with e.invitation_apply() as send_gate, \
+                mock.patch.object(e, "begin_drain", side_effect=begin_drain), \
+                mock.patch.object(e, "wait_invitation_applies", side_effect=wait_for_applies):
             with send_gate() as admitted:
                 self.assertTrue(admitted)
-                results, durations, finished = [], [], threading.Event()
+                results, durations, bounds, finished = [], [], [], threading.Event()
 
                 def stop():
                     started = time.monotonic()
                     unfinished = svc.stop()
                     durations.append(time.monotonic() - started)
+                    bounds.extend((started + svc.stop_grace_s, time.monotonic() + svc.stop_grace_s))
                     results.extend(unfinished)
                     finished.set()
 
@@ -2584,6 +2598,9 @@ class ServiceDrain(unittest.TestCase):
                 worker.join(1)
                 self.assertLess(durations[0], 0.3, "stop waited beyond its grace deadline for a live send")
                 self.assertEqual(results, ["collaborator invitations"])
+        # The drain and the wait for applies share the one stop deadline rather than each taking a full grace period.
+        self.assertEqual(deadlines["drain"], deadlines["applies"])
+        self.assertTrue(bounds[0] <= deadlines["drain"] <= bounds[1])
 
     def test_grace_comes_from_config_and_is_validated(self):
         e, *_ = make_engine(live=False)

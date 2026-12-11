@@ -53,7 +53,8 @@ describe("optional collaborator invitations", () => {
     controller.routes[path] = { body: { ...candidates, repositories: [] } };
     render(<CollaboratorInvitations />);
     await choose();
-    expect(await screen.findByText("No admitted private repositories are available for invitations.")).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "Choose repositories" })).toHaveFocus();
+    expect(screen.getByText("No admitted private repositories are available for invitations.")).toBeVisible();
     expect(button("Preview invitations")).toBeDisabled();
     await userEvent.click(button("Cancel"));
     expect(document.activeElement).toBe(button("Choose repositories"));
@@ -144,6 +145,7 @@ describe("optional collaborator invitations", () => {
     expect(controller.posts[1]?.body).toEqual({ action: "apply", preview: "preview-token" });
     controller.routes[path] = { body: candidates };
     await userEvent.click(button("Start another invitation batch"));
+    expect(await screen.findByRole("heading", { name: "Choose repositories" })).toHaveFocus();
     expect(button("Preview invitations")).toBeDisabled();
   });
 

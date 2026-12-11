@@ -244,31 +244,51 @@ class DB:
         admission between the final eligibility query and the bounded request transmission.
         """
         deadline = time.monotonic() + max(0.0, timeout)
-        if not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
-            raise sqlite3.OperationalError("database write guard timed out")
-        c = None
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+                raise sqlite3.OperationalError("database write guard timed out")
+            c = None
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise sqlite3.OperationalError("database write guard timed out")
+                # Wait for another process's writer in short attempts, releasing the in-process lock between them so
+                # reads and writes on this instance are not stalled for the whole guard budget.
+                attempt = min(remaining, self._GUARD_ATTEMPT_SECONDS)
+                c = self._conn(timeout=attempt)
+                if self._mem is None:
+                    c.execute(f"PRAGMA busy_timeout={max(1, int(attempt * 1000))}")
+                c.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as error:
+                self._end_guard(c)
+                if getattr(error, "sqlite_errorcode", 0) & 0xFF != sqlite3.SQLITE_BUSY:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise sqlite3.OperationalError("database write guard timed out") from error
+                time.sleep(min(self._GUARD_ATTEMPT_SECONDS, max(0.0, deadline - time.monotonic())))
+                continue
+            except BaseException:
+                self._end_guard(c)
+                raise
+            break
         try:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise sqlite3.OperationalError("database write guard timed out")
-            c = self._conn(timeout=remaining)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise sqlite3.OperationalError("database write guard timed out")
-            if self._mem is None:
-                c.execute(f"PRAGMA busy_timeout={int(remaining * 1000)}")
-            c.execute("BEGIN IMMEDIATE")
             yield
         finally:
-            if c is not None:
-                if c.in_transaction:
-                    try:
-                        c.rollback()  # This guard is read-only; rolling back releases the reserved writer lock.
-                    except sqlite3.Error:
-                        pass
-                if self._mem is None:
-                    c.close()
-            self._lock.release()
+            self._end_guard(c)
+
+    _GUARD_ATTEMPT_SECONDS = 0.05
+
+    def _end_guard(self, c):
+        if c is not None:
+            if c.in_transaction:
+                try:
+                    c.rollback()  # This guard is read-only; rolling back releases the reserved writer lock.
+                except sqlite3.Error:
+                    pass
+            if self._mem is None:
+                c.close()
+        self._lock.release()
 
     def close(self):
         """Close the in-memory connection. A file-backed store holds no connection between calls."""

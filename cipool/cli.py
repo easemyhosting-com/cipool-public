@@ -321,7 +321,8 @@ def cmd_access(e, a):
         if a.action == "list":
             candidates = acc.candidates(e.db, main)
             print(f"Eligible repositories for {candidates['recipient']}:")
-            _table(candidates["repositories"], ["repo"])
+            _table([{"repo": row["repo"], "roles": ", ".join(row["roles"])} for row in candidates["repositories"]],
+                   ["repo", "roles"])
             return
         grants = []
         for grant in a.grant:

@@ -14,6 +14,10 @@ from pathlib import Path
 API = "https://api.github.com"
 
 
+_MAX_GH_RUNNER_WORKERS = 4  # concurrent custom `gh auth token` runner calls bounded by a deadline
+_gh_runner_slots = threading.BoundedSemaphore(_MAX_GH_RUNNER_WORKERS)
+
+
 def _env_key(owner):
     return "CIPOOL_TOKEN_" + re.sub(r"[^A-Za-z0-9]", "_", owner).upper()
 
@@ -136,7 +140,10 @@ class TokenProvider:
                 if self._run is TokenProvider._default_run:
                     r = self._run(cmd, timeout=remaining)
                 else:
-                    # Keep custom runners used by embeddings from extending the absolute apply deadline.
+                    # Keep custom runners used by embeddings from extending the absolute apply deadline. A runner that
+                    # never returns keeps its slot, so abandoned calls cannot accumulate threads without bound.
+                    if not _gh_runner_slots.acquire(blocking=False):
+                        return None
                     finished, result = threading.Event(), []
 
                     def run():
@@ -145,9 +152,14 @@ class TokenProvider:
                         except Exception as error:
                             result.append(error)
                         finally:
+                            _gh_runner_slots.release()
                             finished.set()
 
-                    threading.Thread(target=run, name="cipool-gh-token", daemon=True).start()
+                    try:
+                        threading.Thread(target=run, name="cipool-gh-token", daemon=True).start()
+                    except Exception:
+                        _gh_runner_slots.release()
+                        raise
                     if not finished.wait(remaining):
                         return None
                     r = result[0]
@@ -214,6 +226,10 @@ class GHError(Exception):
     def __init__(self, status, message=""):
         super().__init__(f"HTTP {status} {message}".strip())
         self.status = status
+
+
+class NotSent(GHError):
+    """The request failed before any of it was sent: no credential, or the connection could not be set up."""
 
 
 class RateLimited(GHError):
@@ -449,8 +465,12 @@ class _DeadlineConnection(http.client.HTTPSConnection):
             if not setup.start(self._establish):
                 if self._writes:
                     raise WriteRefused()
-                raise GHError(0, "GitHub connection setup is busy; retry")
-            sock = setup.wait(limit - time.monotonic())
+                raise NotSent(0, "GitHub connection setup is busy; retry")
+            try:
+                sock = setup.wait(limit - time.monotonic())
+            except Exception as error:
+                # DNS, TCP, proxy or TLS setup failed. The request itself is only sent after connect() returns.
+                raise NotSent(0, _transport_failure(error, self._deadline)) from error
         except BaseException:
             # An interrupt (for example Ctrl-C) must stop the worker's connection setup, not leave it running.
             setup.abandon()
@@ -688,11 +708,11 @@ class GH:
             self._deadline_reached(write)
         if not tok:
             if kind == "app-unavailable":
-                raise GHError(0, APP_UNAVAILABLE_REASON)
-            raise GHError(0, "credential unavailable")
+                raise NotSent(0, APP_UNAVAILABLE_REASON)
+            raise NotSent(0, "credential unavailable")
         # The caller chose the endpoint for `expect_kind`. A different credential now would send it to the wrong API.
         if expect_kind is not None and kind != expect_kind:
-            raise GHError(0, "GitHub credential changed while choosing the endpoint; retry")
+            raise NotSent(0, "GitHub credential changed while choosing the endpoint; retry")
         # Requests sent while limited risk banning the integration, so every caller of the credential waits.
         now = time.time()
         if now < self.backoff_until.get(credential, 0):
@@ -901,6 +921,9 @@ class GH:
     def collaborator_permission(self, owner, repo, user, *, deadline=None):
         _, data = self.request(owner, "GET", f"/repos/{repo}/collaborators/{user}/permission", deadline=deadline)
         if not isinstance(data, dict) or not isinstance(data.get("role_name"), str):
+            raise GHError(0, "GitHub did not confirm the collaborator permission")
+        # No access only when both agree: an effective permission can come from a source the role name omits.
+        if (data["role_name"] == "none") != (data.get("permission") == "none"):
             raise GHError(0, "GitHub did not confirm the collaborator permission")
         if data["role_name"] == "none":
             return "none", None
