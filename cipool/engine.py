@@ -359,6 +359,12 @@ class Engine:
         sync_machines(self.db, self.run,
                       stale_after_s=self.cfg.get("stale_node_days", DEFAULTS["stale_node_days"]) * 86400)
 
+    def _record_account_type(self, login, account_type):
+        allowance = self.cfg.get("organization_allowance_minutes", DEFAULTS["organization_allowance_minutes"])
+        self.db.x("""UPDATE owners SET account_type=?, allowance_minutes=CASE
+                     WHEN allowance_pending=1 AND ?='organization' THEN ? ELSE allowance_minutes END,
+                     allowance_pending=0 WHERE login=?""", (account_type, account_type, allowance, login))
+
     def _discover(self):
         self._sync_inventory()
         for m in self.db.q("SELECT name, kind FROM machines WHERE kind='local' AND arch=''"):
@@ -370,15 +376,10 @@ class Engine:
             "SELECT login FROM owners ORDER BY token_ok, login")}
         for account in self.gh.tokens.accounts():
             login = stored_logins.get(account.casefold(), account)
-            inserted = self.db.x("INSERT OR IGNORE INTO owners(login) VALUES(?)", (login,))
+            self.db.x("INSERT OR IGNORE INTO owners(login,allowance_pending) VALUES(?,1)", (login,))
             account_type = self._account_type(login)
-            if inserted and account_type == "organization":
-                # A new organization starts from the configured allowance; an existing row keeps the owner's value.
-                self.db.x("UPDATE owners SET allowance_minutes=? WHERE login=?",
-                          (self.cfg.get("organization_allowance_minutes", DEFAULTS["organization_allowance_minutes"]),
-                           login))
             if account_type:
-                self.db.x("UPDATE owners SET account_type=? WHERE login=?", (account_type, login))
+                self._record_account_type(login, account_type)
             status, _ = self.gh.check_token(login)
             refused = getattr(self.gh.tokens, "refused", {}).get(login)
             app_reason = getattr(self.gh, "token_failures", {}).get(login)
@@ -405,14 +406,8 @@ class Engine:
                         if isinstance(owner_type, str) else None
                     if observed:
                         observed_types.add(observed)
-                observed_types.discard(None)
                 if len(observed_types) == 1:
-                    account_type = observed_types.pop()
-                    self.db.x("UPDATE owners SET account_type=? WHERE login=?", (account_type, login))
-                    if inserted and account_type == "organization":
-                        self.db.x("UPDATE owners SET allowance_minutes=? WHERE login=?",
-                                  (self.cfg.get("organization_allowance_minutes",
-                                                DEFAULTS["organization_allowance_minutes"]), login))
+                    self._record_account_type(login, observed_types.pop())
             # The API's repository owner type fills in this value when the App installation list is unavailable.
             # If both sources omit it, keep the owner's stored type.
             organization = self.db.one("SELECT account_type FROM owners WHERE login=?",

@@ -189,6 +189,8 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None):
         elif value not in rule:
             return f"invalid {field}"
         changes[field] = value
+    if kind == "owner" and "allowance_minutes" in changes:
+        changes["allowance_pending"] = 0
     if kind == "repo" and restore_hosted:
         # Restore wins over any enable or workflow_verified in the same payload: it only ever disables.
         # The disable, the recovery intent and the restore request on an in-flight routing write commit together,
@@ -470,6 +472,8 @@ def make_handler(engine, web_root=WEB_DIST):
                         raise ValueError("Select repositories with their GitHub identities and roles.")
                     deadline = time.monotonic() + access.MAX_PREVIEW_SECONDS
                     approved = access.preview(engine.gh, engine.db, main, grants, deadline=deadline)
+                    if engine.draining.is_set():
+                        return 503, '{"error":"controller is stopping"}'
                     result = approved.display() | {"preview": collaborator_previews.store(approved)}
                 elif (set(data) == {"preview", "action"} and isinstance(data["preview"], str)
                       and data["action"] in ("apply", "cancel")):

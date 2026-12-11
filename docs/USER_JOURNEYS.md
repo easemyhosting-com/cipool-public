@@ -259,11 +259,14 @@ Managed Users in the same enterprise may receive access directly.
 **Today:** *Simulated.* The controller rechecks scope before sending and reports each repository result. A disposable
 GitHub fixture still needs to confirm that each invitation or direct grant matches the approved recipient, repository
 and role. A repository that becomes public between the final identity read and the invitation PUT remains a narrow
-GitHub-side race because the API offers no visibility precondition. The dashboard and CLI work independently of setup.
+GitHub-side race because the API offers no visibility precondition. The dashboard and CLI require a valid
+[`main_account`](REFERENCE.md#collaborator-invitations). Onboarding is optional.
 A controller-wide mutation audit trail remains tracked under F14.
 **Complete when:** a disposable fixture confirms the approved recipient, repository and role for both pending
-invitations and direct grants. Archived, foreign, identity-changed and unadmitted repositories are excluded when the
-final checks observe the change; see [the threat model](security/THREAT_MODEL.md) for changes after the last check.
+invitations and direct grants. Check the organization permission response for an outside user and an organization
+member with no repository access. Verify the same-enterprise managed-user lookup. Archived, foreign,
+identity-changed and unadmitted repositories are excluded when the final checks observe the change. See
+[the threat model](security/THREAT_MODEL.md) for changes after the last check.
 GitHub can still accept a request if a repository becomes public after the final identity read, and the fixture must
 confirm refusal when the final check sees a public repository.
 **Epics:** F05

@@ -8,6 +8,10 @@ test.beforeEach(async ({ request }) => {
   expect((await request.post("/__fixture__/collaborator-invitations/reset", { headers: { "X-CiPool": "1" } })).ok()).toBe(true);
 });
 
+test.afterEach(async ({ request }) => {
+  expect((await request.post("/__fixture__/collaborator-invitations/reset", { headers: { "X-CiPool": "1" } })).ok()).toBe(true);
+});
+
 test("reviews exact roles, cancels, refuses drift, and reports partial invitations", async ({ page, request, guard }) => {
   const endpoint = "/api/v1/collaborator-invitations";
   const repoChanges = { headers: { "X-CiPool": "1" } };

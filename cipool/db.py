@@ -6,6 +6,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS owners(
   login TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, allowance_minutes INTEGER DEFAULT 2000,
+  allowance_pending INTEGER NOT NULL DEFAULT 0,
   reserve_minutes INTEGER DEFAULT 200, hysteresis_minutes INTEGER DEFAULT 100,
   token_ok INTEGER DEFAULT 0, token_note TEXT DEFAULT '', last_target TEXT DEFAULT '',
   fail_count INTEGER DEFAULT 0, used REAL, remaining REAL, reserve REAL, checked_at REAL,
@@ -154,7 +155,9 @@ class DB:
                     "alerts": {"notification_pending": "INTEGER NOT NULL DEFAULT 0"},
                     "usage_calibration": {"repositories": "TEXT", "count_self_hosted": "INTEGER",
                                           "billing_preweighted": "INTEGER"},
-                    "owners": {"usage_mode": "TEXT DEFAULT 'auto'", "usage_source": "TEXT DEFAULT ''",
+                    # Only new rows inserted by discovery opt in. Preserve existing allowances during migration.
+                    "owners": {"allowance_pending": "INTEGER NOT NULL DEFAULT 0",
+                               "usage_mode": "TEXT DEFAULT 'auto'", "usage_source": "TEXT DEFAULT ''",
                                "estimate_used": "REAL", "coverage": "REAL", "hosted_usd": "REAL",
                                "pool_minutes": "REAL", "pool_saved_usd": "REAL", "ledger_synced_at": "REAL",
                                "token_kind": "TEXT DEFAULT ''",

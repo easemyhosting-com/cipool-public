@@ -821,6 +821,19 @@ class CollaboratorInvitations(Base):
         self.assertEqual(response, {"error": "HTTP 403"})
         self.assertEqual(self.github.writes, [])
 
+    def test_drain_during_preview_discards_the_token(self):
+        preview = server.access.preview
+
+        def preview_then_drain(*args, **kwargs):
+            approved = preview(*args, **kwargs)
+            self.e.begin_drain()
+            return approved
+
+        with patch.object(server.access, "preview", side_effect=preview_then_drain), \
+                patch.object(server.access.PendingPreviews, "store") as store:
+            self.assertEqual(self.post(self.path, {"grants": [READ]}), (503, {"error": "controller is stopping"}))
+            store.assert_not_called()
+
     def test_preview_has_a_deadline_and_stores_nothing_when_preflight_fails(self):
         remaining = []
 

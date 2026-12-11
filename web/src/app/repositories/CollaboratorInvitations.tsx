@@ -22,12 +22,12 @@ const OUTCOME_LABEL = {
   skipped: "Skipped",
 };
 
-export function CollaboratorInvitations() {
+export function CollaboratorInvitations({ accountConfigured = true }: { accountConfigured?: boolean }) {
   const [step, setStep] = useState<Step>({ kind: "closed" });
   const [roles, setRoles] = useState<Record<string, CollaboratorRole>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [applyWarning, setApplyWarning] = useState("");
+  const [unconfirmed, setUnconfirmed] = useState<{ recipient: string; repositories: string[] }>();
   const [notice, setNotice] = useState("");
   const panel = useRef<HTMLElement>(null);
   const chooseRepositories = useRef<HTMLButtonElement>(null);
@@ -53,10 +53,9 @@ export function CollaboratorInvitations() {
     chooseRepositories.current?.focus();
   }, [restoreChooseFocus]);
 
-  async function run(work: () => Promise<void>, applying = false) {
+  async function run(work: () => Promise<void>, applying?: InvitationPreview) {
     setBusy(true);
     setError("");
-    if (applying) setApplyWarning("");
     setNotice("");
     try {
       await work();
@@ -64,7 +63,7 @@ export function CollaboratorInvitations() {
       if (caught instanceof ApiError) {
         setError(caught.message);
       } else {
-        if (applying) setApplyWarning(UNCONFIRMED_INVITATION_RESULT);
+        if (applying) setUnconfirmed({ recipient: applying.recipient, repositories: applying.grants.map(({ repo }) => repo) });
         else setError("Could not complete the request. Try again.");
       }
     } finally {
@@ -84,6 +83,10 @@ export function CollaboratorInvitations() {
     }).finally(() => setBusy(false));
   }
 
+  const applying = busy && step.kind === "submitted";
+  if (!accountConfigured && !applying && !unconfirmed) return null;
+
+  const newBatchDisabled = busy || !!unconfirmed;
   let content;
   if (step.kind === "select") {
     const { candidates } = step;
@@ -151,8 +154,11 @@ export function CollaboratorInvitations() {
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="primary" disabled={busy || step.cancelRequested} onClick={() => void run(async () => {
               setStep({ kind: "submitted", approved });
-              setStep({ kind: "results", approved, report: await api.applyInvitations(approved) });
-            }, true)}>Send invitations</Button>
+              const report = await api.applyInvitations(approved);
+              const repositories = report.results.filter(({ outcome }) => outcome === "unconfirmed").map(({ repo }) => repo);
+              if (repositories.length) setUnconfirmed({ recipient: approved.recipient, repositories });
+              setStep({ kind: "results", approved, report });
+            }, approved)}>Send invitations</Button>
             <Button size="sm" disabled={busy} onClick={() => void run(async () => {
               setStep({ ...step, cancelRequested: true });
               try {
@@ -176,7 +182,7 @@ export function CollaboratorInvitations() {
               setNotice("Canceled. No invitations sent.");
             })}>Cancel</Button>
           </div>
-        ) : <Button size="sm" disabled={busy} onClick={open}>Start another invitation batch</Button>}
+        ) : <Button size="sm" disabled={newBatchDisabled} onClick={open}>Start another invitation batch</Button>}
       </>
     );
   } else if (step.kind === "results") {
@@ -193,11 +199,11 @@ export function CollaboratorInvitations() {
             </li>
           ))}
         </ul>
-        <Button size="sm" disabled={busy} onClick={open}>Start another invitation batch</Button>
+        <Button size="sm" disabled={newBatchDisabled} onClick={open}>Start another invitation batch</Button>
       </>
     );
   } else {
-    content = <Button ref={chooseRepositories} size="sm" disabled={busy} onClick={open}>Choose repositories</Button>;
+    content = <Button ref={chooseRepositories} size="sm" disabled={newBatchDisabled} onClick={open}>Choose repositories</Button>;
   }
 
   return (
@@ -207,11 +213,22 @@ export function CollaboratorInvitations() {
         <p className="text-slate">Optional GitHub access for the configured main account. Some recipients must accept an invitation in GitHub; organization members and same-enterprise Enterprise Managed Users can receive access directly.</p>
       </div>
       <div className="grid justify-items-start gap-3">
-        {content}
+        {accountConfigured || applying ? content : null}
         {busy ? <p role="status">Working…</p> : null}
         {notice ? <p role="status">{notice}</p> : null}
       </div>
-      {applyWarning ? <Banner tone="error">{applyWarning}</Banner> : null}
+      {unconfirmed ? (
+        <div className="grid justify-items-start gap-2">
+          <Banner tone="error">
+            <p>{UNCONFIRMED_INVITATION_RESULT}</p>
+            <p>Recipient: {unconfirmed.recipient}</p>
+            <ul aria-label="Repositories to check" className="break-all">
+              {unconfirmed.repositories.map((repo) => <li key={repo}>{repo}</li>)}
+            </ul>
+          </Banner>
+          <Button size="sm" onClick={() => setUnconfirmed(undefined)}>Acknowledge unconfirmed result</Button>
+        </div>
+      ) : null}
       {error ? <Banner tone="error">{error}</Banner> : null}
     </section>
   );
