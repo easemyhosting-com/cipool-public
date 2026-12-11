@@ -319,7 +319,10 @@ def cmd_access(e, a):
     main = e.cfg["main_account"]
     try:
         if a.action == "list":
-            candidates = acc.candidates(e.db, main)
+            try:
+                candidates = acc.candidates(e.db, main)
+            except sqlite3.Error:
+                sys.exit("Repository inventory is unavailable.")
             print(f"Eligible repositories for {candidates['recipient']}:")
             _table([{"repo": row["repo"], "roles": ", ".join(row["roles"])} for row in candidates["repositories"]],
                    ["repo", "roles"])
@@ -350,7 +353,7 @@ def cmd_access(e, a):
         if any(result["outcome"] == "invited" for result in results):
             print("invited: the recipient must accept the invitation in GitHub before access starts.")
         if any(result["outcome"] == "granted" for result in results):
-            print("granted: GitHub gave access directly (organization member or Enterprise Managed User).")
+            print("granted: GitHub reports the approved access; there is no invitation to accept.")
         if any(result["outcome"] not in ("invited", "granted") for result in results):
             sys.exit("Some invitations were not confirmed. Review the results and GitHub before retrying.")
     except (ValueError, GHError) as error:

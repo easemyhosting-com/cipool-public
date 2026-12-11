@@ -140,6 +140,18 @@ class FileBacked(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as c, c:
             self.assertEqual(c.execute("SELECT value FROM settings WHERE key='apply'").fetchone(), ("0",))
 
+    def test_connection_is_closed_when_initialization_fails(self):
+        d = DB(self.path)
+        failing = mock.Mock()
+        failing.execute.side_effect = sqlite3.OperationalError("database is locked")
+        with mock.patch.object(dbmod.sqlite3, "connect", return_value=failing):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                d._conn()
+        failing.close.assert_called_once_with()
+        c = d._conn()  # after success the open connection is returned to the caller
+        self.addCleanup(c.close)
+        self.assertEqual(c.execute("SELECT 1").fetchone()[0], 1)
+
     def test_x_rolls_back_and_reraises(self):
         d = DB(self.path)
         d.x("INSERT INTO settings(key,value) VALUES('k','v')")

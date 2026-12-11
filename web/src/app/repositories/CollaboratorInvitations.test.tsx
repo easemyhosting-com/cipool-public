@@ -120,6 +120,7 @@ describe("optional collaborator invitations", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not complete the request.");
     expect(button("Cancel")).toBeEnabled();
     expect(button("Send invitations")).toBeDisabled();
+    expect(screen.getByRole("heading", { name: "Review the GitHub access changes for main-user." })).toBeVisible();
 
     controller.routes[path] = { body: { ok: true } };
     await userEvent.click(button("Cancel"));
@@ -127,6 +128,20 @@ describe("optional collaborator invitations", () => {
     expect(button("Choose repositories")).toBeEnabled();
     expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
     expect(controller.posts.slice(1).map(({ body }) => body)).toEqual([{ action: "cancel", preview: "preview-token" }]);
+  });
+
+  it("returns to selection with a notice when a cancel finds the preview already consumed", async () => {
+    render(<CollaboratorInvitations />);
+    await review();
+    controller.routes[path] = { body: candidates };
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ error: "Preview already used or expired." }), { status: 409 }));
+    await userEvent.click(button("Cancel"));
+
+    expect(await screen.findByText("This review is no longer available. Choose repositories again.")).toBeVisible();
+    expect(await screen.findByRole("heading", { name: "Choose repositories" })).toHaveFocus();
+    expect(screen.getByRole("combobox", { name: "alice/api" })).toHaveValue("");
+    expect(screen.queryByRole("button", { name: "Send invitations" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("applies only the preview token and reports each result", async () => {

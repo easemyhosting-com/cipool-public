@@ -1,6 +1,6 @@
 """CLI tests. SIMULATED: GitHub, SSH/Docker, FleetHub and the HTTP server are faked.
 The SQLite database, config loading, change validation and workflow linting are real."""
-import contextlib, io, json, os, runpy, signal, sys, tempfile, time, unittest
+import contextlib, io, json, os, runpy, signal, sqlite3, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -530,6 +530,16 @@ class AccessTests(CLITestCase):
         self.assertRegex(out, r"(?m)^acct-org/app\s+read, write\s*$")
         self.assertRegex(out, r"(?m)^acct-two/app\s+write\s*$")
 
+    def test_access_list_reports_unavailable_inventory(self):
+        with mock.patch.object(cli.acc, "candidates", side_effect=sqlite3.OperationalError("disk I/O error")):
+            code, out, err = self.run_cli("access", "list")
+        self.assertEqual(code, "Repository inventory is unavailable.")
+        self.assertEqual((out, err), ("", ""))
+        with mock.patch.object(cli.acc, "candidates", return_value={"recipient": "acct-main", "repositories": []}):
+            code, out, _ = self.run_cli("access", "list")
+        self.assertEqual(code, 0)
+        self.assertIn("Eligible repositories for acct-main:", out)
+
     def test_access_plan_is_read_only(self):
         with mock.patch.object(cli.acc, "preview", return_value=self.preview) as preview, \
                 mock.patch.object(cli.acc, "apply") as apply:
@@ -540,15 +550,24 @@ class AccessTests(CLITestCase):
         self.assertRegex(out, r"acct-two/app\s+write")
         apply.assert_not_called()
 
+    def confirm_after_preview(self, confirmation):
+        """An input() stand-in that fails unless the recipient, repository and role were printed before the prompt."""
+        def ask(prompt=""):
+            shown = sys.stdout.getvalue()
+            self.assertIn("acct-main", shown)
+            self.assertRegex(shown, r"acct-two/app\s+write")
+            if isinstance(confirmation, BaseException):
+                raise confirmation
+            return confirmation
+        return ask
+
     def test_access_apply_requires_confirmation_after_showing_plan(self):
         for confirmation in ("", "no", KeyboardInterrupt()):
             with self.subTest(confirmation=confirmation), mock.patch.object(cli.acc, "preview", return_value=self.preview), \
-                    mock.patch.object(cli.acc, "apply") as apply, mock.patch("builtins.input") as ui:
-                if isinstance(confirmation, BaseException):
-                    ui.side_effect = confirmation
-                else:
-                    ui.return_value = confirmation
+                    mock.patch.object(cli.acc, "apply") as apply, \
+                    mock.patch("builtins.input", side_effect=self.confirm_after_preview(confirmation)) as ui:
                 code, out, err = self.run_cli("access", "apply", *self.grant)
+                ui.assert_called_once()
                 self.assertEqual(code, 0)
                 self.assertRegex(out, r"acct-two/app\s+write")
                 self.assertIn("Canceled. No invitations sent.", out)
@@ -573,9 +592,10 @@ class AccessTests(CLITestCase):
         results = [{"repo": "acct-two/app", "role": "write", "outcome": "invited", "invitation": 5}]
         with mock.patch.object(cli.acc, "preview", return_value=self.preview), \
                 mock.patch.object(cli.acc, "apply", return_value=results) as apply, \
-                mock.patch("builtins.input", return_value="INVITE"):
+                mock.patch("builtins.input", side_effect=self.confirm_after_preview("INVITE")) as ui:
             code, out, _ = self.run_cli("access", "apply", *self.grant)
         self.assertEqual(code, 0)
+        ui.assert_called_once()
         e = self.engines[0]
         apply.assert_called_once_with(e.gh, e.db, "acct-main", self.preview)
         self.assertRegex(out, r"acct-two/app\s+write\s+invited\s+5")
@@ -600,7 +620,7 @@ class AccessTests(CLITestCase):
         self.assertEqual(code, 0)
         self.assertIn("Enterprise Managed User", out.split("acct-two/app")[1])  # shown before the confirmation
         self.assertRegex(out, r"acct-two/app\s+write\s+granted")
-        self.assertIn("granted: GitHub gave access directly", out)
+        self.assertIn("granted: GitHub reports the approved access; there is no invitation to accept.", out)
         self.assertNotIn("must accept", out)
 
     def test_old_bulk_commands_are_rejected(self):

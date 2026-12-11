@@ -378,6 +378,22 @@ class Access(unittest.TestCase):
                 remote[field] = old
         self.assertEqual(self.transport.writes, [])
 
+    def test_missing_or_unknown_visibility_refuses_preview_and_apply(self):
+        remote = self.repos[WRITE["repo"]]
+        for value in (None, "internal", "unknown"):
+            with self.subTest(visibility=value):
+                approved = self.preview(READ, WRITE)
+                if value is None:
+                    del remote["visibility"]  # private: true without a visibility field
+                else:
+                    remote["visibility"] = value
+                with self.assertRaisesRegex(ValueError, "is not private"):
+                    self.preview(READ, WRITE)
+                with self.assertRaisesRegex(access.ScopeChanged, "No invitations sent"):
+                    access.apply(self.gh, self.db, RECIPIENT, approved)
+                remote["visibility"] = "private"
+        self.assertEqual(self.transport.writes, [])
+
     def test_visibility_change_after_permission_check_refuses_the_write(self):
         permission = f"/collaborators/{RECIPIENT}/permission"
         for changed, outcomes in ((READ["repo"], None), (WRITE["repo"], ["invited", "skipped"])):
@@ -508,6 +524,29 @@ class Access(unittest.TestCase):
         self.assertEqual(results[1]["detail"], "HTTP 0 GitHub connection failed")
         self.assertEqual(self.transport.writes, [(READ["repo"], {"permission": "pull"}), (last["repo"], None)])
 
+    def test_connection_worker_that_cannot_start_continues_the_batch(self):
+        approved, last = self.three_grants()
+
+        class Unstartable(threading.Thread):
+            def start(self):
+                raise RuntimeError("can't start new thread")
+
+        def transport(method, url, headers, body):
+            if method == "PUT" and urlsplit(url).path.startswith(f"/repos/{WRITE['repo']}/"):
+                with patch.object(github.threading, "Thread", Unstartable):
+                    return github._urllib_transport(method, url, headers, body, deadline=time.monotonic() + 60)
+            return self.transport(method, url, headers, body)
+
+        self.gh.transport = transport
+        workers = github._setup_workers
+        with patch.object(github.urllib.request, "getproxies", return_value={}), \
+                patch.object(github._DeadlineConnection, "_addresses", side_effect=AssertionError("no network")):
+            results = access.apply(self.gh, self.db, RECIPIENT, approved)
+        self.assertEqual([row["outcome"] for row in results], ["invited", "failed", "invited"])
+        self.assertEqual(results[1]["detail"], "HTTP 0 GitHub connection setup could not start; retry")
+        self.assertEqual(github._setup_workers, workers)  # the reserved slot was released
+        self.assertEqual(self.transport.writes, [(READ["repo"], {"permission": "pull"}), (last["repo"], None)])
+
     def test_unavailable_credential_for_a_write_continues_the_batch(self):
         approved, last = self.three_grants()
 
@@ -631,7 +670,8 @@ class Access(unittest.TestCase):
         for permission, role_name, user_id, push, outcome in (
                 ("read", "read", 30, False, "granted"), ("write", "write", 30, True, "unconfirmed"),
                 ("none", "none", None, False, "unconfirmed"), ("write", "maintain", 30, True, "unconfirmed"),
-                ("read", "read", 31, False, "unconfirmed")):
+                ("read", "read", 31, False, "unconfirmed"), ("write", "read", 30, True, "unconfirmed"),
+                ("read", "write", 30, False, "unconfirmed")):
             with self.subTest(permission=permission, role_name=role_name, user_id=user_id):
                 self.transport.reset()
                 approved = self.preview(READ, WRITE)

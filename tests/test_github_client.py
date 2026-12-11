@@ -124,6 +124,30 @@ class Provider(EnvCase):
         path.write_text(text)
         path.chmod(0o600)
 
+    def test_undecodable_token_file_is_not_sent_and_does_not_fall_back(self):
+        path = Path(self.tmp.name, "demo-owner")
+        path.write_bytes(b"\xff\xfe not utf-8")
+        path.chmod(0o600)
+        runner = lambda cmd, timeout=20: self.fail("fell back to a gh login")  # noqa: E731
+        transport = Transport()
+        gh = GH(TokenProvider(runner=runner, app=FakeApp()), transport=transport)
+        with self.assertRaisesRegex(gh_mod.NotSent, "credential unavailable"):
+            gh.request("demo-owner", "PUT", "/repos/demo-owner/r/collaborators/u", {"permission": "push"})
+        self.assertEqual(transport.calls, [])
+        self.token_file("demo-owner", "tok-file\n")
+        transport.push(204)
+        gated = []
+
+        @contextlib.contextmanager
+        def gate():
+            gated.append(True)
+            yield True
+
+        self.assertEqual(gh.request("demo-owner", "PUT", "/repos/demo-owner/r/collaborators/u",
+                                    {"permission": "push"}, send_gate=gate), (204, None))
+        self.assertEqual(gated, [True])
+        self.assertEqual(transport.calls[0].headers["Authorization"], "Bearer tok-file")
+
     def test_default_runner_invokes_subprocess_with_timeout(self):
         with patch("subprocess.run", return_value=proc()) as run:
             TokenProvider()._run(["gh", "x"])
@@ -348,6 +372,7 @@ class Loopback:
     def __init__(self, test, serve):
         self.test = test
         self.listener = socket.create_server(("127.0.0.1", 0))
+        self.listener.settimeout(0.2)  # before the thread starts, so close() cannot run first
         self.port = self.listener.getsockname()[1]
         self.received = bytearray()
         self.serve = serve
@@ -371,7 +396,6 @@ class Loopback:
         test.addCleanup(self.close)
 
     def _run(self):
-        self.listener.settimeout(0.2)
         while True:
             with self._lock:
                 if self.closed:
@@ -554,6 +578,7 @@ class DeadlineTransport(unittest.TestCase):
                 self.gh().invite_collaborator("o", "o/r", "u", "push", allow=lambda: True, deadline=started + 0.8)
         self.assertTrue(sent.is_set(), "the PUT was transmitted")
         self.assertEqual(caught.exception.status, 0)
+        self.assertNotIsInstance(caught.exception, gh_mod.NotSent)  # sent, so unconfirmed rather than not sent
         self.assertLess(time.monotonic() - started, 1.5)
 
     MARGIN = 0.15  # scheduling slack allowed past a deadline
@@ -853,6 +878,7 @@ class DeadlineTransport(unittest.TestCase):
                 with self.assertRaises(GHError) as caught:
                     invite("o", "o/r", "u", "push", gate=admit_with(True), deadline=time.monotonic() + 0.8)
             self.assertEqual(caught.exception.status, 0)
+            self.assertNotIsInstance(caught.exception, gh_mod.NotSent)  # sent, so unconfirmed rather than not sent
             self.assertFalse(gate.locked())
             self.assertTrue(server.eof.wait(2), "the timed-out connection was left open")
         self.assertEqual(free_while_waiting, [True, True], "the send gate was held while the response was read")
@@ -1408,6 +1434,12 @@ class Helpers(unittest.TestCase):
                 now[0] = deadline + 1
                 return "installation-token"
 
+        # No CIPOOL_TOKEN_* variable or token file may supply a PAT first: the real resolver must reach the App.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = patch.dict(os.environ, {"CIPOOL_TOKEN_DIR": tmp.name}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
         app = SlowApp()
         tokens = TokenProvider(runner=lambda cmd: SimpleNamespace(returncode=1, stdout=""), app=app)
         transport = Transport((200, {}, b"{}"))

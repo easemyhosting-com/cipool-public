@@ -462,7 +462,11 @@ class _DeadlineConnection(http.client.HTTPSConnection):
             raise TimeoutError("GitHub request deadline reached")
         setup = self._setup = _Setup()
         try:
-            if not setup.start(self._establish):
+            try:
+                started = setup.start(self._establish)
+            except RuntimeError as error:  # no thread could be started; its slot is already released
+                raise NotSent(0, "GitHub connection setup could not start; retry") from error
+            if not started:
                 if self._writes:
                     raise WriteRefused()
                 raise NotSent(0, "GitHub connection setup is busy; retry")
@@ -705,8 +709,9 @@ class GH:
             self._deadline_reached(write)
         try:
             tok, credential, kind = self._credential(owner, purpose, deadline=deadline)
-        except OSError as error:
-            # An unreadable token store fails before any send. Never fall back to another credential source.
+        except (OSError, ValueError) as error:
+            # An unreadable or undecodable token store (UnicodeDecodeError is a ValueError) fails before any send.
+            # Never fall back to another credential source.
             raise NotSent(0, "credential unavailable") from error
         if deadline is not None and time.monotonic() >= deadline:
             self._deadline_reached(write)
@@ -923,6 +928,11 @@ class GH:
         return data["id"]
 
     def collaborator_permission(self, owner, repo, user, *, deadline=None):
+        _, role, user_id = self.collaborator_access(owner, repo, user, deadline=deadline)
+        return role, user_id
+
+    def collaborator_access(self, owner, repo, user, *, deadline=None):
+        """(effective permission, role name, user ID); ("none", "none", None) without access."""
         _, data = self.request(owner, "GET", f"/repos/{repo}/collaborators/{user}/permission", deadline=deadline)
         fields = data if isinstance(data, dict) else {}
         permission, role = fields.get("permission"), fields.get("role_name")
@@ -934,14 +944,14 @@ class GH:
         if (permission == "none") != no_role:
             raise GHError(0, "GitHub did not confirm the collaborator permission")
         if permission == "none":
-            return "none", None
+            return "none", "none", None
         user_data = fields.get("user") or {}
         if not isinstance(user_data, dict):
             raise GHError(0, "GitHub did not confirm the collaborator permission")
         user_id = user_data.get("id")
         if type(user_id) is not int or user_id <= 0:
             raise GHError(0, "GitHub did not confirm the collaborator identity")
-        return role, user_id
+        return permission, role, user_id
 
     def repo_invitations(self, owner, repo, *, deadline=None):
         return self.paged(owner, f"/repos/{repo}/invitations", deadline=deadline)

@@ -899,6 +899,17 @@ class Onboarding(Base):
         self.fake.fail = ValueError("pick an owner")
         self.assertEqual(self.post("/api/github-billing", {}), (400, {"error": "pick an owner"}))
 
+    def test_github_transport_failure_during_onboarding_is_a_redacted_502(self):
+        # The urllib transport raises GHError for connection failures and timeouts (cipool.github._urllib_transport).
+        self.fake.fail = GHError(0, "GitHub connection failed secret-detail")
+        status, _, body = self.request("GET", "/github/app/callback?state=a&code=b")
+        self.assertEqual((status, body), (502, b"GitHub App setup failed. Return to the dashboard to retry."))
+        for path, data in (("/api/v1/github-billing", {"owner": "bob"}),
+                           ("/api/v1/github-app", {"owner": "alice", "name": "pool"})):
+            with self.subTest(path=path):
+                self.assertEqual(self.post(path, data), (502, {
+                    "error": "Setup could not start. Check GitHub App settings and try again."}))
+
 
 class PublicOrigin(Base):
     onboarding = True

@@ -357,7 +357,7 @@ def make_handler(engine, web_root=WEB_DIST):
                     onboarding.finish_app(params.get("state", [""])[0], params.get("code", [""])[0])
                 except ValueError as error:
                     return self._send(400, str(error), "text/plain; charset=utf-8")
-                except (RuntimeError, OSError, KeyError):
+                except (RuntimeError, OSError, KeyError, GHError):
                     return self._send(502, "GitHub App setup failed. Return to the dashboard to retry.", "text/plain")
                 # Back to Get started, which shows the next steps. Without a dashboard build, say so in plain text.
                 if resolve_web_file("/get-started/", web_root) is None:
@@ -536,7 +536,7 @@ def make_handler(engine, web_root=WEB_DIST):
                         result = onboarding.start_billing(d.get("owner"))
                 except ValueError as error:
                     return self._send(400, json.dumps({"error": str(error)}))
-                except (RuntimeError, OSError, KeyError):
+                except (RuntimeError, OSError, KeyError, GHError):
                     return self._send(502, '{"error":"Setup could not start. Check GitHub App settings and try again."}')
                 return self._send(200, json.dumps(result))
             if kind == "discover":
