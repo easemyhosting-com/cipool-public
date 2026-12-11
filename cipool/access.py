@@ -195,6 +195,11 @@ def _granted(gh, grant, recipient, expected_recipient_id, deadline):
             return False
         permission, role, observed_recipient_id = gh.collaborator_access(grant.owner, grant.repo, recipient,
                                                                          deadline=deadline)
+        # The permission endpoint is addressed by repository name and does not return a repository ID. Check identity
+        # after reading the permission so a name replacement during that read cannot confirm access to another repo.
+        identity_after_read = _identity(gh, grant.repo, grant.owner, grant.github_id, recipient, deadline=deadline)
+        if identity_after_read != (grant.owner_id, grant.owner_type, expected_recipient_id):
+            return False
     except (GHError, ValueError):
         return False
     # Both the effective permission and the role name must be the approved standard role (a write permission

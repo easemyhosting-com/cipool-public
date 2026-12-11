@@ -365,6 +365,17 @@ class UrllibTransport(unittest.TestCase):
                 self.assertEqual((c.exception.status, str(c.exception)), (0, f"HTTP 0 {expected}"))
                 self.assertIsNone(c.exception.__cause__)
 
+    def test_incomplete_http_200_body_is_not_a_successful_token_check(self):
+        class Resp:
+            status, headers = 200, {}
+            def read(self): raise TimeoutError("body timed out")
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        gh = GH(StaticTokens(), _urllib_transport)
+        with patch("cipool.github._api_opener.open", return_value=Resp()):
+            self.assertEqual(gh.check_token("demo-owner"), (0, ""))
+
 
 class Loopback:
     """A real TCP server on 127.0.0.1 for one connection; `serve(server, conn)` scripts the reply."""

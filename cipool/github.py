@@ -820,7 +820,8 @@ class GH:
         except GHError as e:
             if e.status == 0 and e.args and e.args[0] == f"HTTP 0 {APP_UNAVAILABLE_REASON}":
                 self.token_failures[owner] = APP_UNAVAILABLE_REASON
-            return e.status, ""
+            # A successful status without a complete body cannot confirm the credential check.
+            return (0 if 200 <= e.status < 300 else e.status), ""
 
     def paged(self, owner, path, key=None, purpose="repo", use_etag=False, expect_kind=None, deadline=None):
         out = []

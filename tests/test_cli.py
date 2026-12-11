@@ -550,12 +550,14 @@ class AccessTests(CLITestCase):
         self.assertRegex(out, r"acct-two/app\s+write")
         apply.assert_not_called()
 
-    def confirm_after_preview(self, confirmation):
+    def confirm_after_preview(self, confirmation, expected=()):
         """An input() stand-in that fails unless the recipient, repository and role were printed before the prompt."""
         def ask(prompt=""):
             shown = sys.stdout.getvalue()
             self.assertIn("acct-main", shown)
             self.assertRegex(shown, r"acct-two/app\s+write")
+            for text in expected:
+                self.assertIn(text, shown)
             if isinstance(confirmation, BaseException):
                 raise confirmation
             return confirmation
@@ -627,7 +629,8 @@ class AccessTests(CLITestCase):
         results = [{"repo": "acct-two/app", "role": "write", "outcome": "granted"}]
         with mock.patch.object(cli.acc, "preview", return_value=self.preview), \
                 mock.patch.object(cli.acc, "apply", return_value=results), \
-                mock.patch("builtins.input", return_value="INVITE"):
+                mock.patch("builtins.input", side_effect=self.confirm_after_preview(
+                    "INVITE", ("GitHub grants access immediately, without an invitation to accept",))):
             code, out, _ = self.run_cli("access", "apply", *self.grant)
         self.assertEqual(code, 0)
         self.assertIn("Enterprise Managed User", out.split("acct-two/app")[1])  # shown before the confirmation
@@ -678,6 +681,7 @@ class AccessIntegrationTests(CLITestCase):
     def test_unknown_repository_is_refused_before_any_request(self):
         code, _, _ = self.run_cli("access", "plan", "--grant", "alice/unknown=write")
         self.assertIn("no longer an eligible admitted repository", code)
+        self.assertEqual(self.github.calls, [])
         self.assertEqual(self.github.writes, [])
 
 

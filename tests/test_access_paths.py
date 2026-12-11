@@ -42,16 +42,19 @@ class InvitationGitHub:
         self.write_responses = {}
         self.on_read = lambda: None
         self.on_write = lambda: None
+        self.calls = []
         self.writes = []
 
     def reset(self):
         """Forget sent invitations and grants (test-only; the dashboard preview exposes it for Playwright retries)."""
         self.pending.clear()
         self.permissions.clear()
+        self.calls.clear()
         self.writes.clear()
 
     def __call__(self, method, url, headers, raw_body):
         path = urlsplit(url).path
+        self.calls.append((method, path))
         if method == "GET":
             self.on_read()
         if path == f"/users/{RECIPIENT}":
@@ -550,6 +553,14 @@ class Access(unittest.TestCase):
 
     def test_connection_setup_failure_before_sending_continues_the_batch(self):
         approved, last = self.three_grants()
+        real_thread = threading.Thread
+        setup_threads = []
+
+        class CapturingThread(real_thread):
+            def start(thread, *args, **kwargs):
+                if thread.name == "cipool-github-connect":
+                    setup_threads.append(thread)
+                return super(CapturingThread, thread).start(*args, **kwargs)
 
         def transport(method, url, headers, body):
             if method == "PUT" and urlsplit(url).path.startswith(f"/repos/{WRITE['repo']}/"):
@@ -557,10 +568,14 @@ class Access(unittest.TestCase):
             return self.transport(method, url, headers, body)
 
         self.gh.transport = transport
-        with patch.object(github.urllib.request, "getproxies", return_value={}), \
+        with patch.object(github.threading, "Thread", CapturingThread), \
+                patch.object(github.urllib.request, "getproxies", return_value={}), \
                 patch.object(github._DeadlineConnection, "_addresses",
                              side_effect=socket.gaierror(socket.EAI_NONAME, "unknown host")):
             results = access.apply(self.gh, self.db, RECIPIENT, approved)
+        for worker in setup_threads:
+            worker.join(2)
+            self.assertFalse(worker.is_alive(), "connection setup worker did not settle")
         self.assertEqual([row["outcome"] for row in results], ["invited", "failed", "invited"])
         self.assertEqual(results[1]["detail"], "HTTP 0 GitHub connection failed")
         self.assertEqual(self.transport.writes, [(READ["repo"], {"permission": "pull"}), (last["repo"], None)])
@@ -749,6 +764,31 @@ class Access(unittest.TestCase):
                 self.transport.on_write = lambda change=change: grant_after_change(change)
                 result = access.apply(self.gh, self.db, RECIPIENT, self.preview(READ))
                 self.assertEqual(result[0]["outcome"], outcome)
+
+    def test_204_permission_read_is_bound_to_the_approved_repository(self):
+        original = self.gh.collaborator_access
+        changed = False
+
+        def replace_after_permission_read(owner, repo, recipient, **kwargs):
+            nonlocal changed
+            result = original(owner, repo, recipient, **kwargs)
+            if changed:
+                self.repos[repo]["id"] = 999
+            return result
+
+        self.transport.write_responses[READ["repo"]] = (204, None)
+        def begin_replacement():
+            nonlocal changed
+            changed = True
+            self.transport.permissions[READ["repo"]] = {
+                "permission": "read", "role_name": "read", "user": {"id": 30},
+            }
+
+        self.transport.on_write = begin_replacement
+        with patch.object(self.gh, "collaborator_access", side_effect=replace_after_permission_read):
+            result = access.apply(self.gh, self.db, RECIPIENT, self.preview(READ))
+
+        self.assertEqual(result[0]["outcome"], "unconfirmed")
 
     def test_unconfirmed_201_stops_the_rest_of_the_batch(self):
         last = {"repo": "bob/extra", "role": "write", "github_id": 103}

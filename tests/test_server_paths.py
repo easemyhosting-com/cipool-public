@@ -819,12 +819,20 @@ class CollaboratorInvitations(Base):
         self.assertEqual(self.github.writes, [])
 
     def test_preview_has_a_deadline_and_stores_nothing_when_preflight_fails(self):
-        with patch.object(server.access, "preview", side_effect=GHError(0, "GitHub request timed out")) as preview, \
+        remaining = []
+
+        def fail_with_deadline(*args, deadline):
+            remaining.append(deadline - time.monotonic())
+            raise GHError(0, "GitHub request timed out")
+
+        with patch.object(server.access, "preview", side_effect=fail_with_deadline), \
                 patch.object(server.access.PendingPreviews, "store") as store:
             code, response = self.post(self.path, {"grants": [READ]})
         self.assertEqual(code, 502)
         self.assertIn("timed out", response["error"])
-        self.assertGreater(preview.call_args.kwargs["deadline"], time.monotonic())
+        self.assertEqual(len(remaining), 1)
+        self.assertGreater(remaining[0], 0)
+        self.assertLessEqual(remaining[0], server.access.MAX_PREVIEW_SECONDS)
         store.assert_not_called()
 
 

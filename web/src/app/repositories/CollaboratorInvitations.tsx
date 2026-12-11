@@ -27,7 +27,9 @@ export function CollaboratorInvitations() {
   const [roles, setRoles] = useState<Record<string, CollaboratorRole>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [applyWarning, setApplyWarning] = useState("");
   const [notice, setNotice] = useState("");
+  const panel = useRef<HTMLElement>(null);
   const chooseRepositories = useRef<HTMLButtonElement>(null);
   const selectHeading = useRef<HTMLHeadingElement>(null);
   const reviewHeading = useRef<HTMLHeadingElement>(null);
@@ -36,6 +38,9 @@ export function CollaboratorInvitations() {
   const restoreChooseFocus = step.kind === "closed" && step.restoreFocus && !busy;
 
   useEffect(() => {
+    const section = panel.current;
+    const active = document.activeElement;
+    if (!section || (active !== document.body && !section.contains(active))) return;
     if (step.kind === "select") selectHeading.current?.focus();
     if (step.kind === "review" || step.kind === "submitted") reviewHeading.current?.focus();
     if (step.kind === "results") resultsHeading.current?.focus();
@@ -48,6 +53,7 @@ export function CollaboratorInvitations() {
   async function run(work: () => Promise<void>, applying = false) {
     setBusy(true);
     setError("");
+    if (applying) setApplyWarning("");
     setNotice("");
     try {
       await work();
@@ -55,9 +61,8 @@ export function CollaboratorInvitations() {
       if (caught instanceof ApiError) {
         setError(caught.message);
       } else {
-        setError(applying
-          ? UNCONFIRMED_INVITATION_RESULT
-          : "Could not complete the request. Try again.");
+        if (applying) setApplyWarning(UNCONFIRMED_INVITATION_RESULT);
+        else setError("Could not complete the request. Try again.");
       }
     } finally {
       setBusy(false);
@@ -66,7 +71,15 @@ export function CollaboratorInvitations() {
 
   function open() {
     setRoles({});
-    void run(async () => setStep({ kind: "select", candidates: await api.invitationCandidates() }));
+    setBusy(true);
+    setError("");
+    setNotice("");
+    void api.invitationCandidates().then((candidates) => {
+      setApplyWarning("");
+      setStep({ kind: "select", candidates });
+    }).catch((caught: unknown) => {
+      setError(caught instanceof ApiError ? caught.message : "Could not complete the request. Try again.");
+    }).finally(() => setBusy(false));
   }
 
   let content;
@@ -186,7 +199,7 @@ export function CollaboratorInvitations() {
   }
 
   return (
-    <section aria-labelledby="collaborator-invitations" className="grid gap-3 rounded-lg border border-line p-4 text-sm">
+    <section ref={panel} aria-labelledby="collaborator-invitations" className="grid gap-3 rounded-lg border border-line p-4 text-sm">
       <div className="grid gap-1">
         <h2 id="collaborator-invitations" className="text-base font-semibold">Collaborator invitations</h2>
         <p className="text-slate">Optional GitHub access for the configured main account. Some recipients must accept an invitation in GitHub; organization members and same-enterprise Enterprise Managed Users can receive access directly.</p>
@@ -196,6 +209,7 @@ export function CollaboratorInvitations() {
         {busy ? <p role="status">Working…</p> : null}
         {notice ? <p role="status">{notice}</p> : null}
       </div>
+      {applyWarning ? <Banner tone="error">{applyWarning}</Banner> : null}
       {error ? <Banner tone="error">{error}</Banner> : null}
     </section>
   );
