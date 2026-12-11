@@ -35,7 +35,11 @@ function readUnconfirmed(): UnconfirmedInvitation | undefined {
     if (!parsed.success) return undefined;
     if (parsed.data.batchId) return parsed.data as UnconfirmedInvitation;
     const migrated = { ...parsed.data, batchId: newBatchId() };
-    window.sessionStorage.setItem(UNCONFIRMED_SESSION_KEY, JSON.stringify(migrated));
+    try {
+      window.sessionStorage.setItem(UNCONFIRMED_SESSION_KEY, JSON.stringify(migrated));
+    } catch {
+      // Still show the valid legacy warning if storage became unavailable during migration.
+    }
     return migrated;
   } catch {
     return undefined;

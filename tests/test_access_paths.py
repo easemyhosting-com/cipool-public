@@ -385,6 +385,34 @@ class Access(unittest.TestCase):
         self.assertIn("40 seconds remaining", results[1]["detail"])
         self.assertEqual([name for name, _ in self.transport.writes], [READ["repo"]])
 
+    def test_final_checks_use_cutoff_that_preserves_the_next_send_reserve(self):
+        approved = self.preview(READ)
+        start = 100.0
+        limit = access.apply_seconds(1)
+        cutoff = start + limit - github.write_budget_seconds() - access.CONFIRM_SECONDS
+        now = [start]
+        observed_deadlines = []
+
+        def identity(_gh, _repo, _owner, _github_id, _recipient, *, deadline=None):
+            observed_deadlines.append(deadline)
+            now[0] = cutoff + 0.001
+            if now[0] >= deadline:
+                raise GHError(0, "final read reserve expired")
+            return approved.grants[0].owner_id, approved.grants[0].owner_type, approved.recipient_id
+
+        with (patch("cipool.access.time.monotonic", side_effect=lambda: now[0]),
+              patch.object(access, "preview", return_value=approved),
+              patch.object(access, "_in_scope", return_value=True),
+              patch.object(access, "_identity", side_effect=identity),
+              patch.object(access, "_check_no_access"),
+              patch.object(access, "_private_repo"),
+              patch.object(self.gh, "invite_collaborator") as invite):
+            with self.assertRaisesRegex(access.ScopeChanged, "No invitations sent"):
+                access.apply(self.gh, self.db, RECIPIENT, approved)
+
+        self.assertEqual(observed_deadlines, [cutoff])
+        invite.assert_not_called()
+
     def add_org_repositories(self, count):
         """Admit `count` more repositories in the alice organization; returns their read selections."""
         grants = []
