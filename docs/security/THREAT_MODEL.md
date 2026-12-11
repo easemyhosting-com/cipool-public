@@ -18,7 +18,9 @@ The 2026-12-05 source review identified the following open risks. The [roadmap](
   last check. On organization repositories, the invitation endpoint can change a collaborator's role if that user
   gains access between the final check and the write. GitHub carries out acceptance. For an organization member or
   an Enterprise Managed User in the same enterprise, GitHub grants access directly (HTTP 204) without an invitation to accept; CIPool then
-  reads the recipient's permission and reports `granted` only when it equals the approved role. An invitation
+  reads the recipient's permission and reports `granted` only when it equals the approved role. HTTP 204 also
+  answers a request for a user who already holds access, so `granted` means the recipient held the approved role
+  when CIPool read it afterwards, not that this request created it. An invitation
   response that names a different repository, recipient or role stops the rest of the batch. App credential and
   role behavior on real repositories needs fixture verification.
 - Sending a collaborator invitation is a privileged effect: it grants repository access with the repository
@@ -31,8 +33,8 @@ The 2026-12-05 source review identified the following open risks. The [roadmap](
   final send check has not passed when draining begins is not sent. A send already admitted can finish or fail while
   draining; if the grace period expires first, GitHub's outcome may be unconfirmed.
 - Each invitation rechecks repository visibility and identity immediately before its PUT. GitHub's collaborator API
-  does not provide an atomic visibility precondition, so a repository that becomes public between that check and the
-  PUT may still accept the invitation. This narrow GitHub-side race needs confirmation on a disposable repository.
+  does not provide an atomic visibility precondition, so a repository that becomes public or internal between that
+  check and the PUT may still accept the invitation. This narrow GitHub-side race needs confirmation on a disposable repository.
 - Live entry requires every check for the single configured repository and rootless Linux Docker worker and explicit owner-approved confirmation. Startup rechecks saved approval and fresh evidence before dispatch and routing can write. An unavailable or unknown required check keeps startup dry. The gate currently lacks fresh registry pull evidence and has simulated coverage. GitHub may assign an already registered runner any matching job in its scope, so workflow lint alone does not enforce assignment.
 - Routing health is fleet-wide while placement checks repository allow-lists. Persisting unknown workloads can occupy capacity. Report blocked capacity without treating unknown workloads as available or assuming ownership for cleanup.
 

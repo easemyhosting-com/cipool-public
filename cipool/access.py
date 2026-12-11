@@ -8,7 +8,7 @@ import threading
 import time
 from dataclasses import dataclass
 
-from .github import GHError, WriteRefused, write_budget_seconds
+from .github import GHError, NotSent, WriteRefused, write_budget_seconds
 
 ROLES = {"read": "pull", "write": "push"}
 MAX_GRANTS = 10
@@ -17,8 +17,10 @@ MAX_PREVIEW_SECONDS = 75
 PREVIEW_TTL = 300
 MAX_PREVIEWS = 64
 LOGIN = r"[a-zA-Z0-9][a-zA-Z0-9-]{0,38}"
-RECIPIENT_LOGIN = re.compile(r"(?=.{1,39}\Z)" + LOGIN + r"(?:_[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*)?")
-REPO = re.compile(LOGIN + r"/(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,100}")
+# A GitHub account name, including an Enterprise Managed User's `_shortcode` suffix. Callers bound it to 39 characters.
+ACCOUNT = LOGIN + r"(?:_[a-zA-Z0-9]+(?:-[a-zA-Z0-9]+)*)?"
+RECIPIENT_LOGIN = re.compile(r"(?=.{1,39}\Z)" + ACCOUNT)
+REPO = re.compile(r"(?=[^/]{1,39}/)" + ACCOUNT + r"/(?!\.{1,2}$)[a-zA-Z0-9_.-]{1,100}")
 
 
 class ScopeChanged(ValueError):
@@ -78,10 +80,16 @@ def _object_id(value):
     return None
 
 
-def _identity(gh, repo, owner, github_id, recipient, *, deadline=None):
+def _private_repo(gh, repo, owner, github_id, *, deadline=None):
+    """Live repository details, refused unless GitHub reports it private (an internal repository is not)."""
     details = gh.require_private_repo(owner, repo, github_id, deadline=deadline)
     if details.get("visibility", "private") != "private":
         raise ValueError(f"{repo} is not private.")
+    return details
+
+
+def _identity(gh, repo, owner, github_id, recipient, *, deadline=None):
+    details = _private_repo(gh, repo, owner, github_id, deadline=deadline)
     if _object_id(details) != github_id:
         raise ValueError(f"GitHub did not confirm the recorded repository identity for {repo}.")
     repo_owner = details.get("owner")
@@ -167,7 +175,9 @@ def apply(gh, db, main, approved, *, stopping=lambda: False, gate=None):
 
 
 def _granted(gh, grant, recipient, expected_recipient_id, deadline):
-    """After HTTP 204, whether the recipient now holds exactly the approved role (no invitation was created)."""
+    """After HTTP 204 (no invitation was created), whether the recipient holds exactly the approved role when read now.
+
+    GitHub also answers 204 for a user who already has access, so this does not show that the request created it."""
     try:
         identity = _identity(gh, grant.repo, grant.owner, grant.github_id, recipient, deadline=deadline)
         if identity != (grant.owner_id, grant.owner_type, expected_recipient_id):
@@ -268,6 +278,8 @@ def _apply(gh, db, main, approved, stopping, deadline, gate):
                 if identity != (grant.owner_id, grant.owner_type, approved.recipient_id):
                     raise ValueError("GitHub repository owner or recipient identity changed.")
                 _check_no_access(gh, grant, approved.recipient, approved.recipient_id, deadline=deadline)
+                # The repository can become public or internal during the checks above, so confirm it is private last.
+                _private_repo(gh, grant.repo, grant.owner, grant.github_id, deadline=deadline)
             except (GHError, ValueError) as error:
                 blocked = f"Invitation scope could not be confirmed. {error}"
         if blocked is None:
@@ -283,6 +295,9 @@ def _apply(gh, db, main, approved, stopping, deadline, gate):
                     if deadline - time.monotonic() < write_budget
                     else "Scope changed or the controller is stopping."
                 )
+            except NotSent as error:
+                # No credential or no connection: nothing reached GitHub, so the rest of the batch can continue.
+                result.update(outcome="failed", detail=str(error))
             except GHError as error:
                 # A 4xx means GitHub refused the request and wrote nothing. Any other error may have written an
                 # invitation, so stop the batch; grants after it are reported as skipped.

@@ -151,6 +151,36 @@ class Provider(EnvCase):
         self.assertLess(time.monotonic() - before, 1)
         self.assertTrue(started.wait(1))
 
+    def test_abandoned_custom_gh_runner_calls_are_bounded(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        workers = lambda: [t for t in threading.enumerate() if t.name == "cipool-gh-token"]
+        for worker in workers():  # earlier tests' released runners
+            worker.join(2)
+        lock, started = threading.Lock(), []
+
+        def stuck_runner(_cmd):
+            with lock:
+                started.append(1)
+            release.wait(5)
+            return proc(stdout="late-token")
+
+        provider = TokenProvider(runner=stuck_runner)
+        for _ in range(gh_mod._MAX_GH_RUNNER_WORKERS):
+            self.assertIsNone(provider._gh("demo-owner", deadline=time.monotonic() + 0.02))
+        self.assertEqual(len(workers()), gh_mod._MAX_GH_RUNNER_WORKERS)
+        before = time.monotonic()
+        self.assertIsNone(provider._gh("demo-owner", deadline=time.monotonic() + 5))
+        self.assertLess(time.monotonic() - before, 0.5)  # returned at once rather than waiting for its deadline
+        self.assertEqual(len(workers()), gh_mod._MAX_GH_RUNNER_WORKERS)
+        self.assertEqual(len(started), gh_mod._MAX_GH_RUNNER_WORKERS)
+        release.set()
+        for worker in workers():
+            worker.join(2)
+        self.assertEqual(workers(), [])
+        provider = TokenProvider(runner=lambda _cmd: proc(stdout="token"))
+        self.assertEqual(provider._gh("demo-owner", deadline=time.monotonic() + 2), "token")
+
     def test_accounts_merges_sources_dedupes_case_insensitively(self):
         Path(self.tmp.name, "file-owner").write_text("t")
         Path(self.tmp.name, ".hidden").write_text("t")
@@ -664,8 +694,9 @@ class DeadlineTransport(unittest.TestCase):
             finally:
                 release.set()
                 self.join_connect_workers()
-            with self.assertRaisesRegex(OSError, "has no address"):
+            with self.assertRaisesRegex(gh_mod.NotSent, "connection failed") as failure:
                 connect().connect()
+            self.assertRegex(str(failure.exception.__cause__), "has no address")
             self.join_connect_workers()
 
     def test_stalled_tls_handshake_after_a_slow_resolver_ends_at_the_deadline(self):
@@ -709,7 +740,8 @@ class DeadlineTransport(unittest.TestCase):
         self.assertFalse(worker.is_alive(), "close() did not interrupt the connection setup")
         self.assertLess(time.monotonic() - started, 1)
         self.assertEqual(len(failed), 1)
-        self.assertIsInstance(failed[0], OSError)
+        self.assertIsInstance(failed[0], gh_mod.NotSent)  # setup failed before any request byte was sent
+        self.assertIsInstance(failed[0].__cause__, OSError)
         self.join_connect_workers()
 
     def test_drain_beginning_after_the_send_check_waits_for_the_whole_put(self):
@@ -1386,9 +1418,11 @@ class Helpers(unittest.TestCase):
         self.assertEqual(app.deadline, 10.0)
         self.assertEqual(transport.calls, [])
         now[0] = 0.0
+        app.deadline = None
         with patch.object(gh_mod.time, "monotonic", side_effect=lambda: now[0]):
             with self.assertRaises(WriteRefused):
                 gh.invite_collaborator("owner", "owner/repo", "main-user", "push", allow=lambda: True, deadline=10.0)
+        self.assertEqual(app.deadline, 10.0)
         self.assertEqual(transport.calls, [])
 
     def test_write_deadline_before_transport_is_refused_not_failed(self):
@@ -1425,7 +1459,10 @@ class Helpers(unittest.TestCase):
     def test_bad_collaborator_permission_payload(self):
         for value in ([], {"permission": False}, {"permission": "none", "user": [1]},
                       {"permission": "none", "role_name": "write", "user": {"id": 0}},
-                      {"permission": "write", "user": {"id": 1}}):
+                      {"permission": "write", "user": {"id": 1}},
+                      {"permission": "read", "role_name": "none", "user": {"id": 30}},
+                      {"permission": "none", "role_name": "read", "user": {"id": 30}},
+                      {"role_name": "none", "user": None}):
             with self.subTest(value=value), self.assertRaises(GHError):
                 self.gh((200, value)).collaborator_permission("o", "o/r", "u")
 

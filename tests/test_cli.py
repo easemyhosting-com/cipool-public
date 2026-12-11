@@ -520,11 +520,15 @@ class AccessTests(CLITestCase):
 
     def test_access_lists_candidates(self):
         with mock.patch.object(cli.acc, "candidates", return_value={
-            "recipient": "acct-main", "repositories": [{"repo": "acct-two/app"}],
+            "recipient": "acct-main", "repositories": [
+                {"repo": "acct-org/app", "github_id": 11, "roles": ["read", "write"]},
+                {"repo": "acct-two/app", "github_id": 12, "roles": ["write"]},
+            ],
         }):
             code, out, _ = self.run_cli("access", "list")
         self.assertEqual(code, 0)
-        self.assertIn("acct-two/app", out)
+        self.assertRegex(out, r"(?m)^acct-org/app\s+read, write\s*$")
+        self.assertRegex(out, r"(?m)^acct-two/app\s+write\s*$")
 
     def test_access_plan_is_read_only(self):
         with mock.patch.object(cli.acc, "preview", return_value=self.preview) as preview, \

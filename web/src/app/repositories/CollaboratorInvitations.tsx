@@ -29,12 +29,14 @@ export function CollaboratorInvitations() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const chooseRepositories = useRef<HTMLButtonElement>(null);
+  const selectHeading = useRef<HTMLHeadingElement>(null);
   const reviewHeading = useRef<HTMLHeadingElement>(null);
   const resultsHeading = useRef<HTMLHeadingElement>(null);
   const failedSubmission = step.kind === "submitted" && !busy && error !== "";
   const restoreChooseFocus = step.kind === "closed" && step.restoreFocus && !busy;
 
   useEffect(() => {
+    if (step.kind === "select") selectHeading.current?.focus();
     if (step.kind === "review" || failedSubmission) reviewHeading.current?.focus();
     if (step.kind === "results") resultsHeading.current?.focus();
   }, [step.kind, failedSubmission]);
@@ -73,6 +75,7 @@ export function CollaboratorInvitations() {
     const count = Object.keys(roles).length;
     content = (
       <>
+        <h3 ref={selectHeading} tabIndex={-1}>Choose repositories</h3>
         <p>Choose a role to grant on each repository to <strong>{candidates.recipient}</strong>.</p>
         {candidates.repositories.length ? (
           <div className="grid max-h-72 gap-2 overflow-y-auto">
