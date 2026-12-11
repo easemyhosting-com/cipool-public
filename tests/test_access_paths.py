@@ -172,12 +172,14 @@ class Access(unittest.TestCase):
         self.assertEqual(self.transport.writes, [])
 
     def test_rejects_invalid_or_ambiguous_selections_before_any_writes(self):
-        for selection in (None, [], [READ] * 11, [None], [{"repo": "alice/api"}],
+        for selection in (None, [], [None], [{"repo": "alice/api"}],
                           [READ, READ], [READ | {"role": "admin"}], [READ | {"role": []}],
                           [READ | {"repo": []}], [READ | {"repo": "alice/.."}],
                           [READ | {"github_id": True}], [READ | {"github_id": 110}]):
             with self.subTest(selection=selection), self.assertRaises(ValueError):
                 access.preview(self.gh, self.db, RECIPIENT, selection)
+        with self.assertRaisesRegex(ValueError, f"Select 1 to {access.MAX_GRANTS}"):
+            access.preview(self.gh, self.db, RECIPIENT, [READ] * (access.MAX_GRANTS + 1))
         for main in ("", "alice/path", None):
             with self.subTest(main=main), self.assertRaisesRegex(ValueError, "main_account"):
                 access.candidates(self.db, main)
@@ -352,14 +354,14 @@ class Access(unittest.TestCase):
                 access.apply(self.gh, self.db, RECIPIENT, approved, stopping=stopping)
         self.assertEqual(self.transport.writes, [])
 
-    def test_apply_reserves_time_for_transmission_and_response(self):
+    def test_apply_reserves_time_for_transmission_response_and_confirmation(self):
         approved = self.preview(READ, WRITE)
         now = [0]
-        self.transport.on_write = lambda: now.__setitem__(0, access.apply_seconds(2) - 34)
+        self.transport.on_write = lambda: now.__setitem__(0, access.apply_seconds(2) - github.write_budget_seconds())
         with patch("cipool.access.time.monotonic", side_effect=lambda: now[0]):
             results = access.apply(self.gh, self.db, RECIPIENT, approved)
         self.assertEqual([row["outcome"] for row in results], ["invited", "skipped"])
-        self.assertIn("35 seconds remaining", results[1]["detail"])
+        self.assertIn("40 seconds remaining", results[1]["detail"])
         self.assertEqual([name for name, _ in self.transport.writes], [READ["repo"]])
 
     def add_org_repositories(self, count):
@@ -373,12 +375,16 @@ class Access(unittest.TestCase):
             grants.append({"repo": name, "github_id": github_id, "role": "read"})
         return grants
 
-    def test_full_batch_with_slow_reads_reaches_the_first_send(self):
+    def test_full_batch_with_one_second_requests_sends_every_invitation(self):
         grants = [READ] + self.add_org_repositories(access.MAX_GRANTS - 1)
         now = [100.0]
         self.transport.on_read = lambda: now.__setitem__(0, now[0] + 1)  # every GitHub read takes one second
         sent_at = []
-        self.transport.on_write = lambda: sent_at.append(now[0])
+        def send():
+            sent_at.append(now[0])
+            now[0] += 1
+
+        self.transport.on_write = send
         with patch("cipool.access.time.monotonic", side_effect=lambda: now[0]):
             approved = self.preview(*grants)
             self.assertEqual(len(approved.grants), access.MAX_GRANTS)
@@ -386,7 +392,7 @@ class Access(unittest.TestCase):
             results = access.apply(self.gh, self.db, RECIPIENT, approved)
         # The preflight makes four reads per repository and the first grant five more before its send.
         self.assertEqual(sent_at[0], started + 4 * access.MAX_GRANTS + 5)
-        self.assertEqual(results[0]["outcome"], "invited")
+        self.assertEqual([row["outcome"] for row in results], ["invited"] * access.MAX_GRANTS)
         self.assertLessEqual(access.apply_seconds(access.MAX_GRANTS), 120 - 5, "dashboard apply request timeout")
 
     def test_apply_budget_stops_a_runaway_preflight(self):
@@ -400,7 +406,7 @@ class Access(unittest.TestCase):
         self.assertEqual(self.transport.writes, [])
         # The preflight gave up at its own deadline, which leaves the first grant's checks and its send reserve.
         preflight_limit = (access.apply_seconds(access.MAX_GRANTS) - github.write_budget_seconds()
-                           - access.APPLY_SECONDS_PER_GRANT)
+                           - access.CONFIRM_SECONDS - access.FINAL_CHECK_SECONDS)
         self.assertLessEqual(now[0], 100 + preflight_limit + 10)
 
     def test_organization_can_select_write_explicitly(self):

@@ -30,6 +30,9 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
   const [unconfirmed, setUnconfirmed] = useState<{ recipient: string; repositories: string[] }>();
   const [notice, setNotice] = useState("");
   const panel = useRef<HTMLElement>(null);
+  const panelHeading = useRef<HTMLHeadingElement>(null);
+  const startAnother = useRef<HTMLButtonElement>(null);
+  const acknowledged = useRef(false);
   const chooseRepositories = useRef<HTMLButtonElement>(null);
   const selectHeading = useRef<HTMLHeadingElement>(null);
   const reviewHeading = useRef<HTMLHeadingElement>(null);
@@ -52,6 +55,14 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
     if (!restoreChooseFocus || !section || (active !== document.body && !section.contains(active))) return;
     chooseRepositories.current?.focus();
   }, [restoreChooseFocus]);
+
+  useEffect(() => {
+    if (!acknowledged.current || unconfirmed) return;
+    acknowledged.current = false;
+    const next = startAnother.current;
+    if (next && !next.disabled) next.focus();
+    else panelHeading.current?.focus();
+  }, [unconfirmed]);
 
   async function run(work: () => Promise<void>, applying?: InvitationPreview) {
     setBusy(true);
@@ -83,10 +94,10 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
     }).finally(() => setBusy(false));
   }
 
-  const applying = busy && step.kind === "submitted";
-  if (!accountConfigured && !applying && !unconfirmed) return null;
+  const holdsBatch = step.kind === "submitted" || step.kind === "results";
+  if (!accountConfigured && !holdsBatch && !unconfirmed) return null;
 
-  const newBatchDisabled = busy || !!unconfirmed;
+  const newBatchDisabled = busy || !!unconfirmed || !accountConfigured;
   let content;
   if (step.kind === "select") {
     const { candidates } = step;
@@ -182,7 +193,7 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
               setNotice("Canceled. No invitations sent.");
             })}>Cancel</Button>
           </div>
-        ) : <Button size="sm" disabled={newBatchDisabled} onClick={open}>Start another invitation batch</Button>}
+        ) : <Button ref={startAnother} size="sm" disabled={newBatchDisabled} onClick={open}>Start another invitation batch</Button>}
       </>
     );
   } else if (step.kind === "results") {
@@ -199,7 +210,7 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
             </li>
           ))}
         </ul>
-        <Button size="sm" disabled={newBatchDisabled} onClick={open}>Start another invitation batch</Button>
+        <Button ref={startAnother} size="sm" disabled={newBatchDisabled} onClick={open}>Start another invitation batch</Button>
       </>
     );
   } else {
@@ -209,11 +220,11 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
   return (
     <section ref={panel} aria-labelledby="collaborator-invitations" className="grid gap-3 rounded-lg border border-line p-4 text-sm">
       <div className="grid gap-1">
-        <h2 id="collaborator-invitations" className="text-base font-semibold">Collaborator invitations</h2>
+        <h2 ref={panelHeading} tabIndex={-1} id="collaborator-invitations" className="text-base font-semibold">Collaborator invitations</h2>
         <p className="text-slate">Optional GitHub access for the configured main account. Some recipients must accept an invitation in GitHub; organization members and same-enterprise Enterprise Managed Users can receive access directly.</p>
       </div>
       <div className="grid justify-items-start gap-3">
-        {accountConfigured || applying ? content : null}
+        {accountConfigured || holdsBatch ? content : null}
         {busy ? <p role="status">Working…</p> : null}
         {notice ? <p role="status">{notice}</p> : null}
       </div>
@@ -226,7 +237,10 @@ export function CollaboratorInvitations({ accountConfigured = true }: { accountC
               {unconfirmed.repositories.map((repo) => <li key={repo}>{repo}</li>)}
             </ul>
           </Banner>
-          <Button size="sm" onClick={() => setUnconfirmed(undefined)}>Acknowledge unconfirmed result</Button>
+          <Button size="sm" onClick={() => {
+            acknowledged.current = true;
+            setUnconfirmed(undefined);
+          }}>Acknowledge unconfirmed result</Button>
         </div>
       ) : null}
       {error ? <Banner tone="error">{error}</Banner> : null}

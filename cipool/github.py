@@ -812,8 +812,10 @@ class GH:
         try:
             kind = self._kind(owner) if purpose == "repo" else None
             if kind == "app":
-                s, _ = self.request(owner, "GET", "/installation/repositories?per_page=1", expect_kind="app")
-                return s, owner
+                s, d = self.request(owner, "GET", "/installation/repositories?per_page=1", expect_kind="app")
+                if s != 200:
+                    return s, ""
+                return (s, owner) if isinstance(d, dict) and isinstance(d.get("repositories"), list) else (0, "")
             s, d = self.request(owner, "GET", "/user", purpose=purpose)
             login = (d or {}).get("login", "")
             return (s, login) if login.casefold() == owner.casefold() else (0, "")

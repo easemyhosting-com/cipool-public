@@ -11,11 +11,13 @@ from dataclasses import dataclass
 from .github import GHError, NotSent, WriteRefused, write_budget_seconds
 
 ROLES = {"read": "pull", "write": "push"}
-MAX_GRANTS = 10
-MAX_APPLY_SECONDS = 75  # for one grant; each further grant adds APPLY_SECONDS_PER_GRANT
-# About one second for each of the four serial GitHub reads a selected repository needs in the preflight. With
-# MAX_GRANTS the apply budget stays at 111 seconds, under the dashboard's 120-second apply request timeout.
-APPLY_SECONDS_PER_GRANT = 4
+MAX_GRANTS = 7
+MIN_APPLY_SECONDS = 75
+# Allow roughly one second per request for four preflight reads, five final reads, and a PUT per repository.
+# At the batch limit the budget is 110 seconds, below the dashboard's 120-second request timeout.
+APPLY_SECONDS_PER_GRANT = 10
+FINAL_CHECK_SECONDS = 6
+CONFIRM_SECONDS = 5
 MAX_PREVIEW_SECONDS = 75
 PREVIEW_TTL = 300
 MAX_PREVIEWS = 64
@@ -181,8 +183,8 @@ def apply(gh, db, main, approved, *, stopping=lambda: False, gate=None):
 
 
 def apply_seconds(grants):
-    """The apply time limit for a batch, which grows with the serial GitHub reads its preflight makes."""
-    return MAX_APPLY_SECONDS + max(0, grants - 1) * APPLY_SECONDS_PER_GRANT
+    """The apply time limit for a batch, including the last send and its confirmation reserve."""
+    return max(MIN_APPLY_SECONDS, write_budget_seconds() + CONFIRM_SECONDS + grants * APPLY_SECONDS_PER_GRANT)
 
 
 def _granted(gh, grant, recipient, expected_recipient_id, deadline):
@@ -233,9 +235,11 @@ def _batch_operation(db):
 def _apply(gh, db, main, approved, stopping, deadline, gate, limit):
     selection = [{"repo": grant.repo, "role": grant.role, "github_id": grant.github_id}
                  for grant in approved.grants]
+    write_deadline = deadline - CONFIRM_SECONDS
     write_budget = write_budget_seconds()
+    required = write_budget + CONFIRM_SECONDS
     # The preflight stops early enough to leave the first grant's own checks and its send reserve.
-    preflight_deadline = deadline - write_budget - APPLY_SECONDS_PER_GRANT
+    preflight_deadline = write_deadline - write_budget - FINAL_CHECK_SECONDS
     try:
         current = preview(gh, db, main, selection, deadline=preflight_deadline)
     except (ValueError, GHError, sqlite3.Error) as error:
@@ -244,12 +248,12 @@ def _apply(gh, db, main, approved, stopping, deadline, gate, limit):
         raise ScopeChanged("Invitation scope changed. No invitations sent. Review a new preview.")
 
     def may_send():
-        return not stopping() and deadline - time.monotonic() >= write_budget
+        return not stopping() and deadline - time.monotonic() >= required
 
     @contextlib.contextmanager
     def admit():
         """Serialize final admission with database writers and hold the drain lock through request transmission."""
-        guard_budget = deadline - write_budget - time.monotonic()
+        guard_budget = write_deadline - write_budget - time.monotonic()
         if guard_budget <= 0:
             gate_context = gate() if callable(gate) else gate
             with gate_context:
@@ -308,11 +312,11 @@ def _apply(gh, db, main, approved, stopping, deadline, gate, limit):
                 # check above can still be replaced by this PUT. This residual risk is recorded in ROADMAP.md.
                 permission = ROLES[grant.role] if grant.owner_type == "Organization" else None
                 status, invite = gh.invite_collaborator(grant.owner, grant.repo, approved.recipient,
-                                                        permission, gate=admit, deadline=deadline)
+                                                        permission, gate=admit, deadline=write_deadline)
             except WriteRefused:
                 blocked = (
-                    f"Invitation apply stopped with less than {write_budget} seconds remaining."
-                    if deadline - time.monotonic() < write_budget
+                    f"Invitation apply stopped with less than {required} seconds remaining."
+                    if deadline - time.monotonic() < required
                     else "Scope changed or the controller is stopping."
                 )
             except NotSent as error:

@@ -31,16 +31,18 @@ The 2026-12-05 source review identified the following open risks. The [roadmap](
   the loopback bind plus the Host, Origin and `X-CiPool` checks, with no per-user authentication. Any local process
   that can reach the loopback listener (or, with the opt-in remote profile, any user the sign-in proxy admits) can
   preview and send an invitation batch for the configured `main_account`. The CLI action needs the local OS user that
-  can read the database and credentials. A stopping controller refuses new previews and applies, and its stop grace
+  can read the database and credentials. A stopping controller refuses new dashboard previews and applies, and its stop grace
   period waits for an apply already in progress, including writing its results to the browser. An invitation whose
   final send check has not passed when draining begins is not sent. A send already admitted can finish or fail while
-  draining. If the grace period expires first, GitHub's outcome may be unconfirmed. Access may already have changed.
+  draining. This controller drain gate applies to dashboard requests. See [Onboarding](../ONBOARDING.md#optional-collaborator-invitations)
+  for stopping separate CLI batches. If the grace period expires first, GitHub's outcome may be unconfirmed. Access may already have changed.
   Check pending invitations and access in GitHub before retrying.
 - Each invitation rechecks repository visibility and identity before preparing its PUT. Credential resolution and
   connection setup happen after that last GitHub check and can extend the interval before transmission, up to the apply
   deadline. GitHub's collaborator API does not provide an atomic visibility precondition, so a repository that becomes
-  public or internal in this interval may still accept the invitation. This GitHub-side race needs confirmation on a
-  disposable repository.
+  public or internal in this interval may still accept the invitation. The PUT addresses the repository and recipient
+  by name. If either name changes hands after the final check, a mismatched result can stop the batch only after
+  GitHub has processed the request. Verify these races on disposable fixtures.
 - Live entry requires every check for the single configured repository and rootless Linux Docker worker and explicit owner-approved confirmation. Startup rechecks saved approval and fresh evidence before dispatch and routing can write. An unavailable or unknown required check keeps startup dry. The gate currently lacks fresh registry pull evidence and has simulated coverage. GitHub may assign an already registered runner any matching job in its scope, so workflow lint alone does not enforce assignment.
 - Routing health is fleet-wide while placement checks repository allow-lists. Persisting unknown workloads can occupy capacity. Report blocked capacity without treating unknown workloads as available or assuming ownership for cleanup.
 

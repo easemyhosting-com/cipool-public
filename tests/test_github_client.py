@@ -182,11 +182,10 @@ class Provider(EnvCase):
         workers = lambda: [t for t in threading.enumerate() if t.name == "cipool-gh-token"]
         for worker in workers():  # earlier tests' released runners
             worker.join(2)
-        lock, started = threading.Lock(), []
+        started = threading.Semaphore(0)
 
         def stuck_runner(_cmd):
-            with lock:
-                started.append(1)
+            started.release()
             release.wait(5)
             return proc(stdout="late-token")
 
@@ -198,7 +197,8 @@ class Provider(EnvCase):
         self.assertIsNone(provider._gh("demo-owner", deadline=time.monotonic() + 5))
         self.assertLess(time.monotonic() - before, 0.5)  # returned at once rather than waiting for its deadline
         self.assertEqual(len(workers()), gh_mod._MAX_GH_RUNNER_WORKERS)
-        self.assertEqual(len(started), gh_mod._MAX_GH_RUNNER_WORKERS)
+        for _ in range(gh_mod._MAX_GH_RUNNER_WORKERS):
+            self.assertTrue(started.acquire(timeout=2), "credential worker never entered its callback")
         release.set()
         for worker in workers():
             worker.join(2)
@@ -721,10 +721,10 @@ class DeadlineTransport(unittest.TestCase):
 
     def test_setup_limit_refuses_new_workers_until_abandoned_workers_finish(self):
         release = threading.Event()
-        resolved = []
+        resolved = threading.Semaphore(0)
 
         def stalled(conn):
-            resolved.append(conn)
+            resolved.release()
             release.wait(10)
             return []
 
@@ -742,7 +742,8 @@ class DeadlineTransport(unittest.TestCase):
                     connect().connect()
                 with self.assertRaisesRegex(gh_mod.NotSent, "busy; retry"):
                     connect(write=True).connect()
-                self.assertEqual(len(resolved), gh_mod._MAX_SETUP_WORKERS)
+                for _ in range(gh_mod._MAX_SETUP_WORKERS):
+                    self.assertTrue(resolved.acquire(timeout=2), "setup worker never entered its resolver")
             finally:
                 release.set()
                 self.join_connect_workers()
@@ -1281,6 +1282,11 @@ class Helpers(unittest.TestCase):
         gh = self.gh((200, {"repositories": []}), kind="app")
         self.assertEqual(gh.check_token("Demo-Owner"), (200, "Demo-Owner"))
         self.assertEqual(self.urls(), [("GET", "/installation/repositories?per_page=1")])
+
+    def test_check_token_app_rejects_an_unconfirmed_collection(self):
+        for body in (None, [], {}, {"repositories": {}}, {"repositories": None}):
+            with self.subTest(body=body):
+                self.assertEqual(self.gh((200, body), kind="app").check_token("demo-owner"), (0, ""))
 
     def test_check_token_user_login_must_match(self):
         self.assertEqual(self.gh((200, {"login": "DEMO-owner"})).check_token("demo-owner", "plan"), (200, "DEMO-owner"))
