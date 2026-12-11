@@ -1419,10 +1419,12 @@ class Helpers(unittest.TestCase):
         self.assertEqual(transport.calls, [])
         now[0] = 0.0
         app.deadline = None
+        # The deadline must clear the write budget (write_budget_seconds()), so the entry check passes and the write
+        # reaches credential resolution, where SlowApp advances the clock past it.
         with patch.object(gh_mod.time, "monotonic", side_effect=lambda: now[0]):
             with self.assertRaises(WriteRefused):
-                gh.invite_collaborator("owner", "owner/repo", "main-user", "push", allow=lambda: True, deadline=10.0)
-        self.assertEqual(app.deadline, 10.0)
+                gh.invite_collaborator("owner", "owner/repo", "main-user", "push", allow=lambda: True, deadline=100.0)
+        self.assertEqual(app.deadline, 100.0)
         self.assertEqual(transport.calls, [])
 
     def test_write_deadline_before_transport_is_refused_not_failed(self):

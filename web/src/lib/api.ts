@@ -143,7 +143,10 @@ export const api = {
         InvitationResultsSchema, INVITATIONS_TIMEOUT_MS);
       return validateInvitationResults(approved, report);
     } catch (error) {
-      if (error instanceof ApiError && controllerErrorMessage(error.body) !== undefined) throw error;
+      // Only the controller's own refusals (400, 409) are known to come before any send. Any other failure, including a
+      // gateway's JSON 502 or 504, may follow an accepted grant, so it keeps the unconfirmed-result warning.
+      if (error instanceof ApiError && (error.status === 400 || error.status === 409)
+        && controllerErrorMessage(error.body) !== undefined) throw error;
       throw new Error(UNCONFIRMED_INVITATION_RESULT, { cause: error });
     }
   },
