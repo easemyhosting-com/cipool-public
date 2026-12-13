@@ -71,7 +71,7 @@ sidecar. For a quick look without Tailscale, the README's five-minute dry run st
 
    ```sh
    COMPOSE_FILE=compose.yaml:compose.image.yaml
-   CIPOOL_IMAGE=ghcr.io/OWNER/cipool@sha256:DIGEST
+   CIPOOL_IMAGE=ghcr.io/OWNER/REPOSITORY@sha256:DIGEST
    ```
 
    ```sh
