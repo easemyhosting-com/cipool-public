@@ -1,6 +1,6 @@
 # CIPool roadmap
 
-Public source baseline `40b187a`, checked 2026-12-10. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/487ee6f906598b77057c5de8da47a3a1f6719e93/docs/ROADMAP.md) records earlier design decisions and acceptance evidence.
+Public source baseline `d019aa6`, checked 2026-12-13. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/487ee6f906598b77057c5de8da47a3a1f6719e93/docs/ROADMAP.md) records earlier design decisions and acceptance evidence.
 
 ## Product direction (decision recorded 2026-12-04)
 
@@ -93,7 +93,7 @@ Keep the watchdog, worker-agent rewrite, signer integrations, VM execution, cach
 - **Choose one canary profile.** Use disposable rootless Linux and the smallest App/worker scope. Prompt for App visibility. Set collaborator access aside until an actual ownership/workflow need justifies it.
 - **Choose one tracker after scope review.** GitHub Issues is sufficient for the first batch. File only items ready to start and keep an operator-verification state distinct from merge. Use Linear if cross-project ownership needs it. DCO and a wider commercial proposal are independent decisions.
 
-**Follow-ups from the 2026-12-07 and 2026-12-08 review rounds (fixed in `fix/lifecycle-followups` and `fix/launch-lifecycle-round9`; simulated tests unless marked otherwise, real worker and cluster behavior unverified):**
+**Follow-ups from the 2026-12-07 and 2026-12-08 review rounds (merged in `main`; the `fix/lifecycle-followups` and `fix/launch-lifecycle-round9` branches are superseded, and simulated tests apply unless marked otherwise. Real worker and cluster behavior remains unverified):**
 
 - Fixed: an operator's forced unblock after the launch window ends terminates and reaps a hung attached client that the same process started, re-checks the drain guard, removes the runner by name (so a pod that already reached Failed, which the pod listing omits, is still deleted), then re-reads the runtime before releasing the slot. Ending the client does not cancel a create request it already sent, so the unblock opens a fresh launch window from the termination and keeps the slot reserved; a later reap removes a runner the runtime created late, then releases the slot (simulated test only). Automatic unblock still waits for the client.
 - Changed: `cipool unblock --force` runs in the CLI process, which cannot end the controller's attached client. The controller records the client's PID on the runner row; while that process is alive, the CLI changes nothing, keeps the reservation and reports that the client cannot be confirmed ended. Ending a hung client therefore still needs the controller process or an operator action on the host. Covered by a test with two real processes.
