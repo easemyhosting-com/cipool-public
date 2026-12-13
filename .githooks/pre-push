@@ -3,6 +3,25 @@ set -eu
 
 root="$(git rev-parse --show-toplevel)"
 if [ -f "$root/scripts/check_hygiene.py" ]; then
+  # A new branch pushed to origin shares its history with origin/main. Scan only
+  # the commits it adds there, as CI does for a pull request. A destination that
+  # shares no history, or a remote other than origin, keeps the full scan that
+  # check_hygiene.py applies to a zero remote SHA.
+  remote="${1:-}"
+  zero="0000000000000000000000000000000000000000"
+  if [ "$remote" = "origin" ] && git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null; then
+    while read -r local_ref local_sha remote_ref remote_sha; do
+      if [ "$remote_sha" = "$zero" ]; then
+        base="$(git merge-base "$local_sha" refs/remotes/origin/main 2>/dev/null || true)"
+        if [ -n "$base" ]; then
+          printf '%s %s %s %s\n' "$local_ref" "$local_sha" "$remote_ref" "$base"
+          continue
+        fi
+      fi
+      printf '%s %s %s %s\n' "$local_ref" "$local_sha" "$remote_ref" "$remote_sha"
+    done | python3 "$root/scripts/check_hygiene.py" --mode push
+    exit $?
+  fi
   exec python3 "$root/scripts/check_hygiene.py" --mode push
 fi
 
