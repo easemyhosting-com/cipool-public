@@ -96,8 +96,12 @@ published image below.
 `.github/workflows/controller-image.yml` builds the controller image and smoke-tests it with
 `deploy/docker/smoke.sh`: `linux/amd64` on pull requests, and both `linux/amd64` and `linux/arm64` (emulated) on
 `main` and manual runs, so pull requests do not pay for the slow emulated build. The test uses no config, no network, a read-only
-root and no capabilities. It checks uid 10001, `cipool --help`, `/healthz` and dry run. On manual runs from `main`, it pushes `ghcr.io/OWNER/cipool` (tags `main` and `VERSION-<commit>`, never `latest`) with buildx SLSA provenance and an SBOM. The run summary prints
-the digest. A successful publication includes a GitHub artifact attestation.
+root and no capabilities. It checks uid 10001, `cipool --help`, `/healthz` and dry run. On manual runs from `main`, it pushes `ghcr.io/OWNER/REPOSITORY` (tags `main` and `VERSION-<commit>`, never `latest`) with buildx SLSA provenance and an SBOM. The run summary prints
+the full digest reference. A successful publication includes a GitHub artifact attestation.
+
+The Controller image workflow uses the repository's own package and authenticates with `GITHUB_TOKEN`. On the
+first publication, the package owner can make it public in GitHub Packages if anonymous pulls are needed.
+Deployments pinned to an existing package continue using their pinned digest until the deployment configuration is updated.
 
 ### Build cache and context
 
@@ -126,7 +130,7 @@ the working directory. Keep the rest of the deploy steps as they are:
 
 ```sh
 COMPOSE_FILE=compose.yaml:compose.image.yaml
-CIPOOL_IMAGE=ghcr.io/OWNER/cipool@sha256:DIGEST
+CIPOOL_IMAGE=ghcr.io/OWNER/REPOSITORY@sha256:DIGEST
 ```
 
 ```sh
@@ -135,9 +139,8 @@ docker compose --env-file $E up -d
 ```
 
 `compose.image.yaml` drops the `build:` section and refuses to start without `CIPOOL_IMAGE`. Without these two
-lines, `compose.yaml` builds `cipool:local` from the checkout as before. The controller GHCR package is currently
-public, so anonymous pulls work even though the source repository is private. Pin its digest rather than a tag.
-If package visibility changes, use a credential with only `read:packages` for private pulls
+lines, `compose.yaml` builds `cipool:local` from the checkout as before. A public GHCR package permits
+anonymous pulls. Use a credential with only `read:packages` for private pulls
 ([Pulling from GHCR](#pulling-from-ghcr)). To smoke-test any controller image locally: `sh deploy/docker/smoke.sh IMAGE`.
 
 ## Remote access

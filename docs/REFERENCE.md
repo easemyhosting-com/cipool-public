@@ -34,12 +34,12 @@ Optional settings: `deploy/config.example.toml` (alerts via ntfy, runner image, 
 
 ## Published controller image
 
-CI publishes a multi-arch controller image to `ghcr.io/OWNER/cipool`, with build provenance and an SBOM. The run
+CI publishes a multi-arch controller image to `ghcr.io/OWNER/REPOSITORY`, with build provenance and an SBOM. The run
 summary of the `Controller image` workflow on `main` prints the digest. The README's five-minute dry run starts it
 on a Linux Docker host, in dry run, with the dashboard on the host's loopback:
 
 ```sh
-IMAGE=ghcr.io/OWNER/cipool@sha256:DIGEST
+IMAGE=ghcr.io/OWNER/REPOSITORY@sha256:DIGEST
 docker run --rm --user 0 --entrypoint sh -v cipool-ssh:/ssh "$IMAGE" -c \
   'ssh-keygen -q -t ed25519 -N "" -C cipool-controller -f /ssh/id_ed25519 && touch /ssh/known_hosts && chown -R 10001:10001 /ssh && chmod 700 /ssh'
 docker run -d --name cipool --network host --read-only --tmpfs /tmp \

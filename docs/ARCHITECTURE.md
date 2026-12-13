@@ -308,7 +308,7 @@ sequenceDiagram
 - **Built and published from CI, not yet verified on a real worker:** a cipool-built runner image with buildx
   provenance and an SBOM. The GitHub artifact attestation step fails on a user-owned private repository, so the
   provenance is unsigned.
-- **Built in CI, not yet pulled on a real host:** the controller image (`ghcr.io/<owner>/cipool`), with the same
+- **Built in CI, not yet pulled on a real host:** the controller image (`ghcr.io/<owner>/<repository>`), with the same
   provenance, SBOM and unsigned-attestation limits as the runner image.
 
 ## Onboarding path
