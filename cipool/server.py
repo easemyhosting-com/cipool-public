@@ -517,7 +517,7 @@ def make_handler(engine, web_root=WEB_DIST):
                 return self._collaborator_invitation(d)
             routes = {"repo", "machine", "owner", "mode", "discover", "router", "alert-resolve", "priority",
                       "check-machine", "add-worker", "github-app", "github-billing", "tailscale-connect",
-                      "repo-confirm-hosted"}
+                      "repo-confirm-hosted", "routing-setting"}
             prefix, _, kind = self.path.rpartition("/")
             if self.path != "/api/v1/router-preview" and (prefix not in ("/api", "/api/v1") or kind not in routes):
                 return self._send(404, '{"error":"not found"}')
@@ -569,6 +569,16 @@ def make_handler(engine, web_root=WEB_DIST):
                 err = engine.router.confirm_hosted(d.get("full_name"), expected=d.get("github_id"),
                                                    check_expected="github_id" in d)
                 return self._send(400 if err else 200, json.dumps({"error": err} if err else {"ok": True}))
+            if kind == "routing-setting":
+                # Global router policy; value null removes the saved value (config.toml or the default applies).
+                if set(d) != {"key", "value"} or not isinstance(d["key"], str) or not (
+                        d["value"] is None or isinstance(d["value"], str)):
+                    return self._send(400, '{"error":"expected a setting key and value"}')
+                try:
+                    engine.set_routing_setting(d["key"], d["value"])
+                except ValueError as error:
+                    return self._send(400, json.dumps({"error": str(error)}))
+                return self._send(200, '{"ok":true}')
             if kind == "tailscale-connect":
                 return self._send(200, json.dumps(engine.connect_tailscale()))
             if kind == "check-machine":

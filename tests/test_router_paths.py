@@ -1005,6 +1005,69 @@ class RouterPaths(unittest.TestCase):
         self.assertEqual(rows[0]["applied"], 1)
         self.assertEqual(self.g.vars["alice/a1"], fleet_value(), "queued beats blocked once the allowance is spent")
 
+    def test_exhausted_allowance_without_an_enabled_worker_stays_hosted_by_default(self):
+        """if-enabled: no enabled worker can serve a1, so a spent allowance keeps it hosted."""
+        self.db.put("pool_without_worker", "if-enabled")
+        self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}
+        self.db.x("UPDATE machines SET allowed='bob/b1' WHERE name='m1'")
+        rows = self.r.run(apply=True, repo_filter="alice/a1")
+        self.assertEqual(rows[0]["target"], "hosted")
+        self.assertIn("no enabled worker can serve this repository", rows[0]["reason"])
+        self.assertNotEqual(self.g.vars.get("alice/a1"), fleet_value())
+        self.assertTrue(self.db.one("SELECT 1 FROM alerts WHERE kind='fleet-offline' AND key='alice'"),
+                        "the operator still hears that nothing can serve the spent account")
+
+    def test_exhausted_allowance_with_an_enabled_but_offline_worker_queues_on_the_pool(self):
+        self.db.put("pool_without_worker", "if-enabled")
+        self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}
+        self.db.x("UPDATE machines SET online=0 WHERE name='m1'")
+        rows = self.r.run(apply=True, repo_filter="alice/a1")
+        self.assertEqual(rows[0]["target"], "fleet")
+        self.assertIn("an enabled worker can serve it", rows[0]["reason"])
+        self.assertEqual(self.g.vars["alice/a1"], fleet_value())
+
+    def test_never_mode_keeps_an_exhausted_repository_hosted_while_its_worker_is_offline(self):
+        self.db.put("pool_without_worker", "never")
+        self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}
+        self.db.x("UPDATE machines SET online=0 WHERE name='m1'")
+        rows = self.r.run(apply=True, repo_filter="alice/a1")
+        self.assertEqual(rows[0]["target"], "hosted")
+        self.assertIn("pool_without_worker=never", rows[0]["reason"])
+
+    def test_disabled_worker_does_not_count_as_enabled(self):
+        self.db.put("pool_without_worker", "if-enabled")
+        self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}
+        self.db.x("UPDATE machines SET enabled=0 WHERE name='m1'")
+        self.assertEqual(self.r.run(apply=True, repo_filter="alice/a1")[0]["target"], "hosted")
+        self.db.x("UPDATE machines SET enabled=1, slots=0 WHERE name='m1'")
+        self.assertEqual(self.r.run(apply=True, repo_filter="alice/a1")[0]["target"], "hosted", "zero slots")
+
+    def test_enabled_worker_removed_from_inventory_does_not_count_under_if_enabled(self):
+        """A static-ssh row left enabled after its ssh_hosts entry is removed cannot run jobs, so it keeps a1 hosted."""
+        self.db.put("pool_without_worker", "if-enabled")
+        self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}
+        self.db.x("UPDATE machines SET kind='static-ssh', online=0 WHERE name='m1'")
+        self.e.ssh_hosts = {}
+        rows = self.r.run(apply=True, repo_filter="alice/a1")
+        self.assertEqual(rows[0]["target"], "hosted")
+        self.e.ssh_hosts = {"m1": "m1.test"}
+        self.assertEqual(self.r.run(apply=True, repo_filter="alice/a1")[0]["target"], "fleet")
+
+    def test_worker_disabled_during_read_blocks_an_exhausted_pool_write_under_if_enabled(self):
+        self.db.put("pool_without_worker", "if-enabled")
+        self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}
+        self.db.x("UPDATE machines SET online=0 WHERE name='m1'")
+        orig = self.r.gh.get_variable
+
+        def racing(login, repo):
+            value = orig(login, repo)
+            self.db.x("UPDATE machines SET enabled=0 WHERE name='m1'")
+            return value
+        with mock.patch.object(self.r.gh, "get_variable", side_effect=racing):
+            rows = self.r.run(apply=True, repo_filter="alice/a1")
+        self.assertEqual(writes(self.g), [])
+        self.assertIn("routing inputs changed before write", rows[0]["reason"])
+
     def test_filtered_run_does_not_clear_owner_alert_while_a_sibling_has_no_worker(self):
         add_repo(self.db, "alice/a2")
         self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}

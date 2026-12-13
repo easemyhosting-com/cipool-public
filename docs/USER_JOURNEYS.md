@@ -175,7 +175,7 @@ Report a long-waiting job with its wait reason. Track runner deadlines separatel
 
 ### J-18 · Every worker is down (Operator)
 Within minutes, routed repositories with allowance left go back to hosted. With no allowance left, CIPool follows the repository's chosen policy (stay queued, pay for hosted, or ask) and escalates.
-**Today:** *Partial.* With known remaining allowance, the default 600-second router cycle can choose hosted. With exhausted allowance, the current path can leave the route on the pool and raise an alert. Unknown usage holds the route.
+**Today:** *Partial.* With known remaining allowance, the default 600-second router cycle can choose hosted. With exhausted allowance, `pool_without_worker` decides: `always` (default) leaves the route on the pool, `if-enabled` goes hosted when no enabled worker could serve the repository, and `never` goes hosted while no eligible worker is online. Every mode raises an alert. The setting is controller-wide, not per repository, and is simulated only. Unknown usage holds the route.
 **Complete when:** killing every worker in a simulation flips routing within the window, and an exhausted allowance follows the chosen policy.
 **Epics:** F13
 

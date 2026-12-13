@@ -7,6 +7,16 @@ from . import telemetry, usage as usage_ledger
 
 HOSTED = '"ubuntu-latest"'
 FLEET_DEFAULT = ["self-hosted", "fleet"]
+# Where a repository goes once its account's allowance is spent and no worker that can serve it is online.
+#   always:     the pool; jobs queue until a worker returns ("queued beats blocked", the default)
+#   if-enabled: the pool only while an enabled worker with slots could serve the repository; otherwise hosted, so
+#               jobs do not wait for runners that will never start
+#   never:      hosted whenever no eligible worker is online
+# Hosted after the allowance is spent either fails (no Actions budget) or bills the account, so leaving "always" is
+# an explicit operator choice, never a default.
+POOL_WITHOUT_WORKER = "pool_without_worker"
+POOL_WITHOUT_WORKER_MODES = ("always", "if-enabled", "never")
+ROUTING_DEFAULTS = {POOL_WITHOUT_WORKER: "always"}
 # Share of router_interval_s after a cycle starts during which it may start variable writes.
 WRITE_DEADLINE_FRACTION = 0.5
 DEFERRED = "cycle write deadline passed, deferred to the next cycle"
@@ -146,6 +156,43 @@ def fleet_value(labels=None):
     return json.dumps(labels or FLEET_DEFAULT)
 
 
+def validate_routing_setting(key, value):
+    """Return the stored form of a routing setting, or raise ValueError (CLI, API, config and database share it)."""
+    if key not in ROUTING_DEFAULTS:
+        raise ValueError(f"unknown routing setting {key!r}; known: {', '.join(ROUTING_DEFAULTS)}")
+    if value not in POOL_WITHOUT_WORKER_MODES:
+        raise ValueError(f"{key} must be one of {', '.join(POOL_WITHOUT_WORKER_MODES)}")
+    return value
+
+
+def validate_routing_config(cfg):
+    """Reject a `[routing]` section with unknown keys or invalid values (stops the controller at startup)."""
+    section = cfg.get("routing", {})
+    if not isinstance(section, dict):
+        raise ValueError("[routing] must be a table")
+    for key, value in section.items():
+        try:
+            validate_routing_setting(key, value)
+        except ValueError as error:
+            raise ValueError(f"routing.{key}: {error}") from None
+
+
+def routing_settings(cfg, db):
+    """{key: (value, source)}: saved setting > `[routing]` in config.toml > default. Invalid saved text falls through."""
+    out = {}
+    section = cfg.get("routing") or {}
+    for key, default in ROUTING_DEFAULTS.items():
+        saved = db.get(key)
+        try:
+            if saved is not None:
+                out[key] = (validate_routing_setting(key, saved), "settings")
+                continue
+        except ValueError:
+            pass
+        out[key] = (validate_routing_setting(key, section[key]), "config") if key in section else (default, "default")
+    return out
+
+
 def sku_multiplier(sku):
     s = (sku or "").lower()
     if "macos" in s or "mac" in s.split():
@@ -192,8 +239,13 @@ def hosted_minutes(usage, private_repos, count_self_hosted=False, use_multiplier
     return total
 
 
-def decide(allowance, used, reserve, current, hysteresis, pool_online, usage_known=True, last=None):
-    """Pure decision. Returns (target, reason). target is 'hosted' or 'fleet'."""
+def decide(allowance, used, reserve, current, hysteresis, pool_online, usage_known=True, last=None,
+           without_worker="always", pool_enabled=True):
+    """Pure decision. Returns (target, reason). target is 'hosted' or 'fleet'.
+
+    without_worker is the pool_without_worker mode; pool_enabled says whether an enabled worker with slots could
+    serve the repository even though none is online now.
+    """
     if not usage_known:
         return (last or "hosted"), "usage unknown: holding existing routing"
     remaining = allowance - used
@@ -203,7 +255,15 @@ def decide(allowance, used, reserve, current, hysteresis, pool_online, usage_kno
     if target == "fleet" and not pool_online:
         if remaining > 0:
             return "hosted", reason + "; no pool machine online, allowance left -> hosted"
-        return "fleet", reason + "; no pool machine online and allowance exhausted -> fleet (queued beats blocked)"
+        if without_worker == "always":
+            return "fleet", reason + "; no pool machine online and allowance exhausted -> fleet (queued beats blocked)"
+        if without_worker == "if-enabled" and pool_enabled:
+            return "fleet", (reason + "; no pool machine online, allowance exhausted, an enabled worker can serve it "
+                             "-> fleet (queued until it is back)")
+        if without_worker == "if-enabled":
+            return "hosted", (reason + "; allowance exhausted and no enabled worker can serve this repository -> "
+                              "hosted (pool_without_worker=if-enabled)")
+        return "hosted", reason + "; allowance exhausted and no pool machine online -> hosted (pool_without_worker=never)"
     return target, reason
 
 
@@ -237,8 +297,11 @@ class RoutingObservation:
 
 
 class Router:
-    def __init__(self, db, gh, cfg, notify=None, now=None):
+    def __init__(self, db, gh, cfg, notify=None, now=None, in_inventory=None):
         self.db, self.gh, self.cfg, self.notify = db, gh, cfg, notify
+        # Whether a worker row is still in the deployment inventory (ssh_hosts, kubernetes_workers); dispatch never
+        # places on one that is not, so it cannot count as an enabled worker either.
+        self.in_inventory = in_inventory or (lambda machine: True)
         self._deferred_notifications = []
         self.now = now or time.time
         self.ledger = usage_ledger.Ledger(db, gh, cfg, self.now)
@@ -323,6 +386,15 @@ class Router:
             machines = [m for m in machines if m["capacity_checked_at"] is not None
                         and m["capacity_checked_at"] >= minimum]
         return bool(machines)
+
+    def pool_enabled(self, repo):
+        """Whether an enabled worker with slots could serve this repo, whatever its health right now."""
+        labels = {str(label).lower() for label in self.cfg.get("fleet_labels", FLEET_DEFAULT)}
+        return any(labels <= set(machine_labels(m)) and machine_allows(m, repo) and self.in_inventory(m)
+                   for m in self.db.q("SELECT * FROM machines WHERE enabled=1 AND slots>0"))
+
+    def without_worker(self):
+        return routing_settings(self.cfg, self.db)[POOL_WITHOUT_WORKER][0]
 
     def run(self, apply=False, owner_filter=None, repo_filter=None, can_apply=None, *, begin_preview=None,
             rotate=True):
@@ -1132,23 +1204,27 @@ class Router:
             return "hosted"
         return owner["last_target"] or None
 
-    @staticmethod
-    def _target(owner, reserve, used, online, last_target):
+    def _target(self, owner, reserve, used, online, last_target, repo=None):
+        enabled = online or repo is None or self.pool_enabled(repo)
         return decide(owner["allowance_minutes"], used, reserve, last_target or "hosted",
-                      owner["hysteresis_minutes"], online, used is not None, last_target)
+                      owner["hysteresis_minutes"], online, used is not None, last_target,
+                      self.without_worker(), enabled)
 
     def _write_allowed(self, owner, repo, github_id, target, can_apply, observation, deadline=True,
                        needs_pool=False):
         """Whether a write may still go out. The cycle deadline applies only to writes, not to the read before them.
 
-        needs_pool marks a pool decision taken with allowance left: it holds only while a worker can still serve the
-        repository. An exhausted allowance routes to the pool without one (queued beats blocked).
+        needs_pool marks a pool decision that holds only while a worker can still serve the repository: "online" for a
+        decision taken with allowance left, "enabled" for an exhausted allowance under pool_without_worker=if-enabled.
+        Under pool_without_worker=always an exhausted allowance routes to the pool without one (queued beats blocked).
         """
         if deadline and self._deadline_passed():
             return False
         if can_apply is not None and not can_apply():
             return False
-        if needs_pool and not self.pool_online(repo):
+        if needs_pool == "online" and not self.pool_online(repo):
+            return False
+        if needs_pool == "enabled" and not self.pool_online(repo) and not self.pool_enabled(repo):
             return False
         if usage_ledger.month_key(observation.observed_at) != usage_ledger.month_key(self.now()):
             return False
@@ -1243,14 +1319,19 @@ class Router:
             return False, detail
         return changed, reason
 
+    def _needs_pool(self, target, remaining):
+        """What must still hold at write time for a pool decision (see _write_allowed)."""
+        if target != "fleet":
+            return None
+        if remaining > 0:
+            return "online"
+        return {"always": None, "if-enabled": "enabled", "never": "online"}[self.without_worker()]
+
     def _owner_scope_offline(self, o, reserve, used):
         """Whether any repository in the owner's full routed scope is exhausted with no eligible worker."""
-        for repo in self._routed_repos(o):
-            online = self.pool_online(repo["full_name"])
-            target, _reason = self._target(o, reserve, used, online, self._repo_last_target(o, repo))
-            if target == "fleet" and not online:
-                return True
-        return False
+        if used is None or o["allowance_minutes"] - used > 0:
+            return False
+        return any(not self.pool_online(repo["full_name"]) for repo in self._routed_repos(o))
 
     def _route(self, o, repos, apply, reserve, can_apply, used, source, *, observation=None):
         login = o["login"]
@@ -1267,11 +1348,12 @@ class Router:
         targets = {}
         for repo in repos:
             targets[repo["full_name"]] = self._target(
-                o, reserve, used, online_by_repo[repo["full_name"]], self._repo_last_target(o, repo))
+                o, reserve, used, online_by_repo[repo["full_name"]], self._repo_last_target(o, repo),
+                repo["full_name"])
         if usage_known:
-            exhausted_without_eligible_worker = any(
-                target == "fleet" and not online_by_repo[repo]
-                for repo, (target, _reason) in targets.items())
+            # Alert whether the repository queues on the pool or pool_without_worker kept it hosted: either way its
+            # jobs cannot run until a worker is back or the allowance resets.
+            exhausted_without_eligible_worker = not all(online_by_repo.values())
             if exhausted_without_eligible_worker and remaining <= 0:
                 self.db.raise_alert("fleet-offline", login, f"{login}: allowance exhausted and no pool machine online",
                                     self.notify if apply else None)
@@ -1293,7 +1375,7 @@ class Router:
             if usage_known and apply:
                 changed, detail = self._apply_route(
                     login, r["full_name"], r["github_id"], target, value, reason, can_apply, observation,
-                    needs_pool=target == "fleet" and remaining > 0)
+                    needs_pool=self._needs_pool(target, remaining))
                 wrote = changed
             if apply:
                 if detail.endswith(DEFERRED):

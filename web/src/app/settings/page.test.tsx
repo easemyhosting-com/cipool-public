@@ -172,4 +172,51 @@ describe("Settings page", () => {
     render(<SettingsPage />);
     expect(await screen.findByText("Could not load settings: database locked")).toBeInTheDocument();
   });
+
+  it("saves and resets pool_without_worker through POST /api/v1/routing-setting", async () => {
+    routes["/api/v1/routing-setting"] = { body: { ok: true } };
+    withState((d) => {
+      d.routing_settings = { pool_without_worker: { value: "always", source: "default" } };
+    });
+    render(<SettingsPage />);
+    const placement = await section("Placement and routing");
+    const select = within(placement).getByLabelText(/Use the pool when the allowance is spent/);
+    expect(select).toHaveValue("always");
+    expect(placement).toHaveTextContent("cipool settings set pool_without_worker always");
+    const save = within(placement).getByRole("button", { name: "Save" });
+    expect(save).toBeDisabled();
+    await userEvent.selectOptions(select, "never");
+    expect(placement).toHaveTextContent("bill the account if it has an Actions budget");
+    await userEvent.click(save);
+    await waitFor(() => expect(posts[0]).toMatchObject({
+      url: "/api/v1/routing-setting", body: { key: "pool_without_worker", value: "never" }, headers: { "X-CiPool": "1" } }));
+    expect(within(placement).queryByRole("button", { name: "Use default" })).not.toBeInTheDocument();
+  });
+
+  it("resets an unsaved choice when Use default keeps the same value", async () => {
+    routes["/api/v1/routing-setting"] = { body: { ok: true } };
+    withState((d) => {
+      d.routing_settings = { pool_without_worker: { value: "always", source: "settings" } };
+    });
+    render(<SettingsPage />);
+    const placement = await section("Placement and routing");
+    const select = within(placement).getByLabelText(/Use the pool when the allowance is spent/);
+    await userEvent.selectOptions(select, "never");
+    withState((d) => {
+      d.routing_settings = { pool_without_worker: { value: "always", source: "default" } };
+    });
+    await userEvent.click(within(placement).getByRole("button", { name: "Use default" }));
+    await waitFor(() => expect(select).toHaveValue("always"));
+  });
+
+  it("offers Use default only for a saved routing setting", async () => {
+    routes["/api/v1/routing-setting"] = { body: { ok: true } };
+    withState((d) => {
+      d.routing_settings = { pool_without_worker: { value: "if-enabled", source: "settings" } };
+    });
+    render(<SettingsPage />);
+    const placement = await section("Placement and routing");
+    await userEvent.click(within(placement).getByRole("button", { name: "Use default" }));
+    await waitFor(() => expect(posts[0]).toMatchObject({ body: { key: "pool_without_worker", value: null } }));
+  });
 });

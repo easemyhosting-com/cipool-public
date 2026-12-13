@@ -653,6 +653,12 @@
     "billing_setup": {}
   },
   "stuck_runners": [],
+  "routing_settings": {
+    "pool_without_worker": {
+      "value": "always",
+      "source": "default"
+    }
+  },
   "health_settings": {
     "heartbeat_retention_h": {
       "value": 24,

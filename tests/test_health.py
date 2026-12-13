@@ -1,11 +1,13 @@
 """Worker health tests. SIMULATED: fake clock, fake GitHub transport and fake shell. SQLite is real."""
-import time, unittest
+import http.client, json, threading, time, unittest
+from contextlib import closing
 from types import SimpleNamespace
 
 from test_cipool import NOW, FakeShell, add_machine, add_repo, make_engine
 from test_cli import CLITestCase
 from cipool import health
 from cipool.engine import Engine
+from cipool.server import serve
 from cipool.machines import _mark_pending, launch_pending
 
 REPO = "alice/app"
@@ -229,6 +231,52 @@ class Settings(unittest.TestCase):
         self.assertEqual(e.health_settings("worker-a")["auto_unblock"], {"value": "report", "source": "config"})
         with self.assertRaises(ValueError):
             health.parse_override('{"auto_unblock": "bogus"}', strict=True)
+
+
+class RoutingSettings(unittest.TestCase):
+    def test_precedence_validation_and_state(self):
+        e, db, _, _, _ = engine()
+        self.assertEqual(e.routing_settings(), {"pool_without_worker": {"value": "always", "source": "default"}})
+        e.cfg["routing"] = {"pool_without_worker": "never"}
+        self.assertEqual(e.routing_settings()["pool_without_worker"], {"value": "never", "source": "config"})
+        e.set_routing_setting("pool_without_worker", "if-enabled")
+        self.assertEqual(e.router.without_worker(), "if-enabled")
+        self.assertEqual(e.snapshot()["routing_settings"]["pool_without_worker"]["source"], "settings")
+        db.put("pool_without_worker", "bogus")
+        self.assertEqual(e.routing_settings()["pool_without_worker"]["source"], "config", "invalid saved text falls through")
+        e.set_routing_setting("pool_without_worker", None)
+        self.assertIsNone(db.get("pool_without_worker"))
+        for args in (("pool_without_worker", "sometimes"), ("nope", "always"), ("nope", None)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                e.set_routing_setting(*args)
+        for section in ({"pool_without_worker": "maybe"}, {"nope": "always"}, "always"):
+            with self.subTest(section=section), self.assertRaises(ValueError):
+                Engine(db, gh=e.gh, cfg={**e.cfg, "routing": section}, run=e.run)
+
+    def test_dashboard_endpoint(self):
+        e, db, _, _, _ = engine()
+        with serve(e, "127.0.0.1", 0) as server:
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                with closing(http.client.HTTPConnection("127.0.0.1", server.server_port)) as client:
+                    def post(data):
+                        client.request("POST", "/api/v1/routing-setting", body=json.dumps(data),
+                                       headers={"X-CiPool": "1"})
+                        response = client.getresponse()
+                        return response.status, json.loads(response.read() or b"{}")
+                    self.assertEqual(post({"key": "pool_without_worker", "value": "never"}), (200, {"ok": True}))
+                    self.assertEqual(db.get("pool_without_worker"), "never")
+                    status, body = post({"key": "pool_without_worker", "value": "sometimes"})
+                    self.assertEqual(status, 400)
+                    self.assertIn("must be one of", body["error"])
+                    self.assertEqual(post({"key": "pool_without_worker"})[0], 400)
+                    self.assertEqual(post({"key": "pool_without_worker", "value": 1})[0], 400)
+                    self.assertEqual(post({"key": "pool_without_worker", "value": None}), (200, {"ok": True}))
+                    self.assertIsNone(db.get("pool_without_worker"))
+            finally:
+                server.shutdown()
+                t.join()
 
 
 class AutoUnblock(unittest.TestCase):
@@ -456,6 +504,20 @@ class HealthCLI(CLITestCase):
         self.run_cli("settings", "unset", "auto_unblock")
         _, out, _ = self.run_cli("settings", "get", "auto_unblock")
         self.assertRegex(out, r"auto_unblock +report +default")
+
+    def test_routing_setting_get_set_unset(self):
+        self.seed()
+        _, out, _ = self.run_cli("settings", "get")
+        self.assertRegex(out, r"pool_without_worker +always +default")
+        self.assertIn("pool_without_worker must be one of", self.run_cli("settings", "set", "pool_without_worker", "x")[0])
+        self.assertIn("no worker override",
+                      self.run_cli("settings", "set", "pool_without_worker", "never", "--machine", "worker-a")[0])
+        self.assertEqual(self.run_cli("settings", "set", "pool_without_worker", "if-enabled")[:2], (0, "ok\n"))
+        _, out, _ = self.run_cli("settings", "get", "pool_without_worker")
+        self.assertRegex(out, r"pool_without_worker +if-enabled +settings")
+        self.assertEqual(self.run_cli("settings", "unset", "pool_without_worker")[:2], (0, "ok\n"))
+        _, out, _ = self.run_cli("settings", "get", "pool_without_worker")
+        self.assertRegex(out, r"pool_without_worker +always +default")
 
     def test_health_table(self):
         db = self.seed()

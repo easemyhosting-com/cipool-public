@@ -479,8 +479,13 @@ def cmd_unblock(e, a):
 
 def cmd_settings(e, a):
     try:
+        routing = e.routing_settings()
+        if a.key in routing and a.machine:
+            raise ValueError(f"{a.key} is a controller-wide routing setting; it has no worker override")
         if a.action == "get":
             current = e.health_settings(a.machine)
+            if not a.machine:
+                current = {**current, **routing}
             keys = [a.key] if a.key else list(current)
             for key in keys:
                 if key not in current:
@@ -490,12 +495,13 @@ def cmd_settings(e, a):
             return
         if not a.key:
             raise ValueError(f"settings {a.action} needs a KEY")
-        if a.action == "set":
-            if a.value is None:
-                raise ValueError("settings set needs a VALUE")
-            e.set_health_setting(a.key, a.value, a.machine)
+        if a.action == "set" and a.value is None:
+            raise ValueError("settings set needs a VALUE")
+        value = a.value if a.action == "set" else None
+        if a.key in routing:
+            e.set_routing_setting(a.key, value)
         else:
-            e.set_health_setting(a.key, None, a.machine)
+            e.set_health_setting(a.key, value, a.machine)
     except ValueError as error:
         sys.exit(f"error: {error}")
     print("ok")
@@ -625,7 +631,7 @@ def main(argv=None):
     ub.add_argument("runner", help="runner name, as shown by `cipool health`")
     ub.add_argument("--force", action="store_true", help="reap even if the runner is not classified stuck")
     ub.set_defaults(fn=cmd_unblock)
-    se = sub.add_parser("settings", help="health settings: get, set or unset (global, or per worker with --machine)")
+    se = sub.add_parser("settings", help="health and routing settings: get, set or unset (health keys also per worker with --machine)")
     se.add_argument("action", choices=["get", "set", "unset"]); se.add_argument("key", nargs="?")
     se.add_argument("value", nargs="?"); se.add_argument("--machine", help="read or write this worker's override")
     se.set_defaults(fn=cmd_settings)

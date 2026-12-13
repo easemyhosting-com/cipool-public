@@ -243,7 +243,8 @@ See [rollback](guides/rollback-and-drain.md#roll-back-a-repository) for restorin
 2. **Router** (every 10 min): remaining = allowance minus hosted minutes on private repos (with Windows 2x and macOS 10x).
    Above the reserve (plus hysteresis when already on the pool) the variable is `"ubuntu-latest"`; otherwise
    `["self-hosted","fleet"]`. It writes only when the value changes. Unreadable usage pauses variable writes and alerts after 3 failures.
-   No pool machine online but minutes left: hosted. Nothing left and nothing online: pool anyway, with an alert.
+   No pool machine online but minutes left: hosted. Nothing left and nothing online follows `pool_without_worker`
+   (see [Routing settings](#routing-settings)): by default the pool anyway, with an alert.
    **Usage ledger:** each cycle also records finished jobs in the account's private repos (installation token, Actions read),
    rounds each job up to whole minutes, and prices it. While exact usage is readable, the ledger is calibrated against it.
    If the exact reading later fails (expired or revoked token), routing continues on the calibrated estimate, as long as the
@@ -279,6 +280,7 @@ credential instead of falling back to another source; `cipool auth status` shows
 | Runner containers | `cipool-<machine>-<id>`, label `cipool=1` |
 | Heartbeat history | `machine_heartbeats` table in the database, one row per worker per dispatch cycle |
 | Health settings | `settings` table (`cipool settings`), per-worker overrides in `machines.health_override` |
+| Routing settings | `settings` table (`cipool settings`, dashboard Settings), `[routing]` in `config.toml` |
 
 CIPool creates a missing default state directory with mode 0700 and new SQLite databases and operation locks with
 mode 0600. SQLite uses the database permissions for new WAL and shared-memory files. For an existing install,
@@ -325,6 +327,26 @@ worker has had no successful heartbeat for `stale_heartbeat_s` (reason `worker s
 | `stale_heartbeat_s` | 300 | 30-86400 | Seconds without a successful heartbeat before a worker is silent |
 | `stuck_runner_s` | 21600 | 600-432000 | Seconds a runner may run with no completed job (6 h is GitHub's hosted job limit) |
 | `auto_unblock` | `report` | `off`, `report`, `reap` | `off` records only; `report` raises a local alert per stuck runner. An explicit setting preserves configured live notifications; `reap` removes stuck runners and drains silent workers |
+
+### Routing settings
+
+`pool_without_worker` decides where a repository goes when its account's allowance is spent and no healthy worker
+that can serve it is online. The `fleet-offline` alert is raised in every mode.
+
+| Value | Meaning |
+|---|---|
+| `always` (default) | The pool. Jobs queue until a worker returns; GitHub cancels a job that waits 24 hours |
+| `if-enabled` | The pool while an enabled worker with slots could serve the repository, even if it is offline now; otherwise hosted |
+| `never` | Hosted whenever no eligible worker is online |
+
+Hosted after the allowance is spent fails when the account has no Actions budget, and bills the account when it
+has one. Set it with `cipool settings set pool_without_worker VALUE`, remove the saved value with
+`cipool settings unset pool_without_worker`, or use **Settings → Placement and routing** in the dashboard
+(`POST /api/v1/routing-setting` with `{"key", "value"}`; `value: null` removes it). A saved value beats
+`[routing]` in `config.toml`, which beats the default. It has no per-worker override and applies on the next router
+cycle. A pool write chosen under `if-enabled` is refused if the repository's last enabled worker goes away before
+the write. Repositories that are not enabled in CIPool are never routed, so this setting does not change a
+`CI_RUNNER` value left on such a repository.
 
 A per-worker override (`cipool settings set KEY VALUE --machine NAME`) beats the settings table
 (`cipool settings set KEY VALUE`), which beats `[health]` in `config.toml`, which beats the defaults. Unknown keys

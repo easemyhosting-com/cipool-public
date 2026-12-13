@@ -143,6 +143,13 @@ class RouterDecision(unittest.TestCase):
     def test_no_pool_and_exhausted_stays_fleet(self):
         self.assertEqual(decide(2000, 2000, 200, "hosted", 100, False)[0], "fleet")
 
+    def test_exhausted_without_worker_follows_pool_without_worker(self):
+        self.assertEqual(decide(2000, 2000, 200, "hosted", 100, False, without_worker="if-enabled")[0], "fleet")
+        self.assertEqual(decide(2000, 2000, 200, "hosted", 100, False, without_worker="if-enabled",
+                                pool_enabled=False)[0], "hosted")
+        self.assertEqual(decide(2000, 2000, 200, "hosted", 100, False, without_worker="never")[0], "hosted")
+        self.assertEqual(decide(2000, 2000, 200, "hosted", 100, True, without_worker="never")[0], "fleet")
+
     def test_month_rollover(self):
         self.assertEqual(decide(2000, 1900, 200, "hosted", 100, True)[0], "fleet")
         self.assertEqual(decide(2000, 0, 200, "fleet", 100, True)[0], "hosted")

@@ -20,6 +20,51 @@ const HEALTH: Record<string, { label: string; unit: string; help: string }> = {
 };
 const SOURCE: Record<string, string> = { worker: "Worker override", settings: "Saved setting", config: "config.toml", default: "Default" };
 
+const POOL_WITHOUT_WORKER: { value: string; label: string; help: string }[] = [
+  { value: "always", label: "Always (default)",
+    help: "Spent allowance always goes to the pool. Jobs queue until a worker comes back; GitHub cancels a job that waits 24 hours." },
+  { value: "if-enabled", label: "Only while a worker is enabled",
+    help: "Spent allowance goes to the pool while an enabled worker with slots could run the job, even if it is offline right now. With none enabled, the repository goes back to hosted runners instead of waiting for a runner that never starts." },
+  { value: "never", label: "Never without an online worker",
+    help: "Spent allowance goes to the pool only while a healthy worker that can serve the repository is online." },
+];
+
+function PoolWithoutWorker({ data, action }: { data: FleetState; action: Action }) {
+  const current = data.routing_settings.pool_without_worker;
+  const [choice, setChoice] = useState(String(current?.value ?? "always"));
+  // The source matters too: "Use default" can keep the same value while discarding an unsaved choice.
+  useEffect(() => setChoice(String(current?.value ?? "always")), [current?.value, current?.source]);
+  const busy = action.pending !== null;
+  const selected = POOL_WITHOUT_WORKER.find((m) => m.value === choice);
+  if (!current) return null;
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-2.5">
+        <label htmlFor="pool-without-worker" className="text-[13px] font-semibold">Use the pool when the allowance is spent and no worker is online</label>
+        <StatusPill tone="neutral">{SOURCE[current.source] ?? current.source}</StatusPill>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <select id="pool-without-worker" value={choice} onChange={(e) => setChoice(e.target.value)} className={INPUT} disabled={busy}>
+          {POOL_WITHOUT_WORKER.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+        </select>
+        <Button disabled={busy || choice === String(current.value)}
+          onClick={() => void action.run("routing", "Saved. The router applies it on its next cycle.", () => api.setRoutingSetting("pool_without_worker", choice))}>
+          Save
+        </Button>
+        {current.source === "settings" ? (
+          <Button disabled={busy}
+            onClick={() => void action.run("routing", "Saved setting removed. config.toml or the default applies.", () => api.setRoutingSetting("pool_without_worker", null))}>
+            Use default
+          </Button>
+        ) : null}
+      </div>
+      <p className="text-xs leading-5 text-slate">
+        {selected?.help} {choice === "always" ? "" : "Hosted runners after the allowance is spent fail, or bill the account if it has an Actions budget. "}CLI: <code className="font-mono text-ink">cipool settings set pool_without_worker {choice}</code>
+      </p>
+    </div>
+  );
+}
+
 function ReadinessScopeHint() {
   return (
     <p className="text-[13px] leading-5">
@@ -216,6 +261,7 @@ export default function SettingsPage() {
           <Section id="health" title="Worker health"><Health data={data} /></Section>
 
           <Section id="placement" title="Placement and routing">
+            <PoolWithoutWorker data={data} action={action} />
             <dl className="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
               <Fact term="Resource-aware placement">
                 {data.placement_enabled ? "On: runners need CPU and RAM headroom on the worker" : "Off: slots alone limit runners"}

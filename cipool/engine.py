@@ -13,7 +13,7 @@ from .appauth import make_tokens
 from .machines import (Executor, LaunchRefused, NAME_RE, StopUnconfirmed, NO_BOUND_MESSAGE, executor_for, launch_pending, pending_launch_names,
                        launch_client_pids, launch_client_alive, process_start, terminate_launch, TERMINATE_BOUND_S, while_client_running, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
                        tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run)
-from .router import Router
+from .router import Router, routing_settings, validate_routing_config, validate_routing_setting
 
 
 class _AdmissionWithdrawn(Exception):
@@ -137,13 +137,14 @@ class Engine:
         validate_usage_settings(self.cfg)
         recommend.settings(self.cfg)
         health.validate_config(self.cfg)
+        validate_routing_config(self.cfg)
         validate_stale_node_days(self.cfg.get("stale_node_days", DEFAULTS["stale_node_days"]))
         validate_allowance(self.cfg.get("organization_allowance_minutes", DEFAULTS["organization_allowance_minutes"]))
         validate_router_interval(self.cfg.get("router_interval_s", DEFAULTS["router_interval_s"]))
         validate_stop_grace(self.cfg.get("stop_grace_s", DEFAULTS["stop_grace_s"]))
         self.run = run
         self.now = now or time.time
-        self.router = Router(db, self.gh, self.cfg, self.notify, self.now)
+        self.router = Router(db, self.gh, self.cfg, self.notify, self.now, in_inventory=self._machine_in_inventory)
         self.last_plan = []
         self.plan_checked_at = None
         self.placement_budget = capacity.limits(self.cfg.get("placement", {}))
@@ -1770,6 +1771,7 @@ class Engine:
             "auth": self.auth_status(),
             "stuck_runners": report["stuck_runners"],
             "health_settings": self.health_settings(),
+            "routing_settings": self.routing_settings(),
             "tailscale": self.tailscale(),
         }
 
@@ -1806,6 +1808,19 @@ class Engine:
             override[key] = stored
         self.db.x("UPDATE machines SET health_override=? WHERE name=?",
                   (json.dumps(override, sort_keys=True) if override else "", machine))
+
+    def routing_settings(self):
+        """{key: {"value", "source"}} for the router's settings (global only, no worker overrides)."""
+        return {key: {"value": value, "source": source}
+                for key, (value, source) in routing_settings(self.cfg, self.db).items()}
+
+    def set_routing_setting(self, key, value):
+        """Validate and save one routing setting. value=None removes the saved value. Applies on the next cycle."""
+        if value is None:
+            validate_routing_setting(key, "always")  # raises the unknown-key error
+            self.db.x("DELETE FROM settings WHERE key=?", (key,))
+        else:
+            self.db.put(key, validate_routing_setting(key, value))
 
     def tailscale(self):
         """Tailscale state for setup (not_installed, logged_out, connected), refreshed once per discovery interval."""
