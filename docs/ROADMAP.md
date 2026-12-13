@@ -89,7 +89,7 @@ Keep the watchdog, worker-agent rewrite, signer integrations, VM execution, cach
 ## Decisions before implementation
 
 - **Verify recovery on a disposable fixture.** Exercise App scope, restart and delayed write timing, then read back the hosted value. Keep same-owner private-to-public cleanup separate until independently reviewed.
-- **Agree on exhausted allowance.** Recommend alerting and asking without assuming paid hosted capacity or moving existing GitHub jobs. Decide what paid fallback, if any, an operator can explicitly authorize.
+- **Agree on exhausted allowance.** Recommend alerting and asking without assuming paid hosted capacity or moving existing GitHub jobs. Decide what paid fallback, if any, an operator can explicitly authorize. A controller-wide operator choice now exists (`pool_without_worker`, default `always`, so no paid fallback is assumed); a per-repository choice, cost display and escalation remain open, and hosted behaviour after real exhaustion needs live verification.
 - **Choose one canary profile.** Use disposable rootless Linux and the smallest App/worker scope. Prompt for App visibility. Set collaborator access aside until an actual ownership/workflow need justifies it.
 - **Choose one tracker after scope review.** GitHub Issues is sufficient for the first batch. File only items ready to start and keep an operator-verification state distinct from merge. Use Linear if cross-project ownership needs it. DCO and a wider commercial proposal are independent decisions.
 

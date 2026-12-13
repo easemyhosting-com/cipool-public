@@ -638,7 +638,7 @@ billing\_usage → hosted\_minutes → decide → set\_variable (CI\_RUNNER) per
 
 #### Known non-findings
 
-*   With allowance exhausted and no machine online, the router routes to fleet anyway ('queued beats blocked') at `cipool/router.py:63-66`. This is intended and alerts.
+*   With allowance exhausted and no machine online, the router routes to fleet anyway ('queued beats blocked') under the default `pool_without_worker = "always"`. This is intended and alerts. The operator can choose `if-enabled` or `never` from the dashboard or CLI; both can send jobs to hosted runners after the allowance is spent, which fails or bills the account, so neither is a default.
 
 ### deploy/ and Dockerfile — packaging
 

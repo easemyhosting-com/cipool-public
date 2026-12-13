@@ -310,6 +310,7 @@ export const FleetStateSchema = z.object({
   stats: z.array(TimingSchema).default([]),
   stuck_runners: z.array(StuckRunnerSchema).default([]),
   health_settings: z.record(z.string(), HealthSettingSchema).default({}),
+  routing_settings: z.record(z.string(), HealthSettingSchema).default({}),
   health: z.object({ ok: z.boolean().default(false), loops: z.record(z.string(), LoopSchema).default({}) }).default({ ok: false, loops: {} }),
   placement_enabled: z.boolean().default(false),
   usage_ledger_enabled: z.boolean().default(false),

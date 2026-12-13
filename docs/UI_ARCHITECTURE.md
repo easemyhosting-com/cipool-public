@@ -126,7 +126,8 @@ or grant access immediately to an organization member or an Enterprise Managed U
 is no unblock endpoint. Health settings
 (`health_settings` in the snapshot, with each value's source, and each worker's `health_override`) are shown
 read-only with the `cipool settings` command: there is no write endpoint for them, and placement, pool labels and
-the main account come from `config.toml`.
+the main account come from `config.toml`. The one routing setting, `pool_without_worker` (`routing_settings` in the
+snapshot), can be changed on Settings through `POST /api/v1/routing-setting` or with `cipool settings`.
 
 Per-account checks are pass or fail. The controller stores whether an account's token works, not an HTTP status
 code. The worker check reuses `check-machine` and reports one of: ready, SSH unreachable, SSH login failed,

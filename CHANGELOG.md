@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `pool_without_worker` routing setting (`always`, `if-enabled`, `never`) for an account whose allowance is spent while no worker that can serve the repository is online. Change it on the dashboard Settings page, with `cipool settings set pool_without_worker VALUE`, or under `[routing]` in config.toml. The default, `always`, keeps the previous behaviour.
+
 ## [0.0.1] - unreleased candidate
 
 ### Added

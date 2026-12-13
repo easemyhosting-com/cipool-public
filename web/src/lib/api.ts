@@ -134,6 +134,8 @@ export const api = {
   enableMachine: ({ name, slots }: { name: string; slots: number }) => post("machine", { name, enabled: true, slots }, OkSchema),
   /** One validated change to a worker; the controller applies all fields or none. */
   setMachine: (name: string, changes: MachineChanges) => post("machine", { name, ...changes }, OkSchema),
+  /** value null removes the saved value, so config.toml or the default applies. */
+  setRoutingSetting: (key: string, value: string | null) => post("routing-setting", { key, value }, OkSchema),
   invitationCandidates: () => request("/api/v1/collaborator-invitations", InvitationCandidatesSchema),
   previewInvitations: (grants: InvitationSelection[]) =>
     post("collaborator-invitations", { grants }, InvitationPreviewSchema, INVITATIONS_TIMEOUT_MS),

@@ -28,6 +28,11 @@ reserve_memory_mib = 512
 # stuck_runner_s = 21600         # 600-432000; running this long with no completed job = stuck
 # auto_unblock = "report"        # off | report (alert) | reap (remove stuck runners, drain silent workers)
 
+[routing]
+# Default shown. The settings table (`cipool settings set`, dashboard Settings) takes precedence.
+# pool_without_worker = "always" # always | if-enabled | never: where a repository goes when its allowance is spent
+#                                # and no worker that can serve it is online. Hosted then fails or bills the account.
+
 [runner]
 # Live mode requires a verified digest and an entrypoint that reads JIT from stdin.
 # cipool's default image is built from runner/ and published by the runner-image workflow; pin the digest printed
