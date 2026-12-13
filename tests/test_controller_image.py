@@ -36,8 +36,10 @@ class Workflow(unittest.TestCase):
         self.assertRegex(self.workflow, r"(?m)^permissions:\n  contents: read\n")
         self.assertEqual(self.workflow.count("packages: write"), 1)
         self.assertNotIn("persist-credentials: true", self.workflow)
-        self.assertNotRegex(self.workflow, r"ghcr\.io/(?!\$\(printf '%s' \"\$OWNER\"|<repository owner>/)",
-                            "push only to the repository owner's namespace")
+        self.assertIn("REPOSITORY: ${{ github.repository }}", self.workflow)
+        self.assertIn('image="ghcr.io/$(printf \'%s\' "$REPOSITORY" | tr \'[:upper:]\' \'[:lower:]\')"', self.workflow)
+        self.assertNotRegex(self.workflow, r"ghcr\.io/(?!\$\(printf '%s' \"\$REPOSITORY\"|<repository owner>/)",
+                            "push only to the source repository's package")
 
     def test_smoke_tests_before_publishing_and_never_tags_latest(self):
         self.assertIn("sh deploy/docker/smoke.sh cipool:ci", self.workflow)
@@ -75,7 +77,7 @@ class ComposeOverride(unittest.TestCase):
         cipool = service_block(override, "cipool")
         self.assertIn("build: !reset null", cipool)
         self.assertRegex(cipool, r"image: \$\{CIPOOL_IMAGE:\?[^}]+\}")
-        self.assertIn("CIPOOL_IMAGE=ghcr.io/<owner>/cipool@sha256:<digest>", override)
+        self.assertIn("CIPOOL_IMAGE=ghcr.io/<owner>/<repository>@sha256:<digest>", override)
         self.assertEqual(set(re.findall(r"(?m)^  ([a-z][\w-]*):$", override)), {"cipool"},
                          "the override changes only the controller's image")
 

@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -275,6 +276,78 @@ class HygieneTests(unittest.TestCase):
             )
             self.assertTrue(any(f.rule.startswith("local-pattern:") for f in findings))
             self.assertNotIn(custom_word, "\n".join(f.location + f.message for f in findings))
+
+
+class PrePushHookTests(unittest.TestCase):
+    def _repo(self, root: Path):
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True,
+                                  text=True).stdout.strip()
+
+        git("init", "-q")
+        git("config", "user.email", "ci@example.com")
+        git("config", "user.name", "CI")
+        (root / "notes.txt").write_text("base\n", encoding="utf-8")
+        git("add", "notes.txt")
+        git("commit", "-q", "-m", "base")
+        base = git("rev-parse", "HEAD")
+        (root / "notes.txt").write_text("base\nfeature\n", encoding="utf-8")
+        git("commit", "-q", "-a", "-m", "feature")
+        head = git("rev-parse", "HEAD")
+        (root / ".githooks").mkdir()
+        shutil.copy2(REPO_ROOT / ".githooks" / "pre-push", root / ".githooks" / "pre-push")
+        (root / "scripts").mkdir()
+        (root / "scripts" / "check_hygiene.py").write_text(
+            "import sys\nfrom pathlib import Path\n"
+            "Path('hook-stdin.txt').write_text(sys.stdin.read())\n",
+            encoding="utf-8",
+        )
+        return git, base, head
+
+    def _run_hook(self, root: Path, head: str, remote: str = "origin"):
+        return subprocess.run(
+            ["sh", str(root / ".githooks" / "pre-push"), remote, "git@example.com:repo.git"],
+            cwd=root,
+            input=f"refs/heads/feature {head} refs/heads/feature {'0' * 40}\n",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def test_new_origin_branch_uses_origin_main_as_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git, base, head = self._repo(root)
+            git("update-ref", "refs/remotes/origin/main", base)
+            proc = self._run_hook(root, head)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                (root / "hook-stdin.txt").read_text(encoding="utf-8").split(),
+                ["refs/heads/feature", head, "refs/heads/feature", base],
+            )
+
+    def test_new_unrelated_branch_keeps_the_zero_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git, _base, head = self._repo(root)
+            proc = self._run_hook(root, head)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                (root / "hook-stdin.txt").read_text(encoding="utf-8").split(),
+                ["refs/heads/feature", head, "refs/heads/feature", "0" * 40],
+            )
+
+    def test_other_remote_keeps_the_zero_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git, base, head = self._repo(root)
+            git("update-ref", "refs/remotes/origin/main", base)
+            proc = self._run_hook(root, head, remote="upstream")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                (root / "hook-stdin.txt").read_text(encoding="utf-8").split(),
+                ["refs/heads/feature", head, "refs/heads/feature", "0" * 40],
+            )
 
 
 if __name__ == "__main__":
