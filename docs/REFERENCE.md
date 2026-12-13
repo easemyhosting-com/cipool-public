@@ -344,8 +344,9 @@ has one. Set it with `cipool settings set pool_without_worker VALUE`, remove the
 `cipool settings unset pool_without_worker`, or use **Settings → Placement and routing** in the dashboard
 (`POST /api/v1/routing-setting` with `{"key", "value"}`; `value: null` removes it). A saved value beats
 `[routing]` in `config.toml`, which beats the default. It has no per-worker override and applies on the next router
-cycle. A pool write chosen under `if-enabled` is refused if the repository's last enabled worker goes away before
-the write. Repositories that are not enabled in CIPool are never routed, so this setting does not change a
+cycle. If the setting changes before a pending routing write, the router drops that write. Under `if-enabled`,
+the router also drops a pending pool write if the repository loses its last eligible enabled worker.
+Repositories that are not enabled in CIPool are never routed, so this setting does not change a
 `CI_RUNNER` value left on such a repository.
 
 A per-worker override (`cipool settings set KEY VALUE --machine NAME`) beats the settings table
