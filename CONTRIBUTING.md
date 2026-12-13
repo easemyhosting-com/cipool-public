@@ -18,6 +18,15 @@ python -m venv .venv
 pip install -e .
 ```
 
+If you use [uv](https://docs.astral.sh/uv/), the checked-in `uv.lock` pins the runtime dependencies used by the tests:
+
+```sh
+uv sync --python 3.11
+uv run python -m unittest discover -s tests
+```
+
+`pip install -e .` remains the supported path for users and deployment. The lock covers the controller's runtime dependencies; the dashboard keeps `package-lock.json`.
+
 The dashboard is a separate Node project. Use Node 24.22.1 (the version CI pins):
 
 ```sh
