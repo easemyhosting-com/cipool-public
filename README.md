@@ -46,15 +46,14 @@ This path uses the published controller image on a Linux host with Docker. It ne
 - a GitHub account with at least one private repository;
 - a Linux machine with Docker and SSH to lend as a worker.
 
-`OWNER` and `DIGEST` below are the image's owner and the digest that the `Controller image` workflow prints in the summary
-of a manual run on `main`. Always pin the digest. For a local build before an image is published,
+Use the registry path and digest printed in the summary of a manual `Controller image` run on `main`. Always pin the digest. For a local build before an image is published,
 see [the Docker guide](docs/DOCKER.md#deploy).
 
-**1. Pull the controller image.** The GHCR package is public, so no registry credential is needed. Set `IMAGE` to
-the immutable digest from the controller image workflow summary:
+**1. Pull the controller image.** Set `IMAGE` to the repository's package and digest from the workflow summary.
+For a private package, sign in to GHCR with package read access first.
 
 ```sh
-IMAGE=ghcr.io/OWNER/cipool@sha256:DIGEST
+IMAGE=ghcr.io/OWNER/REPOSITORY@sha256:DIGEST
 docker pull "$IMAGE"
 ```
 
