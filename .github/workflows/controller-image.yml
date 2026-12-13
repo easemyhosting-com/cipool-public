@@ -1,7 +1,7 @@
 name: Controller image
 
 # Builds the CIPool controller image (repository root Dockerfile), smoke-tests it offline, and publishes it on manual runs from main to
-# ghcr.io/<repository owner>/cipool with build provenance and an SBOM. See docs/DOCKER.md#published-image.
+# ghcr.io/<repository owner>/<repository name> with build provenance and an SBOM. See docs/DOCKER.md#published-image.
 
 on:
   pull_request:
@@ -88,11 +88,11 @@ jobs:
       - name: Image name and tags
         id: meta
         env:
-          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          # GHCR names must be lowercase.
-          image="ghcr.io/$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')/cipool"
+          # Publish to this repository's package so its GITHUB_TOKEN can update it.
+          image="ghcr.io/$(printf '%s' "$REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)
           if ! printf '%s' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+'; then
             echo "::error::Unexpected version format in pyproject.toml"
@@ -118,6 +118,9 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
           # SLSA provenance and an SBOM, stored in the registry next to the image.
           provenance: mode=max
           sbom: true
