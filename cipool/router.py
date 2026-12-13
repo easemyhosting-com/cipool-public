@@ -379,7 +379,7 @@ class Router:
                              AND backoff_until<=? AND probe_checked_at>=?""",
                              (self.now(), self.now() - max(30, self.cfg.get("loop_interval_s", 15) * 3)))
         labels = {str(label).lower() for label in self.cfg.get("fleet_labels", FLEET_DEFAULT)}
-        machines = [m for m in machines if labels <= set(machine_labels(m))
+        machines = [m for m in machines if self.in_inventory(m) and labels <= set(machine_labels(m))
                     and (repo is None or machine_allows(m, repo))]
         if self.cfg.get("placement", {}).get("enabled"):
             minimum = self.now() - max(30, self.cfg.get("loop_interval_s", 15) * 3)
@@ -1204,11 +1204,11 @@ class Router:
             return "hosted"
         return owner["last_target"] or None
 
-    def _target(self, owner, reserve, used, online, last_target, repo=None):
-        enabled = online or repo is None or self.pool_enabled(repo)
+    def _target(self, owner, reserve, used, online, last_target, repo=None, without_worker="always"):
+        enabled = online or repo is None or (without_worker == "if-enabled" and self.pool_enabled(repo))
         return decide(owner["allowance_minutes"], used, reserve, last_target or "hosted",
                       owner["hysteresis_minutes"], online, used is not None, last_target,
-                      self.without_worker(), enabled)
+                      without_worker, enabled)
 
     def _write_allowed(self, owner, repo, github_id, target, can_apply, observation, deadline=True,
                        needs_pool=False):
@@ -1286,10 +1286,12 @@ class Router:
             self._drop_write_intent(repo)
         return sent
 
-    def _apply_route(self, login, repo, github_id, target, value, reason, can_apply, observation, needs_pool=False):
+    def _apply_route(self, login, repo, github_id, target, value, reason, can_apply, observation, *,
+                     without_worker, needs_pool):
         def allowed(deadline=True):
             # Read the database again: an observation taken earlier in this pass may be out of date.
-            return self._write_allowed(login, repo, github_id, target, can_apply, observation, deadline, needs_pool)
+            return (self.without_worker() == without_worker
+                    and self._write_allowed(login, repo, github_id, target, can_apply, observation, deadline, needs_pool))
 
         def refused():
             # Deferred only when the deadline alone stopped the write; any other refusal means the inputs changed.
@@ -1319,13 +1321,14 @@ class Router:
             return False, detail
         return changed, reason
 
-    def _needs_pool(self, target, remaining):
+    @staticmethod
+    def _needs_pool(target, remaining, without_worker):
         """What must still hold at write time for a pool decision (see _write_allowed)."""
         if target != "fleet":
             return None
         if remaining > 0:
             return "online"
-        return {"always": None, "if-enabled": "enabled", "never": "online"}[self.without_worker()]
+        return {"always": None, "if-enabled": "enabled", "never": "online"}[without_worker]
 
     def _owner_scope_offline(self, o, reserve, used):
         """Whether any repository in the owner's full routed scope is exhausted with no eligible worker."""
@@ -1344,12 +1347,13 @@ class Router:
                   (used, remaining, reserve, self.now(), source if usage_known else "", login))
         if not repos:
             return []
+        without_worker = self.without_worker()
         online_by_repo = {repo["full_name"]: self.pool_online(repo["full_name"]) for repo in repos}
         targets = {}
         for repo in repos:
             targets[repo["full_name"]] = self._target(
                 o, reserve, used, online_by_repo[repo["full_name"]], self._repo_last_target(o, repo),
-                repo["full_name"])
+                repo["full_name"], without_worker)
         if usage_known:
             # Alert whether the repository queues on the pool or pool_without_worker kept it hosted: either way its
             # jobs cannot run until a worker is back or the allowance resets.
@@ -1375,7 +1379,7 @@ class Router:
             if usage_known and apply:
                 changed, detail = self._apply_route(
                     login, r["full_name"], r["github_id"], target, value, reason, can_apply, observation,
-                    needs_pool=self._needs_pool(target, remaining))
+                    without_worker=without_worker, needs_pool=self._needs_pool(target, remaining, without_worker))
                 wrote = changed
             if apply:
                 if detail.endswith(DEFERRED):

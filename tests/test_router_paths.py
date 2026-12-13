@@ -1046,11 +1046,31 @@ class RouterPaths(unittest.TestCase):
         """A static-ssh row left enabled after its ssh_hosts entry is removed cannot run jobs, so it keeps a1 hosted."""
         self.db.put("pool_without_worker", "if-enabled")
         self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}
-        self.db.x("UPDATE machines SET kind='static-ssh', online=0 WHERE name='m1'")
+        self.db.x("UPDATE machines SET kind='static-ssh' WHERE name='m1'")
         self.e.ssh_hosts = {}
         rows = self.r.run(apply=True, repo_filter="alice/a1")
         self.assertEqual(rows[0]["target"], "hosted")
+        self.db.x("UPDATE machines SET online=0 WHERE name='m1'")
+        self.assertEqual(self.r.run(apply=True, repo_filter="alice/a1")[0]["target"], "hosted")
         self.e.ssh_hosts = {"m1": "m1.test"}
+        self.assertEqual(self.r.run(apply=True, repo_filter="alice/a1")[0]["target"], "fleet")
+
+    def test_policy_change_during_read_blocks_the_pending_hosted_write(self):
+        self.db.put("pool_without_worker", "never")
+        self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}
+        self.db.x("UPDATE machines SET online=0 WHERE name='m1'")
+        self.g.vars["alice/a1"] = fleet_value()
+        read_variable = self.r.gh.get_variable
+
+        def racing(login, repo):
+            value = read_variable(login, repo)
+            self.db.put("pool_without_worker", "always")
+            return value
+
+        with mock.patch.object(self.r.gh, "get_variable", side_effect=racing):
+            rows = self.r.run(apply=True, repo_filter="alice/a1")
+        self.assertEqual(writes(self.g), [])
+        self.assertIn("routing inputs changed before write", rows[0]["reason"])
         self.assertEqual(self.r.run(apply=True, repo_filter="alice/a1")[0]["target"], "fleet")
 
     def test_worker_disabled_during_read_blocks_an_exhausted_pool_write_under_if_enabled(self):
