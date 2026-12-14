@@ -254,7 +254,10 @@ With `workers`, every listed worker must pass and every other worker and reposit
 With `repositories`, each worker is probed once, with the first enabled listed repository, and the App, access and
 permission checks run for every other enabled listed one; each worker must permit every enabled listed repository.
 A listed repository may be disabled at any time (`cipool repo OWNER/REPO --disable`): it is reported as not
-applicable, routed hosted and gets no runner, and the saved approval stays valid for the rest. At least one listed
+applicable and gets no runner, CIPool queues a hosted restore of the `CI_RUNNER` value it wrote (when it has none to
+restore, the command says so and [manual recovery](guides/rollback-and-drain.md#roll-back-a-repository) applies), and
+the saved approval stays valid for the rest. A listed repository enabled while readiness runs blocks that approval
+until readiness runs again. At least one listed
 repository must be enabled. Enabling a repository that is not listed voids the approval, as before.
 Verify billing access, the runner's supported version and stdin contract, and the rollback plan as part of
 the separate [owner approval checklist](guides/going-live.md#before-you-start).

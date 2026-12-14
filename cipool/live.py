@@ -158,6 +158,7 @@ def report(cfg, query, *, run=readiness._run, clock=time.time):
     def merge(evidence):
         # Controller- and repository-level checks repeat for every worker. Show each (check, scope) once, but keep the
         # worst result: a later failure of a shared check must still block live mode.
+        evidence = list(evidence)  # a generator would lose the results any() reads
         if not any(check["required"] for check in evidence):
             raise ValueError("Missing required probe evidence")
         for check in evidence:
@@ -184,16 +185,18 @@ def report(cfg, query, *, run=readiness._run, clock=time.time):
             merge(readiness.repository_checks(cfg, other, state[0][other], clock=clock))
         except Exception:
             checks.append(unavailable())
-    return outcome(repos, workers, checks, profiles)
+    return outcome(repos, workers, checks, profiles, checked=admitted)
 
 
 def unavailable():
     return readiness.result("readiness", "controller", "unknown", "controller readiness", UNAVAILABLE)
 
 
-def outcome(repos, workers, checks, profiles=()):
+def outcome(repos, workers, checks, profiles=(), checked=()):
+    """checked: the listed repositories whose GitHub checks are in this report."""
     profile = " + ".join(dict.fromkeys(profiles)) or PROFILE
     return {"profile": profile, "repository": " ".join(repos) if repos else None, "repositories": list(repos or ()),
+            "checked_repositories": list(checked),
             "worker": " ".join(workers) if workers else None, "workers": list(workers or ()),
             "ready": readiness.passed(checks), "checks": checks}
 
@@ -265,7 +268,9 @@ def enable(engine, provided, *, saved=None, expected=UNSET):
         with db.operation("mode"):
             repos, workers = scope(cfg)
             current = inventory(db.q, repos, workers)
-            if (before is not None and db.get(INTENT) == expected and not engine.draining.is_set()
+            # A listed repository enabled while readiness ran was not checked: ask for a fresh run.
+            unchecked = set(enabled_repositories(repos, current[0])) - set(decision.get("checked_repositories", ()))
+            if (before is not None and db.get(INTENT) == expected and not engine.draining.is_set() and not unchecked
                     and before == stamp(cfg, db.q) and readiness.passed(scope_checks(cfg, repos, workers, current))):
                 save(db, True, before)
                 db.resolve_alert(PARKED, "controller")

@@ -620,6 +620,40 @@ class MultiRepositoryScope(unittest.TestCase):
         self.assertEqual(decision["repository"], "alice/api bob/web")
         self.assertTrue(self.db.is_live())
 
+    def test_generator_evidence_keeps_every_result(self):
+        def per_repo(cfg, repo, stored, **kwargs):
+            yield readiness.result("app_config", "controller", "configured", "s", "s", required=False)
+            yield readiness.result("app_installation", repo, "pass", "s", "s")
+            yield readiness.result("repository_access", repo, "fail", "s", "s")
+        passing = {"profile": "kubernetes-namespace", "checks": [readiness.result("image_pull", "x", "pass", "s", "s")]}
+        with patch.object(readiness, "report", return_value=passing), \
+                patch.object(readiness, "repository_checks", side_effect=per_repo):
+            decision = live.enable(self.e, self.PHRASE)
+        rows = {(c["check"], c["scope"]): c["status"] for c in decision["checks"]}
+        self.assertEqual(rows[("app_installation", "bob/web")], "pass")
+        self.assertEqual(rows[("repository_access", "bob/web")], "fail")
+        self.assertFalse(decision["ready"])
+
+    def test_the_real_repository_checks_return_a_list(self):
+        rows = [readiness.result("app_installation", "bob/web", "pass", "s", "s")]
+        with patch.object(readiness, "github_checks", return_value=(row for row in rows)):
+            checks = readiness.repository_checks(self.cfg, "bob/web", {}, app=object(), tokens=object())
+        self.assertEqual(checks, rows)
+
+    def test_a_listed_repository_enabled_during_readiness_is_not_approved(self):
+        self.db.x("UPDATE repos SET enabled=0 WHERE full_name='bob/web'")
+
+        def probe_then_enable(cfg, repo, worker, stored, machine, **kwargs):
+            if worker == "box2":
+                self.db.x("UPDATE repos SET enabled=1 WHERE full_name='bob/web'")
+            return {"profile": "kubernetes-namespace", "checks": [readiness.result("image_pull", worker, "pass", "s", "s")]}
+        with patch.object(readiness, "report", side_effect=probe_then_enable), \
+                patch.object(readiness, "repository_checks", return_value=[]) as repo_checks:
+            decision = live.enable(self.e, self.PHRASE)
+        repo_checks.assert_not_called()
+        self.assertFalse(self.db.is_live(), "bob/web got no GitHub checks")
+        self.assertEqual({c["check"]: c["status"] for c in decision["checks"]}.get("scope_changed"), "unknown")
+
     def test_a_failing_second_repository_blocks_live(self):
         decision, _, _ = self.go_live(repo_status="fail")
         self.assertFalse(decision["ready"])

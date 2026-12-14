@@ -29,36 +29,28 @@ Only private repositories are pooled. Fork pull requests never reach the pool.
 
 ## 1. Make the workflow read `CI_RUNNER`
 
-Each job that may run on the pool uses this `runs-on`. It sends push, `workflow_dispatch` and same-repository
-`pull_request` jobs to `CI_RUNNER` when CIPool has set it to a JSON label list, and everything else, or an unset
-variable, to the hosted runner. Change the fallback label to the one the job uses today.
+Each job that may run on the pool uses this `runs-on`. It sends push and `workflow_dispatch` jobs to `CI_RUNNER`
+when CIPool has set it to a JSON label list, and everything else, or an unset variable, to the hosted runner. Change
+the fallback label to the one the job uses today.
 
 ```yaml
-runs-on: ${{ fromJSON(((github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '"ubuntu-24.04"') }}
+runs-on: ${{ fromJSON(((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '"ubuntu-24.04"') }}
 ```
 
+Do not route `pull_request` jobs, including same-repository ones, to the pool: CIPool starts runners only for push
+and `workflow_dispatch` jobs, so a pull request job that asks for the pool waits with no runner.
 `cipool workflow lint PATH` lists each job's `runs-on` as routed, routable or left alone, and
-`cipool workflow patch PATH --write` rewrites plain `ubuntu-*` jobs to a narrower form that routes only push and
-`workflow_dispatch`; extend it to the line above if same-repository pull requests should use the pool too. Keep on hosted runners any job that needs a Docker daemon (`services:`, `container:`,
-`docker build`), secrets the shared workers must not see, or more CPU, memory or disk than a runner pod gets. Leave
-those jobs with a static hosted `runs-on`. If `actionlint` checks the repository, add the pool labels
-(`self-hosted`, `fleet`) to its `self-hosted-runner.labels`. Merge the workflow change before step 3.
+`cipool workflow patch PATH --write` rewrites plain `ubuntu-*` jobs to an equivalent push/dispatch form. Keep on
+hosted runners any job that needs a Docker daemon (`services:`, `container:`, `docker build`), secrets the shared
+workers must not see, or more CPU, memory or disk than a runner pod gets. Leave those jobs with a static hosted
+`runs-on`. If `actionlint` checks the repository, add the pool labels (`self-hosted`, `fleet`) to its
+`self-hosted-runner.labels`. Merge the workflow change before step 3.
 
-## 2. Admit the repository
-
-```sh
-cipool discover                                   # the App must see the repository
-cipool repo OWNER/REPO --enable --verify-workflow --max-slots 1 --priority 5
-cipool router --repo OWNER/REPO                   # dry preview: what CIPool would write
-```
-
-`--max-slots` caps how many pool runners this repository may hold at once (0 means no cap beyond the workers'
-slots). `--priority` (0-9, 9 first) only matters when several repositories wait for the same slot.
-
-## 3. Add it to the approved live scope
+## 2. Add it to the approved live scope
 
 Live mode covers only the repositories and workers listed in the controller's `[readiness]` table. Enabling a
-repository that is not listed switches the running controller's live approval off. List every pooled repository:
+repository that is not listed switches the running controller's live approval off, so list it first, while it is
+still disabled:
 
 ```toml
 [readiness]
@@ -66,32 +58,44 @@ repositories = ["OWNER/FIRST", "OWNER/REPO"]
 workers = ["WORKER-A", "WORKER-B"]
 ```
 
-Deploy the configuration (for a GitOps deployment, change its config file and release as usual), then on the
-controller:
+Changing `[readiness]` or `[runner]` voids the saved approval, so the controller restarts in dry run, and dry run
+does not reap runners. Before deploying, wait until `cipool status` shows no busy runner, or drain the workers
+([rollback and drain](../../docs/guides/rollback-and-drain.md)). Then deploy the configuration (for a GitOps
+deployment, change its config file and release as usual).
+
+## 3. Admit the repository and go live
 
 ```sh
+cipool discover                                   # the App must see the repository
+cipool repo OWNER/REPO --enable --verify-workflow --max-slots 1 --priority 5
 cipool readiness --configured                     # every required check must pass
 cipool mode live --confirm-live 'GO LIVE OWNER/FIRST OWNER/REPO WORKER-A WORKER-B'   # owner's approval
 ```
 
-The phrase lists every repository, then every worker, in configured order; `cipool readiness --configured` and the
-dashboard's Settings page print it. Any change to `[readiness]` or `[runner]` needs a fresh readiness run and phrase:
-a restarted controller with a stale approval starts in dry run and logs why.
+`--max-slots` caps how many pool runners this repository may hold at once (0 means no cap beyond the workers'
+slots). `--priority` (0-9, 9 first) only matters when several repositories wait for the same slot. The phrase lists
+every repository, then every worker, in configured order; `cipool readiness --configured` and the dashboard's
+Settings page print it. A restarted controller whose approval no longer matches starts in dry run and logs why.
 
 ## 4. Route it to the pool
 
 CIPool is billing-aware: it moves an account's repositories to the pool when the account's remaining hosted minutes
-fall to its `reserve`. To use the pool first and keep hosted runners only as the fallback when no worker is online,
-set the reserve to the allowance:
+fall to its `reserve`. Check that `cipool status` shows the account's usage; while it reads `?`, CIPool holds the
+current routing. Pooling a repository from a new account also needs that account's billing access (or
+`usage_mode = estimate`), as in [GitHub App and billing](../../docs/guides/github-app-and-billing.md). To use the
+pool first, set the reserve to the allowance:
 
 ```sh
 cipool owner OWNER --reserve 2000                 # equal to the account's allowance: pool first
+cipool router --repo OWNER/REPO                   # preview: target fleet
 cipool router --apply --repo OWNER/REPO
 gh variable get CI_RUNNER -R OWNER/REPO          # ["self-hosted","fleet"] means the pool
 ```
 
 The reserve applies to every enabled repository of that account. To save the pool for when minutes run low, keep a
-lower reserve instead.
+lower reserve instead. While allowance remains and no worker is online, CIPool routes hosted. Once the allowance is
+used up, `pool_without_worker` decides (default `always`: the pool, queued, with an alert); see
+[routing settings](../../docs/REFERENCE.md#routing-settings).
 
 ## 5. Verify on real jobs
 
@@ -108,7 +112,7 @@ Report what ran on the pool and what was only simulated.
 
 | Goal | Command | Effect |
 |---|---|---|
-| Pause the pool for one project | `cipool repo OWNER/REPO --disable` | CIPool restores hosted `CI_RUNNER` and starts no runner for it. Live mode stays on for the others. |
+| Pause the pool for one project | `cipool repo OWNER/REPO --disable` | CIPool starts no runner for it and queues a hosted restore of the `CI_RUNNER` value it wrote. Live mode stays on for the others. If the command prints `disabled: ...` instead of `ok`, no automatic restore was queued: set `CI_RUNNER` to the hosted value by hand and run `cipool confirm-hosted OWNER/REPO`. |
 | Resume | `cipool repo OWNER/REPO --enable --verify-workflow` | Routed by the account's reserve again on the next router pass. |
 | Remove for good | disable, then drop it from `[readiness] repositories` and re-approve | |
 | Stop the whole pool | `cipool mode dry` | No runner starts and no routing is written. Restore variables as in [rollback](../../docs/guides/rollback-and-drain.md). |
