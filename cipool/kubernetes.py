@@ -7,7 +7,7 @@ waits for it to run, attaches, and copies kubectl's own stdin into the container
 to kubectl's stdin, exactly as it does for `docker run -i`. The config is therefore never in the pod spec, its
 environment, an annotation, kubectl's argv or a log; only the runner process inside the container reads it.
 """
-import json, re
+import datetime, json, re
 
 from .machines import (MAX_JOB_SECONDS, BACKENDS, NAME_RE, RUNNER_HOME_DIR, RUNNER_SCRATCH, StopUnconfirmed, WorkerBackend, _run,
                        attached_launch, tmpfs_size, validate_runner_config)
@@ -430,6 +430,26 @@ class KubernetesBackend(WorkerBackend):
                                       f"--overrides={json.dumps(overrides, sort_keys=True, separators=(',', ':'))}",
                                       "--request-timeout=20s"), timeout=30)
 
+    def remove_stale_probes(self, now):
+        """Delete readiness probe pods that outlived their deadline (a controller stopped mid-probe).
+
+        A Pending probe holds the namespace's pod quota and activeDeadlineSeconds does not delete it. Only pods with
+        this worker's readiness label are considered. Returns the names deleted; raises RuntimeError if the list fails.
+        """
+        selector = f"{self._selector()},{READINESS_LABEL}=1"
+        r = self.run(self._kubectl("get", "pods", "-l", selector, "-o", "json", "--request-timeout=20s"), timeout=30)
+        if r.returncode != 0:
+            raise RuntimeError("Kubernetes list failed")
+        try:
+            items = json.loads(r.stdout or "").get("items")
+        except (ValueError, AttributeError):
+            raise RuntimeError("Kubernetes list failed") from None
+        names = stale_probe_names(items, now)
+        if names:
+            self.run(self._kubectl("delete", "pod", *names, "--ignore-not-found", "--wait=false",
+                                   "--request-timeout=20s"), timeout=30)
+        return names
+
     def probe(self, name, overrides, stdin, timeout=PROBE_DEADLINE_S + 60):
         """Run one short pod from the pinned image with stdin attached and return kubectl's result.
 
@@ -451,6 +471,9 @@ def readiness_overrides(name, worker, runner_cfg, command):
     labels[READINESS_LABEL] = "1"
     container = spec["spec"]["containers"][0]
     container["command"] = list(command)
+    # Always: the kubelet resolves the digest against the registry even when the node has it cached, so a running
+    # probe is evidence of registry pull access, not only of a cached copy.
+    container["imagePullPolicy"] = "Always"
     spec["spec"]["activeDeadlineSeconds"] = PROBE_DEADLINE_S
     return spec
 
@@ -465,6 +488,32 @@ def privileged_overrides(name, worker, runner_cfg):
     return spec
 
 
+def token_overrides(name, worker, runner_cfg):
+    """A pod restricted Pod Security allows but the CIPool runner pod policy refuses: it mounts a service account token."""
+    spec = readiness_overrides(name, worker, runner_cfg, ["true"])
+    spec["spec"]["automountServiceAccountToken"] = True
+    return spec
+
+
+def stale_probe_names(items, now, grace=PROBE_DEADLINE_S + 120):
+    """Readiness probe pods older than their deadline plus a grace period, from a `kubectl get pods -o json` list."""
+    stale = []
+    for pod in items if isinstance(items, list) else []:
+        meta = (pod or {}).get("metadata") if isinstance(pod, dict) else None
+        name = (meta or {}).get("name") if isinstance(meta, dict) else None
+        created = (meta or {}).get("creationTimestamp") if isinstance(meta, dict) else None
+        if not (isinstance(name, str) and POD_NAME_RE.fullmatch(name) and isinstance(created, str)):
+            continue
+        try:
+            age = now - datetime.datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=datetime.timezone.utc).timestamp()
+        except ValueError:
+            continue
+        if age > grace:
+            stale.append(name)
+    return sorted(stale)
+
+
 def access_problems(rules, incomplete):
     """Rules that exceed WORKER_RESOURCES, as readable strings. Missing pod create/delete/attach is a problem too."""
     problems, granted = [], {}
@@ -473,6 +522,9 @@ def access_problems(rules, incomplete):
             problems.append("unreadable rule")
             continue
         groups, resources, verbs = (rule.get(k) or [] for k in ("apiGroups", "resources", "verbs"))
+        # A rule limited to resourceNames cannot act on generated runner names, so it grants nothing needed here;
+        # its verbs still must not exceed the allowed set.
+        named = bool(rule.get("resourceNames"))
         for group in groups:
             for resource in resources:
                 allowed = WORKER_RESOURCES.get((group, resource))
@@ -480,7 +532,7 @@ def access_problems(rules, incomplete):
                 if allowed is None or "*" in verbs or "*" in (group, resource) or extra:
                     shown = f"{group}/{resource}" if group else resource
                     problems.append(f"{shown}: {','.join(sorted(verbs))}")
-                else:
+                elif not named:
                     granted.setdefault(resource, set()).update(verbs)
     for resource, verbs in (("pods", {"create", "delete"}), ("pods/attach", {"create"})):
         if not verbs <= granted.get(resource, set()):

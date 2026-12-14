@@ -104,7 +104,7 @@ Apply the dedicated namespace, launcher Role, admission policy and egress. Verif
 3. Run the job. Watch registration, assignment, limits and cleanup. Drain mid-job and confirm the job finishes.
 4. Roll back (J-23).
 
-**Today:** *Simulated.* API, CLI and startup use the same decision. On restart the service stays dry if the saved approval is missing, the scope changed, or any required check fails or is unknown. Settings shows how to configure `[readiness]` when a refusal has no repository or worker scope, alongside the failed checks. Fresh registry pull evidence has no source yet, so the current profile stays dry. The App and worker checks still need real-service verification.
+**Today:** *Simulated.* API, CLI and startup use the same decision. On restart the service stays dry if the saved approval is missing, the scope changed, or any required check fails or is unknown. Settings shows how to configure `[readiness]` when a refusal has no repository or worker scope, alongside the failed checks. Docker workers have no fresh registry pull evidence yet, so they stay dry; Kubernetes workers get it from the readiness probe pod (simulated only). The App and worker checks still need real-service verification.
 **Complete when:** every item on the roadmap's canary checklist is recorded.
 **Epics:** F06, F07, F08, F10, F11, F13, F14
 

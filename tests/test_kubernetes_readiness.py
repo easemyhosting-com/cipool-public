@@ -47,10 +47,13 @@ class FakeKubectl:
     """Answers the five kubectl calls the profile makes, in any order, by recognizing their arguments."""
 
     def __init__(self, *, can_i="yes", rules=MINIMAL_RULES, incomplete=False, privileged=None, runner_pod=None,
-                 probe=None):
+                 probe=None, token=None, probes_listed=()):
         self.can_i, self.rules, self.incomplete = can_i, rules, incomplete
         self.privileged = privileged or res(1, err='pods "x" is forbidden: violates PodSecurity "restricted:latest"')
         self.runner_pod = runner_pod or res(0, out="pod/x")
+        self.token = token or res(1, err='admission webhook denied: ValidatingAdmissionPolicy '
+                                         '"cipool-runner-pod-policy" denied request')
+        self.probes_listed = list(probes_listed)
         self.probe = probe  # None: answer like the real probe, one outcome per probe sent
         self.calls = []
 
@@ -65,8 +68,13 @@ class FakeKubectl:
             return res(0, out=json.dumps({"status": {"resourceRules": self.rules, "incomplete": self.incomplete}}))
         if "--dry-run=server" in argv:
             overrides = json.loads(next(a for a in argv if a.startswith("--overrides="))[len("--overrides="):])
-            return self.privileged if overrides["spec"]["containers"][0]["securityContext"].get("privileged") \
-                else self.runner_pod
+            if overrides["spec"]["containers"][0]["securityContext"].get("privileged"):
+                return self.privileged
+            return self.token if overrides["spec"]["automountServiceAccountToken"] else self.runner_pod
+        if "get" in argv and any(a.endswith(f"{k8s.READINESS_LABEL}=1") for a in argv):
+            return res(0, out=json.dumps({"items": self.probes_listed}))
+        if "delete" in argv:
+            return res(0, out="pod deleted")
         if "--rm" in argv:
             if isinstance(self.probe, BaseException):
                 raise self.probe
@@ -74,9 +82,9 @@ class FakeKubectl:
         raise AssertionError(f"unexpected kubectl call {argv}")
 
 
-def k8s_rows(run, targets=True, probe=True, image_ok=True, row=None):
+def k8s_rows(run, targets=True, probe=True, image_ok=True, row=None, now=1.0):
     targets = egress.targets_from_args(TARGET_ARGS) if targets else None
-    checks = list(readiness.kubernetes_checks("cluster-a", row or machine(), RUNNER, image_ok, probe, lambda: 1.0,
+    checks = list(readiness.kubernetes_checks("cluster-a", row or machine(), RUNNER, image_ok, probe, lambda: now,
                                               targets, run))
     return {c["check"]: c for c in checks}
 
@@ -84,6 +92,19 @@ def k8s_rows(run, targets=True, probe=True, image_ok=True, row=None):
 class AccessRules(unittest.TestCase):
     def test_minimal_pod_rules_pass(self):
         self.assertEqual(k8s.access_problems(MINIMAL_RULES, False), [])
+
+    def test_name_restricted_rules_do_not_count_as_grants(self):
+        named_delete = [{"apiGroups": [""], "resources": ["pods"], "verbs": ["create", "get", "list", "watch"]},
+                        {"apiGroups": [""], "resources": ["pods"], "verbs": ["delete"], "resourceNames": ["old-pod"]},
+                        *MINIMAL_RULES[1:]]
+        self.assertIn("missing pods: create,delete", k8s.access_problems(named_delete, False))
+
+    def test_stale_probe_names_respect_the_grace_period(self):
+        now = 2_000_000_000
+        fresh = {"metadata": {"name": "cipool-readiness-a-probe", "creationTimestamp": "2033-05-18T03:33:00Z"}}
+        old = {"metadata": {"name": "cipool-readiness-b-probe", "creationTimestamp": "2033-05-18T03:20:00Z"}}
+        bad = {"metadata": {"name": "Bad_Name", "creationTimestamp": "2000-01-01T00:00:00Z"}}
+        self.assertEqual(k8s.stale_probe_names([fresh, old, bad, None], now), ["cipool-readiness-b-probe"])
 
     def test_broader_missing_or_incomplete_rules_fail(self):
         cases = {
@@ -145,6 +166,29 @@ class KubernetesProfile(unittest.TestCase):
         rows = k8s_rows(FakeKubectl(privileged=res(0, out="pod/x")))
         self.assertEqual(rows["k8s_admission"]["status"], "fail")
 
+    def test_missing_runner_pod_policy_fails_even_with_pod_security(self):
+        """Restricted Pod Security allows a service account token; only the CIPool runner pod policy refuses it."""
+        rows = k8s_rows(FakeKubectl(token=res(0, out="pod/x")))
+        self.assertEqual(rows["k8s_admission"]["status"], "fail")
+        self.assertIn("runner pod policy", rows["k8s_admission"]["reason"])
+
+    def test_probe_forces_a_registry_pull(self):
+        run = FakeKubectl()
+        k8s_rows(run)
+        argv = next(a for a, _ in run.calls if "--rm" in a)
+        overrides = json.loads(next(a for a in argv if a.startswith("--overrides="))[len("--overrides="):])
+        self.assertEqual(overrides["spec"]["containers"][0]["imagePullPolicy"], "Always")
+
+    def test_stale_probe_pods_are_removed_before_probing(self):
+        old = {"metadata": {"name": "cipool-readiness-old-probe", "creationTimestamp": "2000-01-01T00:00:00Z"}}
+        run = FakeKubectl(probes_listed=[old])
+        k8s_rows(run, now=2_000_000_000)
+        deletes = [a for a, _ in run.calls if "delete" in a]
+        self.assertEqual(len(deletes), 1)
+        self.assertIn("cipool-readiness-old-probe", deletes[0])
+        self.assertLess(run.calls.index(next(c for c in run.calls if "delete" in c[0])),
+                        run.calls.index(next(c for c in run.calls if "--rm" in c[0])))
+
     def test_refusal_for_a_non_policy_reason_or_quota_is_not_a_pass(self):
         rows = k8s_rows(FakeKubectl(privileged=res(1, err="Unable to connect to the server")))
         self.assertEqual(rows["k8s_admission"]["status"], "unknown")
@@ -197,6 +241,20 @@ class KubernetesProfile(unittest.TestCase):
                                      egress_targets=egress.targets_from_args(TARGET_ARGS), run=FakeKubectl())
         self.assertEqual(value["profile"], readiness.KUBERNETES_PROFILE)
         self.assertTrue(value["ready"])
+
+
+class EngineCleanup(unittest.TestCase):
+    def test_namespace_audit_removes_stale_probe_pods_and_survives_api_errors(self):
+        from unittest.mock import Mock
+        e, db, _, _ = make_engine(live=False)
+        self.addCleanup(db._mem.close)
+        ex = Mock()
+        ex.unidentified_pods.return_value = []
+        e._audit_pod_identity({"name": "cluster-a"}, ex)
+        ex.remove_stale_probes.assert_called_once()
+        ex.remove_stale_probes.side_effect = RuntimeError("Kubernetes list failed")
+        e._audit_pod_identity({"name": "cluster-a"}, ex)
+        self.assertEqual(ex.unidentified_pods.call_count, 2, "the identity audit still runs")
 
 
 class MultiWorkerScope(unittest.TestCase):
@@ -254,6 +312,20 @@ class MultiWorkerScope(unittest.TestCase):
         self.assertTrue(live.active(self.cfg, self.db))
         add_machine(self.db, "box3")
         self.assertFalse(live.active(self.cfg, self.db), "a third enabled worker invalidates the approval")
+
+    def test_a_later_failure_of_a_shared_check_is_kept(self):
+        """Repository access passes for the first worker's report and fails for the second: live must not open."""
+        def per_worker(cfg, repo, worker, stored, machine, **kwargs):
+            status = "pass" if worker == "box" else "fail"
+            return {"profile": "kubernetes-namespace",
+                    "checks": [readiness.result("repository_access", repo, status, "s", "s"),
+                               readiness.result("image_pull", worker, "pass", "s", "s")]}
+        with patch.object(readiness, "report", side_effect=per_worker):
+            decision = live.enable(self.e, "GO LIVE alice/api box box2")
+        access = [c for c in decision["checks"] if c["check"] == "repository_access"]
+        self.assertEqual([c["status"] for c in access], ["fail"])
+        self.assertFalse(decision["ready"])
+        self.assertFalse(self.db.is_live())
 
     def test_disabled_listed_worker_fails_admission(self):
         self.db.x("UPDATE machines SET enabled=0 WHERE name='box2'")

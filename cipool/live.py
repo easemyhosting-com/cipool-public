@@ -17,6 +17,8 @@ UNAVAILABLE = "Readiness could not be evaluated. Check controller state and prob
 
 
 MAX_WORKERS = 8
+# Worst wins when the same (check, scope) is reported for several workers. Unknown statuses count as failures.
+SEVERITY = {"not_applicable": 0, "configured": 0, "pass": 0, "unknown": 2, "fail": 3}
 
 
 def scope(cfg):
@@ -110,7 +112,8 @@ def report(cfg, query, *, run=readiness._run, clock=time.time):
         targets = None
         checks.append(readiness.result("egress_config", "controller", "fail", "controller configuration",
                                        "Set [readiness] egress_targets to approved listening fixtures. " + RETRY))
-    profiles, seen = [], {(check["check"], check["scope"]) for check in checks}
+    profiles = []
+    index = {(check["check"], check["scope"]): i for i, check in enumerate(checks)}
     for worker in workers:
         try:
             evidence = readiness.report(cfg, repo, worker, state[0], state[1].get(worker) or {}, probe_worker=True,
@@ -119,12 +122,16 @@ def report(cfg, query, *, run=readiness._run, clock=time.time):
             if not any(check["required"] for check in probe_checks):
                 raise ValueError("Missing required probe evidence")
             profiles.append(evidence.get("profile", PROFILE))
-            # Controller- and repository-level checks repeat for every worker; keep each (check, scope) once.
+            # Controller- and repository-level checks repeat for every worker. Show each (check, scope) once, but
+            # keep the worst result: a later failure of a shared check must still block live mode.
             for check in probe_checks:
                 key = (check["check"], check["scope"])
-                if key not in seen:
-                    seen.add(key)
+                if key not in index:
+                    index[key] = len(checks)
                     checks.append(check)
+                elif SEVERITY.get(check["status"], 3) > SEVERITY.get(checks[index[key]]["status"], 3) \
+                        or (check["required"] and not checks[index[key]]["required"]):
+                    checks[index[key]] = check
         except Exception:
             # Probe transport, parsing and configuration failures must never permit live or prevent dry startup.
             checks.append(unavailable())

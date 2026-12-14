@@ -648,6 +648,11 @@ class Engine:
         """
         name = machine["name"]
         try:
+            if hasattr(ex, "remove_stale_probes"):
+                ex.remove_stale_probes(self.now())
+        except (RuntimeError, ValueError, TimeoutError, OSError):
+            pass  # Best effort; the next audit retries. A held quota only delays a launch.
+        try:
             found = ex.unidentified_pods(kubernetes.peer_labels(self.kubernetes_workers, name))
         except (RuntimeError, ValueError, TimeoutError, OSError):
             return

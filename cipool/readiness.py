@@ -424,15 +424,21 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
                                                                                   runner))
         accepted = backend.dry_run(stem + "-ok", kubernetes.readiness_overrides(stem + "-ok", backend.worker, runner,
                                                                                 [runner.get("entrypoint", "true")]))
-        refused_text = f"{refused.stderr or ''} {refused.stdout or ''}".lower()
+        token = backend.dry_run(stem + "-sa", kubernetes.token_overrides(stem + "-sa", backend.worker, runner))
+
+        def denied(response):
+            text = f"{response.stderr or ''} {response.stdout or ''}".lower()
+            return response.returncode != 0 and any(word in text for word in ("forbidden", "denied", "violates"))
         quota = "exceeded quota" in f"{accepted.stderr or ''}".lower()
-        denied = refused.returncode != 0 and any(word in refused_text for word in ("forbidden", "denied", "violates"))
-        if denied and accepted.returncode == 0:
-            status, reason = "pass", ("Admission refused a privileged root pod and accepted the runner pod spec "
-                                      "(server-side dry runs).")
+        if denied(refused) and denied(token) and accepted.returncode == 0:
+            status, reason = "pass", ("Admission refused a privileged root pod and a pod with a service account "
+                                      "token, and accepted the runner pod spec (server-side dry runs).")
         elif refused.returncode == 0:
             status, reason = "fail", ("The namespace admitted a privileged root pod. Enforce restricted Pod Security "
                                       "and the runner pod policy on it.")
+        elif token.returncode == 0:
+            status, reason = "fail", ("The namespace admitted a pod with a service account token. Bind the CIPool "
+                                      "runner pod policy to this namespace.")
         elif quota:
             status, reason = "unknown", "The pod quota is in use. Retry when no runner pod is running."
         else:
@@ -445,6 +451,10 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
         for name in names[3:]:
             yield result(name, worker, "unknown", "runner configuration", "Configure a pinned runner image first.")
         return
+    try:
+        backend.remove_stale_probes(clock())
+    except (*PROBE_ERRORS, RuntimeError):
+        pass  # The probe below still runs; a held quota shows up as an unknown pull.
     name = stem + "-probe"
     overrides = kubernetes.readiness_overrides(name, backend.worker, runner, [egress.NODE, "-e", egress.PROBE])
 

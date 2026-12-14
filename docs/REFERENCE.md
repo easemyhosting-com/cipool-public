@@ -188,9 +188,11 @@ reports the status by category and IP version without printing fixture addresses
 attempts and this public TLS endpoint. Check other ports, protocols and services required by your canary.
 
 The report includes each check's scope, source and observation time when available. Required failed, stale or
-unknown evidence makes it exit 1. Complete passing evidence exits 0. Use `--json` for automation. Fresh registry
-pull evidence is still unavailable to the report, so the current report remains incomplete even when the
-available checks pass. The egress probe does not pull its image or register a runner. The command makes no routing,
+unknown evidence makes it exit 1. Complete passing evidence exits 0. Use `--json` for automation. For Docker
+workers, fresh registry pull evidence is still unavailable, so their report remains incomplete even when the
+available checks pass; the Docker egress probe does not pull its image. For Kubernetes workers the probe pod uses
+`imagePullPolicy: Always`, so a passing `image_pull` shows the node fetched the digest from the registry. Neither
+probe registers a runner. The command makes no routing,
 mode, permission or admission changes. See the [canary checklist](ROADMAP.md#phase-1--one-owner-approved-live-canary)
 for real worker verification and approval.
 
