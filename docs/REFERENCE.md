@@ -198,7 +198,8 @@ for real worker verification and approval.
 
 ### Live mode and startup
 
-Configure one private repository and the approved workers in the controller's config: `worker = "NAME"` for one,
+Configure the approved private repositories and workers in the controller's config: `repository = "OWNER/REPO"`
+for one, or `repositories = ["OWNER/A", "OWNER/B"]` (up to 16) for several, and `worker = "NAME"` for one worker,
 or `workers = ["A", "B"]` (up to 8) for several. Each worker gets the readiness profile for its kind: rootless Linux
 Docker for SSH and local workers, `kubernetes-namespace` for `[kubernetes_workers]`. Copy the appropriate approved
 listening fixtures into the private configuration. These addresses are examples.
@@ -250,12 +251,22 @@ probe as Docker workers, adds the `cipool.readiness` label so the reaper ignores
 delete any probe pod older than its deadline plus two minutes. A
 running runner pod can hold the namespace's pod quota; then admission and the probe report unknown, so retry later.
 With `workers`, every listed worker must pass and every other worker and repository must be disabled.
+With `repositories`, each worker is probed once, with the first enabled listed repository, and the App, access and
+permission checks run for every other enabled listed one; each worker must permit every enabled listed repository.
+A listed repository may be disabled at any time (`cipool repo OWNER/REPO --disable`): it is reported as not
+applicable and gets no runner, and the saved approval stays valid for the rest. Disabling does not restore its
+`CI_RUNNER`; [roll it back](guides/rollback-and-drain.md#roll-back-a-repository) as usual. The approval records
+which listed repositories had their checks: re-enabling one of them keeps live mode, while enabling one that was
+disabled when the approval was given (or while readiness ran) leaves live mode until readiness runs and the phrase is
+confirmed again. At least one listed
+repository must be enabled. Enabling a repository that is not listed voids the approval, as before.
 Verify billing access, the runner's supported version and stdin contract, and the rollback plan as part of
 the separate [owner approval checklist](guides/going-live.md#before-you-start).
 
 With owner approval and all required checks passing, use
-`cipool mode live --confirm-live 'GO LIVE OWNER/CANARY WORKER'` or type the same phrase in Settings. With
-`workers`, the phrase lists them in configured order: `GO LIVE OWNER/CANARY A B`.
+`cipool mode live --confirm-live 'GO LIVE OWNER/CANARY WORKER'` or type the same phrase in Settings. The phrase
+lists every repository, then every worker, in configured order: `GO LIVE OWNER/A OWNER/B WORKER-A WORKER-B`.
+A single-repository `[readiness]` table keeps its earlier phrase and saved approval.
 Both HTTP mode routes accept `{"live":true,"confirmation":"GO LIVE OWNER/CANARY WORKER"}` with the
 `X-CiPool: 1` header. HTTP 409 includes the readiness report if live mode is refused.
 Keep the scope and runner configuration identical in the CLI and running controller.
@@ -285,7 +296,9 @@ See [rollback](guides/rollback-and-drain.md#roll-back-a-repository) for restorin
    ledger saw at least half of the real usage, and the usage alert says so. Accounts whose owners won't do the read-only
    sign-in can use `usage_mode = estimate`: routing uses the ledger plus a safety margin (25% by default) and never calls the
    billing endpoint. The ledger also reports minutes that ran on the pool and the hosted cost they avoided.
-3. **Dispatcher** (every 15 s): for each queued job asking for `fleet`, ordered by repo priority then age, pick a compatible machine with a free
+3. **Dispatcher** (every 15 s): for each queued job asking for `fleet`, ordered by a temporary boost (`prioritize`), then repo priority,
+   then, within one priority, the repository with the fewest tracked runners at that point of the pass, oldest job first (so one
+   repository's burst cannot hold every slot while another waits; `--max-slots` caps a repository outright), pick a compatible machine with a free
    slot and sufficient recent CPU/RAM headroom (always-on first), mint a just-in-time runner for that repo and start an ephemeral container there. Local machines use
    Docker directly. Remote workers use SSH over the tailnet or an explicitly configured address. cipool passes the JIT payload through stdin and discards bootstrap output.
 4. **Safety**: private repos only (enforced), fork-PR jobs never dispatched, containers run non-root with `no-new-privileges`, no host mounts,

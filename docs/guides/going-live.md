@@ -87,7 +87,9 @@ contract and needs the owner's approval ([Runner image required for live mode](.
 
 ## Run the canary
 
-The gate requires the approved repository and worker to be the only enabled ones. Check the `use` column in
+The gate requires the approved repositories and workers to be the only enabled ones. A scope may list several
+repositories (`[readiness] repositories = [...]`); to add a project later, follow the
+[onboarding skill](../../skills/cipool-onboard-repo/SKILL.md). Check the `use` column in
 `cipool repos` and `cipool machines`. When every required check passes, use the owner's explicit approval
 to confirm the same scope in the CLI or Settings.
 

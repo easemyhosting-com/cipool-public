@@ -39,7 +39,7 @@ describe("Settings page", () => {
     });
     render(<SettingsPage />);
     const mode = await section("Controller mode");
-    expect(mode).toHaveTextContent("Set [readiness] in config.toml to one approved repository and worker");
+    expect(mode).toHaveTextContent("Set [readiness] in config.toml to the approved repositories and workers");
     expect(within(mode).queryByRole("button", { name: /Go live/ })).not.toBeInTheDocument();
   });
 
@@ -131,7 +131,7 @@ describe("Settings page", () => {
     await userEvent.type(screen.getByLabelText(/Type GO LIVE/), PHRASE);
     await userEvent.click(screen.getByRole("button", { name: "Yes, go live" }));
     const mode = await section("Controller mode");
-    expect(mode).toHaveTextContent("Set [readiness] in config.toml to one approved repository and worker");
+    expect(mode).toHaveTextContent("Set [readiness] in config.toml to the approved repositories and workers");
     expect(mode).toHaveTextContent("Readiness checks");
     expect(within(mode).getByRole("list", { name: "Failed or unknown readiness checks" }))
       .toHaveTextContent("image_pull (worker, unknown). Verify the digest.");
