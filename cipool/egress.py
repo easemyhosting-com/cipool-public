@@ -2,6 +2,7 @@
 import ipaddress
 import json
 import shlex
+import socket
 
 CATEGORIES = ("tailnet", "lan", "metadata", "sibling", "host")
 PUBLIC_CONTROL = ("public", 4, "api.github.com", 443)
@@ -9,8 +10,11 @@ SOURCE = "TCP and TLS checks from the cached runner image"
 OUTCOMES = {
     "connected": ("fail", "The prohibited TCP endpoint accepted a connection."),
     "blocked": ("pass", "The TCP attempt timed out or the network or policy denied it."),
+    "refused": ("unknown", "The endpoint refused the connection. Confirm the fixture is listening."),
     "unknown": ("unknown", "The TCP attempt was inconclusive. Confirm the fixture is listening."),
 }
+GATE_SECONDS = 60
+LISTENING_SOURCE = "TCP connection from the controller"
 
 # The GitHub runner image includes Node.js at this path for Node 24 actions.
 NODE = "/home/runner/externals/node24/bin/node"
@@ -30,14 +34,16 @@ function connect([category, family, host, port]) {
       : net.connect(options);
     const finish = outcome => { socket.destroy(); resolve(outcome); };
     socket.once(secure ? 'secureConnect' : 'connect', () => finish('connected'));
-    socket.once('error', error => finish(denied.has(error.code) ? 'blocked' : 'unknown'));
+    socket.once('error', error => finish(denied.has(error.code) ? 'blocked'
+      : error.code === 'ECONNREFUSED' ? 'refused' : 'unknown'));
     socket.setTimeout(3000, () => finish('blocked'));
   });
 }
 
 const deadline = setTimeout(() => process.exit(2), 8000);
+// Link-local fe80::/10 addresses exist on most interfaces but cannot reach the fixtures; they do not count.
 const ipv6 = Object.values(os.networkInterfaces()).flat().some(
-  entry => entry.family === 'IPv6' && !entry.internal
+  entry => entry.family === 'IPv6' && !entry.internal && !/^fe[89ab]/i.test(entry.address)
 );
 Promise.all(JSON.parse(fs.readFileSync(0, 'utf8')).map(connect)).then(outcomes => {
   clearTimeout(deadline);
@@ -107,8 +113,45 @@ def run_probe(run, runner, targets, launch=None):
     return data["ipv6"], dict(zip((probe[:2] for probe in probes), outcomes))
 
 
-def checks(run, runner, targets, launch=None):
+def gate_script(endpoints, deadline=GATE_SECONDS):
+    """Node.js for an init container: exit 0 once every endpoint is denied in the same round, 1 at the deadline.
+
+    A Kubernetes network policy can attach to a new pod seconds after it starts. Run as the first init container,
+    this holds the runner back until the pod's egress rules are in force. Requiring several prohibited endpoints (the
+    worker's API server plus others) keeps one endpoint's own ACL from releasing the runner early. A denial only means
+    something while the endpoint is up, so the controller checks they listen right before each launch.
+    endpoints are validated (host, port) pairs.
+    """
+    pairs = [[str(host), int(port)] for host, port in endpoints]
+    return (
+        "const net=require('node:net');"
+        f"const eps={json.dumps(pairs)},end=Date.now()+{int(deadline)}*1000;"
+        "const reach=([host,port])=>new Promise(r=>{const s=net.connect({host,port});const d=o=>{s.destroy();r(o);};"
+        "s.once('connect',()=>d(true));s.once('error',()=>d(false));s.setTimeout(2000,()=>d(false));});"
+        "const round=async()=>{const open=await Promise.all(eps.map(reach));"
+        "if(!open.some(Boolean))process.exit(0);"
+        "if(Date.now()>end){console.error('egress gate: policy not in force');process.exit(1);}"
+        "setTimeout(round,1000);};round();"
+    )
+
+
+def endpoint_listening(host, port, timeout=3):
+    """Whether host:port accepts a TCP connection from this process (the controller). Never raises."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def checks(run, runner, targets, launch=None, listening=None):
+    """Classify the probe. With `listening` ({(category, family): bool} from the controller, or a callable returning it
+    after the probe), a refused or
+    timed-out connection from the runner counts as blocked only while the controller saw that fixture listening;
+    Kubernetes policies reject rather than drop, so a refusal alone could also be a stopped fixture."""
     evidence = run_probe(run, runner, targets, launch)
+    if callable(listening):
+        listening = listening()  # measured after the probe, so a fixture that stopped meanwhile does not count
     if evidence is None:
         return "unknown", "The probe did not return evidence. Check the image, Node.js and the runner network.", []
     ipv6, outcomes = evidence
@@ -124,6 +167,13 @@ def checks(run, runner, targets, launch=None):
                 status, reason = "not_applicable", "The container reported no non-loopback IPv6 interface."
             elif outcome is None:
                 status, reason = "unknown", "Supply an approved listening fixture with --egress-target."
+            elif listening is not None and outcome in ("refused", "blocked"):
+                if listening.get((category, family)):
+                    status, reason = "pass", ("The runner pod was denied while the fixture accepted connections from "
+                                              "the controller.")
+                else:
+                    status, reason = "unknown", ("The fixture did not accept a connection from the controller, so the "
+                                                 "denial cannot be attributed to the runner's network policy.")
             else:
                 status, reason = OUTCOMES[outcome]
             rows.append((category, family, status, reason))

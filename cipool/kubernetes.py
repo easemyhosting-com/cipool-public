@@ -7,9 +7,10 @@ waits for it to run, attaches, and copies kubectl's own stdin into the container
 to kubectl's stdin, exactly as it does for `docker run -i`. The config is therefore never in the pod spec, its
 environment, an annotation, kubectl's argv or a log; only the runner process inside the container reads it.
 """
-import datetime, json, re
+import datetime, ipaddress, json, os, re, socket, urllib.parse
 
-from .machines import (MAX_JOB_SECONDS, BACKENDS, NAME_RE, RUNNER_HOME_DIR, RUNNER_SCRATCH, StopUnconfirmed, WorkerBackend, _run,
+from . import egress
+from .machines import (MAX_JOB_SECONDS, BACKENDS, LaunchRefused, NAME_RE, RUNNER_HOME_DIR, RUNNER_SCRATCH, StopUnconfirmed, WorkerBackend, _run,
                        attached_launch, tmpfs_size, validate_runner_config)
 
 KIND = "kubernetes"
@@ -24,7 +25,8 @@ RESERVED_NAMESPACES = ("default", "kube-system", "kube-public", "kube-node-lease
 RESOURCES = ("cpu", "memory", "ephemeral-storage")
 ARCHES = {"x64": "amd64", "arm64": "arm64"}
 KEYS = {"kubeconfig", "in_cluster", "context", "namespace", "slots", "class", "arch", "requests", "limits",
-        "scratch_medium"}
+        "scratch_medium", "egress_gate"}
+GATE_CONTAINER = "egress-gate"
 # emptyDir medium for the writable paths under [runner] read_only_root: memory (tmpfs, like Docker) or node disk.
 SCRATCH_MEDIUMS = {"memory": "Memory", "disk": ""}
 STOP_WAIT_S = 60
@@ -151,10 +153,58 @@ def validate_worker(name, spec):
     scratch_medium = spec.get("scratch_medium", "memory")
     if scratch_medium not in SCRATCH_MEDIUMS:
         raise ValueError(f"kubernetes_workers.{name}.scratch_medium must be memory or disk")
+    gate = spec.get("egress_gate")
+    if gate is not None:
+        try:
+            gate = egress_gate(gate)
+        except ValueError:
+            raise ValueError(f"kubernetes_workers.{name}.egress_gate must be 1-{MAX_GATE} distinct prohibited "
+                             "endpoints, as IPv4:PORT or [IPv6]:PORT; include the worker's API server") from None
     return {"kubeconfig": kubeconfig, "in_cluster": in_cluster, "context": context, "namespace": namespace,
-            "slots": slots, "class": worker_class, "arch": arch, "scratch_medium": scratch_medium,
+            "slots": slots, "class": worker_class, "arch": arch, "scratch_medium": scratch_medium, "egress_gate": gate,
             "requests": _resources(spec.get("requests"), f"kubernetes_workers.{name}.requests"),
             "limits": _resources(spec.get("limits"), f"kubernetes_workers.{name}.limits")}
+
+
+MAX_GATE = 8
+
+
+def egress_gate(value):
+    """Normalise egress_gate (one endpoint or a list) to a list of 'IP:PORT' / '[IPv6]:PORT' strings."""
+    values = [value] if isinstance(value, str) else value
+    if not isinstance(values, list) or not 1 <= len(values) <= MAX_GATE:
+        raise ValueError("egress_gate must be an endpoint or a list of endpoints")
+    out = []
+    for item in values:
+        if not isinstance(item, str):
+            raise ValueError("egress_gate endpoints must be strings")
+        (_, _, ip, port), = egress.targets_from_args([f"host={item}"]).values()
+        out.append(f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}")
+    if len(set(out)) != len(out):
+        raise ValueError("egress_gate endpoints must be distinct")
+    return out
+
+
+def gate_endpoint(gate):
+    host, _, port = gate.rpartition(":")
+    return host.strip("[]"), int(port)
+
+
+def gate_endpoints(worker):
+    return [gate_endpoint(g) for g in worker.get("egress_gate") or []]
+
+
+def endpoint_addresses(host, port):
+    """Normalised (ip, port) pairs for a host, resolving a name; an IP literal maps to itself."""
+    try:
+        return {(str(ipaddress.ip_address(host)), int(port))}
+    except ValueError:
+        pass
+    try:
+        return {(str(ipaddress.ip_address(info[4][0])), int(port))
+                for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)}
+    except (OSError, ValueError):
+        return set()
 
 
 def validate_workers(workers):
@@ -231,6 +281,15 @@ def pod_overrides(name, repo, worker, runner_cfg):
         spec["nodeSelector"] = {"kubernetes.io/arch": ARCHES[worker["arch"]]}
     if runner_cfg.get("read_only_root"):
         _read_only_root(spec, container, worker, runner_cfg)
+    if worker.get("egress_gate"):
+        # Hold the runner until the namespace's NetworkPolicy is enforced for this pod (it can attach seconds after
+        # start). Same image, user and security context as the runner; no stdin and no JIT config.
+        gate = {"name": GATE_CONTAINER, "image": runner_cfg["image"],
+                "command": [egress.NODE, "-e", egress.gate_script(gate_endpoints(worker))],
+                "securityContext": json.loads(json.dumps(container["securityContext"]))}
+        if "resources" in container:
+            gate["resources"] = json.loads(json.dumps(container["resources"]))
+        spec["initContainers"] = [gate]
     return {"apiVersion": "v1", "kind": "Pod", "metadata": {"labels": labels}, "spec": spec}
 
 
@@ -367,6 +426,11 @@ class KubernetesBackend(WorkerBackend):
         validate_runner_config(self.cfg)
         if not isinstance(jit, str) or not jit or any(ch.isspace() for ch in jit):
             raise ValueError("invalid runner bootstrap response")
+        if self.worker.get("egress_gate"):
+            # The gate container treats a denial as "policy in force"; that holds only while the endpoints are up.
+            if not all(egress.endpoint_listening(host, port) for host, port in gate_endpoints(self.worker)):
+                raise LaunchRefused("an egress gate endpoint is not listening, so the runner's network policy "
+                                    "cannot be confirmed; restore it or change egress_gate")
         overrides = pod_overrides(name, repo, self.worker, self.cfg)
         args = self._kubectl("run", name, f"--image={self.cfg['image']}", "--restart=Never", "--stdin", "--quiet", "--pod-running-timeout=5m", "--override-type=merge",
                              f"--overrides={json.dumps(overrides, sort_keys=True, separators=(',', ':'))}")
@@ -407,7 +471,9 @@ class KubernetesBackend(WorkerBackend):
         """
         review = {"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectRulesReview",
                   "spec": {"namespace": namespace or self.worker["namespace"]}}
-        r = self.run(self._kubectl("create", "-f", "-", "-o", "json", "--request-timeout=10s"),
+        # --validate=false: client-side schema validation lists CRDs, which a pod-only credential may not do. The
+        # API server still validates the review.
+        r = self.run(self._kubectl("create", "-f", "-", "-o", "json", "--validate=false", "--request-timeout=10s"),
                      input=json.dumps(review), timeout=15)
         if r.returncode != 0:
             raise RuntimeError("Kubernetes rules review failed")
@@ -454,6 +520,27 @@ class KubernetesBackend(WorkerBackend):
                                       "--dry-run=server", "-o", "name", "--override-type=merge",
                                       f"--overrides={json.dumps(overrides, sort_keys=True, separators=(',', ':'))}",
                                       "--request-timeout=20s"), timeout=30)
+
+    def api_server(self):
+        """(host, port) of the API server this worker's credential talks to, read locally (no API call).
+
+        The egress gate should be this endpoint: kubectl run stays attached to it through scheduling, the gate init
+        container and runner start, so a denial seen by the gate cannot come from a stopped endpoint.
+        """
+        if self.worker["in_cluster"]:
+            host, port = os.environ.get("KUBERNETES_SERVICE_HOST", ""), os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+        else:
+            r = self.run(self._kubectl("config", "view", "--minify", "-o",
+                                       "jsonpath={.clusters[0].cluster.server}"), timeout=15)
+            if r.returncode != 0:
+                raise RuntimeError("kubeconfig has no current cluster")
+            parsed = urllib.parse.urlsplit((r.stdout or "").strip())
+            if parsed.scheme != "https" or not parsed.hostname:
+                raise RuntimeError("kubeconfig server is not an https URL")
+            host, port = parsed.hostname, str(parsed.port or 443)
+        if not host or not port.isdecimal():
+            raise RuntimeError("API server address unavailable")
+        return host, int(port)
 
     def remove_stale_probes(self, now):
         """Delete readiness probe pods that outlived their deadline (a controller stopped mid-probe).

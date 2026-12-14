@@ -378,13 +378,15 @@ KUBERNETES_PROFILE = "kubernetes-namespace"
 K8S_UNPROBED = "Use --probe-worker to check the namespace with the worker's own kubeconfig."
 
 
-def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_targets=None, run=_run, repo=""):
+def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_targets=None, run=_run, repo="",
+                      listening=None):
     """Evidence that a Kubernetes namespace worker isolates runner pods like the rootless Docker profile does.
 
     Every check uses the worker's own credential. Apart from one short probe pod (pinned image, runner security
     context, deleted on exit) nothing is created: admission is checked with server-side dry runs.
     """
-    names = ("worker_connection", "k8s_access", "k8s_admission", "image_pull", "egress")
+    names = ("worker_connection", "k8s_access", "k8s_admission", "k8s_egress_gate", "image_pull", "egress")
+    listening = listening or egress.endpoint_listening  # resolved per call so tests can patch it
     try:
         backend = kubernetes.KubernetesBackend(machine, runner, run=lambda argv, **kw: worker_run(run, argv, **kw))
     except (ValueError, KeyError):
@@ -456,12 +458,44 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
         status, reason = "unknown", "The server-side dry runs did not complete."
     yield result("k8s_admission", worker, status, "server-side dry runs with the worker kubeconfig", reason, clock())
 
-    if not image_ok:
-        for name in names[3:]:
-            yield result(name, worker, "unknown", "runner configuration", "Configure a pinned runner image first.")
+    # NetworkPolicy can attach to a pod seconds after it starts. The gate init container holds the runner until a
+    # prohibited endpoint is denied from inside the pod; the controller checks that endpoint listens before each
+    # launch, so the denial comes from the policy, not from a stopped service.
+    # The gate must be the worker's own API server: the launch's kubectl session stays attached to it while the gate
+    # runs, so a denial seen by the gate cannot be a stopped endpoint.
+    gate = kubernetes.gate_endpoints(backend.worker)
+    try:
+        api = kubernetes.endpoint_addresses(*backend.api_server())
+    except (*PROBE_ERRORS, RuntimeError):
+        api = set()
+    gate_addresses = {address for endpoint in gate for address in kubernetes.endpoint_addresses(*endpoint)}
+    if len(gate) < 2:
+        gate_row = ("fail", "Set egress_gate to the worker's API server address plus at least one other prohibited "
+                            "endpoint (metadata, node, kubelet), so runners wait until the NetworkPolicy is enforced.")
+    elif not api:
+        gate_row = ("unknown", "Could not read the worker's API server address to compare with egress_gate.")
+    elif not api & gate_addresses:
+        gate_row = ("fail", "egress_gate must include the worker's API server address, which the launch stays "
+                            "attached to.")
+    elif all(listening(host, port) for host, port in gate):
+        gate_row = ("pass", "Runner pods wait until every gate endpoint, the worker's API server among them, is denied "
+                            "from inside the pod; each accepts connections from the controller.")
+    else:
+        gate_row = ("fail", "A gate endpoint does not accept connections from the controller; launches are refused "
+                            "until it does.")
+    yield result("k8s_egress_gate", worker, gate_row[0], egress.LISTENING_SOURCE, gate_row[1], clock())
+
+    if not image_ok or egress_targets is None:
+        reason = ("Configure a pinned runner image first." if not image_ok else
+                  "Use --probe-egress with approved listening fixtures.")
+        for name in names[4:]:
+            yield result(name, worker, "unknown", "runner configuration", reason)
         return
+
+    # The probe pod is a runner pod with a probe command, gate included: it measures what a job would see.
     name = stem + "-probe"
     overrides = kubernetes.readiness_overrides(name, backend.worker, runner, [egress.NODE, "-e", egress.PROBE], repo)
+    fixtures_up = {key: listening(ip, port) for key, (_c, _f, ip, port) in egress_targets.items()}
 
     def launch(stdin):
         try:
@@ -469,17 +503,18 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
         except PROBE_ERRORS:
             return None
 
-    status, reason, rows = egress.checks(None, runner, egress_targets or {}, launch=launch)
+    def still_up():
+        # Evaluated after the probe: a fixture counts only if it listened before and after the pod's attempts.
+        return {key: fixtures_up[key] and listening(ip, port) for key, (_c, _f, ip, port) in egress_targets.items()}
+
+    status, reason, rows = egress.checks(None, runner, egress_targets, launch=launch, listening=still_up)
     checked_at = clock()
     pulled = bool(rows)
     yield result("image_pull", worker, "pass" if pulled else "unknown", "readiness pod from the pinned digest",
-                 "A pod pulled and ran the configured digest on this worker's cluster." if pulled else
-                 "The probe pod did not run. Check image pull access, the pod quota and the node architecture.",
-                 checked_at)
-    if egress_targets is None:
-        yield result("egress", worker, "unknown", egress.SOURCE,
-                     "Use --probe-egress with approved listening fixtures to check isolation.", checked_at)
-        return
+                 "A pod pulled (imagePullPolicy Always) and ran the configured digest on this worker's cluster."
+                 if pulled else
+                 "The probe pod did not run. Check image pull access, the pod quota, the egress gate and the node "
+                 "architecture.", checked_at)
     yield result("egress", worker, status, egress.SOURCE, reason, checked_at)
     for category, family, outcome, detail in rows:
         yield result(f"egress_{category}_ipv{family}", worker, outcome, egress.SOURCE, detail, checked_at,

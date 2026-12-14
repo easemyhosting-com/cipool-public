@@ -53,7 +53,7 @@ class Config(unittest.TestCase):
         w = k8s.validate_worker("cluster-a", {"in_cluster": True, "namespace": "cipool-runners", "slots": 1})
         self.assertEqual(w, {"kubeconfig": None, "in_cluster": True, "context": None, "namespace": "cipool-runners",
                              "slots": 1, "class": "always_on", "arch": "", "scratch_medium": "memory",
-                             "requests": {}, "limits": {}})
+                             "egress_gate": None, "requests": {}, "limits": {}})
 
     def test_invalid_fields_are_refused(self):
         self.bad("names must", name="bad name")
