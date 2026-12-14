@@ -97,7 +97,7 @@ class AccessRules(unittest.TestCase):
         named_delete = [{"apiGroups": [""], "resources": ["pods"], "verbs": ["create", "get", "list", "watch"]},
                         {"apiGroups": [""], "resources": ["pods"], "verbs": ["delete"], "resourceNames": ["old-pod"]},
                         *MINIMAL_RULES[1:]]
-        self.assertIn("missing pods: create,delete", k8s.access_problems(named_delete, False))
+        self.assertIn("missing pods: create,delete,get,list,watch", k8s.access_problems(named_delete, False))
 
     def test_stale_probe_names_respect_the_grace_period(self):
         now = 2_000_000_000
@@ -115,6 +115,8 @@ class AccessRules(unittest.TestCase):
             "patch pods": MINIMAL_RULES + [{"apiGroups": [""], "resources": ["pods"], "verbs": ["patch"]}],
             "no attach": [r for r in MINIMAL_RULES if r["resources"] != ["pods/attach"]],
             "no delete": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["create"]}] + MINIMAL_RULES[1:],
+            "no list": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["create", "delete", "get", "watch"]}]
+            + MINIMAL_RULES[1:],
         }
         for name, rules in cases.items():
             with self.subTest(name):

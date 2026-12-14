@@ -535,7 +535,8 @@ def access_problems(rules, incomplete):
                     problems.append(f"{shown}: {','.join(sorted(verbs))}")
                 elif not named:
                     granted.setdefault(resource, set()).update(verbs)
-    for resource, verbs in (("pods", {"create", "delete"}), ("pods/attach", {"create"})):
+    # The controller lists pods to reconcile, and kubectl run gets and watches the pod until it runs.
+    for resource, verbs in (("pods", {"create", "delete", "get", "list", "watch"}), ("pods/attach", {"create"})):
         if not verbs <= granted.get(resource, set()):
             problems.append(f"missing {resource}: {','.join(sorted(verbs))}")
     if incomplete:

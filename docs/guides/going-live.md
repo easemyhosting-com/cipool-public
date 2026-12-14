@@ -32,8 +32,9 @@ Do not go live until every item holds:
       the dispatch preview respects slot limits and worker drain ([Onboarding](../ONBOARDING.md#9-review-in-dry-run)).
 - [ ] The canary is a private repository you control, with every workflow reviewed (next section).
 - [ ] A verified runner image is pinned by digest under `[runner]` (below).
-- [ ] Each worker can pull that image: a public package, or a GHCR login with only `read:packages` (as the
-      worker's `cipool` login for Docker; an image pull secret in the runner namespace for Kubernetes).
+- [ ] Each worker can pull that image. Docker workers: a public package, or a GHCR login with only
+      `read:packages` as the worker's `cipool` login. Kubernetes workers: a public package only; the runner
+      namespace holds no Secrets, image pull secrets included ([threat model](../security/THREAT_MODEL.md#kubernetes-pod-worker-backend)).
 - [ ] Kubernetes workers: the runner namespace enforces restricted Pod Security, binds the CIPool runner pod policy,
       and has a default-deny NetworkPolicy that allows only DNS and public HTTPS; the worker kubeconfig can manage
       only pods there ([namespace setup](../KUBERNETES.md#kubernetes-namespace-as-a-worker)).

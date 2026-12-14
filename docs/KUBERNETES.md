@@ -570,8 +570,9 @@ local forwards bound to loopback.
    See [GitHub Actions limits](https://docs.github.com/en/actions/reference/limits).
 
 The live canary requires a verified, digest-pinned non-root stdin-bootstrap runner and separate
-approval. For a namespace worker, `cipool readiness --repo OWNER/REPO --worker NAME --probe-worker --probe-egress`
-runs the `kubernetes-namespace` profile with the worker's kubeconfig: least-privilege access (SelfSubjectRulesReview),
+approval. For a namespace worker, `cipool readiness --configured` (or `cipool readiness --repo OWNER/REPO --worker
+NAME --probe-egress --egress-target KIND=IP:PORT ...` with one listening fixture per category) runs the
+`kubernetes-namespace` profile with the worker's kubeconfig: least-privilege access (SelfSubjectRulesReview),
 a refused privileged dry run and an accepted runner dry run, then one short probe pod that proves the image pull and
 egress isolation ([details](REFERENCE.md#live-mode-and-startup)). Name several namespace workers with
 `[readiness] workers = [...]`. See the [GitHub App guide](GITHUB_APP.md) for permissions and troubleshooting.

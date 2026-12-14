@@ -129,8 +129,11 @@ tailscaled sidecar to the controller pod. The base manifests are unchanged.
 **Live readiness (added 2026-12-14, simulated).** Live approval for a namespace worker rests on evidence gathered
 with the worker's own kubeconfig, never the controller's cluster identity. A SelfSubjectRulesReview must show only
 pod and pods/attach rights in the namespace, so a broader credential (secrets, exec, wildcards) blocks live mode.
-Server-side dry runs must refuse a privileged root pod for a policy reason and accept the runner spec, which shows
-that Pod Security and the admission policy apply. One probe pod with the runner spec and pinned digest proves the
+Server-side dry runs must refuse a privileged root pod (restricted Pod Security), refuse a restricted-compliant pod
+that mounts a service account token (only the CIPool runner pod policy refuses that), and accept the runner spec.
+The privileged specimen keeps the token unmounted, so each refusal points at one control. Other policy rules (Secret
+volumes, a non-default ServiceAccount, the deadline cap) are not probed separately; the token refusal shows the
+policy is bound to the namespace. One probe pod with the runner spec and pinned digest proves the
 pull and runs the egress probe against the approved fixtures. It is labelled `cipool.readiness`, which the runner
 listing excludes so the reaper never adopts it, and it is deleted on exit with a 180-second active deadline as the
 bound. Residual risks: the probe briefly uses the namespace's pod quota; a NetworkPolicy that is not enforced by the
