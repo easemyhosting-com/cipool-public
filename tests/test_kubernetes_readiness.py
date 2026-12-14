@@ -673,6 +673,40 @@ class MultiRepositoryScope(unittest.TestCase):
         add_repo(self.db, "carol/other")
         self.assertFalse(live.active(self.cfg, self.db), "an unlisted enabled repository voids the approval")
 
+    def test_a_repository_disabled_at_approval_needs_a_new_approval_once_enabled(self):
+        self.db.x("UPDATE repos SET enabled=0 WHERE full_name='bob/web'")
+        self.assertTrue(self.go_live()[0]["ready"])
+        self.assertTrue(live.active(self.cfg, self.db))
+        self.db.x("UPDATE repos SET enabled=1 WHERE full_name='bob/web'")
+        self.assertFalse(live.active(self.cfg, self.db), "bob/web had no GitHub checks in this approval")
+        decision, _, repo_calls = self.go_live()
+        self.assertTrue(decision["ready"])
+        self.assertEqual(repo_calls, ["bob/web"])
+        self.assertTrue(live.active(self.cfg, self.db))
+
+    def test_a_single_repository_approval_saved_before_the_checked_list_stays_active(self):
+        cfg = dict(self.cfg, readiness={"repository": "alice/api", "workers": ["box", "box2"],
+                                        "egress_targets": TARGET_ARGS})
+        self.db.x("UPDATE repos SET enabled=0 WHERE full_name='bob/web'")
+        self.db.put("apply", "1")
+        self.db.put(live.INTENT, live.stamp(cfg, self.db.q))
+        self.assertIsNone(self.db.get(live.CHECKED))
+        self.assertTrue(live.active(cfg, self.db))
+
+    def test_merged_shared_check_stays_required(self):
+        def per_worker(cfg, repo, worker, stored, machine, **kwargs):
+            first = worker == "box"
+            return {"profile": "kubernetes-namespace",
+                    "checks": [readiness.result("tailscale_version", "controller", "pass" if first else "unknown",
+                                                "s", "s", required=first),
+                               readiness.result("image_pull", worker, "pass", "s", "s")]}
+        with patch.object(readiness, "report", side_effect=per_worker), \
+                patch.object(readiness, "repository_checks", return_value=[]):
+            decision = live.enable(self.e, self.PHRASE)
+        row = next(c for c in decision["checks"] if c["check"] == "tailscale_version")
+        self.assertEqual((row["status"], row["required"]), ("unknown", True))
+        self.assertFalse(decision["ready"])
+
     def test_a_disabled_listed_repository_is_reported_and_skipped(self):
         self.db.x("UPDATE repos SET enabled=0 WHERE full_name='alice/api'")
         decision, worker_calls, repo_calls = self.go_live()

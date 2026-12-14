@@ -25,7 +25,10 @@ Stop and ask the owner for these. Name the exact repository and scope.
 - Approve live mode for the new scope by typing or approving the `GO LIVE ...` phrase.
 - Decide that the repository's workflows are trusted to run on shared workers (`--verify-workflow`).
 
-Only private repositories are pooled. Fork pull requests never reach the pool.
+Only private repositories are pooled, and CIPool provisions runners only for push and `workflow_dispatch` jobs
+from the repository itself. GitHub may still hand any matching queued job to a runner that already exists, so keep
+pull request and fork jobs off the pool labels in every workflow (step 1) and use GitHub's own fork-PR approval
+settings.
 
 ## 1. Make the workflow read `CI_RUNNER`
 
@@ -37,8 +40,8 @@ the fallback label to the one the job uses today.
 runs-on: ${{ fromJSON(((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '"ubuntu-24.04"') }}
 ```
 
-Do not route `pull_request` jobs, including same-repository ones, to the pool: CIPool starts runners only for push
-and `workflow_dispatch` jobs, so a pull request job that asks for the pool waits with no runner.
+Do not route `pull_request` jobs, including same-repository ones, to the pool: CIPool starts no runner for them, so
+such a job waits unless GitHub hands it to a runner started for another job.
 `cipool workflow lint PATH` lists each job's `runs-on` as routed, routable or left alone, and
 `cipool workflow patch PATH --write` rewrites plain `ubuntu-*` jobs to an equivalent push/dispatch form. Keep on
 hosted runners any job that needs a Docker daemon (`services:`, `container:`, `docker build`), secrets the shared
@@ -59,8 +62,9 @@ workers = ["WORKER-A", "WORKER-B"]
 ```
 
 Changing `[readiness]` or `[runner]` voids the saved approval, so the controller restarts in dry run, and dry run
-does not reap runners. Before deploying, wait until `cipool status` shows no busy runner, or drain the workers
-([rollback and drain](../../docs/guides/rollback-and-drain.md)). Then deploy the configuration (for a GitOps
+does not reap runners. Deploy only when no runner exists at all, starting and idle ones included: every worker's
+runner namespace has no pods (`kubectl -n cipool-runners get pods`), or no `label=cipool=1` container runs on a Docker
+worker. Otherwise drain first ([rollback and drain](../../docs/guides/rollback-and-drain.md)). Then deploy the configuration (for a GitOps
 deployment, change its config file and release as usual).
 
 ## 3. Admit the repository and go live
@@ -112,8 +116,8 @@ Report what ran on the pool and what was only simulated.
 
 | Goal | Command | Effect |
 |---|---|---|
-| Pause the pool for one project | `cipool repo OWNER/REPO --disable` | CIPool starts no runner for it and queues a hosted restore of the `CI_RUNNER` value it wrote. Live mode stays on for the others. If the command prints `disabled: ...` instead of `ok`, no automatic restore was queued: set `CI_RUNNER` to the hosted value by hand and run `cipool confirm-hosted OWNER/REPO`. |
-| Resume | `cipool repo OWNER/REPO --enable --verify-workflow` | Routed by the account's reserve again on the next router pass. |
+| Pause the pool for one project | `cipool repo OWNER/REPO --disable`, then `gh variable delete CI_RUNNER -R OWNER/REPO` | CIPool starts no runner for it and stops writing its `CI_RUNNER`; with the variable gone, its workflows use their hosted fallback. Recovery is manual: follow the waits and re-checks in [Roll back a repository](../../docs/guides/rollback-and-drain.md#roll-back-a-repository). Live mode stays on for the others. |
+| Resume | `cipool repo OWNER/REPO --enable --verify-workflow` | Routed by the account's reserve again on the next router pass. If the repository was already disabled when the current approval was given, CIPool leaves live mode until you run `cipool readiness --configured` and confirm the phrase again. |
 | Remove for good | disable, then drop it from `[readiness] repositories` and re-approve | |
 | Stop the whole pool | `cipool mode dry` | No runner starts and no routing is written. Restore variables as in [rollback](../../docs/guides/rollback-and-drain.md). |
 

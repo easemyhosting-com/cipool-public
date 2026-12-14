@@ -123,6 +123,12 @@ class FairOrder(unittest.TestCase):
             active[job["repo"]] = active.get(job["repo"], 0) + 1
         self.assertEqual(order, ["x", "a", "b", "a", "a"], "a already has the priority-9 runner, so b goes first")
 
+    def test_large_tiers_stay_linear_enough(self):
+        jobs = [self.job(f"r{i % 50}") for i in range(20000)]
+        order = list(fair_order(jobs, {}))
+        self.assertEqual(len(order), 20000)
+        self.assertEqual(order[:3], [jobs[0], jobs[1], jobs[2]], "nothing started: oldest first")
+
     def test_reads_the_callers_counts_as_they_change(self):
         jobs = [self.job("a"), self.job("a"), self.job("b")]
         self.assertEqual([j["repo"] for j in fair_order(jobs, {})], ["a", "a", "b"], "nothing started: oldest first")

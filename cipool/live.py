@@ -10,6 +10,8 @@ from .machines import NAME_RE, machine_allows
 
 PROFILE = "rootless-linux-docker"
 INTENT = "live_intent"
+# The listed repositories whose GitHub checks passed for the saved approval (casefolded JSON list).
+CHECKED = "live_checked_repositories"
 BLOCKED = "Live mode refused. Review the readiness checks."
 RETRY = "Run cipool readiness --configured on the controller, then retry."
 UNSET = object()
@@ -74,8 +76,8 @@ def inventory(query, repos, workers):
 
 
 def enabled_repositories(repos, stored):
-    """Listed repositories that are admitted now. A listed repository may be disabled at any time: CIPool then routes it
-    hosted and starts no runner for it, and the approval stays valid for the others."""
+    """Listed repositories that are admitted now. A listed repository may be disabled at any time: CIPool then starts no
+    runner for it (restoring its CI_RUNNER is a separate step), and the approval stays valid for the others."""
     return [repo for repo in repos if (stored.get(repo) or {}).get("enabled") == 1]
 
 
@@ -91,7 +93,8 @@ def scope_checks(cfg, repos, workers, state):
         if row and row.get("enabled") == 0:
             repo_rows.append(readiness.result(
                 "repository_admission", repo, "not_applicable", "controller inventory",
-                "Listed but disabled: CIPool routes it to hosted runners and starts no runner for it.", required=False))
+                "Listed but disabled: CIPool starts no runner for it. Enabling it later needs a new readiness run and "
+                "approval.", required=False))
             continue
         ready = all(row.get(key) == 1 for key in repo_fields) and row.get("archived") == 0
         repo_rows.append(readiness.result(
@@ -166,9 +169,11 @@ def report(cfg, query, *, run=readiness._run, clock=time.time):
             if key not in index:
                 index[key] = len(checks)
                 checks.append(check)
-            elif SEVERITY.get(check["status"], 3) > SEVERITY.get(checks[index[key]]["status"], 3) \
-                    or (check["required"] and not checks[index[key]]["required"]):
-                checks[index[key]] = check
+            else:
+                earlier = checks[index[key]]
+                worst = check if SEVERITY.get(check["status"], 3) > SEVERITY.get(earlier["status"], 3) else earlier
+                # Required if any worker reported it as required.
+                checks[index[key]] = dict(worst, required=earlier["required"] or check["required"])
 
     for worker in workers:
         try:
@@ -223,20 +228,35 @@ def stamp(cfg, query):
 
 
 def active(cfg, db):
-    """Keep other processes using the database from activating this controller with a different scope."""
+    """Keep other processes using the database from activating this controller with a different scope, or with an
+    enabled listed repository whose checks were not part of the approval (it was disabled when readiness ran)."""
     try:
         expected = stamp(cfg, db.q)
-        return expected is not None and expected == db.get(INTENT)
+        if expected is None or expected != db.get(INTENT):
+            return False
+        repos, workers = scope(cfg)
+        return all(repo.casefold() in approved_repositories(db, repos)
+                   for repo in enabled_repositories(repos, inventory(db.q, repos, workers)[0]))
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return False
+
+
+def approved_repositories(db, repos):
+    """Casefolded names checked for the saved approval. An approval saved before this list existed covered one
+    repository, which readiness required to be enabled."""
+    saved = db.get(CHECKED)
+    if saved is None:
+        return {repos[0].casefold()} if len(repos) == 1 else set()
+    return set(json.loads(saved))
 
 
 PARKED = "live-parked-runners"
 
 
-def save(db, live, intent):
-    db.x("""INSERT INTO settings(key,value) VALUES ('apply', ?), (?, ?)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (str(int(live)), INTENT, intent))
+def save(db, live, intent, checked=()):
+    names = json.dumps(sorted({repo.casefold() for repo in checked}))
+    db.x("""INSERT INTO settings(key,value) VALUES ('apply', ?), (?, ?), (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (str(int(live)), INTENT, intent, CHECKED, names))
 
 
 def dry(db):
@@ -272,7 +292,7 @@ def enable(engine, provided, *, saved=None, expected=UNSET):
             unchecked = set(enabled_repositories(repos, current[0])) - set(decision.get("checked_repositories", ()))
             if (before is not None and db.get(INTENT) == expected and not engine.draining.is_set() and not unchecked
                     and before == stamp(cfg, db.q) and readiness.passed(scope_checks(cfg, repos, workers, current))):
-                save(db, True, before)
+                save(db, True, before, decision["checked_repositories"])
                 db.resolve_alert(PARKED, "controller")
                 return decision
         return outcome(decision["repositories"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [

@@ -7,6 +7,7 @@ it as a container on a machine with a free slot. Priority decides whose job gets
 free slot. Runners connect outbound to GitHub; there is no webhook and no public endpoint.
 """
 import contextlib, json, os, queue, re, secrets, sqlite3, sys, threading, time, traceback, urllib.request
+from collections import deque
 
 from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
@@ -131,12 +132,15 @@ def fair_order(jobs, active_by_repo):
     caller updates it during the pass. jobs is in demand() order."""
     tiers = {}
     for position, job in enumerate(jobs):
-        tiers.setdefault((job["prioritized"], job["priority"]), []).append((position, job))
-    for tier in tiers.values():
-        while tier:
-            pick = min(tier, key=lambda item: (active_by_repo.get(item[1]["repo"], 0), item[0]))
-            tier.remove(pick)
-            yield pick[1]
+        tiers.setdefault((job["prioritized"], job["priority"]), {}).setdefault(job["repo"], deque()).append(
+            (position, job))
+    for heads in tiers.values():
+        # Each repository's queue is already oldest first, so only the repositories' heads compete.
+        while heads:
+            repo = min(heads, key=lambda r: (active_by_repo.get(r, 0), heads[r][0][0]))
+            yield heads[repo].popleft()[1]
+            if not heads[repo]:
+                del heads[repo]
 
 
 class Engine:
