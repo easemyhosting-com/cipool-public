@@ -126,6 +126,18 @@ tailscaled sidecar to the controller pod. The base manifests are unchanged.
 
 ### Kubernetes pod worker backend
 
+**Live readiness (added 2026-12-14, simulated).** Live approval for a namespace worker rests on evidence gathered
+with the worker's own kubeconfig, never the controller's cluster identity. A SelfSubjectRulesReview must show only
+pod and pods/attach rights in the namespace, so a broader credential (secrets, exec, wildcards) blocks live mode.
+Server-side dry runs must refuse a privileged root pod for a policy reason and accept the runner spec, which shows
+that Pod Security and the admission policy apply. One probe pod with the runner spec and pinned digest proves the
+pull and runs the egress probe against the approved fixtures. It is labelled `cipool.readiness`, which the runner
+listing excludes so the reaper never adopts it, and it is deleted on exit with a 180-second active deadline as the
+bound. Residual risks: the probe briefly uses the namespace's pod quota; a NetworkPolicy that is not enforced by the
+CNI shows up only as a reachable fixture, so fixtures must listen; labels are tags, not proof, as for runner pods.
+Multi-worker approval binds every listed worker's kind, host and backend settings into the saved approval stamp, so
+changing any of them, or enabling an unlisted worker, parks live mode.
+
 Runner pods specify an active deadline, and the example admission policy caps it at five days. A shorter
 `runner.max_job_seconds` sets a tighter deadline on pods CIPool launches. Deployment verification on a
 Kubernetes cluster is still open. The deadline limits lifetime while the kubelet can act on the pod.

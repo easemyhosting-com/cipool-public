@@ -277,12 +277,20 @@ class ReadinessTests(unittest.TestCase):
                 self.assertEqual(rows["disk"]["status"], "unknown")
 
     def test_inventory_scope_and_local_worker(self):
-        for machine in ({}, self.machine | {"kind": "kubernetes"}, self.machine | {"kind": "static-ssh"}):
+        for machine in ({}, self.machine | {"kind": "static-ssh"}):
             with self.subTest(machine=machine):
                 self.machine = machine
                 rows = self.report()
                 self.assertEqual(rows["worker_rootless"]["status"], "unknown")
                 self.assertIn("current inventory", rows["worker_rootless"]["reason"])
+        # A Kubernetes row without valid backend settings gets the Kubernetes profile, all required and unknown.
+        self.machine = self.machine | {"kind": "kubernetes"}
+        rows = self.report()
+        self.assertNotIn("worker_rootless", rows)
+        for check in ("worker_connection", "k8s_access", "k8s_admission", "image_pull", "egress"):
+            self.assertEqual(rows[check]["status"], "unknown")
+            self.assertTrue(rows[check]["required"])
+        self.assertIn("configured Kubernetes worker", rows["worker_connection"]["reason"])
         self.machine = {"kind": "static-ssh", "name": WORKER, "host": "worker.example.invalid"}
         self.cfg["ssh_hosts"] = {WORKER: self.machine["host"]}
         self.assertEqual(self.report()["ssh_host_key"]["status"], "pass")

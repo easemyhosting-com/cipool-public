@@ -72,7 +72,7 @@ Everything in the dashboard is also in the CLI:
 | `repo OWNER/REPO --enable --priority 0-9 --max-slots N --verify-workflow\|--revoke-workflow` | Repos in the pool (9 is served first) |
 | `owner NAME --allowance N --reserve N --hysteresis N` | Billing per account (dashboard API also accepts `usage_mode`: `auto` or `estimate`) |
 | `router [--apply] [--owner X] [--repo Y]` | Preview routing, or reconcile a full repo name with `--apply` while in live mode |
-| `readiness --repo OWNER/REPO --worker NAME` | Report evidence for one rootless Linux Docker worker and repository |
+| `readiness --repo OWNER/REPO --worker NAME` | Report evidence for one worker (rootless Linux Docker or Kubernetes namespace) and repository |
 | `readiness --configured` | Evaluate the configured live profile with the same required checks as a live request |
 | `queue` | Show jobs, their IDs, priority, and assigned runner when known |
 | `prioritize JOB_ID [--undo]` | Move a queued pool request up the provisioning order for up to an hour |
@@ -196,8 +196,10 @@ for real worker verification and approval.
 
 ### Live mode and startup
 
-Configure one private repository and one rootless Linux Docker worker in the controller's config. Copy the
-appropriate approved listening fixtures into the private configuration. These addresses are examples.
+Configure one private repository and the approved workers in the controller's config: `worker = "NAME"` for one,
+or `workers = ["A", "B"]` (up to 8) for several. Each worker gets the readiness profile for its kind: rootless Linux
+Docker for SSH and local workers, `kubernetes-namespace` for `[kubernetes_workers]`. Copy the appropriate approved
+listening fixtures into the private configuration. These addresses are examples.
 
 ```toml
 [readiness]
@@ -216,12 +218,23 @@ egress_targets = [
 It also checks that the repository and its owner are enabled, the private repository is accessible and its
 workflow is marked trusted, the worker is enabled with slots and permits the repository, and other
 repositories and workers are disabled. Set `auto_enable_private = false`. The report changes no settings,
-admission or routing. Keep the controller in dry run while the required `image_pull` check has no evidence source.
+admission or routing. For Docker workers, keep the controller in dry run while the required `image_pull` check has
+no evidence source.
+
+The `kubernetes-namespace` profile uses only the worker's own kubeconfig. All five checks are required:
+`worker_connection` (pod create and attach), `k8s_access` (a SelfSubjectRulesReview grants nothing beyond pods and
+pods/attach in the namespace), `k8s_admission` (a server-side dry run of a privileged root pod is refused for a
+policy reason and the runner pod spec is accepted), `image_pull` and `egress`. The last two come from one short probe
+pod built from the runner pod spec and the pinned digest. It runs the same egress probe as Docker workers, carries
+the `cipool.readiness` label so the reaper ignores it, and is deleted on exit (`activeDeadlineSeconds` 180). A
+running runner pod can hold the namespace's pod quota; then admission and the probe report unknown, so retry later.
+With `workers`, every listed worker must pass and every other worker and repository must be disabled.
 Verify billing access, the runner's supported version and stdin contract, and the rollback plan as part of
 the separate [owner approval checklist](guides/going-live.md#before-you-start).
 
 With owner approval and all required checks passing, use
-`cipool mode live --confirm-live 'GO LIVE OWNER/CANARY WORKER'` or type the same phrase in Settings.
+`cipool mode live --confirm-live 'GO LIVE OWNER/CANARY WORKER'` or type the same phrase in Settings. With
+`workers`, the phrase lists them in configured order: `GO LIVE OWNER/CANARY A B`.
 Both HTTP mode routes accept `{"live":true,"confirmation":"GO LIVE OWNER/CANARY WORKER"}` with the
 `X-CiPool: 1` header. HTTP 409 includes the readiness report if live mode is refused.
 Keep the scope and runner configuration identical in the CLI and running controller.

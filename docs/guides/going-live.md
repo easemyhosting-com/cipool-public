@@ -33,7 +33,7 @@ Do not go live until every item holds:
 - [ ] A verified runner image is pinned by digest under `[runner]` (below).
 - [ ] Each worker can pull that image: a GHCR login with only `read:packages` as the worker's `cipool` login, or a
       public package.
-- [ ] Set the approved repository, rootless Linux Docker worker and listening egress fixtures in
+- [ ] Set the approved repository, workers (rootless Linux Docker or Kubernetes namespaces) and listening egress fixtures in
       [the live profile](../REFERENCE.md#live-mode-and-startup). Run `cipool readiness --configured` and resolve every
       required failure or unknown. Live entry and restart use these same checks.
 - [ ] Recommended on shared hosts: `read_only_root = true` and a `network` with egress firewall rules

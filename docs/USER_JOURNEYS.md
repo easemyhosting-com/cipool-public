@@ -85,7 +85,7 @@ Bootstrap it as an *opportunistic* worker with few slots. Set its schedule: nigh
 
 ### J-06 · Use a Kubernetes namespace as a worker (Operator)
 Apply the dedicated namespace, launcher Role, admission policy and egress. Verify the selected image and any image admission rule separately. Run the connection check. Confirm a real approved job uses the intended namespace, image and limits.
-**Today:** *Simulated,* plus real ARM64 jobs on two K3s clusters. The policy was checked on a throwaway cluster only.
+**Today:** *Simulated,* plus real ARM64 jobs on two K3s clusters. The policy was checked on a throwaway cluster only. The `kubernetes-namespace` readiness profile (access, admission dry runs, a probe pod for image pull and egress) and multi-worker live scope are simulated only.
 **Complete when:** the profile admits only the intended runner pods, denies the rest, and cleans up. A missing or inconclusive policy check keeps the worker out of live use.
 **Epics:** F09
 

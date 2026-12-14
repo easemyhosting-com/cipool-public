@@ -40,6 +40,20 @@ DOCKER_MEMORY_RE = re.compile(r"([1-9][0-9]{0,12})([bkmgBKMG]?)")
 DOCKER_CPUS_RE = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,3})?")
 DOCKER_MEMORY_UNITS = {"": "", "b": "", "k": "Ki", "m": "Mi", "g": "Gi"}
 MANAGED_BY = "cipool"
+# Readiness probe pods carry the worker's identity labels (so the namespace audit accepts them) plus this label,
+# which keeps them out of list(): the reaper must never treat a probe as an orphaned runner.
+READINESS_LABEL = "cipool.readiness"
+PROBE_DEADLINE_S = 180
+# Resources a least-privilege worker credential may hold in its runner namespace: pods (create, watch, delete,
+# attach) and the self-review APIs every identity has. Anything else (secrets, other workloads, wildcards) fails.
+WORKER_RESOURCES = {
+    ("", "pods"): {"create", "get", "list", "watch", "delete"},
+    ("", "pods/attach"): {"create", "get"},
+    ("", "pods/log"): {"get", "list", "watch"},
+    ("authorization.k8s.io", "selfsubjectaccessreviews"): {"create"},
+    ("authorization.k8s.io", "selfsubjectrulesreviews"): {"create"},
+    ("authentication.k8s.io", "selfsubjectreviews"): {"create"},
+}
 # How many pod names an identity finding lists. The rest are counted.
 AUDIT_NAMES_SHOWN = 5
 
@@ -293,7 +307,8 @@ class KubernetesBackend(WorkerBackend):
         return None
 
     def list(self):
-        r = self.run(self._kubectl("get", "pods", "-l", self._selector(), "-o", "json", "--request-timeout=20s"),
+        r = self.run(self._kubectl("get", "pods", "-l", f"{self._selector()},!{READINESS_LABEL}", "-o", "json",
+                                   "--request-timeout=20s"),
                      timeout=30)
         if r.returncode != 0:
             raise RuntimeError("Kubernetes list failed")
@@ -383,6 +398,96 @@ class KubernetesBackend(WorkerBackend):
             if unknown:
                 raise StopUnconfirmed("Kubernetes pod deletion was sent but its completion is unconfirmed")
             raise RuntimeError("Kubernetes could not remove runner pod")
+
+
+    # --- readiness evidence (read-only apart from one short probe pod) -----------------------------------------
+    def access_rules(self):
+        """The credential's resource rules in the runner namespace, from a SelfSubjectRulesReview.
+
+        Returns (rules, incomplete). Raises RuntimeError if the API did not answer.
+        """
+        review = {"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectRulesReview",
+                  "spec": {"namespace": self.worker["namespace"]}}
+        r = self.run(self._kubectl("create", "-f", "-", "-o", "json", "--request-timeout=10s"),
+                     input=json.dumps(review), timeout=15)
+        if r.returncode != 0:
+            raise RuntimeError("Kubernetes rules review failed")
+        try:
+            status = json.loads(r.stdout or "").get("status") or {}
+            rules = status.get("resourceRules")
+        except (ValueError, AttributeError):
+            raise RuntimeError("Kubernetes rules review failed") from None
+        if not isinstance(rules, list):
+            raise RuntimeError("Kubernetes rules review failed")
+        return rules, bool(status.get("incomplete"))
+
+    def dry_run(self, name, overrides):
+        """Server-side dry run of a pod: admission (Pod Security, policies, quota) runs and nothing is created."""
+        if not isinstance(name, str) or not POD_NAME_RE.fullmatch(name):
+            raise ValueError("bad pod name")
+        return self.run(self._kubectl("run", name, f"--image={self.cfg['image']}", "--restart=Never",
+                                      "--dry-run=server", "-o", "name", "--override-type=merge",
+                                      f"--overrides={json.dumps(overrides, sort_keys=True, separators=(',', ':'))}",
+                                      "--request-timeout=20s"), timeout=30)
+
+    def probe(self, name, overrides, stdin, timeout=PROBE_DEADLINE_S + 60):
+        """Run one short pod from the pinned image with stdin attached and return kubectl's result.
+
+        --rm deletes the pod after it exits; activeDeadlineSeconds bounds it if kubectl is interrupted.
+        """
+        if not isinstance(name, str) or not POD_NAME_RE.fullmatch(name):
+            raise ValueError("bad pod name")
+        return self.run(self._kubectl("run", name, f"--image={self.cfg['image']}", "--restart=Never", "--stdin",
+                                      "--quiet", "--rm", "--pod-running-timeout=3m", "--override-type=merge",
+                                      f"--overrides={json.dumps(overrides, sort_keys=True, separators=(',', ':'))}"),
+                        input=stdin, timeout=timeout)
+
+
+def readiness_overrides(name, worker, runner_cfg, command):
+    """The runner pod spec with a probe command: same image, user, security context, scratch and resources."""
+    spec = pod_overrides(name, "", worker, runner_cfg)
+    labels = spec["metadata"]["labels"]
+    labels.pop("cipool.runner", None)
+    labels[READINESS_LABEL] = "1"
+    container = spec["spec"]["containers"][0]
+    container["command"] = list(command)
+    spec["spec"]["activeDeadlineSeconds"] = PROBE_DEADLINE_S
+    return spec
+
+
+def privileged_overrides(name, worker, runner_cfg):
+    """A pod that restricted Pod Security must refuse: privileged, root, escalation allowed, a service account token."""
+    spec = readiness_overrides(name, worker, runner_cfg, ["true"])
+    spec["spec"]["automountServiceAccountToken"] = True
+    spec["spec"]["securityContext"] = {"runAsNonRoot": False, "runAsUser": 0}
+    spec["spec"]["containers"][0]["securityContext"] = {"privileged": True, "allowPrivilegeEscalation": True,
+                                                        "runAsNonRoot": False, "runAsUser": 0}
+    return spec
+
+
+def access_problems(rules, incomplete):
+    """Rules that exceed WORKER_RESOURCES, as readable strings. Missing pod create/delete/attach is a problem too."""
+    problems, granted = [], {}
+    for rule in rules if isinstance(rules, list) else []:
+        if not isinstance(rule, dict):
+            problems.append("unreadable rule")
+            continue
+        groups, resources, verbs = (rule.get(k) or [] for k in ("apiGroups", "resources", "verbs"))
+        for group in groups:
+            for resource in resources:
+                allowed = WORKER_RESOURCES.get((group, resource))
+                extra = sorted(set(verbs) - (allowed or set()))
+                if allowed is None or "*" in verbs or "*" in (group, resource) or extra:
+                    shown = f"{group}/{resource}" if group else resource
+                    problems.append(f"{shown}: {','.join(sorted(verbs))}")
+                else:
+                    granted.setdefault(resource, set()).update(verbs)
+    for resource, verbs in (("pods", {"create", "delete"}), ("pods/attach", {"create"})):
+        if not verbs <= granted.get(resource, set()):
+            problems.append(f"missing {resource}: {','.join(sorted(verbs))}")
+    if incomplete:
+        problems.append("the API marked the rules review incomplete")
+    return sorted(set(problems))
 
 
 def peer_labels(workers, name):
