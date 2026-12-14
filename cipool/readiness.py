@@ -461,13 +461,23 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
     # NetworkPolicy can attach to a pod seconds after it starts. The gate init container holds the runner until a
     # prohibited endpoint is denied from inside the pod; the controller checks that endpoint listens before each
     # launch, so the denial comes from the policy, not from a stopped service.
+    # The gate must be the worker's own API server: the launch's kubectl session stays attached to it while the gate
+    # runs, so a denial seen by the gate cannot be a stopped endpoint.
     gate = backend.worker.get("egress_gate")
+    try:
+        api = backend.api_server()
+    except (*PROBE_ERRORS, RuntimeError):
+        api = None
     if not gate:
-        gate_row = ("fail", "Set egress_gate on this worker to a listening prohibited endpoint, so runners wait until "
-                            "the namespace's NetworkPolicy is enforced for their pod.")
+        gate_row = ("fail", "Set egress_gate on this worker to its API server address (HOST:PORT from the kubeconfig), "
+                            "so runners wait until the namespace's NetworkPolicy is enforced for their pod.")
+    elif api is None:
+        gate_row = ("unknown", "Could not read the worker's API server address to compare with egress_gate.")
+    elif kubernetes.gate_endpoint(gate) != (api[0].strip("[]"), api[1]):
+        gate_row = ("fail", "egress_gate must be the worker's API server address, which the launch stays attached to.")
     elif listening(*kubernetes.gate_endpoint(gate)):
-        gate_row = ("pass", "Runner pods wait until the gate endpoint, which accepts connections from the controller, "
-                            "is denied from inside the pod.")
+        gate_row = ("pass", "Runner pods wait until the worker's API server, which the launch stays attached to, is "
+                            "denied from inside the pod.")
     else:
         gate_row = ("fail", "The gate endpoint does not accept connections from the controller; launches are refused "
                             "until it does.")
@@ -491,7 +501,11 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
         except PROBE_ERRORS:
             return None
 
-    status, reason, rows = egress.checks(None, runner, egress_targets, launch=launch, listening=fixtures_up)
+    def still_up():
+        # Evaluated after the probe: a fixture counts only if it listened before and after the pod's attempts.
+        return {key: fixtures_up[key] and listening(ip, port) for key, (_c, _f, ip, port) in egress_targets.items()}
+
+    status, reason, rows = egress.checks(None, runner, egress_targets, launch=launch, listening=still_up)
     checked_at = clock()
     pulled = bool(rows)
     yield result("image_pull", worker, "pass" if pulled else "unknown", "readiness pod from the pinned digest",

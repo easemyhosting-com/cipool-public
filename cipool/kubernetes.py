@@ -7,7 +7,7 @@ waits for it to run, attaches, and copies kubectl's own stdin into the container
 to kubectl's stdin, exactly as it does for `docker run -i`. The config is therefore never in the pod spec, its
 environment, an annotation, kubectl's argv or a log; only the runner process inside the container reads it.
 """
-import datetime, json, re
+import datetime, json, os, re, urllib.parse
 
 from . import egress
 from .machines import (MAX_JOB_SECONDS, BACKENDS, LaunchRefused, NAME_RE, RUNNER_HOME_DIR, RUNNER_SCRATCH, StopUnconfirmed, WorkerBackend, _run,
@@ -494,6 +494,27 @@ class KubernetesBackend(WorkerBackend):
                                       "--dry-run=server", "-o", "name", "--override-type=merge",
                                       f"--overrides={json.dumps(overrides, sort_keys=True, separators=(',', ':'))}",
                                       "--request-timeout=20s"), timeout=30)
+
+    def api_server(self):
+        """(host, port) of the API server this worker's credential talks to, read locally (no API call).
+
+        The egress gate should be this endpoint: kubectl run stays attached to it through scheduling, the gate init
+        container and runner start, so a denial seen by the gate cannot come from a stopped endpoint.
+        """
+        if self.worker["in_cluster"]:
+            host, port = os.environ.get("KUBERNETES_SERVICE_HOST", ""), os.environ.get("KUBERNETES_SERVICE_PORT", "443")
+        else:
+            r = self.run(self._kubectl("config", "view", "--minify", "-o",
+                                       "jsonpath={.clusters[0].cluster.server}"), timeout=15)
+            if r.returncode != 0:
+                raise RuntimeError("kubeconfig has no current cluster")
+            parsed = urllib.parse.urlsplit((r.stdout or "").strip())
+            if parsed.scheme != "https" or not parsed.hostname:
+                raise RuntimeError("kubeconfig server is not an https URL")
+            host, port = parsed.hostname, str(parsed.port or 443)
+        if not host or not port.isdecimal():
+            raise RuntimeError("API server address unavailable")
+        return host, int(port)
 
     def remove_stale_probes(self, now):
         """Delete readiness probe pods that outlived their deadline (a controller stopped mid-probe).

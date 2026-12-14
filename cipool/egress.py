@@ -141,10 +141,13 @@ def endpoint_listening(host, port, timeout=3):
 
 
 def checks(run, runner, targets, launch=None, listening=None):
-    """Classify the probe. With `listening` ({(category, family): bool}, measured from the controller), a refused or
+    """Classify the probe. With `listening` ({(category, family): bool} from the controller, or a callable returning it
+    after the probe), a refused or
     timed-out connection from the runner counts as blocked only while the controller saw that fixture listening;
     Kubernetes policies reject rather than drop, so a refusal alone could also be a stopped fixture."""
     evidence = run_probe(run, runner, targets, launch)
+    if callable(listening):
+        listening = listening()  # measured after the probe, so a fixture that stopped meanwhile does not count
     if evidence is None:
         return "unknown", "The probe did not return evidence. Check the image, Node.js and the runner network.", []
     ipv6, outcomes = evidence

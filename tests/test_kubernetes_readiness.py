@@ -63,6 +63,8 @@ class FakeKubectl:
     def __call__(self, argv, input=None, timeout=60):
         self.calls.append((argv, input))
         assert argv[0] == "kubectl" and "--namespace" in argv
+        if "config" in argv and "view" in argv:
+            return res(0, out=getattr(self, "server", "https://192.0.2.1:443"))
         if "can-i" in argv and "--all-namespaces" in argv:
             key = " ".join(argv[argv.index("can-i") + 1:argv.index("can-i") + 3])
             answer = self.cluster.get(key, "no")
@@ -382,6 +384,27 @@ class EgressGate(unittest.TestCase):
         for bad in ("127.0.0.1:80", "example.invalid:443", "192.0.2.1", "192.0.2.1:0", 443):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.worker(egress_gate=bad)
+
+    def test_gate_must_be_the_workers_api_server(self):
+        run = FakeKubectl()
+        run.server = "https://198.51.100.9:6443"
+        rows = k8s_rows(run)
+        self.assertEqual(rows["k8s_egress_gate"]["status"], "fail")
+        self.assertIn("API server", rows["k8s_egress_gate"]["reason"])
+        run = FakeKubectl()
+        run.server = "not a url"
+        self.assertEqual(k8s_rows(run)["k8s_egress_gate"]["status"], "unknown")
+
+    def test_a_fixture_that_stops_during_the_probe_does_not_count(self):
+        seen = {}
+
+        def flaky(host, port):
+            seen[host] = seen.get(host, 0) + 1
+            return not (host == "192.0.2.2" and seen[host] > 1)  # the lan fixture stops after the first check
+        rows = k8s_rows(FakeKubectl(), listening=flaky)
+        self.assertEqual(rows["egress_lan_ipv4"]["status"], "unknown")
+        self.assertEqual(rows["egress"]["status"], "unknown")
+        self.assertEqual(seen["192.0.2.2"], 2, "checked before and after the probe")
 
     def test_readiness_requires_a_listening_gate(self):
         self.assertEqual(k8s_rows(FakeKubectl())["k8s_egress_gate"]["status"], "pass")
