@@ -8,7 +8,7 @@
 - The controller can run as a host service, in Docker Compose with a Tailscale sidecar, or on Kubernetes. The current design, deployment shapes and trust boundaries are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md); the security analysis is in [docs/security/THREAT_MODEL.md](docs/security/THREAT_MODEL.md).
 - The controller uses SQLite and runs as a single replica. Keep CIPool independently operable. FleetHub reporting is optional. Kubernetes ARC capacity is managed separately.
 
-See [skills/](skills/) for the CIPool operations and Playwright browser attachment skills.
+See [skills/](skills/) for the CIPool operations, project onboarding and Playwright browser attachment skills.
 
 ## Operational boundaries
 

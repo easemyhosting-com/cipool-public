@@ -481,7 +481,7 @@ class MultiWorkerScope(unittest.TestCase):
         self.db.live_guard = lambda: live.active(self.cfg, self.db)
 
     def test_scope_parsing_and_phrase(self):
-        self.assertEqual(live.scope(self.cfg), ("alice/api", ("box", "box2")))
+        self.assertEqual(live.scope(self.cfg), (("alice/api",), ("box", "box2")))
         self.assertEqual(live.confirmation(self.cfg), "GO LIVE alice/api box box2")
         single = {"repository": "alice/api", "worker": "box"}
         self.assertEqual(live.confirmation({"readiness": single}), "GO LIVE alice/api box", "unchanged for one worker")
@@ -541,8 +541,8 @@ class MultiWorkerScope(unittest.TestCase):
 
     def test_disabled_listed_worker_fails_admission(self):
         self.db.x("UPDATE machines SET enabled=0 WHERE name='box2'")
-        state = live.inventory(self.db.q, "alice/api", ("box", "box2"))
-        rows = {(c["check"], c["scope"]): c["status"] for c in live.scope_checks(self.cfg, "alice/api",
+        state = live.inventory(self.db.q, ("alice/api",), ("box", "box2"))
+        rows = {(c["check"], c["scope"]): c["status"] for c in live.scope_checks(self.cfg, ("alice/api",),
                                                                                  ("box", "box2"), state)}
         self.assertEqual(rows[("worker_admission", "box")], "pass")
         self.assertEqual(rows[("worker_admission", "box2")], "fail")
@@ -563,6 +563,185 @@ class MultiWorkerScope(unittest.TestCase):
             decision = live.enable(self.e, "GO LIVE alice/api box box2")
         self.assertFalse(self.db.is_live())
         self.assertEqual({c["check"]: c["status"] for c in decision["checks"]}.get("scope_changed"), "unknown")
+
+
+class MultiRepositoryScope(unittest.TestCase):
+    """Several repositories share the approved workers under one live approval."""
+    REPOS = ["alice/api", "bob/web"]
+    PHRASE = "GO LIVE alice/api bob/web box box2"
+
+    def setUp(self):
+        self.e, self.db, _, _ = make_engine(live=False)
+        self.addCleanup(self.db._mem.close)
+        self.cfg = self.e.cfg
+        self.cfg["readiness"] = {"repositories": list(self.REPOS), "workers": ["box", "box2"],
+                                 "egress_targets": TARGET_ARGS}
+        for repo in self.REPOS:
+            add_repo(self.db, repo)
+        add_machine(self.db, "box")
+        add_machine(self.db, "box2")
+        self.db.live_guard = lambda: live.active(self.cfg, self.db)
+
+    def go_live(self, repo_status="pass"):
+        worker_calls, repo_calls = [], []
+
+        def per_worker(cfg, repo, worker, stored, machine, **kwargs):
+            worker_calls.append((repo, worker))
+            return {"profile": "kubernetes-namespace",
+                    "checks": [readiness.result("app_installation", repo, "pass", "s", "s"),
+                               readiness.result("image_pull", worker, "pass", "s", "s")]}
+
+        def per_repo(cfg, repo, stored, **kwargs):
+            repo_calls.append(repo)
+            return [readiness.result("app_installation", repo, repo_status, "s", "s")]
+        with patch.object(readiness, "report", side_effect=per_worker), \
+                patch.object(readiness, "repository_checks", side_effect=per_repo):
+            decision = live.enable(self.e, self.PHRASE)
+        return decision, worker_calls, repo_calls
+
+    def test_scope_and_phrase_list_every_repository_then_every_worker(self):
+        self.assertEqual(live.scope(self.cfg), (("alice/api", "bob/web"), ("box", "box2")))
+        self.assertEqual(live.confirmation(self.cfg), self.PHRASE)
+        for invalid in ({"repository": "alice/api", "repositories": ["bob/web"], "worker": "box"},
+                        {"repositories": [], "worker": "box"},
+                        {"repositories": ["alice/api", "Alice/API"], "worker": "box"},
+                        {"repositories": "alice/api", "worker": "box"},
+                        {"repositories": ["alice"], "worker": "box"},
+                        {"repositories": [f"o/r{i}" for i in range(live.MAX_REPOSITORIES + 1)], "worker": "box"}):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(live.confirmation({"readiness": invalid}))
+
+    def test_probes_each_worker_once_and_checks_each_other_repository(self):
+        decision, worker_calls, repo_calls = self.go_live()
+        self.assertTrue(decision["ready"], decision["checks"])
+        self.assertEqual(worker_calls, [("alice/api", "box"), ("alice/api", "box2")])
+        self.assertEqual(repo_calls, ["bob/web"])
+        self.assertEqual(decision["repositories"], self.REPOS)
+        self.assertEqual(decision["repository"], "alice/api bob/web")
+        self.assertTrue(self.db.is_live())
+
+    def test_generator_evidence_keeps_every_result(self):
+        def per_repo(cfg, repo, stored, **kwargs):
+            yield readiness.result("app_config", "controller", "configured", "s", "s", required=False)
+            yield readiness.result("app_installation", repo, "pass", "s", "s")
+            yield readiness.result("repository_access", repo, "fail", "s", "s")
+        passing = {"profile": "kubernetes-namespace", "checks": [readiness.result("image_pull", "x", "pass", "s", "s")]}
+        with patch.object(readiness, "report", return_value=passing), \
+                patch.object(readiness, "repository_checks", side_effect=per_repo):
+            decision = live.enable(self.e, self.PHRASE)
+        rows = {(c["check"], c["scope"]): c["status"] for c in decision["checks"]}
+        self.assertEqual(rows[("app_installation", "bob/web")], "pass")
+        self.assertEqual(rows[("repository_access", "bob/web")], "fail")
+        self.assertFalse(decision["ready"])
+
+    def test_the_real_repository_checks_return_a_list(self):
+        rows = [readiness.result("app_installation", "bob/web", "pass", "s", "s")]
+        with patch.object(readiness, "github_checks", return_value=(row for row in rows)):
+            checks = readiness.repository_checks(self.cfg, "bob/web", {}, app=object(), tokens=object())
+        self.assertEqual(checks, rows)
+
+    def test_a_listed_repository_enabled_during_readiness_is_not_approved(self):
+        self.db.x("UPDATE repos SET enabled=0 WHERE full_name='bob/web'")
+
+        def probe_then_enable(cfg, repo, worker, stored, machine, **kwargs):
+            if worker == "box2":
+                self.db.x("UPDATE repos SET enabled=1 WHERE full_name='bob/web'")
+            return {"profile": "kubernetes-namespace", "checks": [readiness.result("image_pull", worker, "pass", "s", "s")]}
+        with patch.object(readiness, "report", side_effect=probe_then_enable), \
+                patch.object(readiness, "repository_checks", return_value=[]) as repo_checks:
+            decision = live.enable(self.e, self.PHRASE)
+        repo_checks.assert_not_called()
+        self.assertFalse(self.db.is_live(), "bob/web got no GitHub checks")
+        self.assertEqual({c["check"]: c["status"] for c in decision["checks"]}.get("scope_changed"), "unknown")
+
+    def test_a_failing_second_repository_blocks_live(self):
+        decision, _, _ = self.go_live(repo_status="fail")
+        self.assertFalse(decision["ready"])
+        self.assertFalse(self.db.is_live())
+
+    def test_a_phrase_naming_fewer_repositories_is_refused(self):
+        decision = live.enable(self.e, "GO LIVE alice/api box box2")
+        self.assertFalse(decision["ready"])
+        self.assertFalse(self.db.is_live())
+
+    def test_disabling_a_listed_repository_keeps_live_and_enabling_an_unlisted_one_ends_it(self):
+        self.assertTrue(self.go_live()[0]["ready"])
+        self.db.x("UPDATE repos SET enabled=0 WHERE full_name='bob/web'")
+        self.assertTrue(live.active(self.cfg, self.db), "a listed repository may be switched off at runtime")
+        self.db.x("UPDATE repos SET enabled=1 WHERE full_name='bob/web'")
+        self.assertTrue(live.active(self.cfg, self.db), "and back on")
+        add_repo(self.db, "carol/other")
+        self.assertFalse(live.active(self.cfg, self.db), "an unlisted enabled repository voids the approval")
+
+    def test_a_repository_disabled_at_approval_needs_a_new_approval_once_enabled(self):
+        self.db.x("UPDATE repos SET enabled=0 WHERE full_name='bob/web'")
+        self.assertTrue(self.go_live()[0]["ready"])
+        self.assertTrue(live.active(self.cfg, self.db))
+        self.db.x("UPDATE repos SET enabled=1 WHERE full_name='bob/web'")
+        self.assertFalse(live.active(self.cfg, self.db), "bob/web had no GitHub checks in this approval")
+        decision, _, repo_calls = self.go_live()
+        self.assertTrue(decision["ready"])
+        self.assertEqual(repo_calls, ["bob/web"])
+        self.assertTrue(live.active(self.cfg, self.db))
+
+    def test_a_single_repository_approval_saved_before_the_checked_list_stays_active(self):
+        cfg = dict(self.cfg, readiness={"repository": "alice/api", "workers": ["box", "box2"],
+                                        "egress_targets": TARGET_ARGS})
+        self.db.x("UPDATE repos SET enabled=0 WHERE full_name='bob/web'")
+        self.db.put("apply", "1")
+        self.db.put(live.INTENT, live.stamp(cfg, self.db.q))
+        self.assertIsNone(self.db.get(live.CHECKED))
+        self.assertTrue(live.active(cfg, self.db))
+
+    def test_merged_shared_check_stays_required(self):
+        def per_worker(cfg, repo, worker, stored, machine, **kwargs):
+            first = worker == "box"
+            return {"profile": "kubernetes-namespace",
+                    "checks": [readiness.result("tailscale_version", "controller", "pass" if first else "unknown",
+                                                "s", "s", required=first),
+                               readiness.result("image_pull", worker, "pass", "s", "s")]}
+        with patch.object(readiness, "report", side_effect=per_worker), \
+                patch.object(readiness, "repository_checks", return_value=[]):
+            decision = live.enable(self.e, self.PHRASE)
+        row = next(c for c in decision["checks"] if c["check"] == "tailscale_version")
+        self.assertEqual((row["status"], row["required"]), ("unknown", True))
+        self.assertFalse(decision["ready"])
+
+    def test_a_disabled_listed_repository_is_reported_and_skipped(self):
+        self.db.x("UPDATE repos SET enabled=0 WHERE full_name='alice/api'")
+        decision, worker_calls, repo_calls = self.go_live()
+        rows = {(c["check"], c["scope"]): c["status"] for c in decision["checks"]}
+        self.assertEqual(rows[("repository_admission", "alice/api")], "not_applicable")
+        self.assertEqual(rows[("enabled_repositories", "controller")], "pass")
+        self.assertEqual({repo for repo, _ in worker_calls}, {"bob/web"}, "workers are probed for an enabled one")
+        self.assertEqual(repo_calls, [])
+        self.assertTrue(decision["ready"])
+
+    def test_no_enabled_listed_repository_is_not_ready(self):
+        self.db.x("UPDATE repos SET enabled=0")
+        decision, _, _ = self.go_live()
+        rows = {(c["check"], c["scope"]): c["status"] for c in decision["checks"]}
+        self.assertEqual(rows[("enabled_repositories", "controller")], "fail")
+        self.assertFalse(decision["ready"])
+
+    def test_a_worker_must_permit_every_enabled_listed_repository(self):
+        self.db.x("UPDATE machines SET allowed=? WHERE name='box2'", ('["alice/api"]',))
+        state = live.inventory(self.db.q, tuple(self.REPOS), ("box", "box2"))
+        rows = {(c["check"], c["scope"]): c["status"]
+                for c in live.scope_checks(self.cfg, tuple(self.REPOS), ("box", "box2"), state)}
+        self.assertEqual(rows[("worker_admission", "box")], "pass")
+        self.assertEqual(rows[("worker_admission", "box2")], "fail")
+
+    def test_single_repository_stamp_is_unchanged_by_the_list_form(self):
+        single = {"repository": "alice/api", "workers": ["box", "box2"], "egress_targets": TARGET_ARGS}
+        self.db.x("UPDATE repos SET enabled=0 WHERE full_name='bob/web'")
+        cfg = dict(self.cfg, readiness=single)
+        identity = live.stamp(cfg, self.db.q)
+        self.assertTrue(identity.startswith("approved:"))
+        # The stamp hashes the [readiness] table itself, so changing its form re-asks for approval.
+        listed = dict(self.cfg, readiness=dict(single, repository=None, repositories=["alice/api"]))
+        del listed["readiness"]["repository"]
+        self.assertNotEqual(live.stamp(listed, self.db.q), identity)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ it as a container on a machine with a free slot. Priority decides whose job gets
 free slot. Runners connect outbound to GitHub; there is no webhook and no public endpoint.
 """
 import contextlib, json, os, queue, re, secrets, sqlite3, sys, threading, time, traceback, urllib.request
+from collections import deque
 
 from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
@@ -122,6 +123,24 @@ def backend_summary(machine):
         kind_type = "unknown"
     return {"type": kind_type, "namespace": namespace if isinstance(namespace, str) else None,
             "measures_headroom": kind_type != "unknown" and measures_headroom(machine)}
+
+
+def fair_order(jobs, active_by_repo):
+    """Queued jobs in dispatch order: a prioritized job, then a higher repository priority, wins first. Within one tier,
+    the next job comes from the repository with the fewest tracked runners at that moment, oldest job first, so a
+    burst from one repository cannot hold every slot while another repository waits. active_by_repo is read as the
+    caller updates it during the pass. jobs is in demand() order."""
+    tiers = {}
+    for position, job in enumerate(jobs):
+        tiers.setdefault((job["prioritized"], job["priority"]), {}).setdefault(job["repo"], deque()).append(
+            (position, job))
+    for heads in tiers.values():
+        # Each repository's queue is already oldest first, so only the repositories' heads compete.
+        while heads:
+            repo = min(heads, key=lambda r: (active_by_repo.get(r, 0), heads[r][0][0]))
+            yield heads[repo].popleft()[1]
+            if not heads[repo]:
+                del heads[repo]
 
 
 class Engine:
@@ -791,7 +810,7 @@ class Engine:
         active_by_repo = {r["repo"]: r["c"] for r in self.db.q(
             "SELECT repo, COUNT(*) c FROM runners WHERE state!='gone' GROUP BY repo")}
         plan = []
-        for j in self.demand():
+        for j in fair_order(self.demand(), active_by_repo):
             repo = j["repo"]
             item = {"job_id": j["id"], "repo": repo, "job": j["job_name"], "priority": j["priority"], "action": "", "machine": "", "reason": ""}
             matches = covered.get(repo, [])
