@@ -1,7 +1,7 @@
 name: Runner image
 
 # Builds the CIPool runner image (runner/), smoke-tests it, and publishes it on manual runs from main to
-# ghcr.io/<repository owner>/cipool-runner with build provenance and an SBOM. See docs/DOCKER.md#runner-image.
+# ghcr.io/<repository owner>/<repository name>-runner with build provenance and an SBOM. See docs/DOCKER.md#runner-image.
 
 on:
   pull_request:
@@ -129,11 +129,12 @@ jobs:
       - name: Image name and tags
         id: meta
         env:
-          OWNER: ${{ github.repository_owner }}
+          REPOSITORY: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
+          # Publish to this repository's own package so its GITHUB_TOKEN can create and update it.
           # GHCR names must be lowercase.
-          image="ghcr.io/$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')/cipool-runner"
+          image="ghcr.io/$(printf '%s' "$REPOSITORY" | tr '[:upper:]' '[:lower:]')-runner"
           version=$(sed -n 's/^ARG RUNNER_VERSION=//p' runner/Dockerfile)
           {
             echo "image=$image"
@@ -158,6 +159,10 @@ jobs:
           # SLSA provenance and an SBOM, stored in the registry next to the image.
           provenance: mode=max
           sbom: true
+          # Links the new package to this repository.
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

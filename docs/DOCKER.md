@@ -433,9 +433,10 @@ What is still exposed, and to whom:
 
 `.github/workflows/runner-image.yml` builds `linux/amd64` and `linux/arm64` on pull requests that touch `runner/`,
 and runs the smoke test on each. On manual runs from `main`, it pushes
-`ghcr.io/OWNER/cipool-runner` (tags `RUNNER_VERSION` and `RUNNER_VERSION-<commit>`) with buildx SLSA provenance
+`ghcr.io/OWNER/REPOSITORY-runner` (tags `RUNNER_VERSION` and `RUNNER_VERSION-<commit>`) with buildx SLSA provenance
 (`mode=max`) and an SBOM, adds a GitHub artifact attestation, and prints the pushed digest and the config to paste in
-the job summary. A weekly run compares `RUNNER_VERSION` with the latest `actions/runner` release and fails when the
+the job summary. It publishes to the repository's own package (for example `cipool-public-runner`) with `GITHUB_TOKEN`,
+so it never needs write access to a package another repository created. A weekly run compares `RUNNER_VERSION` with the latest `actions/runner` release and fails when the
 image is behind.
 
 Verify the attestation and pin the image by digest before deploying it.
@@ -444,7 +445,7 @@ Pin the digest from the job summary in the controller's config. Tags are never u
 
 ```toml
 [runner]
-image = "ghcr.io/OWNER/cipool-runner@sha256:DIGEST"
+image = "ghcr.io/OWNER/REPOSITORY-runner@sha256:DIGEST"
 entrypoint = "/usr/local/bin/cipool-runner"
 uid = 1001   # the image's `runner` user; must match, or the runner cannot write its home
 gid = 1001
@@ -483,9 +484,9 @@ reserved for a fresh launch window and a later reap removes it). Install `perl` 
 an SSH worker, the watchdog ignores the dropped session's SIGHUP and keeps running. It is a partial bound, not a
 guaranteed deadline, and it is unverified on real workers.
 
-To check what you are pinning: `docker buildx imagetools inspect ghcr.io/OWNER/cipool-runner@sha256:DIGEST`
+To check what you are pinning: `docker buildx imagetools inspect ghcr.io/OWNER/REPOSITORY-runner@sha256:DIGEST`
 (platforms, provenance, SBOM) and `gh attestation verify
-oci://ghcr.io/OWNER/cipool-runner@sha256:DIGEST --owner OWNER`.
+oci://ghcr.io/OWNER/REPOSITORY-runner@sha256:DIGEST --owner OWNER`.
 
 To build and test it locally:
 

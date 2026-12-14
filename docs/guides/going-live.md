@@ -69,7 +69,7 @@ Take the digest from the `runner-image` workflow's job summary and pin it:
 
 ```toml
 [runner]
-image = "ghcr.io/OWNER/cipool-runner@sha256:DIGEST"
+image = "ghcr.io/OWNER/REPOSITORY-runner@sha256:DIGEST"
 entrypoint = "/usr/local/bin/cipool-runner"
 uid = 1001
 gid = 1001
