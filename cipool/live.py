@@ -294,6 +294,7 @@ def enable(engine, provided, *, saved=None, expected=UNSET):
                     and before == stamp(cfg, db.q) and readiness.passed(scope_checks(cfg, repos, workers, current))):
                 save(db, True, before, decision["checked_repositories"])
                 db.resolve_alert(PARKED, "controller")
+                db.resolve_alert(REFUSED, "controller")
                 return decision
         return outcome(decision["repositories"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
             readiness.result("scope_changed", "controller", "unknown", "controller state",
@@ -318,7 +319,48 @@ def startup(engine, *, requested=False, force_dry=False, provided=None):
     decision = enable(engine, provided, saved=None if requested else saved, expected=parked)
     if saved_live and not decision.get("ready"):
         parked_runners_alert(db)
+        refused_alert(db, decision)
+        if not requested and retryable(decision):
+            # Checks that could not run now (a probe pod held off by a finishing runner's pod quota, an unreachable
+            # API) may pass in a few minutes: the service retries the saved approval (Service, live-retry).
+            engine.live_retry = (saved, parked)
     return decision
+
+
+REFUSED = "live-refused"
+
+
+def blocking(decision):
+    return [check for check in decision["checks"] if check["required"] and check["status"] != "pass"]
+
+
+def retryable(decision):
+    """Whether only checks that could not be evaluated block. A definite failure needs the operator."""
+    rows = blocking(decision)
+    return bool(rows) and all(check["status"] == "unknown" for check in rows)
+
+
+def refused_alert(db, decision):
+    """Keep the refusal with the controller state: a container restart loses its log."""
+    rows = blocking(decision)
+    names = ", ".join(f"{row['check']} [{row['scope']}] {row['status']}" for row in rows[:8])
+    more = f" and {len(rows) - 8} more" if len(rows) > 8 else ""
+    then = ("The controller retries the saved approval every few minutes." if retryable(decision) else
+            "Run cipool readiness --configured on the controller and confirm live mode again.")
+    db.raise_alert(REFUSED, "controller",
+                   f"Saved live mode was refused at startup, so the controller runs dry. Blocking: {names}{more}. {then}")
+
+
+def retry(engine, saved, parked):
+    """Retry a saved approval refused at startup. Returns True when no further retry is useful: live mode is back,
+    the operator chose a mode since, or a check failed outright."""
+    db = engine.db
+    if db.get(INTENT) != parked:
+        return True
+    decision = enable(engine, None, saved=saved, expected=parked)
+    if decision.get("ready"):
+        return True
+    return not retryable(decision)
 
 
 def parked_runners_alert(db):

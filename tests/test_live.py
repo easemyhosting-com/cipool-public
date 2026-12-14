@@ -200,6 +200,90 @@ class LiveGateTests(unittest.TestCase):
         self.assertIsNone(live.startup(self.e))
         self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind=?", (live.PARKED,)))
 
+    def open_alert(self, kind):
+        row = self.db.one("SELECT detail FROM alerts WHERE kind=? AND resolved_at IS NULL", (kind,))
+        return row and row["detail"]
+
+    def test_restart_refused_only_by_unknown_checks_retries_until_live_returns(self):
+        """A runner holding the namespace quota at restart blocks the probe pod: unknown, not failed."""
+        self.assertTrue(self.decide()["ready"])
+        with patch.object(readiness, "report", return_value={"checks": [UNKNOWN]}):
+            self.assertFalse(live.startup(self.e)["ready"])
+        self.assertFalse(self.db.is_live())
+        saved, parked = self.e.live_retry
+        self.assertTrue(saved.startswith("approved:"))
+        self.assertIn("image_pull [box] unknown", self.open_alert(live.REFUSED))
+        self.assertIn("retries", self.open_alert(live.REFUSED))
+
+        with patch.object(readiness, "report", return_value={"checks": [UNKNOWN]}):
+            self.assertFalse(live.retry(self.e, saved, parked), "still unknown: keep retrying")
+        self.assertFalse(self.db.is_live())
+        with patch.object(readiness, "report", return_value={"checks": [PASS]}):
+            self.assertTrue(live.retry(self.e, saved, parked))
+        self.assertTrue(self.db.is_live())
+        self.assertTrue(live.active(self.cfg, self.db))
+        self.assertIsNone(self.open_alert(live.REFUSED))
+
+    def test_restart_refused_by_a_failed_check_does_not_retry(self):
+        self.assertTrue(self.decide()["ready"])
+        with patch.object(readiness, "report", return_value={"checks": [UNKNOWN, FAILED]}):
+            live.startup(self.e)
+        self.assertIsNone(self.e.live_retry)
+        self.assertIn("worker_rootless [box] fail", self.open_alert(live.REFUSED))
+        self.assertIn("confirm live mode again", self.open_alert(live.REFUSED))
+
+    def test_retry_stops_when_a_check_fails_or_the_operator_chooses_a_mode(self):
+        self.assertTrue(self.decide()["ready"])
+        with patch.object(readiness, "report", return_value={"checks": [UNKNOWN]}):
+            live.startup(self.e)
+        saved, parked = self.e.live_retry
+        with patch.object(readiness, "report", return_value={"checks": [FAILED]}):
+            self.assertTrue(live.retry(self.e, saved, parked))
+        self.assertFalse(self.db.is_live())
+
+        live.dry(self.db)
+        with patch.object(readiness, "report", side_effect=AssertionError("no probe after an operator choice")):
+            self.assertTrue(live.retry(self.e, saved, parked))
+        self.assertFalse(self.db.is_live())
+
+    def test_retry_never_revives_a_changed_scope(self):
+        self.assertTrue(self.decide()["ready"])
+        with patch.object(readiness, "report", return_value={"checks": [UNKNOWN]}):
+            live.startup(self.e)
+        saved, parked = self.e.live_retry
+        self.cfg["runner"]["network"] = "changed"
+        with patch.object(readiness, "report", return_value={"checks": [PASS]}):
+            self.assertTrue(live.retry(self.e, saved, parked))
+        self.assertFalse(self.db.is_live())
+
+    def test_requested_live_at_startup_is_not_retried(self):
+        with patch.object(readiness, "report", return_value={"checks": [UNKNOWN]}):
+            live.startup(self.e, requested=True, provided=PHRASE)
+        self.assertIsNone(self.e.live_retry)
+
+    def test_service_retries_in_the_background(self):
+        from cipool.engine import Service
+        self.assertTrue(self.decide()["ready"])
+        with patch.object(readiness, "report", return_value={"checks": [UNKNOWN]}):
+            live.startup(self.e)
+        self.cfg["live_retry_s"] = 0.01
+        service = Service(self.e, stop_grace_s=1)
+        with patch.object(readiness, "report", return_value={"checks": [PASS]}), \
+                patch.object(service, "_loop"), patch.object(service, "_watch"):
+            service.start()
+            retry = next(t for t in service.threads if t.name == "live-retry")
+            retry.join(5)
+        self.assertFalse(retry.is_alive())
+        self.assertTrue(self.db.is_live())
+        service.stop()
+
+    def test_live_retry_interval_is_validated(self):
+        from cipool.engine import validate_live_retry
+        for bad in (0, 59, 86_401, 1.5, "300", True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_live_retry(bad)
+        validate_live_retry(300)
+
 
 class ConfiguredReportTests(unittest.TestCase):
     def test_configured_cli_is_read_only_and_uses_same_report(self):

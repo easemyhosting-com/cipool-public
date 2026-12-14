@@ -13,6 +13,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `[readiness] workers = [...]` admits several workers in one live scope. Every listed worker must pass; the confirmation phrase lists them. `worker = "NAME"` still works.
 - `[readiness] repositories = [...]` admits several repositories in one live scope. Workers are probed once and each other repository gets the App and access checks; the phrase lists every repository, then every worker. A listed repository can be disabled and re-enabled without voiding the approval; one that was disabled when the approval was given needs a new readiness run and phrase once enabled. `repository = "OWNER/REPO"` and its saved approval still work.
 - `skills/cipool-onboard-repo`: onboard a project, switch it between the pool and hosted runners, and set per-project and total concurrency.
+- A saved live approval that startup refuses only because checks could not be evaluated (for example, a runner pod
+  still holding the namespace's pod quota) is retried every `live_retry_s` seconds (default 300) until it passes, a
+  check fails, the scope changes or the operator chooses a mode. Startup refusals open a `live-refused` alert naming
+  the blocking checks.
 
 ### Changed
 

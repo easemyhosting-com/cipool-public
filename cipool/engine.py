@@ -35,7 +35,7 @@ except ImportError:  # pragma: no cover
 
 DEFAULTS = {
     "fleet_labels": ["self-hosted", "fleet"],
-    "router_interval_s": 600, "loop_interval_s": 15, "discovery_interval_s": 300,
+    "router_interval_s": 600, "loop_interval_s": 15, "discovery_interval_s": 300, "live_retry_s": 300,
     "stuck_minutes": 15, "idle_timeout_s": 300, "spawn_grace_s": 120,
     "alert_after_failures": 3, "main_account": "", "self_hosted_counts_against_quota": False,
     "apply_sku_multipliers": True, "ntfy_url": "", "auto_enable_private": False,
@@ -97,6 +97,12 @@ def validate_stop_grace(value):
     """Docker Compose, systemd and Kubernetes each send SIGKILL after their own stop timeout; see DOCKER.md."""
     if type(value) is not int or not 0 <= value <= 600:
         raise ValueError("stop_grace_s must be a whole number from 0 to 600")
+
+
+def validate_live_retry(value):
+    """Each retry runs a full readiness check with a probe pod per worker, so not more often than once a minute."""
+    if type(value) is not int or not 60 <= value <= 86_400:
+        raise ValueError("live_retry_s must be a whole number from 60 to 86400")
 
 
 def validate_router_interval(value):
@@ -161,6 +167,8 @@ class Engine:
         validate_allowance(self.cfg.get("organization_allowance_minutes", DEFAULTS["organization_allowance_minutes"]))
         validate_router_interval(self.cfg.get("router_interval_s", DEFAULTS["router_interval_s"]))
         validate_stop_grace(self.cfg.get("stop_grace_s", DEFAULTS["stop_grace_s"]))
+        validate_live_retry(self.cfg.get("live_retry_s", DEFAULTS["live_retry_s"]))
+        self.live_retry = None  # (saved approval, parked intent) when startup refused it only for unknown checks
         self.run = run
         self.now = now or time.time
         self.router = Router(db, self.gh, self.cfg, self.notify, self.now, in_inventory=self._machine_in_inventory)
@@ -1966,6 +1974,23 @@ class Service:
             t.start(); self.threads.append(t)
         t = threading.Thread(target=self._watch, daemon=True, name="watchdog")
         t.start(); self.threads.append(t)
+        if getattr(self.e, "live_retry", None):
+            t = threading.Thread(target=self._live_retry, args=self.e.live_retry, daemon=True, name="live-retry")
+            t.start(); self.threads.append(t)
+
+    def _live_retry(self, saved, parked):
+        """Retry a saved live approval that startup refused only because checks could not be evaluated."""
+        from . import live
+        while not self.stop_ev.wait(self.e.cfg.get("live_retry_s", DEFAULTS["live_retry_s"])):
+            try:
+                done = live.retry(self.e, saved, parked)
+            except Exception as error:  # a retry must never end the service; the next one tries again
+                print(f"cipool: live retry failed: {type(error).__name__}", file=sys.stderr, flush=True)
+                continue
+            if done:
+                state = "restored" if self.e.db.is_live() else "not restored; see the live-refused alert"
+                print(f"cipool: saved live mode {state}", file=sys.stderr, flush=True)
+                return
 
     def stop(self):
         """Drain, then return the names of loops whose cycle was still running when the grace period ended.
