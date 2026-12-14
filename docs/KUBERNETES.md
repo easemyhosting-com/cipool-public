@@ -404,7 +404,16 @@ Differences from the Docker path:
 - `cipool maintain` skips Kubernetes workers; the cluster pulls and garbage-collects images.
 - CPU and memory headroom are not sampled; the requests above let the scheduler place pods sensibly.
 - If the controller restarts mid-job, the kubectl attach ends but the pod keeps running, as a Docker container
-  does when its client exits.
+  does when its client exits. Its pod still holds the namespace's pod quota, so the startup readiness probe reports
+  `unknown` and the controller starts dry; it retries the saved approval and returns to live mode after the pod ends
+  ([live mode and startup](REFERENCE.md#live-mode-and-startup)).
+- With `read_only_root`, a runner pod ends with status `Error` (exit code 2) after a successful job: on shutdown the
+  listener deletes its `.runner` and `.credentials` links in the read-only runner directory, which fails. The job's
+  result in GitHub is unaffected and CIPool does not count it as a failed launch. The listener replaces the entrypoint
+  (`exec`) so that no wrapper process keeps the JIT config, so the wrapper cannot correct the exit code.
+- Size runner `limits.cpu` for the node: a runner pod that may use most of a small node's CPUs can starve the
+  controller and the cluster's own components when they share that node. Give the controller a CPU request that
+  reflects its share.
 
 ### Runner hardening
 
