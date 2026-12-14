@@ -171,7 +171,7 @@ class ProbePods(unittest.TestCase):
 
     def test_privileged_spec_is_what_restricted_pod_security_refuses(self):
         worker = {**k8s.validate_worker("cluster-a", dict(SPEC)), "machine": "cluster-a"}
-        spec = k8s.privileged_overrides("cipool-readiness-p", worker, RUNNER)["spec"]
+        spec = k8s.privileged_overrides("cipool-readiness-p", "alice/api", worker, RUNNER)["spec"]
         self.assertTrue(spec["containers"][0]["securityContext"]["privileged"])
         self.assertFalse(spec["automountServiceAccountToken"], "a token rule alone must not explain the refusal")
         self.assertEqual(spec["securityContext"]["runAsUser"], 0)
@@ -227,6 +227,24 @@ class KubernetesProfile(unittest.TestCase):
         argv = next(a for a, _ in run.calls if "--rm" in a)
         overrides = json.loads(next(a for a in argv if a.startswith("--overrides="))[len("--overrides="):])
         self.assertEqual(overrides["spec"]["containers"][0]["imagePullPolicy"], "Always")
+
+    def test_negative_specimens_differ_from_the_runner_spec_in_one_field(self):
+        worker = {**k8s.validate_worker("cluster-a", dict(SPEC)), "machine": "cluster-a"}
+        runner = k8s.pod_overrides("p", "alice/api", worker, RUNNER)
+        token = k8s.token_overrides("p", "alice/api", worker, RUNNER)
+        self.assertEqual({**token["spec"], "automountServiceAccountToken": False}, runner["spec"])
+        self.assertEqual(token["metadata"], runner["metadata"])
+        privileged = k8s.privileged_overrides("p", "alice/api", worker, RUNNER)
+        self.assertEqual(privileged["metadata"], runner["metadata"])
+        self.assertEqual(privileged["spec"]["containers"][0]["command"], runner["spec"]["containers"][0]["command"])
+
+    def test_pod_subresources_in_other_namespaces_fail_access(self):
+        run = FakeKubectl()
+        run.namespace_rules = {"kube-system": MINIMAL_RULES[2:] + [
+            {"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"]}]}
+        rows = k8s_rows(run)
+        self.assertEqual(rows["k8s_access"]["status"], "fail")
+        self.assertIn("kube-system: pods/log", rows["k8s_access"]["reason"])
 
     def test_admission_accepts_the_unmodified_runner_spec(self):
         run = FakeKubectl()

@@ -426,11 +426,11 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
         pass  # The checks below still run; a held quota shows up as unknown.
     stem = f"cipool-readiness-{uuid4().hex[:10]}"
     try:
-        refused = backend.dry_run(stem + "-priv", kubernetes.privileged_overrides(stem + "-priv", backend.worker,
-                                                                                  runner))
+        refused = backend.dry_run(stem + "-priv", kubernetes.privileged_overrides(stem + "-priv", repo,
+                                                                                  backend.worker, runner))
         # The unmodified runner pod spec (its deadline, command and labels), as dispatch would launch it.
         accepted = backend.dry_run(stem + "-ok", kubernetes.pod_overrides(stem + "-ok", repo, backend.worker, runner))
-        token = backend.dry_run(stem + "-sa", kubernetes.token_overrides(stem + "-sa", backend.worker, runner))
+        token = backend.dry_run(stem + "-sa", kubernetes.token_overrides(stem + "-sa", repo, backend.worker, runner))
 
         def text(response):
             return f"{response.stderr or ''} {response.stdout or ''}".lower()

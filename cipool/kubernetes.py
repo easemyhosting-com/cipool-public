@@ -441,8 +441,9 @@ class KubernetesBackend(WorkerBackend):
             rules, incomplete = self.access_rules(namespace)
             extra = [p for p in access_problems(rules, incomplete) if not p.startswith("missing ")]
             found.extend(f"{namespace}: {p}" for p in extra)
-            found.extend(f"{namespace}: pods" for rule in rules if isinstance(rule, dict)
-                         and "pods" in (rule.get("resources") or []))
+            # Outside the runner namespace no pod access at all is expected, subresources (log, attach) included.
+            found.extend(f"{namespace}: {resource}" for rule in rules if isinstance(rule, dict)
+                         for resource in rule.get("resources") or [] if str(resource).split("/")[0] == "pods")
         return sorted(set(found))
 
     def dry_run(self, name, overrides):
@@ -504,20 +505,24 @@ def readiness_overrides(name, worker, runner_cfg, command, repo=""):
     return spec
 
 
-def privileged_overrides(name, worker, runner_cfg):
-    """A pod that restricted Pod Security must refuse: privileged, root and privilege escalation allowed."""
-    # Only the security context differs from the runner pod: the token stays unmounted, so a refusal cannot come from
-    # the separate service-account-token rule (token_overrides checks that one).
-    spec = readiness_overrides(name, worker, runner_cfg, ["true"])
+def privileged_overrides(name, repo, worker, runner_cfg):
+    """A pod that restricted Pod Security must refuse: privileged, root and privilege escalation allowed.
+
+    It is the unmodified runner pod with only the security context changed, so a refusal comes from that context.
+    """
+    spec = pod_overrides(name, repo, worker, runner_cfg)
     spec["spec"]["securityContext"] = {"runAsNonRoot": False, "runAsUser": 0}
     spec["spec"]["containers"][0]["securityContext"] = {"privileged": True, "allowPrivilegeEscalation": True,
                                                         "runAsNonRoot": False, "runAsUser": 0}
     return spec
 
 
-def token_overrides(name, worker, runner_cfg):
-    """A pod restricted Pod Security allows but the CIPool runner pod policy refuses: it mounts a service account token."""
-    spec = readiness_overrides(name, worker, runner_cfg, ["true"])
+def token_overrides(name, repo, worker, runner_cfg):
+    """A pod restricted Pod Security allows but the CIPool runner pod policy refuses: it mounts a service account token.
+
+    It is the unmodified runner pod with only automountServiceAccountToken changed, so a refusal comes from that rule.
+    """
+    spec = pod_overrides(name, repo, worker, runner_cfg)
     spec["spec"]["automountServiceAccountToken"] = True
     return spec
 
