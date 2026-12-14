@@ -122,6 +122,24 @@ class AccessRules(unittest.TestCase):
         self.assertIn("the API marked the rules review incomplete", k8s.access_problems(MINIMAL_RULES, True))
 
 
+class ProbeResources(unittest.TestCase):
+    def test_readiness_probes_with_the_resources_dispatch_uses(self):
+        cfg = {"runner": dict(RUNNER, memory="1g", cpus="1"), "discovery_interval_s": 300,
+               "placement": {"enabled": True, "cpus_per_runner": 2.0, "memory_mib_per_runner": 4096,
+                             "reserve_cpus": 0.25, "reserve_memory_mib": 512}}
+        run = FakeKubectl()
+        with patch.object(readiness, "github_checks", return_value=[]), \
+                patch.object(readiness, "tailscale_check", return_value=readiness.result(
+                    "tailscale_version", "controller", "not_applicable", "t", "t", required=False)):
+            readiness.report(cfg, "alice/api", "cluster-a", {}, machine(), probe_worker=True,
+                             egress_targets=egress.targets_from_args(TARGET_ARGS), run=run)
+        argv = next(a for a, _ in run.calls if "--rm" in a)
+        overrides = json.loads(next(a for a in argv if a.startswith("--overrides="))[len("--overrides="):])
+        self.assertEqual(overrides["spec"]["containers"][0]["resources"]["limits"]["memory"], "4096Mi")
+        from cipool import capacity
+        self.assertEqual(capacity.dispatch_runner(cfg["runner"], capacity.limits(cfg["placement"]))["memory"], "4096m")
+
+
 class ProbePods(unittest.TestCase):
     def test_probe_pod_is_the_runner_pod_with_a_probe_command_and_no_runner_identity(self):
         worker = {**k8s.validate_worker("cluster-a", dict(SPEC)), "machine": "cluster-a"}
@@ -144,7 +162,7 @@ class ProbePods(unittest.TestCase):
         worker = {**k8s.validate_worker("cluster-a", dict(SPEC)), "machine": "cluster-a"}
         spec = k8s.privileged_overrides("cipool-readiness-p", worker, RUNNER)["spec"]
         self.assertTrue(spec["containers"][0]["securityContext"]["privileged"])
-        self.assertTrue(spec["automountServiceAccountToken"])
+        self.assertFalse(spec["automountServiceAccountToken"], "a token rule alone must not explain the refusal")
         self.assertEqual(spec["securityContext"]["runAsUser"], 0)
 
 
@@ -335,10 +353,22 @@ class MultiWorkerScope(unittest.TestCase):
         self.assertEqual(rows[("worker_admission", "box")], "pass")
         self.assertEqual(rows[("worker_admission", "box2")], "fail")
 
-    def test_approval_is_bound_to_each_workers_backend(self):
+    def test_stamp_covers_each_workers_backend(self):
         before = live.stamp(self.cfg, self.db.q)
         self.db.x("UPDATE machines SET backend='{\"namespace\":\"other\"}' WHERE name='box2'")
         self.assertNotEqual(live.stamp(self.cfg, self.db.q), before)
+
+    def test_backend_changed_during_readiness_is_not_approved(self):
+        """The probes ran against one namespace; if a worker's backend changes before approval, live stays off."""
+        def probe_then_change(cfg, repo, worker, stored, machine, **kwargs):
+            if worker == "box2":
+                self.db.x("UPDATE machines SET backend='{\"namespace\":\"other\"}' WHERE name='box2'")
+            return {"profile": "kubernetes-namespace",
+                    "checks": [readiness.result("image_pull", worker, "pass", "s", "s")]}
+        with patch.object(readiness, "report", side_effect=probe_then_change):
+            decision = live.enable(self.e, "GO LIVE alice/api box box2")
+        self.assertFalse(self.db.is_live())
+        self.assertEqual({c["check"]: c["status"] for c in decision["checks"]}.get("scope_changed"), "unknown")
 
 
 if __name__ == "__main__":

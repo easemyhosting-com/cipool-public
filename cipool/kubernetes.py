@@ -479,9 +479,10 @@ def readiness_overrides(name, worker, runner_cfg, command):
 
 
 def privileged_overrides(name, worker, runner_cfg):
-    """A pod that restricted Pod Security must refuse: privileged, root, escalation allowed, a service account token."""
+    """A pod that restricted Pod Security must refuse: privileged, root and privilege escalation allowed."""
+    # Only the security context differs from the runner pod: the token stays unmounted, so a refusal cannot come from
+    # the separate service-account-token rule (token_overrides checks that one).
     spec = readiness_overrides(name, worker, runner_cfg, ["true"])
-    spec["spec"]["automountServiceAccountToken"] = True
     spec["spec"]["securityContext"] = {"runAsNonRoot": False, "runAsUser": 0}
     spec["spec"]["containers"][0]["securityContext"] = {"privileged": True, "allowPrivilegeEscalation": True,
                                                         "runAsNonRoot": False, "runAsUser": 0}

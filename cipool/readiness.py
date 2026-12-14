@@ -12,7 +12,7 @@ from contextlib import closing, contextmanager
 
 from uuid import uuid4
 
-from . import egress
+from . import capacity, egress
 from . import kubernetes
 from .appauth import AppAuth, GITHUB_LOGIN, app_manifest
 from .db import default_home
@@ -486,7 +486,11 @@ def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, 
     now = clock()
     app = AppAuth() if app is None else app
     tokens = TokenProvider() if tokens is None else tokens
-    runner = cfg["runner"]
+    try:
+        # The resources a launched runner gets, not the raw [runner] table.
+        runner = capacity.dispatch_runner(cfg["runner"], capacity.limits(cfg.get("placement", {})))
+    except (ValueError, KeyError, TypeError):
+        runner = cfg["runner"]
     try:
         validate_runner_config(runner)
     except ValueError as error:

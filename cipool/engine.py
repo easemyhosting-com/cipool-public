@@ -877,10 +877,7 @@ class Engine:
         try:
             jit, rid = self.gh.jit_config(owner, repo, name, labels, allow=can_start_reserved_runner)
             self.db.x("UPDATE runners SET runner_id=? WHERE name=?", (rid, name))
-            runner_cfg = self.cfg["runner"].copy()
-            if self.placement_budget is not None:
-                cpu, memory = self.placement_budget[:2]
-                runner_cfg.update(cpus=cpu, memory=f"{memory}m")
+            runner_cfg = capacity.dispatch_runner(self.cfg["runner"], self.placement_budget)
             if not can_start_reserved_runner():
                 # The executor is never called: keep the slot for cleanup, but this row cannot produce a runner.
                 self._mark_never_launched(name)
