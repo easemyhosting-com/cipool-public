@@ -38,7 +38,7 @@ reserve_memory_mib = 512
 # cipool's default image is built from runner/ and published by the runner-image workflow; pin the digest printed
 # in that workflow's summary (docs/DOCKER.md#runner-image). For that image set uid = 1001 and gid = 1001, its
 # non-root `runner` user. Workers pull it from GHCR, which needs a pull login unless the package is public.
-image = ""                       # ghcr.io/OWNER/cipool-runner@sha256:<digest>, or registry.example/runner@sha256:<digest>
+image = ""                       # ghcr.io/OWNER/REPOSITORY-runner@sha256:<digest>, or registry.example/runner@sha256:<digest>
 entrypoint = ""                  # /usr/local/bin/cipool-runner
 uid = 1000                       # 1001 for cipool's runner image
 gid = 1000                       # 1001 for cipool's runner image
