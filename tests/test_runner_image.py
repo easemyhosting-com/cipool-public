@@ -183,8 +183,11 @@ class BuildFiles(unittest.TestCase):
             self.assertRegex(ref, r"^[\w.-]+/[\w./-]+@[0-9a-f]{40}$", f"{ref} is not pinned to a commit")
         self.assertRegex(workflow, r"(?m)^permissions:\n  contents: read\n")
         self.assertEqual(workflow.count("packages: write"), 1)
-        self.assertNotRegex(workflow, r"ghcr\.io/(?!\$\(printf '%s' \"\$OWNER\"|actions/|<repository owner>/)",
-                            "push only to the repository owner's namespace")
+        self.assertIn("REPOSITORY: ${{ github.repository }}", workflow)
+        self.assertIn('image="ghcr.io/$(printf \'%s\' "$REPOSITORY" | tr \'[:upper:]\' \'[:lower:]\')-runner"', workflow)
+        self.assertIn("org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}", workflow)
+        self.assertNotRegex(workflow, r"ghcr\.io/(?!\$\(printf '%s' \"\$REPOSITORY\"|actions/|<repository owner>/)",
+                            "push only to the source repository's own runner package")
         self.assertIn("runner/test/smoke.sh", workflow)
 
 
