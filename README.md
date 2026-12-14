@@ -31,8 +31,10 @@ Current limits:
   Managed Users. The CLI and dashboard report either the invitation or the access CIPool verified. A direct grant
   confirms only that the recipient now has the approved role, which can predate the request. Dry run has been verified on real GitHub accounts and
   Linux workers. Invitation and direct-grant behavior is simulated only and still needs a disposable GitHub fixture.
-- **The first live profile is gated.** It requires one approved private repository, one rootless Linux Docker worker,
-  fresh readiness evidence and explicit owner-approved confirmation. Registry pull evidence is still unavailable.
+- **Live mode is gated.** It requires one approved private repository, the approved workers (rootless Linux Docker
+  or Kubernetes namespaces), fresh readiness evidence for every worker and explicit owner-approved confirmation.
+  Kubernetes workers prove least-privilege access, Pod Security admission, an image pull and egress isolation from a
+  short probe pod; Docker workers still have no registry pull evidence. The Kubernetes profile is simulated only.
   Earlier canaries ran private ARM64 jobs on two K3s workers and one rootless Docker worker.
   Hosted fallback and drain during an active job still need end-to-end verification. [Live canary guide](docs/guides/going-live.md)
 - **Personal accounts and organizations.** Personal accounts are verified in dry run. Organization support is

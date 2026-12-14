@@ -10,7 +10,10 @@ import sys
 import time
 from contextlib import closing, contextmanager
 
-from . import egress
+from uuid import uuid4
+
+from . import capacity, egress
+from . import kubernetes
 from .appauth import AppAuth, GITHUB_LOGIN, app_manifest
 from .db import default_home
 from .github import GHError, TokenProvider
@@ -370,12 +373,129 @@ def tailscale_check(required, run, now):
                   now, required=required)
 
 
+DOCKER_PROFILE = "rootless-linux-docker"
+KUBERNETES_PROFILE = "kubernetes-namespace"
+K8S_UNPROBED = "Use --probe-worker to check the namespace with the worker's own kubeconfig."
+
+
+def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_targets=None, run=_run, repo=""):
+    """Evidence that a Kubernetes namespace worker isolates runner pods like the rootless Docker profile does.
+
+    Every check uses the worker's own credential. Apart from one short probe pod (pinned image, runner security
+    context, deleted on exit) nothing is created: admission is checked with server-side dry runs.
+    """
+    names = ("worker_connection", "k8s_access", "k8s_admission", "image_pull", "egress")
+    try:
+        backend = kubernetes.KubernetesBackend(machine, runner, run=lambda argv, **kw: worker_run(run, argv, **kw))
+    except (ValueError, KeyError):
+        backend = None
+    if backend is None or not probe:
+        reason = K8S_UNPROBED if backend is not None else "Select a configured Kubernetes worker in the current inventory."
+        for name in names:
+            yield result(name, worker, "unknown", "worker kubeconfig", reason)
+        return
+    try:
+        connection = backend.check_connection()
+    except PROBE_ERRORS:
+        connection = "unreachable"
+    connected = connection == "ready"
+    yield result("worker_connection", worker, "pass" if connected else "fail" if connection == "worker_access"
+                 else "unknown", "kubectl auth can-i with the worker kubeconfig",
+                 "The worker credential can create and attach pods in its namespace." if connected else
+                 "Check the kubeconfig, the API server's reachability and the pod create/attach grants.", clock())
+    if not connected:
+        for name in names[1:]:
+            yield result(name, worker, "unknown", "worker kubeconfig",
+                         "Verify the worker connection before checking the namespace.")
+        return
+
+    try:
+        problems = kubernetes.access_problems(*backend.access_rules()) + backend.cluster_grants()
+        status = "fail" if problems else "pass"
+        reason = ("The credential is limited to runner pods in this namespace, with no cluster-wide grants and none "
+                  "in default or kube-system." if not problems else
+                  "Grant only pod create/get/list/watch/delete and pods/attach in the runner namespace; found: "
+                  + "; ".join(problems[:6]))
+    except (*PROBE_ERRORS, RuntimeError):
+        status, reason = "unknown", "The SelfSubjectRulesReview did not answer. Retry when the API is reachable."
+    yield result("k8s_access", worker, status, "SelfSubjectRulesReview in the runner namespace", reason, clock())
+
+    try:
+        backend.remove_stale_probes(clock())  # a leftover probe would hold the quota the dry runs and probe need
+    except (*PROBE_ERRORS, RuntimeError):
+        pass  # The checks below still run; a held quota shows up as unknown.
+    stem = f"cipool-readiness-{uuid4().hex[:10]}"
+    try:
+        refused = backend.dry_run(stem + "-priv", kubernetes.privileged_overrides(stem + "-priv", repo,
+                                                                                  backend.worker, runner))
+        # The unmodified runner pod spec (its deadline, command and labels), as dispatch would launch it.
+        accepted = backend.dry_run(stem + "-ok", kubernetes.pod_overrides(stem + "-ok", repo, backend.worker, runner))
+        token = backend.dry_run(stem + "-sa", kubernetes.token_overrides(stem + "-sa", repo, backend.worker, runner))
+
+        def text(response):
+            return f"{response.stderr or ''} {response.stdout or ''}".lower()
+
+        def denied(response, marker):
+            # Each specimen must be refused by its own control; a quota or other 403 proves nothing about policy.
+            return response.returncode != 0 and marker in text(response) and "exceeded quota" not in text(response)
+        quota = any("exceeded quota" in text(r) for r in (refused, token, accepted))
+        if denied(refused, "podsecurity") and denied(token, "validatingadmissionpolicy") and accepted.returncode == 0:
+            status, reason = "pass", ("Admission refused a privileged root pod and a pod with a service account "
+                                      "token, and accepted the runner pod spec (server-side dry runs).")
+        elif refused.returncode == 0:
+            status, reason = "fail", ("The namespace admitted a privileged root pod. Enforce restricted Pod Security "
+                                      "and the runner pod policy on it.")
+        elif token.returncode == 0:
+            status, reason = "fail", ("The namespace admitted a pod with a service account token. Bind the CIPool "
+                                      "runner pod policy to this namespace.")
+        elif quota:
+            status, reason = "unknown", "The pod quota is in use. Retry when no runner pod is running."
+        else:
+            status, reason = "unknown", "Admission did not refuse the privileged pod for a policy reason, or refused the runner pod."
+    except (*PROBE_ERRORS, RuntimeError):
+        status, reason = "unknown", "The server-side dry runs did not complete."
+    yield result("k8s_admission", worker, status, "server-side dry runs with the worker kubeconfig", reason, clock())
+
+    if not image_ok:
+        for name in names[3:]:
+            yield result(name, worker, "unknown", "runner configuration", "Configure a pinned runner image first.")
+        return
+    name = stem + "-probe"
+    overrides = kubernetes.readiness_overrides(name, backend.worker, runner, [egress.NODE, "-e", egress.PROBE], repo)
+
+    def launch(stdin):
+        try:
+            return backend.probe(name, overrides, stdin)
+        except PROBE_ERRORS:
+            return None
+
+    status, reason, rows = egress.checks(None, runner, egress_targets or {}, launch=launch)
+    checked_at = clock()
+    pulled = bool(rows)
+    yield result("image_pull", worker, "pass" if pulled else "unknown", "readiness pod from the pinned digest",
+                 "A pod pulled and ran the configured digest on this worker's cluster." if pulled else
+                 "The probe pod did not run. Check image pull access, the pod quota and the node architecture.",
+                 checked_at)
+    if egress_targets is None:
+        yield result("egress", worker, "unknown", egress.SOURCE,
+                     "Use --probe-egress with approved listening fixtures to check isolation.", checked_at)
+        return
+    yield result("egress", worker, status, egress.SOURCE, reason, checked_at)
+    for category, family, outcome, detail in rows:
+        yield result(f"egress_{category}_ipv{family}", worker, outcome, egress.SOURCE, detail, checked_at,
+                     required=False)
+
+
 def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, probe_github=False,
            min_free_gib=5, egress_targets=None, run=_run, clock=time.time, app=None, tokens=None):
     now = clock()
     app = AppAuth() if app is None else app
     tokens = TokenProvider() if tokens is None else tokens
-    runner = cfg["runner"]
+    try:
+        # The resources a launched runner gets, not the raw [runner] table.
+        runner = capacity.dispatch_runner(cfg["runner"], capacity.limits(cfg.get("placement", {})))
+    except (ValueError, KeyError, TypeError):
+        runner = cfg["runner"]
     try:
         validate_runner_config(runner)
     except ValueError as error:
@@ -384,11 +504,17 @@ def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, 
         image = result("runner_config", "controller", "configured", "runner configuration",
                        "The runner has a digest pin, non-root user and the CIPool entrypoint.", required=False)
     checks = [image, *github_checks(repo_name, stored_repo, now, cfg["discovery_interval_s"] * 3, app, tokens, probe_github)]
-    executor = worker_executor(machine, cfg, run)
-    checks.extend(worker_checks(worker, machine, executor, runner, image["status"] == "configured", probe_worker,
-                                min_free_gib, clock, egress_targets))
+    if machine.get("kind") == kubernetes.KIND:
+        profile = KUBERNETES_PROFILE
+        checks.extend(kubernetes_checks(worker, machine, runner, image["status"] == "configured", probe_worker,
+                                        clock, egress_targets, run, repo_name))
+    else:
+        profile = DOCKER_PROFILE
+        executor = worker_executor(machine, cfg, run)
+        checks.extend(worker_checks(worker, machine, executor, runner, image["status"] == "configured", probe_worker,
+                                    min_free_gib, clock, egress_targets))
     checks.append(tailscale_check(machine.get("kind") == "ssh", run, clock()))
-    return {"profile": "rootless-linux-docker", "repository": repo_name, "worker": worker, "checked_at": now,
+    return {"profile": profile, "repository": repo_name, "worker": worker, "checked_at": now,
             "ready": passed(checks), "checks": checks}
 
 

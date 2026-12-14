@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- `kubernetes-namespace` readiness profile for `[kubernetes_workers]`: least-privilege access through a SelfSubjectRulesReview, Pod Security admission through server-side dry runs, and an image pull and egress probe from one short pod built from the runner spec. Live mode can now admit Kubernetes namespace workers.
+- `[readiness] workers = [...]` admits several workers in one live scope. Every listed worker must pass; the confirmation phrase lists them. `worker = "NAME"` still works.
+
 ### Changed
 
 - The runner image workflow publishes to `ghcr.io/OWNER/REPOSITORY-runner`, the source repository's own package, like the controller image. Existing deployments keep their pinned digest until they repin.

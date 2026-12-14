@@ -72,7 +72,7 @@ Everything in the dashboard is also in the CLI:
 | `repo OWNER/REPO --enable --priority 0-9 --max-slots N --verify-workflow\|--revoke-workflow` | Repos in the pool (9 is served first) |
 | `owner NAME --allowance N --reserve N --hysteresis N` | Billing per account (dashboard API also accepts `usage_mode`: `auto` or `estimate`) |
 | `router [--apply] [--owner X] [--repo Y]` | Preview routing, or reconcile a full repo name with `--apply` while in live mode |
-| `readiness --repo OWNER/REPO --worker NAME` | Report evidence for one rootless Linux Docker worker and repository |
+| `readiness --repo OWNER/REPO --worker NAME` | Report evidence for one worker (rootless Linux Docker or Kubernetes namespace) and repository |
 | `readiness --configured` | Evaluate the configured live profile with the same required checks as a live request |
 | `queue` | Show jobs, their IDs, priority, and assigned runner when known |
 | `prioritize JOB_ID [--undo]` | Move a queued pool request up the provisioning order for up to an hour |
@@ -188,16 +188,20 @@ reports the status by category and IP version without printing fixture addresses
 attempts and this public TLS endpoint. Check other ports, protocols and services required by your canary.
 
 The report includes each check's scope, source and observation time when available. Required failed, stale or
-unknown evidence makes it exit 1. Complete passing evidence exits 0. Use `--json` for automation. Fresh registry
-pull evidence is still unavailable to the report, so the current report remains incomplete even when the
-available checks pass. The egress probe does not pull its image or register a runner. The command makes no routing,
+unknown evidence makes it exit 1. Complete passing evidence exits 0. Use `--json` for automation. For Docker
+workers, fresh registry pull evidence is still unavailable, so their report remains incomplete even when the
+available checks pass; the Docker egress probe does not pull its image. For Kubernetes workers the probe pod uses
+`imagePullPolicy: Always`, so a passing `image_pull` shows the node fetched the digest from the registry. Neither
+probe registers a runner. The command makes no routing,
 mode, permission or admission changes. See the [canary checklist](ROADMAP.md#phase-1--one-owner-approved-live-canary)
 for real worker verification and approval.
 
 ### Live mode and startup
 
-Configure one private repository and one rootless Linux Docker worker in the controller's config. Copy the
-appropriate approved listening fixtures into the private configuration. These addresses are examples.
+Configure one private repository and the approved workers in the controller's config: `worker = "NAME"` for one,
+or `workers = ["A", "B"]` (up to 8) for several. Each worker gets the readiness profile for its kind: rootless Linux
+Docker for SSH and local workers, `kubernetes-namespace` for `[kubernetes_workers]`. Copy the appropriate approved
+listening fixtures into the private configuration. These addresses are examples.
 
 ```toml
 [readiness]
@@ -216,12 +220,28 @@ egress_targets = [
 It also checks that the repository and its owner are enabled, the private repository is accessible and its
 workflow is marked trusted, the worker is enabled with slots and permits the repository, and other
 repositories and workers are disabled. Set `auto_enable_private = false`. The report changes no settings,
-admission or routing. Keep the controller in dry run while the required `image_pull` check has no evidence source.
+admission or routing. For Docker workers, keep the controller in dry run while the required `image_pull` check has
+no evidence source.
+
+The `kubernetes-namespace` profile uses the credential runners are launched with: the worker's kubeconfig, or the
+controller's ServiceAccount with `in_cluster = true`. All five checks are required: `worker_connection` (pod create
+and attach), `k8s_access` (a SelfSubjectRulesReview grants nothing beyond pods and pods/attach in the namespace, and
+nothing cluster-wide or in `default` or `kube-system`), `k8s_admission` (server-side dry runs: Pod Security refuses
+a privileged root pod, the CIPool runner pod policy refuses a pod that mounts a service account token, and the
+unmodified runner pod spec, with its configured deadline, is accepted; a quota or other refusal is unknown), `image_pull` and `egress`. On a multi-node
+cluster the probe pod's evidence covers the node it ran on. The last two come from one short probe
+pod built from the runner pod spec, labels and pinned digest (`imagePullPolicy: Always`). It runs the same egress
+probe as Docker workers, adds the `cipool.readiness` label so the reaper ignores it, and `kubectl run --rm` deletes it on exit.
+`activeDeadlineSeconds` 180 stops it if kubectl is interrupted; the periodic namespace audit and the next probe
+delete any probe pod older than its deadline plus two minutes. A
+running runner pod can hold the namespace's pod quota; then admission and the probe report unknown, so retry later.
+With `workers`, every listed worker must pass and every other worker and repository must be disabled.
 Verify billing access, the runner's supported version and stdin contract, and the rollback plan as part of
 the separate [owner approval checklist](guides/going-live.md#before-you-start).
 
 With owner approval and all required checks passing, use
-`cipool mode live --confirm-live 'GO LIVE OWNER/CANARY WORKER'` or type the same phrase in Settings.
+`cipool mode live --confirm-live 'GO LIVE OWNER/CANARY WORKER'` or type the same phrase in Settings. With
+`workers`, the phrase lists them in configured order: `GO LIVE OWNER/CANARY A B`.
 Both HTTP mode routes accept `{"live":true,"confirmation":"GO LIVE OWNER/CANARY WORKER"}` with the
 `X-CiPool: 1` header. HTTP 409 includes the readiness report if live mode is refused.
 Keep the scope and runner configuration identical in the CLI and running controller.

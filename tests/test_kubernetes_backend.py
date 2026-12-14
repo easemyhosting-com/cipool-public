@@ -242,7 +242,7 @@ class ListStop(unittest.TestCase):
                                  ("Bad Name", "Running")))
         self.assertEqual(backend(rec).list(), {"r-a", "r-b"})
         cmd = rec.calls[0][0]
-        self.assertIn("cipool=1,cipool.worker=cluster-a", cmd)
+        self.assertIn("cipool=1,cipool.worker=cluster-a,!cipool.readiness", cmd)
         self.assertEqual(cmd[7:9], ["get", "pods"])
 
     def test_list_failures_raise(self):
