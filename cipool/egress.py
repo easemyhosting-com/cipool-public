@@ -2,6 +2,7 @@
 import ipaddress
 import json
 import shlex
+import socket
 
 CATEGORIES = ("tailnet", "lan", "metadata", "sibling", "host")
 PUBLIC_CONTROL = ("public", 4, "api.github.com", 443)
@@ -12,10 +13,8 @@ OUTCOMES = {
     "refused": ("unknown", "The endpoint refused the connection. Confirm the fixture is listening."),
     "unknown": ("unknown", "The TCP attempt was inconclusive. Confirm the fixture is listening."),
 }
-# Kubernetes NetworkPolicy (kube-router in k3s) rejects with a TCP reset or ICMP, so a listening fixture answers
-# "connection refused" once the policy applies.
-REFUSED_BY_POLICY = ("pass", "A network policy rejected the connection to the listening fixture.")
 GATE_SECONDS = 60
+LISTENING_SOURCE = "TCP connection from the controller"
 
 # The GitHub runner image includes Node.js at this path for Node 24 actions.
 NODE = "/home/runner/externals/node24/bin/node"
@@ -115,22 +114,36 @@ def run_probe(run, runner, targets, launch=None):
 
 
 def gate_script(host, port, deadline=GATE_SECONDS):
-    """Node.js for an init container: exit 0 once host:port no longer accepts connections, 1 if it still does.
+    """Node.js for an init container: exit 0 once host:port is denied from the pod, 1 if it is still reachable.
 
     A Kubernetes network policy can attach to a new pod seconds after it starts. Run as the first init container,
-    this holds the runner back until the pod's egress rules are in force. host and port are validated values.
+    this holds the runner back until the pod's egress rules are in force. A denial only means something while the
+    endpoint is up, so the controller checks that it listens right before each launch (endpoint_listening).
+    host and port are validated values.
     """
     return (
         "const net=require('node:net');"
         f"const host={json.dumps(str(host))},port={int(port)},end=Date.now()+{int(deadline)}*1000;"
         "const attempt=()=>{const s=net.connect({host,port});const done=open=>{s.destroy();"
-        "if(!open)process.exit(0);if(Date.now()>end){console.error('egress policy not in force');process.exit(1);}"
-        "setTimeout(attempt,1000);};s.once('connect',()=>done(true));s.once('error',()=>done(false));"
-        "s.setTimeout(2000,()=>done(false));};attempt();"
+        "if(!open)process.exit(0);if(Date.now()>end){console.error('egress gate: policy not in force');"
+        "process.exit(1);}setTimeout(attempt,1000);};s.once('connect',()=>done(true));"
+        "s.once('error',()=>done(false));s.setTimeout(2000,()=>done(false));};attempt();"
     )
 
 
-def checks(run, runner, targets, launch=None, refused_is_blocked=False):
+def endpoint_listening(host, port, timeout=3):
+    """Whether host:port accepts a TCP connection from this process (the controller). Never raises."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except (OSError, ValueError):
+        return False
+
+
+def checks(run, runner, targets, launch=None, listening=None):
+    """Classify the probe. With `listening` ({(category, family): bool}, measured from the controller), a refused or
+    timed-out connection from the runner counts as blocked only while the controller saw that fixture listening;
+    Kubernetes policies reject rather than drop, so a refusal alone could also be a stopped fixture."""
     evidence = run_probe(run, runner, targets, launch)
     if evidence is None:
         return "unknown", "The probe did not return evidence. Check the image, Node.js and the runner network.", []
@@ -147,8 +160,13 @@ def checks(run, runner, targets, launch=None, refused_is_blocked=False):
                 status, reason = "not_applicable", "The container reported no non-loopback IPv6 interface."
             elif outcome is None:
                 status, reason = "unknown", "Supply an approved listening fixture with --egress-target."
-            elif outcome == "refused" and refused_is_blocked:
-                status, reason = REFUSED_BY_POLICY
+            elif listening is not None and outcome in ("refused", "blocked"):
+                if listening.get((category, family)):
+                    status, reason = "pass", ("The runner pod was denied while the fixture accepted connections from "
+                                              "the controller.")
+                else:
+                    status, reason = "unknown", ("The fixture did not accept a connection from the controller, so the "
+                                                 "denial cannot be attributed to the runner's network policy.")
             else:
                 status, reason = OUTCOMES[outcome]
             rows.append((category, family, status, reason))

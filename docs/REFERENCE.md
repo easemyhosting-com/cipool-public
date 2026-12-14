@@ -228,13 +228,16 @@ controller's ServiceAccount with `in_cluster = true`. All six checks are require
 and attach), `k8s_access` (a SelfSubjectRulesReview grants nothing beyond pods and pods/attach in the namespace, and
 nothing cluster-wide or in `default` or `kube-system`), `k8s_admission` (server-side dry runs: Pod Security refuses
 a privileged root pod, the CIPool runner pod policy refuses a pod that mounts a service account token, and the
-unmodified runner pod spec, with its configured deadline, is accepted; a quota or other refusal is unknown), `k8s_egress_gate`
-(the worker sets `egress_gate` to one of the egress fixtures), `image_pull` and `egress`. A NetworkPolicy can attach to
-a new pod seconds after it starts (k3s's embedded controller does), so with `egress_gate` every runner pod gets an
-init container from the runner image that waits up to 60 seconds until that listening fixture is refused, then lets
-the runner start; if the fixture still answers, the pod fails before any job runs. The Kubernetes egress probe runs
-after the gate and counts a refused connection to a listening fixture as blocked (policies reject rather than drop);
-Docker workers still treat a refusal as inconclusive. Link-local IPv6 addresses do not count as IPv6 connectivity. On a multi-node
+unmodified runner pod spec, with its configured deadline, is accepted; a quota or other refusal is unknown), `k8s_egress_gate` (the
+worker sets `egress_gate` and that endpoint accepts connections from the controller), `image_pull` and `egress`. A
+NetworkPolicy can attach to a new pod seconds after it starts (k3s's embedded controller does, sometimes before the
+container starts and sometimes after), so with `egress_gate` every runner pod gets an init container from the runner
+image that waits up to 60 seconds until the gate endpoint is denied from inside the pod, then lets the runner start;
+if it is still reachable, the pod fails before any job runs. A denial only shows the policy while the endpoint is up,
+so the controller connects to it right before each launch and refuses the launch if it does not listen. The probe
+pod includes the gate, like a runner. A prohibited fixture passes when the pod is denied (refused or timed out) and
+the controller saw that fixture listening; policies reject rather than drop, so a refusal alone could be a stopped
+fixture. Docker workers still treat a refusal as inconclusive. Link-local IPv6 addresses do not count as IPv6. On a multi-node
 cluster the probe pod's evidence covers the node it ran on. The last two come from one short probe
 pod built from the runner pod spec, labels and pinned digest (`imagePullPolicy: Always`). It runs the same egress
 probe as Docker workers, adds the `cipool.readiness` label so the reaper ignores it, and `kubectl run --rm` deletes it on exit.

@@ -143,7 +143,10 @@ listing excludes so the reaper never adopts it, and it is deleted on exit with a
 bound. **Startup window (found 2026-12-14 on both K3s clusters).** A runner pod reached every prohibited fixture (tailnet,
 VCN, instance metadata, the in-cluster API, the kubelet) at start, and was refused 15 seconds later: k3s's embedded
 NetworkPolicy controller attaches rules after the pod starts. `egress_gate` closes the window with an init container
-that waits until a listening fixture is refused; readiness requires it. Without it, a job step that runs early could
+that waits until the gate endpoint is denied from inside the pod; the controller checks the endpoint listens before
+each launch (a stopped endpoint would also refuse) and refuses the launch otherwise. Readiness requires the gate and
+counts a pod-side denial only for fixtures the controller saw listening. Policy timing varied between runs: some
+probe pods were isolated from their first connection, others only after a second. Without it, a job step that runs early could
 reach those endpoints. Residual risks: the probe runs on one node, so on a multi-node cluster its egress evidence covers that node only
 (both current clusters are single-node; isolation comes from NetworkPolicy, which every node enforces, but verify
 each node); the probe briefly uses the namespace's pod quota; a NetworkPolicy that is not enforced by the

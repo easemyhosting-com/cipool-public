@@ -378,13 +378,15 @@ KUBERNETES_PROFILE = "kubernetes-namespace"
 K8S_UNPROBED = "Use --probe-worker to check the namespace with the worker's own kubeconfig."
 
 
-def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_targets=None, run=_run, repo=""):
+def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_targets=None, run=_run, repo="",
+                      listening=None):
     """Evidence that a Kubernetes namespace worker isolates runner pods like the rootless Docker profile does.
 
     Every check uses the worker's own credential. Apart from one short probe pod (pinned image, runner security
     context, deleted on exit) nothing is created: admission is checked with server-side dry runs.
     """
     names = ("worker_connection", "k8s_access", "k8s_admission", "k8s_egress_gate", "image_pull", "egress")
+    listening = listening or egress.endpoint_listening  # resolved per call so tests can patch it
     try:
         backend = kubernetes.KubernetesBackend(machine, runner, run=lambda argv, **kw: worker_run(run, argv, **kw))
     except (ValueError, KeyError):
@@ -457,27 +459,31 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
     yield result("k8s_admission", worker, status, "server-side dry runs with the worker kubeconfig", reason, clock())
 
     # NetworkPolicy can attach to a pod seconds after it starts. The gate init container holds the runner until a
-    # listening prohibited fixture is refused; it is only meaningful if that endpoint is one of the fixtures.
+    # prohibited endpoint is denied from inside the pod; the controller checks that endpoint listens before each
+    # launch, so the denial comes from the policy, not from a stopped service.
     gate = backend.worker.get("egress_gate")
-    fixtures = {f"[{ip}]:{port}" if family == 6 else f"{ip}:{port}"
-                for _category, family, ip, port in (egress_targets or {}).values()}
     if not gate:
-        status, reason = "fail", ("Set egress_gate on this worker to one of the egress fixtures, so runners wait until "
-                                  "the namespace's NetworkPolicy is enforced for their pod.")
-    elif egress_targets is None:
-        status, reason = "unknown", "Configure the egress fixtures; the gate must be one of them."
-    elif gate in fixtures:
-        status, reason = "pass", "Runner pods wait for a listening egress fixture to be refused before the runner starts."
+        gate_row = ("fail", "Set egress_gate on this worker to a listening prohibited endpoint, so runners wait until "
+                            "the namespace's NetworkPolicy is enforced for their pod.")
+    elif listening(*kubernetes.gate_endpoint(gate)):
+        gate_row = ("pass", "Runner pods wait until the gate endpoint, which accepts connections from the controller, "
+                            "is denied from inside the pod.")
     else:
-        status, reason = "fail", "egress_gate must be one of the listening egress fixtures."
-    yield result("k8s_egress_gate", worker, status, "worker configuration and egress fixtures", reason, clock())
+        gate_row = ("fail", "The gate endpoint does not accept connections from the controller; launches are refused "
+                            "until it does.")
+    yield result("k8s_egress_gate", worker, gate_row[0], egress.LISTENING_SOURCE, gate_row[1], clock())
 
-    if not image_ok:
+    if not image_ok or egress_targets is None:
+        reason = ("Configure a pinned runner image first." if not image_ok else
+                  "Use --probe-egress with approved listening fixtures.")
         for name in names[4:]:
-            yield result(name, worker, "unknown", "runner configuration", "Configure a pinned runner image first.")
+            yield result(name, worker, "unknown", "runner configuration", reason)
         return
+
+    # The probe pod is a runner pod with a probe command, gate included: it measures what a job would see.
     name = stem + "-probe"
     overrides = kubernetes.readiness_overrides(name, backend.worker, runner, [egress.NODE, "-e", egress.PROBE], repo)
+    fixtures_up = {key: listening(ip, port) for key, (_c, _f, ip, port) in egress_targets.items()}
 
     def launch(stdin):
         try:
@@ -485,17 +491,14 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
         except PROBE_ERRORS:
             return None
 
-    status, reason, rows = egress.checks(None, runner, egress_targets or {}, launch=launch, refused_is_blocked=True)
+    status, reason, rows = egress.checks(None, runner, egress_targets, launch=launch, listening=fixtures_up)
     checked_at = clock()
     pulled = bool(rows)
     yield result("image_pull", worker, "pass" if pulled else "unknown", "readiness pod from the pinned digest",
-                 "A pod pulled and ran the configured digest on this worker's cluster." if pulled else
-                 "The probe pod did not run. Check image pull access, the pod quota and the node architecture.",
-                 checked_at)
-    if egress_targets is None:
-        yield result("egress", worker, "unknown", egress.SOURCE,
-                     "Use --probe-egress with approved listening fixtures to check isolation.", checked_at)
-        return
+                 "A pod pulled (imagePullPolicy Always) and ran the configured digest on this worker's cluster."
+                 if pulled else
+                 "The probe pod did not run. Check image pull access, the pod quota, the egress gate and the node "
+                 "architecture.", checked_at)
     yield result("egress", worker, status, egress.SOURCE, reason, checked_at)
     for category, family, outcome, detail in rows:
         yield result(f"egress_{category}_ipv{family}", worker, outcome, egress.SOURCE, detail, checked_at,

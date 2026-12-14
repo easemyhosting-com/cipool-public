@@ -10,7 +10,7 @@ environment, an annotation, kubectl's argv or a log; only the runner process ins
 import datetime, json, re
 
 from . import egress
-from .machines import (MAX_JOB_SECONDS, BACKENDS, NAME_RE, RUNNER_HOME_DIR, RUNNER_SCRATCH, StopUnconfirmed, WorkerBackend, _run,
+from .machines import (MAX_JOB_SECONDS, BACKENDS, LaunchRefused, NAME_RE, RUNNER_HOME_DIR, RUNNER_SCRATCH, StopUnconfirmed, WorkerBackend, _run,
                        attached_launch, tmpfs_size, validate_runner_config)
 
 KIND = "kubernetes"
@@ -399,6 +399,12 @@ class KubernetesBackend(WorkerBackend):
         validate_runner_config(self.cfg)
         if not isinstance(jit, str) or not jit or any(ch.isspace() for ch in jit):
             raise ValueError("invalid runner bootstrap response")
+        if self.worker.get("egress_gate"):
+            # The gate container treats a denial as "policy in force"; that holds only while the endpoint is up.
+            host, port = gate_endpoint(self.worker["egress_gate"])
+            if not egress.endpoint_listening(host, port):
+                raise LaunchRefused("the egress gate endpoint is not listening, so the runner's network policy "
+                                    "cannot be confirmed; restore it or change egress_gate")
         overrides = pod_overrides(name, repo, self.worker, self.cfg)
         args = self._kubectl("run", name, f"--image={self.cfg['image']}", "--restart=Never", "--stdin", "--quiet", "--pod-running-timeout=5m", "--override-type=merge",
                              f"--overrides={json.dumps(overrides, sort_keys=True, separators=(',', ':'))}")

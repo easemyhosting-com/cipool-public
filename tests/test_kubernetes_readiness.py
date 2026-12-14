@@ -38,12 +38,10 @@ def machine(name="cluster-a", **overrides):
             "backend": json.dumps(k8s.validate_worker(name, {**SPEC, **overrides}))}
 
 
-def evidence(blocked=True, public=True, count=None, refused=False):
-    """The probe's stdout for the public control plus `count` fixtures (default: every IPv4 fixture)."""
+def evidence(count=None, outcome="refused", public=True):
+    """PROBE stdout for the public control plus `count` fixtures (default: every IPv4 fixture)."""
     count = len(egress.targets_from_args(TARGET_ARGS)) if count is None else count
-    denied = "refused" if refused else "blocked"
-    outcomes = ["connected" if public else "blocked"] + [denied if blocked else "connected"] * count
-    return json.dumps({"ipv6": False, "outcomes": outcomes})
+    return json.dumps({"ipv6": False, "outcomes": ["connected" if public else "blocked"] + [outcome] * count})
 
 
 class FakeKubectl:
@@ -93,10 +91,10 @@ class FakeKubectl:
         raise AssertionError(f"unexpected kubectl call {argv}")
 
 
-def k8s_rows(run, targets=True, probe=True, image_ok=True, row=None, now=1.0):
+def k8s_rows(run, targets=True, probe=True, image_ok=True, row=None, now=1.0, listening=lambda host, port: True):
     targets = egress.targets_from_args(TARGET_ARGS) if targets else None
     checks = list(readiness.kubernetes_checks("cluster-a", row or machine(), RUNNER, image_ok, probe, lambda: now,
-                                              targets, run))
+                                              targets, run, listening=listening))
     return {c["check"]: c for c in checks}
 
 
@@ -142,6 +140,7 @@ class ProbeResources(unittest.TestCase):
                              "reserve_cpus": 0.25, "reserve_memory_mib": 512}}
         run = FakeKubectl()
         with patch.object(readiness, "github_checks", return_value=[]), \
+                patch.object(egress, "endpoint_listening", return_value=True), \
                 patch.object(readiness, "tailscale_check", return_value=readiness.result(
                     "tailscale_version", "controller", "not_applicable", "t", "t", required=False)):
             readiness.report(cfg, "alice/api", "cluster-a", {}, machine(), probe_worker=True,
@@ -192,6 +191,9 @@ class KubernetesProfile(unittest.TestCase):
         self.assertIn("--kubeconfig", probe_argv)
         self.assertIn(f"--image={IMAGE}", probe_argv)
         self.assertEqual(len(json.loads(probe_input)), 1 + len(TARGET_ARGS), "public control plus every fixture")
+        overrides = json.loads(next(a for a in probe_argv if a.startswith("--overrides="))[len("--overrides="):])
+        self.assertEqual(overrides["spec"]["initContainers"][0]["name"], k8s.GATE_CONTAINER,
+                         "the probe pod waits at the gate like a runner")
         self.assertNotIn("100.", json.dumps(rows), "fixture addresses never appear in the report")
 
     def test_admitted_privileged_pod_fails(self):
@@ -267,7 +269,7 @@ class KubernetesProfile(unittest.TestCase):
         def incomplete_elsewhere(argv, input=None, timeout=60):
             r = real(argv, input, timeout)
             body_in = json.loads(input) if input else None
-            if isinstance(body_in, dict) and body_in["spec"]["namespace"] == "kube-system":
+            if isinstance(body_in, dict) and body_in.get("spec", {}).get("namespace") == "kube-system":
                 body = json.loads(r.stdout)
                 body["status"]["incomplete"] = True
                 return res(0, out=json.dumps(body))
@@ -300,9 +302,21 @@ class KubernetesProfile(unittest.TestCase):
         self.assertIn("secrets", rows["k8s_access"]["reason"])
 
     def test_reachable_private_target_fails_egress(self):
-        rows = k8s_rows(FakeKubectl(probe=res(0, out=evidence(blocked=False))))
+        rows = k8s_rows(FakeKubectl(probe=res(0, out=evidence(outcome="connected"))))
         self.assertEqual(rows["image_pull"]["status"], "pass")
         self.assertEqual(rows["egress"]["status"], "fail")
+
+    def test_denial_counts_only_while_the_controller_sees_the_fixture(self):
+        """A stopped fixture also refuses: without the controller's listening check a denial proves nothing."""
+        for outcome in ("refused", "blocked"):
+            with self.subTest(outcome=outcome):
+                rows = k8s_rows(FakeKubectl(probe=res(0, out=evidence(outcome=outcome))))
+                self.assertEqual(rows["egress"]["status"], "pass")
+                rows = k8s_rows(FakeKubectl(probe=res(0, out=evidence(outcome=outcome))),
+                                listening=lambda host, port: host != "192.0.2.2")
+                self.assertEqual(rows["egress_lan_ipv4"]["status"], "unknown")
+                self.assertEqual(rows["egress"]["status"], "unknown")
+                self.assertEqual(rows["egress_tailnet_ipv4"]["status"], "pass")
 
     def test_probe_that_never_ran_proves_neither_pull_nor_egress(self):
         for probe in (res(1, err="ErrImagePull"), res(0, out="not json"), TimeoutError("kubectl timed out")):
@@ -324,13 +338,16 @@ class KubernetesProfile(unittest.TestCase):
         rows = k8s_rows(run, probe=False)
         self.assertTrue(all(row["status"] == "unknown" for row in rows.values()))
         self.assertEqual(run.calls, [])
-        rows = k8s_rows(FakeKubectl(), targets=False)
-        self.assertEqual(rows["image_pull"]["status"], "pass")
+        run = FakeKubectl()
+        rows = k8s_rows(run, targets=False)
+        self.assertEqual(rows["image_pull"]["status"], "unknown", "the probe needs the fixtures and the gate")
         self.assertEqual(rows["egress"]["status"], "unknown")
+        self.assertFalse(any("--rm" in argv for argv, _ in run.calls))
 
     def test_report_selects_the_profile_by_worker_kind(self):
         cfg = {"runner": RUNNER, "discovery_interval_s": 300}
         with patch.object(readiness, "github_checks", return_value=[]), \
+                patch.object(egress, "endpoint_listening", return_value=True), \
                 patch.object(readiness, "tailscale_check",
                              return_value=readiness.result("tailscale_version", "controller", "not_applicable",
                                                            "t", "t", required=False)):
@@ -366,21 +383,38 @@ class EgressGate(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.worker(egress_gate=bad)
 
-    def test_readiness_requires_the_gate_to_be_a_fixture(self):
+    def test_readiness_requires_a_listening_gate(self):
         self.assertEqual(k8s_rows(FakeKubectl())["k8s_egress_gate"]["status"], "pass")
-        for overrides in ({"egress_gate": None}, {"egress_gate": "198.51.100.7:443"}):
-            with self.subTest(overrides=overrides):
-                rows = k8s_rows(FakeKubectl(), row=machine(**overrides))
-                self.assertEqual(rows["k8s_egress_gate"]["status"], "fail")
-                self.assertTrue(rows["k8s_egress_gate"]["required"])
+        rows = k8s_rows(FakeKubectl(), row=machine(egress_gate=None))
+        self.assertEqual(rows["k8s_egress_gate"]["status"], "fail")
+        rows = k8s_rows(FakeKubectl(), listening=lambda host, port: host != "192.0.2.1")
+        self.assertEqual(rows["k8s_egress_gate"]["status"], "fail")
+        self.assertTrue(rows["k8s_egress_gate"]["required"])
 
-    def test_policy_refusal_counts_as_blocked_for_kubernetes_only(self):
-        rows = k8s_rows(FakeKubectl(probe=res(0, out=evidence(refused=True))))
-        self.assertEqual(rows["egress"]["status"], "pass")
-        self.assertEqual(rows["egress_lan_ipv4"]["status"], "pass")
-        launch = lambda _stdin: res(0, out=evidence(refused=True))
+    def test_launch_is_refused_while_the_gate_endpoint_is_down(self):
+        from cipool import machines
+        run = FakeKubectl()
+        backend = k8s.KubernetesBackend(machine(), RUNNER, run=run)
+        with patch.object(egress, "endpoint_listening", return_value=False), \
+                self.assertRaises(machines.LaunchRefused):
+            backend.start("cipool-cluster-a-0123456789abcdef", "alice/api", "eyJh" + "Q" * 40)
+        self.assertFalse(any("run" in argv for argv, _ in run.calls), "nothing is launched")
+
+    def test_docker_keeps_a_refusal_inconclusive(self):
+        count = len(TARGET_ARGS)
+        launch = lambda _stdin: res(0, out=json.dumps({"ipv6": False, "outcomes": ["connected"] + ["refused"] * count}))
         status, _reason, _rows = egress.checks(None, RUNNER, egress.targets_from_args(TARGET_ARGS), launch=launch)
-        self.assertEqual(status, "unknown", "Docker keeps refusal inconclusive: nothing may be listening")
+        self.assertEqual(status, "unknown", "nothing may be listening")
+
+    def test_gate_script_releases_on_denial_and_fails_while_reachable(self):
+        script = egress.gate_script("192.0.2.1", 443)
+        self.assertIn("if(!open)process.exit(0)", script)
+        self.assertIn("policy not in force", script)
+        self.assertIn('"192.0.2.1"', script)
+
+    def test_endpoint_listening_never_raises(self):
+        self.assertFalse(egress.endpoint_listening("192.0.2.1", 443, timeout=0.01))
+        self.assertFalse(egress.endpoint_listening("not-an-ip", "x"))
 
     def test_probe_ignores_link_local_ipv6(self):
         self.assertIn("!/^fe[89ab]/i.test(entry.address)", egress.PROBE)
