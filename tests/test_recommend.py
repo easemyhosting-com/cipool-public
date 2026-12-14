@@ -318,6 +318,18 @@ class Route(test_server_paths.Base):
             self.assertEqual(self.request("GET", f"/api/v1/recommendations?{q}")[0], 400, q)
         self.assertEqual(self.request("GET", "/api/v1/recommendations", headers={"Host": "evil.example"})[0], 403)
 
+    def test_comparison_route(self):
+        for jid in range(1, 4):
+            store(self.db, jid, 2)
+        status, headers, body = self.request("GET", "/api/v1/comparison")
+        self.assertEqual((status, headers["Cache-Control"]), (200, "no-store"))
+        self.assertEqual(json.loads(body)["totals"]["hosted_runs"], 3)
+        self.assertEqual(json.loads(self.request("GET", "/api/v1/comparison?days=7")[2])["window"]["days"], 7)
+        self.assertEqual(json.loads(self.request("GET", "/api/v1/comparison?owner=bob")[2])["jobs"], [])
+        for q in ("days=-1", "days=x", "days=999"):
+            self.assertEqual(self.request("GET", f"/api/v1/comparison?{q}")[0], 400, q)
+        self.assertEqual(self.request("GET", "/api/v1/comparison", headers={"Host": "evil.example"})[0], 403)
+
 
 class Command(test_cli.CLITestCase):
     def test_recommend_prints_table_totals_and_advice_note(self):

@@ -147,6 +147,35 @@ class Sync(unittest.TestCase):
         return [tuple(map(ts, urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["created"][0].split("..")))
                 for _, path in self.gh.calls if "/alice/api/actions/runs?created=" in path]
 
+    def test_a_job_that_completed_before_it_started_does_not_stop_the_ledger(self):
+        """GitHub reported a finished job ending 57 minutes before it started; every later scan used to abort."""
+        self.gh.runs["alice/api"] = [run(1), run(2)]
+        bad = job(10, START + 3600, 60, runner="GitHub Actions 3")
+        bad["completed_at"] = iso(START + 3600 - 57 * 60)
+        bad["conclusion"] = "success"
+        self.gh.all_jobs[1] = [bad, job(11, START + 7200, 90, runner="GitHub Actions 4")]
+        self.gh.all_jobs[2] = [job(12, START + 9000, 30, runner="GitHub Actions 5")]
+
+        self.assertIsNotNone(self.ledger.sync("alice"), "the scan completes")
+        rows = {r["job_id"]: r for r in self.db.q("SELECT * FROM usage_jobs")}
+        self.assertEqual(set(rows), {10, 11, 12})
+        self.assertEqual((rows[10]["minutes"], rows[10]["run_seconds"], rows[10]["timing_runner"]), (0, None, ""))
+        self.assertEqual((rows[11]["minutes"], rows[11]["run_seconds"]), (2, 90))
+        self.assertEqual(self.ledger.summary("alice")["hosted_minutes"], 3)
+
+    def test_a_finished_job_without_an_end_time_is_kept_and_collected_again(self):
+        self.gh.runs["alice/api"] = [run(1)]
+        open_end = job(20, START + 3600, 60, runner="GitHub Actions 3")
+        open_end["completed_at"] = None
+        open_end["conclusion"] = "success"
+        self.gh.all_jobs[1] = [open_end, job(21, START + 7200, 60, runner="GitHub Actions 4")]
+
+        self.assertIsNone(self.ledger.sync("alice"), "its minutes are not known yet")
+        self.assertEqual({r["job_id"] for r in self.db.q("SELECT job_id FROM usage_jobs")}, {20, 21})
+        open_end["completed_at"] = iso(START + 3600 + 150)
+        self.assertIsNotNone(self.ledger.sync("alice"))
+        self.assertEqual(self.db.one("SELECT minutes FROM usage_jobs WHERE job_id=20")["minutes"], 3)
+
     def test_completed_old_window_is_reused_and_younger_rerun_is_found(self):
         history_start = START - usage.HISTORY_LOOKBACK
         self.db.x("UPDATE repos SET github_id=1 WHERE full_name='alice/api'")

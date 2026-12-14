@@ -392,6 +392,20 @@ def make_handler(engine, web_root=WEB_DIST):
                 self._send(200, json.dumps(result))
             elif url.path == "/api/v1/router-preview":
                 self._send(200, json.dumps(engine.routing_preview.status()))
+            elif url.path == "/api/v1/comparison":
+                # Read-only: hosted versus pool run time per job; shape documented in cipool.recommend.compare.
+                params = parse_qs(url.query)
+                owner = (params.get("owner") or [None])[0]
+                days = (params.get("days") or [None])[0]
+                try:
+                    if days is not None:
+                        if not days.isdigit():
+                            raise ValueError("days must be a whole number from 0 to 365")
+                        days = int(days)
+                    result = engine.comparison(owner, days)
+                except ValueError as error:
+                    return self._send(400, json.dumps({"error": str(error)}))
+                self._send(200, json.dumps(result))
             elif url.path == "/api/v1/recommendations":
                 # Read-only advice from job history; shape documented in cipool.recommend.recommend.
                 params = parse_qs(url.query)

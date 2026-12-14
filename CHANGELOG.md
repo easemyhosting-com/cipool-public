@@ -17,6 +17,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   still holding the namespace's pod quota) is retried every `live_retry_s` seconds (default 300) until it passes, a
   check fails, the scope changes or the operator chooses a mode. Startup refusals open a `live-refused` alert naming
   the blocking checks.
+- `cipool compare` and `GET /api/v1/comparison`: per job, hosted versus pool run time, slowdown, and the hosted minutes and USD the pool saved, priced at the job's hosted median.
+
+### Fixed
+
+- The usage ledger no longer abandons an account's whole scan when GitHub reports a finished job that completed before it started (counted as 0 minutes) or without an end time (collected again later). One such job had stopped one account's ledger for five weeks.
+- `cipool stats` counts only jobs a runner ran; cancelled and skipped jobs measured waiting time (a pool job that waited a day read as a 24-hour run).
 
 ### Changed
 

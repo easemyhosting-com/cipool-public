@@ -396,6 +396,29 @@ def cmd_stats(e, a):
            ["repo", "runner", "jobs", "queue p50", "queue p90", "run p50", "run p90", "failed"])
 
 
+def cmd_compare(e, a):
+    try:
+        r = e.comparison(a.owner, a.days)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    f = lambda v: "" if v is None else _dur(v)
+    rows = [x for x in r["jobs"] if x["pool"]["runs"] or a.all]
+    _table([{"repo": x["repo"], "job": f"{x['workflow']} / {x['job']}" if x["workflow"] else x["job"],
+             "hosted runs": x["hosted"]["runs"], "hosted p50": f(x["hosted"]["run_p50_seconds"]),
+             "pool runs": x["pool"]["runs"], "pool p50": f(x["pool"]["run_p50_seconds"]),
+             "slower": f"{x['slowdown']:g}x" if x["slowdown"] is not None else "",
+             "saved min": x["saved_minutes"] or "", "saved $": f"{x['saved_usd']:.2f}" if x["saved_minutes"] else "",
+             "basis": x["saving_basis"] or ""} for x in rows],
+           ["repo", "job", "hosted runs", "hosted p50", "pool runs", "pool p50", "slower", "saved min", "saved $", "basis"])
+    t = r["totals"]
+    print(f"\n{r['window']['label']}: {t['pool_runs']} pool run(s) saved about {t['saved_minutes']} hosted minutes "
+          f"(${t['saved_usd']:.2f} at ${r['rate_usd_per_minute']}/min) and took {t['extra_run_minutes']:g} more "
+          "minutes of run time than the same jobs hosted.")
+    if t["pool_runs_priced_from_pool_time"]:
+        print(f"{t['pool_runs_priced_from_pool_time']} pool run(s) had no hosted run of the same job in the window and "
+              "are priced from their pool time, which overstates the saving when the pool is slower.")
+
+
 def cmd_recommend(e, a):
     try:
         r = e.recommendations(a.owner, a.days)
@@ -617,6 +640,10 @@ def main(argv=None):
     wf.add_argument("path"); wf.add_argument("--write", action="store_true"); wf.set_defaults(fn=cmd_workflow)
     mt = sub.add_parser("maintain", help="disk report; --apply pulls the runner image and prunes"); mt.add_argument("--apply", action="store_true"); mt.add_argument("--machine"); mt.set_defaults(fn=cmd_maintain)
     st = sub.add_parser("stats", help="queue and run times per repo and runner type"); st.add_argument("--days", type=int, default=7); st.set_defaults(fn=cmd_stats)
+    cp = sub.add_parser("compare", help="per job: hosted vs pool run time and the hosted cost the pool saved")
+    cp.add_argument("--owner"); cp.add_argument("--days", type=int, help="last N days (default: this month to date)")
+    cp.add_argument("--all", action="store_true", help="also list jobs that ran only hosted")
+    cp.set_defaults(fn=cmd_compare)
     rc = sub.add_parser("recommend", help="which jobs suit the pool and which should stay hosted (advice only)")
     rc.add_argument("--owner"); rc.add_argument("--days", type=int, help="last N days (default: this month to date)")
     rc.set_defaults(fn=cmd_recommend)

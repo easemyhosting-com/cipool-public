@@ -82,7 +82,8 @@ Everything in the dashboard is also in the CLI:
 | `access list\|plan\|apply [--grant OWNER/REPO=ROLE ...]` | Preview and confirm optional collaborator invitations |
 | `workflow lint\|patch FILE [--write]` | Add the `CI_RUNNER` contract to workflows |
 | `maintain [--apply]` | Disk report; pull runner image and prune |
-| `stats [--days N]` | Queue and run times, hosted vs pool |
+| `stats [--days N]` | Queue and run times, hosted vs pool, for jobs a runner ran (cancelled, skipped and never-assigned jobs are left out) |
+| `compare [--owner X] [--days N] [--all]` | Per job: hosted runs and median run time, pool runs and median run time, how much slower the pool is, and the hosted minutes and USD the pool saved (default: this month to date) |
 | `recommend [--owner X] [--days N]` | Advice only: which jobs are small enough for the pool, which should stay hosted, and the hosted minutes and USD moving them would save (default: this month to date) |
 | `health` | Read-only worker health: last heartbeat age, load, RAM, failed probes in the last hour, stuck runners and why |
 | `unblock RUNNER [--force]` | Remove a stuck runner's container and deregister it; refuses a runner not classified stuck unless `--force`, and refuses (keeping the slot) while the controller's launch client for that runner is still running. That refusal names the client's process group and refers to the identity checks in [DOCKER.md](DOCKER.md) before any signal; it prints no signal command, because the group number may have been reused by then. When the controller ends a hung client itself, it sends SIGTERM and then SIGKILL to the launch's process group, so a process that outlives SIGTERM is ended too, and the slot stays reserved for one more launch window. A client that exits on its own during the unblock is left alone, and its exit opens the window. While that window is open, reap passes keep the slot reserved. They leave a runner that has not come online or taken a job untouched, but can still deregister and stop one that was already seen online. After the window ends, reap retries cleanup on each pass and releases the slot only once it confirms the runner is gone from the worker runtime and from GitHub. While either is unreachable, the slot stays reserved |
@@ -367,6 +368,22 @@ workflows or routing because of it; the owner changes `runs-on` (for
 example with `cipool workflow patch`). The ledger stores workflow and job names from this version on. Jobs recorded
 earlier are fetched once more on the next scan to fill in this month's names without counting their minutes twice;
 anything older shows only as "unattributed minutes". Verified with simulated job history only.
+
+## What the pool costs in time and saves in money
+
+`cipool compare` (and `GET /api/v1/comparison?owner=X&days=N`) puts each job's hosted and pool runs side by side
+from the usage ledger: runs, median and 90th-percentile run time, median queue time, and `slowdown` (pool median /
+hosted median). A pool run is worth what the same job costs on a standard Linux hosted runner: its hosted median run
+time, rounded up to whole minutes as GitHub bills, at the Linux rate. When the window has no hosted run of that job,
+the pool run's own billed minutes stand in and the row's `saving_basis` says `pool time`; that overstates the saving
+when the pool is slower. `extra_run_minutes` adds up how much longer the pool runs took than the hosted median. The
+totals give pool runs, saved minutes and USD, and the extra run time. Other runner kinds (Windows, macOS, Arm) are
+left out, because a pool job replaces a standard Linux job.
+
+The account-level `pool_saved_usd` on the dashboard prices the pool's own billed minutes at the Linux rate, so it is
+an upper bound when the pool is slower than hosted runners; `compare` is the per-job estimate. Both read only jobs
+the ledger has recorded: a job GitHub reports as finishing before it started counts 0 minutes with no timing, and a
+finished job reported without an end time is collected again on a later scan.
 
 ## Worker health
 
