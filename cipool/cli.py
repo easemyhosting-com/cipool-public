@@ -412,8 +412,13 @@ def cmd_compare(e, a):
            ["repo", "job", "hosted runs", "hosted p50", "pool runs", "pool p50", "slower", "saved min", "saved $", "basis"])
     t = r["totals"]
     print(f"\n{r['window']['label']}: {t['pool_runs']} pool run(s) saved about {t['saved_minutes']} hosted minutes "
-          f"(${t['saved_usd']:.2f} at ${r['rate_usd_per_minute']}/min) and took {t['extra_run_minutes']:g} more "
-          "minutes of run time than the same jobs hosted.")
+          f"(${t['saved_usd']:.2f} at ${r['rate_usd_per_minute']}/min).")
+    if t["extra_run_minutes"] is None:
+        print("No pooled job has a hosted run in this window to compare run time with.")
+    else:
+        partial = (f" ({t['compared_pool_runs']} of {t['pool_runs']} pool runs have a hosted run of the same job)"
+                   if t["compared_pool_runs"] < t["pool_runs"] else "")
+        print(f"They took {t['extra_run_minutes']:g} more minutes of run time than the same jobs hosted{partial}.")
     if t["pool_runs_priced_from_pool_time"]:
         print(f"{t['pool_runs_priced_from_pool_time']} pool run(s) had no hosted run of the same job in the window and "
               "are priced from their pool time, which overstates the saving when the pool is slower.")
