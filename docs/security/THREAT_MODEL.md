@@ -126,6 +126,27 @@ tailscaled sidecar to the controller pod. The base manifests are unchanged.
 
 ### Kubernetes pod worker backend
 
+**Live readiness (added 2026-12-14, simulated).** Live approval for a namespace worker rests on evidence gathered
+with the same credential the controller launches runners with: the worker's kubeconfig, or the controller pod's
+ServiceAccount when the worker sets `in_cluster = true`. A SelfSubjectRulesReview must show only pod and pods/attach
+rights in the runner namespace, and cluster-wide access reviews (`*`, secrets, pod creation in all namespaces) plus
+rules reviews of `default` and `kube-system` must show nothing more, so a broader credential blocks live mode. A
+pod-only credential cannot list namespaces, so a RoleBinding in some other namespace is not detected; keep the
+launcher's bindings in gitops and review them.
+Server-side dry runs must refuse a privileged root pod (restricted Pod Security), refuse a restricted-compliant pod
+that mounts a service account token (only the CIPool runner pod policy refuses that), and accept the runner spec.
+The privileged specimen keeps the token unmounted, so each refusal points at one control. Other policy rules (Secret
+volumes, a non-default ServiceAccount, the deadline cap) are not probed separately; the token refusal shows the
+policy is bound to the namespace. One probe pod with the runner spec and pinned digest proves the
+pull and runs the egress probe against the approved fixtures. It is labelled `cipool.readiness`, which the runner
+listing excludes so the reaper never adopts it, and it is deleted on exit with a 180-second active deadline as the
+bound. Residual risks: the probe runs on one node, so on a multi-node cluster its egress evidence covers that node only
+(both current clusters are single-node; isolation comes from NetworkPolicy, which every node enforces, but verify
+each node); the probe briefly uses the namespace's pod quota; a NetworkPolicy that is not enforced by the
+CNI shows up only as a reachable fixture, so fixtures must listen; labels are tags, not proof, as for runner pods.
+Multi-worker approval binds every listed worker's kind, host and backend settings into the saved approval stamp, so
+changing any of them, or enabling an unlisted worker, parks live mode.
+
 Runner pods specify an active deadline, and the example admission policy caps it at five days. A shorter
 `runner.max_job_seconds` sets a tighter deadline on pods CIPool launches. Deployment verification on a
 Kubernetes cluster is still open. The deadline limits lifetime while the kubelet can act on the pod.

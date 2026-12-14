@@ -54,6 +54,17 @@ def parse_sample(output):
     return cores, load, total, available
 
 
+def dispatch_runner(runner_cfg, budget):
+    """The [runner] settings a launched runner gets: placement's per-runner budget (limits()) replaces cpus and memory.
+
+    Dispatch and readiness both use it, so readiness probes the resources a real runner requests.
+    """
+    runner = dict(runner_cfg)
+    if budget is not None:
+        runner.update(cpus=budget[0], memory=f"{budget[1]}m")
+    return runner
+
+
 def limits(config):
     """Return the admission budget used for both scheduling and container limits."""
     if not config.get("enabled"):

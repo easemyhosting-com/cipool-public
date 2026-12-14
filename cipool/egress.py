@@ -1,4 +1,4 @@
-"""Connect to a small set of approved fixtures from the configured Docker network."""
+"""Connect to a small set of approved fixtures from the runner's network (a Docker network or a k8s runner pod)."""
 import ipaddress
 import json
 import shlex
@@ -13,6 +13,7 @@ OUTCOMES = {
 }
 
 # The GitHub runner image includes Node.js at this path for Node 24 actions.
+NODE = "/home/runner/externals/node24/bin/node"
 PROBE = r"""
 const fs = require('node:fs');
 const net = require('node:net');
@@ -74,15 +75,22 @@ def targets_from_args(values):
     return targets
 
 
-def run_probe(run, runner, targets):
-    """Return validated results only. Discard stderr and never include endpoint addresses in reports."""
-    argv = ["run", "--rm", "-i", "--pull=never", "--user", f"{runner['uid']}:{runner['gid']}",
-            "--read-only", "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--log-driver", "none"]
-    if runner.get("network"):
-        argv += ["--network", runner["network"]]
-    argv += ["--entrypoint", "/home/runner/externals/node24/bin/node", runner["image"], "-e", PROBE]
+def run_probe(run, runner, targets, launch=None):
+    """Return validated results only. Discard stderr and never include endpoint addresses in reports.
+
+    launch(stdin) runs PROBE somewhere else (a Kubernetes runner pod) and returns the process result; without it
+    the probe runs in a Docker container through run.
+    """
     probes = [PUBLIC_CONTROL, *targets.values()]
-    response = run(shlex.join(argv), input=json.dumps(probes), timeout=25)
+    if launch is not None:
+        response = launch(json.dumps(probes))
+    else:
+        argv = ["run", "--rm", "-i", "--pull=never", "--user", f"{runner['uid']}:{runner['gid']}",
+                "--read-only", "--security-opt", "no-new-privileges", "--cap-drop", "ALL", "--log-driver", "none"]
+        if runner.get("network"):
+            argv += ["--network", runner["network"]]
+        argv += ["--entrypoint", NODE, runner["image"], "-e", PROBE]
+        response = run(shlex.join(argv), input=json.dumps(probes), timeout=25)
     if response is None or response.returncode != 0:
         return None
     try:
@@ -99,10 +107,10 @@ def run_probe(run, runner, targets):
     return data["ipv6"], dict(zip((probe[:2] for probe in probes), outcomes))
 
 
-def checks(run, runner, targets):
-    evidence = run_probe(run, runner, targets)
+def checks(run, runner, targets, launch=None):
+    evidence = run_probe(run, runner, targets, launch)
     if evidence is None:
-        return "unknown", "The probe did not return evidence. Check the cached image, Node.js and Docker network.", []
+        return "unknown", "The probe did not return evidence. Check the image, Node.js and the runner network.", []
     ipv6, outcomes = evidence
     ipv6 = ipv6 or any(family == 6 for _, family in targets)
     public_ok = outcomes[PUBLIC_CONTROL[:2]] == "connected"

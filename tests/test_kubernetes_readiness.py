@@ -1,0 +1,451 @@
+"""SIMULATED: the kubernetes-namespace readiness profile and the multi-worker live scope.
+
+A fake `run` answers kubectl; no command reaches a cluster, registry or GitHub.
+"""
+import json
+import os
+import sys
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.dirname(__file__))
+from cipool import egress, kubernetes as k8s, live, readiness
+from test_cipool import add_machine, add_repo, make_engine
+from test_readiness import TARGET_ARGS
+
+IMAGE = "registry.example/runner@sha256:" + "a" * 64
+RUNNER = {"image": IMAGE, "uid": 1001, "gid": 1001, "entrypoint": "/usr/local/bin/cipool-runner"}
+SPEC = {"kubeconfig": "/etc/cipool/kubeconfig", "namespace": "cipool-runners", "slots": 1, "arch": "arm64"}
+MINIMAL_RULES = [
+    {"apiGroups": [""], "resources": ["pods"], "verbs": ["create", "delete", "get", "list", "watch"]},
+    {"apiGroups": [""], "resources": ["pods/attach"], "verbs": ["create"]},
+    {"apiGroups": ["authorization.k8s.io"], "resources": ["selfsubjectaccessreviews", "selfsubjectrulesreviews"],
+     "verbs": ["create"]},
+    {"apiGroups": ["authentication.k8s.io"], "resources": ["selfsubjectreviews"], "verbs": ["create"]},
+]
+
+
+def res(code=0, out="", err=""):
+    return SimpleNamespace(returncode=code, stdout=out, stderr=err)
+
+
+def machine(name="cluster-a"):
+    return {"name": name, "kind": "kubernetes", "enabled": 1, "slots": 1, "allowed": "",
+            "backend": json.dumps(k8s.validate_worker(name, dict(SPEC)))}
+
+
+def evidence(blocked=True, public=True, count=None):
+    """The probe's stdout for the public control plus `count` fixtures (default: every IPv4 fixture)."""
+    count = len(egress.targets_from_args(TARGET_ARGS)) if count is None else count
+    outcomes = ["connected" if public else "blocked"] + ["blocked" if blocked else "connected"] * count
+    return json.dumps({"ipv6": False, "outcomes": outcomes})
+
+
+class FakeKubectl:
+    """Answers the five kubectl calls the profile makes, in any order, by recognizing their arguments."""
+
+    def __init__(self, *, can_i="yes", rules=MINIMAL_RULES, incomplete=False, privileged=None, runner_pod=None,
+                 probe=None, token=None, probes_listed=()):
+        self.can_i, self.rules, self.incomplete = can_i, rules, incomplete
+        self.privileged = privileged or res(1, err='pods "x" is forbidden: violates PodSecurity "restricted:latest"')
+        self.runner_pod = runner_pod or res(0, out="pod/x")
+        self.token = token or res(1, err='pods "x" is forbidden: ValidatingAdmissionPolicy '
+                                         "'cipool-runner-pod-policy' with binding 'b' denied request")
+        self.cluster = {}  # "verb resource" -> "yes" to simulate a broad grant
+        self.namespace_rules = {}  # namespace -> rules for that SelfSubjectRulesReview
+        self.probes_listed = list(probes_listed)
+        self.probe = probe  # None: answer like the real probe, one outcome per probe sent
+        self.calls = []
+
+    def __call__(self, argv, input=None, timeout=60):
+        self.calls.append((argv, input))
+        assert argv[0] == "kubectl" and "--namespace" in argv
+        if "can-i" in argv and "--all-namespaces" in argv:
+            key = " ".join(argv[argv.index("can-i") + 1:argv.index("can-i") + 3])
+            answer = self.cluster.get(key, "no")
+            return res(0 if answer == "yes" else 1, out=answer + "\n")
+        if "can-i" in argv:
+            return res(0 if self.can_i == "yes" else 1, out=self.can_i + "\n")
+        if argv[argv.index("--namespace") + 2] == "create":
+            review = json.loads(input)
+            assert review["kind"] == "SelfSubjectRulesReview"
+            namespace = review["spec"]["namespace"]
+            rules = self.rules if namespace == "cipool-runners" else self.namespace_rules.get(namespace, MINIMAL_RULES[2:])
+            return res(0, out=json.dumps({"status": {"resourceRules": rules, "incomplete": self.incomplete}}))
+        if "--dry-run=server" in argv:
+            overrides = json.loads(next(a for a in argv if a.startswith("--overrides="))[len("--overrides="):])
+            if overrides["spec"]["containers"][0]["securityContext"].get("privileged"):
+                return self.privileged
+            return self.token if overrides["spec"]["automountServiceAccountToken"] else self.runner_pod
+        if "get" in argv and any(a.endswith(f"{k8s.READINESS_LABEL}=1") for a in argv):
+            return res(0, out=json.dumps({"items": self.probes_listed}))
+        if "delete" in argv:
+            return res(0, out="pod deleted")
+        if "--rm" in argv:
+            if isinstance(self.probe, BaseException):
+                raise self.probe
+            return self.probe or res(0, out=evidence(count=len(json.loads(input)) - 1))
+        raise AssertionError(f"unexpected kubectl call {argv}")
+
+
+def k8s_rows(run, targets=True, probe=True, image_ok=True, row=None, now=1.0):
+    targets = egress.targets_from_args(TARGET_ARGS) if targets else None
+    checks = list(readiness.kubernetes_checks("cluster-a", row or machine(), RUNNER, image_ok, probe, lambda: now,
+                                              targets, run))
+    return {c["check"]: c for c in checks}
+
+
+class AccessRules(unittest.TestCase):
+    def test_minimal_pod_rules_pass(self):
+        self.assertEqual(k8s.access_problems(MINIMAL_RULES, False), [])
+
+    def test_name_restricted_rules_do_not_count_as_grants(self):
+        named_delete = [{"apiGroups": [""], "resources": ["pods"], "verbs": ["create", "get", "list", "watch"]},
+                        {"apiGroups": [""], "resources": ["pods"], "verbs": ["delete"], "resourceNames": ["old-pod"]},
+                        *MINIMAL_RULES[1:]]
+        self.assertIn("missing pods: create,delete,get,list,watch", k8s.access_problems(named_delete, False))
+
+    def test_stale_probe_names_respect_the_grace_period(self):
+        now = 2_000_000_000
+        fresh = {"metadata": {"name": "cipool-readiness-a-probe", "creationTimestamp": "2033-05-18T03:33:00Z"}}
+        old = {"metadata": {"name": "cipool-readiness-b-probe", "creationTimestamp": "2033-05-18T03:20:00Z"}}
+        bad = {"metadata": {"name": "Bad_Name", "creationTimestamp": "2000-01-01T00:00:00Z"}}
+        self.assertEqual(k8s.stale_probe_names([fresh, old, bad, None], now), ["cipool-readiness-b-probe"])
+
+    def test_broader_missing_or_incomplete_rules_fail(self):
+        cases = {
+            "secrets": MINIMAL_RULES + [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}],
+            "wildcard verb": MINIMAL_RULES + [{"apiGroups": [""], "resources": ["pods"], "verbs": ["*"]}],
+            "wildcard resource": MINIMAL_RULES + [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["get"]}],
+            "pod exec": MINIMAL_RULES + [{"apiGroups": [""], "resources": ["pods/exec"], "verbs": ["create"]}],
+            "patch pods": MINIMAL_RULES + [{"apiGroups": [""], "resources": ["pods"], "verbs": ["patch"]}],
+            "no attach": [r for r in MINIMAL_RULES if r["resources"] != ["pods/attach"]],
+            "no delete": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["create"]}] + MINIMAL_RULES[1:],
+            "no list": [{"apiGroups": [""], "resources": ["pods"], "verbs": ["create", "delete", "get", "watch"]}]
+            + MINIMAL_RULES[1:],
+        }
+        for name, rules in cases.items():
+            with self.subTest(name):
+                self.assertNotEqual(k8s.access_problems(rules, False), [])
+        self.assertIn("the API marked the rules review incomplete", k8s.access_problems(MINIMAL_RULES, True))
+
+
+class ProbeResources(unittest.TestCase):
+    def test_readiness_probes_with_the_resources_dispatch_uses(self):
+        cfg = {"runner": dict(RUNNER, memory="1g", cpus="1"), "discovery_interval_s": 300,
+               "placement": {"enabled": True, "cpus_per_runner": 2.0, "memory_mib_per_runner": 4096,
+                             "reserve_cpus": 0.25, "reserve_memory_mib": 512}}
+        run = FakeKubectl()
+        with patch.object(readiness, "github_checks", return_value=[]), \
+                patch.object(readiness, "tailscale_check", return_value=readiness.result(
+                    "tailscale_version", "controller", "not_applicable", "t", "t", required=False)):
+            readiness.report(cfg, "alice/api", "cluster-a", {}, machine(), probe_worker=True,
+                             egress_targets=egress.targets_from_args(TARGET_ARGS), run=run)
+        argv = next(a for a, _ in run.calls if "--rm" in a)
+        overrides = json.loads(next(a for a in argv if a.startswith("--overrides="))[len("--overrides="):])
+        self.assertEqual(overrides["spec"]["containers"][0]["resources"]["limits"]["memory"], "4096Mi")
+        from cipool import capacity
+        self.assertEqual(capacity.dispatch_runner(cfg["runner"], capacity.limits(cfg["placement"]))["memory"], "4096m")
+
+
+class ProbePods(unittest.TestCase):
+    def test_probe_pod_is_the_runner_pod_with_a_probe_command_and_no_runner_identity(self):
+        worker = {**k8s.validate_worker("cluster-a", dict(SPEC)), "machine": "cluster-a"}
+        spec = k8s.readiness_overrides("cipool-readiness-x", worker, RUNNER, ["node", "-e", "1"])
+        runner = k8s.pod_overrides("cipool-readiness-x", "", worker, RUNNER)
+        labels = spec["metadata"]["labels"]
+        self.assertEqual(labels[k8s.READINESS_LABEL], "1")
+        self.assertEqual({k: v for k, v in labels.items() if k != k8s.READINESS_LABEL},
+                         runner["metadata"]["labels"], "NetworkPolicies see the probe exactly as a runner")
+        self.assertEqual(labels["cipool.worker"], "cluster-a")
+        self.assertEqual(spec["spec"]["containers"][0]["command"], ["node", "-e", "1"])
+        self.assertEqual(spec["spec"]["activeDeadlineSeconds"], k8s.PROBE_DEADLINE_S)
+        for key in ("securityContext", "automountServiceAccountToken", "nodeSelector"):
+            self.assertEqual(spec["spec"][key], runner["spec"][key])
+        self.assertEqual(spec["spec"]["containers"][0]["securityContext"],
+                         runner["spec"]["containers"][0]["securityContext"])
+        self.assertIsNone(k8s.pod_identity_problem({"metadata": {"name": "cipool-readiness-x", "labels": labels}},
+                                                   "cluster-a"), "the namespace audit accepts a probe pod")
+
+    def test_privileged_spec_is_what_restricted_pod_security_refuses(self):
+        worker = {**k8s.validate_worker("cluster-a", dict(SPEC)), "machine": "cluster-a"}
+        spec = k8s.privileged_overrides("cipool-readiness-p", "alice/api", worker, RUNNER)["spec"]
+        self.assertTrue(spec["containers"][0]["securityContext"]["privileged"])
+        self.assertFalse(spec["automountServiceAccountToken"], "a token rule alone must not explain the refusal")
+        self.assertEqual(spec["securityContext"]["runAsUser"], 0)
+
+
+class KubernetesProfile(unittest.TestCase):
+    def test_isolated_namespace_passes_every_required_check(self):
+        run = FakeKubectl()
+        rows = k8s_rows(run)
+        for check in ("worker_connection", "k8s_access", "k8s_admission", "image_pull", "egress"):
+            self.assertEqual(rows[check]["status"], "pass", check)
+            self.assertTrue(rows[check]["required"])
+        self.assertEqual(rows["egress_tailnet_ipv4"]["status"], "pass")
+        probe_argv, probe_input = next((a, i) for a, i in run.calls if "--rm" in a)
+        self.assertIn("--kubeconfig", probe_argv)
+        self.assertIn(f"--image={IMAGE}", probe_argv)
+        self.assertEqual(len(json.loads(probe_input)), 1 + len(TARGET_ARGS), "public control plus every fixture")
+        self.assertNotIn("100.", json.dumps(rows), "fixture addresses never appear in the report")
+
+    def test_admitted_privileged_pod_fails(self):
+        rows = k8s_rows(FakeKubectl(privileged=res(0, out="pod/x")))
+        self.assertEqual(rows["k8s_admission"]["status"], "fail")
+
+    def test_quota_or_unrelated_refusals_do_not_prove_policy(self):
+        quota = res(1, err='pods "x" is forbidden: exceeded quota: cipool-runner-pods')
+        for kwargs in ({"privileged": quota}, {"token": quota},
+                       {"privileged": res(1, err='pods "x" is forbidden: User cannot create pods')}):
+            with self.subTest(kwargs=kwargs):
+                rows = k8s_rows(FakeKubectl(**kwargs))
+                self.assertEqual(rows["k8s_admission"]["status"], "unknown")
+
+    def test_grants_outside_the_runner_namespace_fail_access(self):
+        for setup in ({"cluster": {"get secrets": "yes"}}, {"cluster": {"* *": "yes"}},
+                      {"namespace_rules": {"kube-system": MINIMAL_RULES[2:] + [
+                          {"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]}},
+                      {"namespace_rules": {"default": MINIMAL_RULES}}):
+            with self.subTest(setup=setup):
+                run = FakeKubectl()
+                for key, value in setup.items():
+                    setattr(run, key, value)
+                rows = k8s_rows(run)
+                self.assertEqual(rows["k8s_access"]["status"], "fail")
+
+    def test_missing_runner_pod_policy_fails_even_with_pod_security(self):
+        """Restricted Pod Security allows a service account token; only the CIPool runner pod policy refuses it."""
+        rows = k8s_rows(FakeKubectl(token=res(0, out="pod/x")))
+        self.assertEqual(rows["k8s_admission"]["status"], "fail")
+        self.assertIn("runner pod policy", rows["k8s_admission"]["reason"])
+
+    def test_probe_forces_a_registry_pull(self):
+        run = FakeKubectl()
+        k8s_rows(run)
+        argv = next(a for a, _ in run.calls if "--rm" in a)
+        overrides = json.loads(next(a for a in argv if a.startswith("--overrides="))[len("--overrides="):])
+        self.assertEqual(overrides["spec"]["containers"][0]["imagePullPolicy"], "Always")
+
+    def test_negative_specimens_differ_from_the_runner_spec_in_one_field(self):
+        worker = {**k8s.validate_worker("cluster-a", dict(SPEC)), "machine": "cluster-a"}
+        runner = k8s.pod_overrides("p", "alice/api", worker, RUNNER)
+        token = k8s.token_overrides("p", "alice/api", worker, RUNNER)
+        self.assertEqual({**token["spec"], "automountServiceAccountToken": False}, runner["spec"])
+        self.assertEqual(token["metadata"], runner["metadata"])
+        privileged = k8s.privileged_overrides("p", "alice/api", worker, RUNNER)
+        self.assertEqual(privileged["metadata"], runner["metadata"])
+        self.assertEqual(privileged["spec"]["containers"][0]["command"], runner["spec"]["containers"][0]["command"])
+
+    def test_pod_subresources_in_other_namespaces_fail_access(self):
+        run = FakeKubectl()
+        run.namespace_rules = {"kube-system": MINIMAL_RULES[2:] + [
+            {"apiGroups": [""], "resources": ["pods/log"], "verbs": ["get"]}]}
+        rows = k8s_rows(run)
+        self.assertEqual(rows["k8s_access"]["status"], "fail")
+        self.assertIn("kube-system: pods/log", rows["k8s_access"]["reason"])
+
+    def test_admission_accepts_the_unmodified_runner_spec(self):
+        run = FakeKubectl()
+        k8s_rows(run)
+        specs = [json.loads(next(a for a in argv if a.startswith("--overrides="))[len("--overrides="):])
+                 for argv, _ in run.calls if "--dry-run=server" in argv]
+        runner_spec = next(s for s in specs if not s["spec"]["automountServiceAccountToken"]
+                           and not s["spec"]["containers"][0]["securityContext"].get("privileged"))
+        self.assertEqual(runner_spec["spec"]["activeDeadlineSeconds"], k8s.MAX_JOB_SECONDS)
+        self.assertEqual(runner_spec["spec"]["containers"][0]["command"], [RUNNER["entrypoint"]])
+        self.assertNotIn(k8s.READINESS_LABEL, runner_spec["metadata"]["labels"])
+
+    def test_incomplete_review_of_another_namespace_fails_access(self):
+        run = FakeKubectl()
+        real = run.__call__
+
+        def incomplete_elsewhere(argv, input=None, timeout=60):
+            r = real(argv, input, timeout)
+            body_in = json.loads(input) if input else None
+            if isinstance(body_in, dict) and body_in["spec"]["namespace"] == "kube-system":
+                body = json.loads(r.stdout)
+                body["status"]["incomplete"] = True
+                return res(0, out=json.dumps(body))
+            return r
+        rows = k8s_rows(incomplete_elsewhere)
+        self.assertEqual(rows["k8s_access"]["status"], "fail")
+
+    def test_stale_probe_pods_are_removed_before_probing(self):
+        old = {"metadata": {"name": "cipool-readiness-old-probe", "creationTimestamp": "2000-01-01T00:00:00Z"}}
+        run = FakeKubectl(probes_listed=[old])
+        k8s_rows(run, now=2_000_000_000)
+        deletes = [a for a, _ in run.calls if "delete" in a]
+        self.assertEqual(len(deletes), 1)
+        self.assertIn("cipool-readiness-old-probe", deletes[0])
+        first_dry_run = next(i for i, c in enumerate(run.calls) if "--dry-run=server" in c[0])
+        self.assertLess(run.calls.index(next(c for c in run.calls if "delete" in c[0])), first_dry_run,
+                        "cleanup frees the quota before the admission dry runs")
+
+    def test_refusal_for_a_non_policy_reason_or_quota_is_not_a_pass(self):
+        rows = k8s_rows(FakeKubectl(privileged=res(1, err="Unable to connect to the server")))
+        self.assertEqual(rows["k8s_admission"]["status"], "unknown")
+        rows = k8s_rows(FakeKubectl(runner_pod=res(1, err='exceeded quota: cipool-runner-pods')))
+        self.assertEqual(rows["k8s_admission"]["status"], "unknown")
+        self.assertIn("quota", rows["k8s_admission"]["reason"])
+
+    def test_broad_credential_fails_access(self):
+        rows = k8s_rows(FakeKubectl(rules=MINIMAL_RULES + [{"apiGroups": [""], "resources": ["secrets"],
+                                                            "verbs": ["list"]}]))
+        self.assertEqual(rows["k8s_access"]["status"], "fail")
+        self.assertIn("secrets", rows["k8s_access"]["reason"])
+
+    def test_reachable_private_target_fails_egress(self):
+        rows = k8s_rows(FakeKubectl(probe=res(0, out=evidence(blocked=False))))
+        self.assertEqual(rows["image_pull"]["status"], "pass")
+        self.assertEqual(rows["egress"]["status"], "fail")
+
+    def test_probe_that_never_ran_proves_neither_pull_nor_egress(self):
+        for probe in (res(1, err="ErrImagePull"), res(0, out="not json"), TimeoutError("kubectl timed out")):
+            with self.subTest(probe=probe):
+                rows = k8s_rows(FakeKubectl(probe=probe))
+                self.assertEqual(rows["image_pull"]["status"], "unknown")
+                self.assertEqual(rows["egress"]["status"], "unknown")
+
+    def test_refused_connection_stops_before_any_pod_is_created(self):
+        run = FakeKubectl(can_i="no")
+        rows = k8s_rows(run)
+        self.assertEqual(rows["worker_connection"]["status"], "fail")
+        for check in ("k8s_access", "k8s_admission", "image_pull", "egress"):
+            self.assertEqual(rows[check]["status"], "unknown")
+        self.assertFalse(any("run" in argv for argv, _ in run.calls))
+
+    def test_without_probe_or_fixtures_nothing_passes(self):
+        run = FakeKubectl()
+        rows = k8s_rows(run, probe=False)
+        self.assertTrue(all(row["status"] == "unknown" for row in rows.values()))
+        self.assertEqual(run.calls, [])
+        rows = k8s_rows(FakeKubectl(), targets=False)
+        self.assertEqual(rows["image_pull"]["status"], "pass")
+        self.assertEqual(rows["egress"]["status"], "unknown")
+
+    def test_report_selects_the_profile_by_worker_kind(self):
+        cfg = {"runner": RUNNER, "discovery_interval_s": 300}
+        with patch.object(readiness, "github_checks", return_value=[]), \
+                patch.object(readiness, "tailscale_check",
+                             return_value=readiness.result("tailscale_version", "controller", "not_applicable",
+                                                           "t", "t", required=False)):
+            value = readiness.report(cfg, "alice/api", "cluster-a", {}, machine(), probe_worker=True,
+                                     egress_targets=egress.targets_from_args(TARGET_ARGS), run=FakeKubectl())
+        self.assertEqual(value["profile"], readiness.KUBERNETES_PROFILE)
+        self.assertTrue(value["ready"])
+
+
+class EngineCleanup(unittest.TestCase):
+    def test_namespace_audit_removes_stale_probe_pods_and_survives_api_errors(self):
+        from unittest.mock import Mock
+        e, db, _, _ = make_engine(live=False)
+        self.addCleanup(db._mem.close)
+        ex = Mock()
+        ex.unidentified_pods.return_value = []
+        e._audit_pod_identity({"name": "cluster-a"}, ex)
+        ex.remove_stale_probes.assert_called_once()
+        ex.remove_stale_probes.side_effect = RuntimeError("Kubernetes list failed")
+        e._audit_pod_identity({"name": "cluster-a"}, ex)
+        self.assertEqual(ex.unidentified_pods.call_count, 2, "the identity audit still runs")
+
+
+class MultiWorkerScope(unittest.TestCase):
+    def setUp(self):
+        self.e, self.db, _, _ = make_engine(live=False)
+        self.addCleanup(self.db._mem.close)
+        self.cfg = self.e.cfg
+        self.cfg["readiness"] = {"repository": "alice/api", "workers": ["box", "box2"], "egress_targets": TARGET_ARGS}
+        add_repo(self.db, "alice/api")
+        add_machine(self.db, "box")
+        add_machine(self.db, "box2")
+        self.db.live_guard = lambda: live.active(self.cfg, self.db)
+
+    def test_scope_parsing_and_phrase(self):
+        self.assertEqual(live.scope(self.cfg), ("alice/api", ("box", "box2")))
+        self.assertEqual(live.confirmation(self.cfg), "GO LIVE alice/api box box2")
+        single = {"repository": "alice/api", "worker": "box"}
+        self.assertEqual(live.confirmation({"readiness": single}), "GO LIVE alice/api box", "unchanged for one worker")
+        for invalid in ({"repository": "alice/api", "worker": "box", "workers": ["box"]},
+                        {"repository": "alice/api", "workers": []},
+                        {"repository": "alice/api", "workers": ["box", "box"]},
+                        {"repository": "alice/api", "workers": "box"},
+                        {"repository": "alice/api", "workers": ["box", "a/b"]},
+                        {"repository": "alice/api", "workers": [f"w{i}" for i in range(live.MAX_WORKERS + 1)]}):
+            with self.subTest(invalid=invalid):
+                self.assertIsNone(live.confirmation({"readiness": invalid}))
+
+    def test_every_worker_must_pass_and_reports_each(self):
+        calls = []
+
+        def per_worker(cfg, repo, worker, stored, machine, **kwargs):
+            calls.append(worker)
+            status = "fail" if worker == "box2" else "pass"
+            return {"profile": "kubernetes-namespace",
+                    "checks": [readiness.result("app_installation", repo, "pass", "s", "s"),
+                               readiness.result("image_pull", worker, status, "s", "s")]}
+        with patch.object(readiness, "report", side_effect=per_worker):
+            decision = live.enable(self.e, "GO LIVE alice/api box box2")
+        self.assertEqual(calls, ["box", "box2"])
+        self.assertFalse(decision["ready"])
+        self.assertFalse(self.db.is_live())
+        pulls = [c for c in decision["checks"] if c["check"] == "image_pull"]
+        self.assertEqual([(c["scope"], c["status"]) for c in pulls], [("box", "pass"), ("box2", "fail")])
+        self.assertEqual(sum(c["check"] == "app_installation" for c in decision["checks"]), 1,
+                         "repository-level checks appear once")
+        self.assertEqual(decision["workers"], ["box", "box2"])
+        self.assertEqual(decision["profile"], "kubernetes-namespace")
+
+    def test_all_workers_passing_goes_live_and_an_unlisted_worker_breaks_exclusivity(self):
+        passing = {"profile": "kubernetes-namespace",
+                   "checks": [readiness.result("image_pull", "x", "pass", "s", "s")]}
+        with patch.object(readiness, "report", return_value=passing):
+            self.assertTrue(live.enable(self.e, "GO LIVE alice/api box box2")["ready"])
+        self.assertTrue(self.db.is_live())
+        self.assertTrue(live.active(self.cfg, self.db))
+        add_machine(self.db, "box3")
+        self.assertFalse(live.active(self.cfg, self.db), "a third enabled worker invalidates the approval")
+
+    def test_a_later_failure_of_a_shared_check_is_kept(self):
+        """Repository access passes for the first worker's report and fails for the second: live must not open."""
+        def per_worker(cfg, repo, worker, stored, machine, **kwargs):
+            status = "pass" if worker == "box" else "fail"
+            return {"profile": "kubernetes-namespace",
+                    "checks": [readiness.result("repository_access", repo, status, "s", "s"),
+                               readiness.result("image_pull", worker, "pass", "s", "s")]}
+        with patch.object(readiness, "report", side_effect=per_worker):
+            decision = live.enable(self.e, "GO LIVE alice/api box box2")
+        access = [c for c in decision["checks"] if c["check"] == "repository_access"]
+        self.assertEqual([c["status"] for c in access], ["fail"])
+        self.assertFalse(decision["ready"])
+        self.assertFalse(self.db.is_live())
+
+    def test_disabled_listed_worker_fails_admission(self):
+        self.db.x("UPDATE machines SET enabled=0 WHERE name='box2'")
+        state = live.inventory(self.db.q, "alice/api", ("box", "box2"))
+        rows = {(c["check"], c["scope"]): c["status"] for c in live.scope_checks(self.cfg, "alice/api",
+                                                                                 ("box", "box2"), state)}
+        self.assertEqual(rows[("worker_admission", "box")], "pass")
+        self.assertEqual(rows[("worker_admission", "box2")], "fail")
+
+    def test_stamp_covers_each_workers_backend(self):
+        before = live.stamp(self.cfg, self.db.q)
+        self.db.x("UPDATE machines SET backend='{\"namespace\":\"other\"}' WHERE name='box2'")
+        self.assertNotEqual(live.stamp(self.cfg, self.db.q), before)
+
+    def test_backend_changed_during_readiness_is_not_approved(self):
+        """The probes ran against one namespace; if a worker's backend changes before approval, live stays off."""
+        def probe_then_change(cfg, repo, worker, stored, machine, **kwargs):
+            if worker == "box2":
+                self.db.x("UPDATE machines SET backend='{\"namespace\":\"other\"}' WHERE name='box2'")
+            return {"profile": "kubernetes-namespace",
+                    "checks": [readiness.result("image_pull", worker, "pass", "s", "s")]}
+        with patch.object(readiness, "report", side_effect=probe_then_change):
+            decision = live.enable(self.e, "GO LIVE alice/api box box2")
+        self.assertFalse(self.db.is_live())
+        self.assertEqual({c["check"]: c["status"] for c in decision["checks"]}.get("scope_changed"), "unknown")
+
+
+if __name__ == "__main__":
+    unittest.main()

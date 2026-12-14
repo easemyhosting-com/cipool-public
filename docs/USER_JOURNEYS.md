@@ -85,7 +85,7 @@ Bootstrap it as an *opportunistic* worker with few slots. Set its schedule: nigh
 
 ### J-06 · Use a Kubernetes namespace as a worker (Operator)
 Apply the dedicated namespace, launcher Role, admission policy and egress. Verify the selected image and any image admission rule separately. Run the connection check. Confirm a real approved job uses the intended namespace, image and limits.
-**Today:** *Simulated,* plus real ARM64 jobs on two K3s clusters. The policy was checked on a throwaway cluster only.
+**Today:** *Simulated,* plus real ARM64 jobs on two K3s clusters. The policy was checked on a throwaway cluster only. The `kubernetes-namespace` readiness profile (access, admission dry runs, a probe pod for image pull and egress) and multi-worker live scope are simulated only.
 **Complete when:** the profile admits only the intended runner pods, denies the rest, and cleans up. A missing or inconclusive policy check keeps the worker out of live use.
 **Epics:** F09
 
@@ -104,7 +104,7 @@ Apply the dedicated namespace, launcher Role, admission policy and egress. Verif
 3. Run the job. Watch registration, assignment, limits and cleanup. Drain mid-job and confirm the job finishes.
 4. Roll back (J-23).
 
-**Today:** *Simulated.* API, CLI and startup use the same decision. On restart the service stays dry if the saved approval is missing, the scope changed, or any required check fails or is unknown. Settings shows how to configure `[readiness]` when a refusal has no repository or worker scope, alongside the failed checks. Fresh registry pull evidence has no source yet, so the current profile stays dry. The App and worker checks still need real-service verification.
+**Today:** *Simulated.* API, CLI and startup use the same decision. On restart the service stays dry if the saved approval is missing, the scope changed, or any required check fails or is unknown. Settings shows how to configure `[readiness]` when a refusal has no repository or worker scope, alongside the failed checks. Docker workers have no fresh registry pull evidence yet, so they stay dry; Kubernetes workers get it from the readiness probe pod (simulated only). The App and worker checks still need real-service verification.
 **Complete when:** every item on the roadmap's canary checklist is recorded.
 **Epics:** F06, F07, F08, F10, F11, F13, F14
 

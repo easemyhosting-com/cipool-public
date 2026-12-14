@@ -14,7 +14,8 @@ one worker, and keep the [rollback](rollback-and-drain.md) steps at hand.
 > An isolated repository fixture, the network and effective-limit checks, delayed-write and restart recovery,
 > and the remaining Phase 1 acceptance items are still open.
 
-This version keeps live disabled while the required check for a fresh registry pull has no evidence source.
+Docker workers stay dry while the required check for a fresh registry pull has no evidence source. Kubernetes
+namespace workers get that evidence from the readiness probe pod and can go live once every check passes.
 Use the checklist to prepare the canary in dry run.
 
 ## Before you start
@@ -26,14 +27,18 @@ edits files in your repository checkout and can run anywhere cipool is installed
 
 Do not go live until every item holds:
 
-- [ ] Dry-run acceptance is done: repository and billing access return 200 for each account, SSH and Docker
-      access pass on the worker, and the dispatch preview respects slot limits and worker drain
-      ([Onboarding](../ONBOARDING.md#9-review-in-dry-run)).
+- [ ] Dry-run acceptance is done: repository and billing access return 200 for each account, each worker's
+      connection check passes (SSH and Docker for Docker workers; pod create and attach for Kubernetes workers), and
+      the dispatch preview respects slot limits and worker drain ([Onboarding](../ONBOARDING.md#9-review-in-dry-run)).
 - [ ] The canary is a private repository you control, with every workflow reviewed (next section).
 - [ ] A verified runner image is pinned by digest under `[runner]` (below).
-- [ ] Each worker can pull that image: a GHCR login with only `read:packages` as the worker's `cipool` login, or a
-      public package.
-- [ ] Set the approved repository, rootless Linux Docker worker and listening egress fixtures in
+- [ ] Each worker can pull that image. Docker workers: a public package, or a GHCR login with only
+      `read:packages` as the worker's `cipool` login. Kubernetes workers: a public package only; the runner
+      namespace holds no Secrets, image pull secrets included ([threat model](../security/THREAT_MODEL.md#kubernetes-pod-worker-backend)).
+- [ ] Kubernetes workers: the runner namespace enforces restricted Pod Security, binds the CIPool runner pod policy,
+      and has a default-deny NetworkPolicy that allows only DNS and public HTTPS; the worker kubeconfig can manage
+      only pods there ([namespace setup](../KUBERNETES.md#kubernetes-namespace-as-a-worker)).
+- [ ] Set the approved repository, workers (rootless Linux Docker or Kubernetes namespaces) and listening egress fixtures in
       [the live profile](../REFERENCE.md#live-mode-and-startup). Run `cipool readiness --configured` and resolve every
       required failure or unknown. Live entry and restart use these same checks.
 - [ ] Recommended on shared hosts: `read_only_root = true` and a `network` with egress firewall rules

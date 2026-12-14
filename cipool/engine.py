@@ -648,6 +648,11 @@ class Engine:
         """
         name = machine["name"]
         try:
+            if hasattr(ex, "remove_stale_probes"):
+                ex.remove_stale_probes(self.now())
+        except (RuntimeError, ValueError, TimeoutError, OSError):
+            pass  # Best effort; the next audit retries. A held quota only delays a launch.
+        try:
             found = ex.unidentified_pods(kubernetes.peer_labels(self.kubernetes_workers, name))
         except (RuntimeError, ValueError, TimeoutError, OSError):
             return
@@ -872,10 +877,7 @@ class Engine:
         try:
             jit, rid = self.gh.jit_config(owner, repo, name, labels, allow=can_start_reserved_runner)
             self.db.x("UPDATE runners SET runner_id=? WHERE name=?", (rid, name))
-            runner_cfg = self.cfg["runner"].copy()
-            if self.placement_budget is not None:
-                cpu, memory = self.placement_budget[:2]
-                runner_cfg.update(cpus=cpu, memory=f"{memory}m")
+            runner_cfg = capacity.dispatch_runner(self.cfg["runner"], self.placement_budget)
             if not can_start_reserved_runner():
                 # The executor is never called: keep the slot for cleanup, but this row cannot produce a runner.
                 self._mark_never_launched(name)
