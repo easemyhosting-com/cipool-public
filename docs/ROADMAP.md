@@ -55,6 +55,8 @@ If any prerequisite is inconclusive, keep that profile in dry run. A fresh first
 
 Promote work when the canary or later operator evidence exposes demand. Prove two authorized repositories or accounts under contention before expanding. Validate dollar and SKU billing against actual data, management of offline capacity, backup and restore, and one outside operator’s installation before broader claims. Add targeted workflow change checks, disk admission, runner inventory, credential rotation and per-job routing in that order when they address a measured issue. Keep the controller independently operable. Name three follow-ups now: reliable alert delivery (FIX-11), exhausted-allowance policy (RTE-08), and forecast (USE-01) after current-SKU billing and coverage are trustworthy. Treat early exhaustion as operator-reported demand. Verify its frequency and cost in the billing samples.
 
+**Built, simulated only: hosted versus pool time and saving per job** (`cipool compare`). Real-service check: compare a month of a pooled repository's jobs with GitHub's own job durations and billing. Dashboard view still to come.
+
 **Planned, not built: per-device job duration tracking.** Record how long each completed job took, grouped by worker and repository, so the controller can later set per-device timers from observed history. Acceptance: real-service evidence from completed jobs is required before any adaptive timer is trusted; simulated data does not count.
 
 ### Contributor tooling and release operations (after Phase 0)

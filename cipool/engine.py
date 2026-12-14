@@ -1602,14 +1602,18 @@ class Engine:
     def stats(self, days=7):
         """Queue and run time per repo and runner type (hosted vs pool) over the last `days`."""
         since = self.now() - days * 86400
-        rows = self.db.q("""SELECT repo, job_name, labels, conclusion, created_at, started_at, completed_at FROM jobs
-                            WHERE status='completed' AND started_at IS NOT NULL AND completed_at>=?""", (since,))
+        # Only jobs a runner ran: a cancelled or skipped job's timestamps measure the wait, not a run.
+        rows = self.db.q("""SELECT repo, job_name, labels, runner_name, conclusion, created_at, started_at, completed_at
+                            FROM jobs WHERE status='completed' AND started_at IS NOT NULL AND completed_at>=?
+                              AND COALESCE(conclusion,'') NOT IN ('cancelled','skipped')
+                              AND COALESCE(runner_name,'')!=''""", (since,))
         groups = {}
+        fleet = set(self.cfg["fleet_labels"])
         for r in rows:
             if r["created_at"] is None:
                 continue
-            fleet = set(self.cfg["fleet_labels"])
-            kind = "pool" if fleet <= set(json.loads(r["labels"] or "[]")) else "hosted"
+            pool = r["runner_name"].startswith("cipool-") or fleet <= set(json.loads(r["labels"] or "[]"))
+            kind = "pool" if pool else "hosted"
             g = groups.setdefault((r["repo"], kind), {"q": [], "r": [], "fail": 0})
             g["q"].append(max(0, r["started_at"] - r["created_at"]))
             g["r"].append(max(0, r["completed_at"] - r["started_at"]))
@@ -1644,6 +1648,25 @@ class Engine:
                            (owner,) if owner is not None else ())
         rates_usd = usage.rates(usage_settings(self.cfg))
         return recommend.recommend(rows, opts, rates_usd, owners=owners, window={
+            "start": start, "end": now, "days": opts["lookback_days"],
+            "label": "month to date" if not opts["lookback_days"] else f"last {opts['lookback_days']} days"})
+
+    def comparison(self, owner=None, days=None):
+        """Read-only: per job, hosted versus pool run time and the hosted cost the pool saved (cipool.recommend)."""
+        opts = recommend.settings(self.cfg)
+        if days is not None:
+            if type(days) is not int or not 0 <= days <= 365:
+                raise ValueError("days must be a whole number from 0 to 365")
+            opts["lookback_days"] = days
+        now = self.now()
+        start = recommend.window_start(now, opts["lookback_days"], usage.month_start)
+        args, where = (start, now), ""
+        if owner is not None:
+            where, args = " AND u.owner=?", args + (owner,)
+        rows = self.db.q(f"""SELECT u.repo, u.workflow, u.job_name, u.kind, u.minutes, u.run_seconds, u.queue_seconds
+                             FROM usage_jobs u JOIN repos r ON r.full_name=u.repo AND r.owner=u.owner AND r.private=1
+                             WHERE u.completed_at>=? AND u.completed_at<=?{where}""", args)
+        return recommend.compare(rows, usage.rates(usage_settings(self.cfg)), window={
             "start": start, "end": now, "days": opts["lookback_days"],
             "label": "month to date" if not opts["lookback_days"] else f"last {opts['lookback_days']} days"})
 

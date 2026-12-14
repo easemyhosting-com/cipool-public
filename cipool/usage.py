@@ -428,14 +428,22 @@ class Ledger:
             if any(value is not None and not isinstance(value, str) for value in (started_at, completed_at)):
                 raise GHError(0, "job timestamps must use GitHub's timestamp format")
             started, ended = ts(started_at), ts(completed_at)
-            if started is not None and (ended is None or ended < started):
-                raise GHError(0, "finished job has incomplete timestamps")
-            # An executed job reported without its start time is collected again on a later scan.
+            # GitHub has reported finished jobs that completed before they started. Their minutes cannot be known;
+            # counting none keeps one such job from stopping the account's whole ledger on every scan.
+            inverted = started is not None and ended is not None and ended < started
+            # An executed job reported without its start or end time is collected again on a later scan.
             unassigned = job.get("runner_id") == 0 and not job.get("runner_name")
-            executed = not unassigned and started is None and job.get("conclusion") not in ("skipped", "cancelled")
+            executed = (not unassigned and (started is None or ended is None)
+                        and job.get("conclusion") not in ("skipped", "cancelled"))
             incomplete |= executed
-            minutes = 0 if unassigned else billable_minutes(started, ended)
-            timing_runner, run_seconds, queue_seconds = job_timing(job, kind, started, ended)
+            if unassigned or inverted or ended is None:
+                minutes = 0
+            else:
+                minutes = billable_minutes(started, ended)
+            if inverted or ended is None:
+                timing_runner, run_seconds, queue_seconds = "", None, None
+            else:
+                timing_runner, run_seconds, queue_seconds = job_timing(job, kind, started, ended)
             # Names are untrusted repository content. A missing name is stored as '' so it is not fetched again.
             self.db.x("""INSERT INTO usage_jobs(job_id,run_id,run_attempt,owner,repo,kind,minutes,completed_at,
                                                 workflow,job_name,labels,timing_runner,run_seconds,queue_seconds)

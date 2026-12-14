@@ -145,3 +145,66 @@ def recommend(rows, opts, rates_usd, *, window=None, owners=()):
                     "remaining_minutes": None if o["remaining"] is None else math.floor(o["remaining"])}
                    for o in owners],
     }
+
+
+def compare(rows, rates_usd, *, window=None):
+    """Per job, how long it ran on standard GitHub-hosted Linux and on the pool, and what the pool saved.
+
+    rows are usage_jobs rows (kind, minutes, run_seconds, queue_seconds, repo, workflow, job_name). A pool run is worth
+    what the same job costs hosted: its hosted median run time, rounded up to whole minutes as GitHub bills, at the
+    Linux rate. Without hosted runs of that job in the window, the pool run's own billed minutes stand in; that
+    overstates the saving when the pool is slower, and the row says so (saving_basis "pool time").
+    """
+    def side():
+        return {"runs": 0, "minutes": 0, "run": [], "queue": []}
+    groups = {}
+    for row in rows:
+        kind = row["kind"]
+        if kind not in ("pool", "linux"):
+            continue  # a pool job replaces a standard Linux hosted job (the workflow contract)
+        key = (row["repo"], row["workflow"] or "", row["job_name"] or "")
+        sides = groups.setdefault(key, {"hosted": side(), "pool": side()})
+        s = sides["pool" if kind == "pool" else "hosted"]
+        s["runs"] += 1
+        s["minutes"] += row["minutes"] or 0
+        if row["run_seconds"] is not None:
+            s["run"].append(row["run_seconds"])
+        if row["queue_seconds"] is not None:
+            s["queue"].append(row["queue_seconds"])
+
+    def summary(s):
+        return {"runs": s["runs"], "billed_minutes": s["minutes"], "timed_runs": len(s["run"]),
+                "run_p50_seconds": percentile(s["run"], 50) if s["run"] else None,
+                "run_p90_seconds": percentile(s["run"], 90) if s["run"] else None,
+                "queue_p50_seconds": percentile(s["queue"], 50) if s["queue"] else None}
+
+    rate = rates_usd["linux"]
+    jobs = []
+    totals = {"pool_runs": 0, "hosted_runs": 0, "saved_minutes": 0, "saved_usd": 0.0, "extra_run_minutes": 0.0,
+              "pool_runs_priced_from_pool_time": 0}
+    for (repo, workflow, job), sides in sorted(groups.items()):
+        hosted, pool = summary(sides["hosted"]), summary(sides["pool"])
+        hosted_p50, pool_p50 = hosted["run_p50_seconds"], pool["run_p50_seconds"]
+        if hosted_p50 is not None:
+            basis = "hosted median"
+            saved_minutes = pool["runs"] * math.ceil(max(hosted_p50, 1) / 60)
+        else:
+            basis = "pool time"
+            saved_minutes = sides["pool"]["minutes"]
+            totals["pool_runs_priced_from_pool_time"] += pool["runs"]
+        extra = None
+        if hosted_p50 is not None and sides["pool"]["run"]:
+            extra = round(sum(r - hosted_p50 for r in sides["pool"]["run"]) / 60, 1)
+            totals["extra_run_minutes"] += extra
+        saved_usd = round(saved_minutes * rate, 2)
+        jobs.append({"repo": repo, "workflow": workflow, "job": job, "hosted": hosted, "pool": pool,
+                     "slowdown": round(pool_p50 / hosted_p50, 1) if hosted_p50 and pool_p50 is not None else None,
+                     "saved_minutes": saved_minutes, "saved_usd": saved_usd, "saving_basis": basis if pool["runs"] else None,
+                     "extra_run_minutes": extra})
+        totals["pool_runs"] += pool["runs"]
+        totals["hosted_runs"] += hosted["runs"]
+        totals["saved_minutes"] += saved_minutes
+        totals["saved_usd"] += saved_usd
+    totals["saved_usd"] = round(totals["saved_usd"], 2)
+    totals["extra_run_minutes"] = round(totals["extra_run_minutes"], 1)
+    return {"window": window, "rate_usd_per_minute": rate, "jobs": jobs, "totals": totals}

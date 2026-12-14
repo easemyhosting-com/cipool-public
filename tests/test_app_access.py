@@ -378,8 +378,8 @@ class StatsAndLogs(unittest.TestCase):
     def test_stats_group_by_runner_type(self):
         e, db, g, sh = make_engine(); add_repo(db, "alice/a")
         for i, (labels, q, r) in enumerate([('["self-hosted","fleet"]', 120, 60), ('["self-hosted","fleet"]', 300, 90), ('["ubuntu-latest"]', 5, 40)]):
-            db.x("INSERT INTO jobs(id,run_id,repo,labels,status,conclusion,created_at,started_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                 (i, i, "alice/a", labels, "completed", "success", NOW - 1000, NOW - 1000 + q, NOW - 1000 + q + r))
+            db.x("INSERT INTO jobs(id,run_id,repo,labels,runner_name,status,conclusion,created_at,started_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                 (i, i, "alice/a", labels, f"runner-{i}", "completed", "success", NOW - 1000, NOW - 1000 + q, NOW - 1000 + q + r))
         s = {(r["repo"], r["runner"]): r for r in e.stats()}
         self.assertEqual(s[("alice/a", "pool")]["jobs"], 2); self.assertEqual(s[("alice/a", "pool")]["queue_p50"], 210)
         self.assertEqual(s[("alice/a", "hosted")]["queue_p90"], 5)

@@ -2344,13 +2344,30 @@ class TickAndStats(unittest.TestCase):
 
     def test_stats_ignore_rows_without_created_at(self):
         e, db, *_ = make_engine()
-        db.x("""INSERT INTO jobs(id,repo,labels,status,conclusion,created_at,started_at,completed_at)
-                VALUES(1,'alice/app','[]','completed','success',NULL,?,?)""", (NOW - 20, NOW - 10))
-        db.x("""INSERT INTO jobs(id,repo,labels,status,conclusion,created_at,started_at,completed_at)
-                VALUES(2,'alice/app','["self-hosted","fleet"]','completed','failure',?,?,?)""", (NOW - 30, NOW - 20, NOW - 10))
+        db.x("""INSERT INTO jobs(id,repo,labels,runner_name,status,conclusion,created_at,started_at,completed_at)
+                VALUES(1,'alice/app','[]','GitHub Actions 1','completed','success',NULL,?,?)""", (NOW - 20, NOW - 10))
+        db.x("""INSERT INTO jobs(id,repo,labels,runner_name,status,conclusion,created_at,started_at,completed_at)
+                VALUES(2,'alice/app','["self-hosted","fleet"]','cipool-box-1','completed','failure',?,?,?)""",
+             (NOW - 30, NOW - 20, NOW - 10))
         self.assertEqual(e.stats(), [{"repo": "alice/app", "runner": "pool", "jobs": 1, "queue_p50": 10.0,
                                       "queue_p90": 10.0, "run_p50": 10.0, "run_p90": 10.0, "failed": 1}])
         self.assertIsNone(percentile([], 50))
+
+    def test_stats_count_only_jobs_a_runner_ran(self):
+        """Cancelled, skipped and never-assigned jobs measured waiting, not running (a stuck pool job read as 24 h)."""
+        e, db, *_ = make_engine()
+        rows = [(1, '["self-hosted","fleet"]', "cipool-box-1", "success", 300),
+                (2, '["self-hosted","fleet"]', "", "cancelled", 86400),       # waited a day, never ran
+                (3, '["self-hosted","fleet"]', "cipool-box-2", "cancelled", 0),  # cancelled by hand
+                (4, '["ubuntu-latest"]', None, "skipped", 0),
+                (5, '["linux"]', "cipool-box-3", "success", 600),              # a CIPool runner, whatever the labels
+                (6, '["ubuntu-latest"]', "GitHub Actions 7", "success", 60)]
+        for job, labels, runner, conclusion, run in rows:
+            db.x("""INSERT INTO jobs(id,repo,labels,runner_name,status,conclusion,created_at,started_at,completed_at)
+                    VALUES(?,'alice/app',?,?,'completed',?,?,?,?)""",
+                 (job, labels, runner, conclusion, NOW - 90000, NOW - run - 10, NOW - 10))
+        got = {r["runner"]: (r["jobs"], r["run_p50"]) for r in e.stats()}
+        self.assertEqual(got, {"pool": (2, 450.0), "hosted": (1, 60.0)})
 
 
 class Workers(unittest.TestCase):
