@@ -113,21 +113,25 @@ def run_probe(run, runner, targets, launch=None):
     return data["ipv6"], dict(zip((probe[:2] for probe in probes), outcomes))
 
 
-def gate_script(host, port, deadline=GATE_SECONDS):
-    """Node.js for an init container: exit 0 once host:port is denied from the pod, 1 if it is still reachable.
+def gate_script(endpoints, deadline=GATE_SECONDS):
+    """Node.js for an init container: exit 0 once every endpoint is denied in the same round, 1 at the deadline.
 
     A Kubernetes network policy can attach to a new pod seconds after it starts. Run as the first init container,
-    this holds the runner back until the pod's egress rules are in force. A denial only means something while the
-    endpoint is up, so the controller checks that it listens right before each launch (endpoint_listening).
-    host and port are validated values.
+    this holds the runner back until the pod's egress rules are in force. Requiring several prohibited endpoints (the
+    worker's API server plus others) keeps one endpoint's own ACL from releasing the runner early. A denial only means
+    something while the endpoint is up, so the controller checks they listen right before each launch.
+    endpoints are validated (host, port) pairs.
     """
+    pairs = [[str(host), int(port)] for host, port in endpoints]
     return (
         "const net=require('node:net');"
-        f"const host={json.dumps(str(host))},port={int(port)},end=Date.now()+{int(deadline)}*1000;"
-        "const attempt=()=>{const s=net.connect({host,port});const done=open=>{s.destroy();"
-        "if(!open)process.exit(0);if(Date.now()>end){console.error('egress gate: policy not in force');"
-        "process.exit(1);}setTimeout(attempt,1000);};s.once('connect',()=>done(true));"
-        "s.once('error',()=>done(false));s.setTimeout(2000,()=>done(false));};attempt();"
+        f"const eps={json.dumps(pairs)},end=Date.now()+{int(deadline)}*1000;"
+        "const reach=([host,port])=>new Promise(r=>{const s=net.connect({host,port});const d=o=>{s.destroy();r(o);};"
+        "s.once('connect',()=>d(true));s.once('error',()=>d(false));s.setTimeout(2000,()=>d(false));});"
+        "const round=async()=>{const open=await Promise.all(eps.map(reach));"
+        "if(!open.some(Boolean))process.exit(0);"
+        "if(Date.now()>end){console.error('egress gate: policy not in force');process.exit(1);}"
+        "setTimeout(round,1000);};round();"
     )
 
 

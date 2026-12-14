@@ -229,13 +229,16 @@ and attach), `k8s_access` (a SelfSubjectRulesReview grants nothing beyond pods a
 nothing cluster-wide or in `default` or `kube-system`), `k8s_admission` (server-side dry runs: Pod Security refuses
 a privileged root pod, the CIPool runner pod policy refuses a pod that mounts a service account token, and the
 unmodified runner pod spec, with its configured deadline, is accepted; a quota or other refusal is unknown), `k8s_egress_gate` (the
-worker's `egress_gate` is its own API server address from the kubeconfig and accepts connections from the controller), `image_pull` and `egress`. A
+worker's `egress_gate` lists its own API server address from the kubeconfig plus at least one other prohibited
+endpoint, and each accepts connections from the controller), `image_pull` and `egress`. A
 NetworkPolicy can attach to a new pod seconds after it starts (k3s's embedded controller does, sometimes before the
 container starts and sometimes after), so with `egress_gate` every runner pod gets an init container from the runner
-image that waits up to 60 seconds until the gate endpoint is denied from inside the pod, then lets the runner start;
+image that waits up to 60 seconds until every gate endpoint is denied from inside the pod in the same round (so one
+endpoint's own ACL cannot release it), then lets the runner start;
 if it is still reachable, the pod fails before any job runs. A denial only shows the policy while the endpoint is up,
 so the controller connects to it right before each launch and refuses the launch if it does not listen, and the
-gate must be the API server itself: the launch's `kubectl run` stays attached to it through scheduling, the gate and
+gate must include the API server itself (addresses are compared after normalisation, resolving a host name in the
+kubeconfig): the launch's `kubectl run` stays attached to it through scheduling, the gate and
 runner start, so a denial seen by the gate cannot come from a stopped endpoint. The probe
 pod includes the gate, like a runner. A prohibited fixture passes when the pod is denied (refused or timed out) and
 the controller saw that fixture listening both before and after the probe; policies reject rather than drop, so a refusal alone could be a stopped

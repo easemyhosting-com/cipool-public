@@ -463,23 +463,25 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
     # launch, so the denial comes from the policy, not from a stopped service.
     # The gate must be the worker's own API server: the launch's kubectl session stays attached to it while the gate
     # runs, so a denial seen by the gate cannot be a stopped endpoint.
-    gate = backend.worker.get("egress_gate")
+    gate = kubernetes.gate_endpoints(backend.worker)
     try:
-        api = backend.api_server()
+        api = kubernetes.endpoint_addresses(*backend.api_server())
     except (*PROBE_ERRORS, RuntimeError):
-        api = None
-    if not gate:
-        gate_row = ("fail", "Set egress_gate on this worker to its API server address (HOST:PORT from the kubeconfig), "
-                            "so runners wait until the namespace's NetworkPolicy is enforced for their pod.")
-    elif api is None:
+        api = set()
+    gate_addresses = {address for endpoint in gate for address in kubernetes.endpoint_addresses(*endpoint)}
+    if len(gate) < 2:
+        gate_row = ("fail", "Set egress_gate to the worker's API server address plus at least one other prohibited "
+                            "endpoint (metadata, node, kubelet), so runners wait until the NetworkPolicy is enforced.")
+    elif not api:
         gate_row = ("unknown", "Could not read the worker's API server address to compare with egress_gate.")
-    elif kubernetes.gate_endpoint(gate) != (api[0].strip("[]"), api[1]):
-        gate_row = ("fail", "egress_gate must be the worker's API server address, which the launch stays attached to.")
-    elif listening(*kubernetes.gate_endpoint(gate)):
-        gate_row = ("pass", "Runner pods wait until the worker's API server, which the launch stays attached to, is "
-                            "denied from inside the pod.")
+    elif not api & gate_addresses:
+        gate_row = ("fail", "egress_gate must include the worker's API server address, which the launch stays "
+                            "attached to.")
+    elif all(listening(host, port) for host, port in gate):
+        gate_row = ("pass", "Runner pods wait until every gate endpoint, the worker's API server among them, is denied "
+                            "from inside the pod; each accepts connections from the controller.")
     else:
-        gate_row = ("fail", "The gate endpoint does not accept connections from the controller; launches are refused "
+        gate_row = ("fail", "A gate endpoint does not accept connections from the controller; launches are refused "
                             "until it does.")
     yield result("k8s_egress_gate", worker, gate_row[0], egress.LISTENING_SOURCE, gate_row[1], clock())
 

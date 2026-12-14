@@ -17,7 +17,7 @@ from test_readiness import TARGET_ARGS
 
 IMAGE = "registry.example/runner@sha256:" + "a" * 64
 RUNNER = {"image": IMAGE, "uid": 1001, "gid": 1001, "entrypoint": "/usr/local/bin/cipool-runner"}
-GATE = "192.0.2.1:443"  # the tailnet fixture in TARGET_ARGS
+GATE = ["192.0.2.1:443", "192.0.2.3:443"]  # the API server (see FakeKubectl) plus the metadata fixture
 SPEC = {"kubeconfig": "/etc/cipool/kubeconfig", "namespace": "cipool-runners", "slots": 1, "arch": "arm64",
         "egress_gate": GATE}
 MINIMAL_RULES = [
@@ -372,16 +372,16 @@ class EgressGate(unittest.TestCase):
         self.assertEqual(gate["securityContext"], runner["securityContext"])
         self.assertNotIn("stdin", gate, "the JIT config goes to the runner container only")
         self.assertEqual(gate["command"][:2], [egress.NODE, "-e"])
-        self.assertIn('"192.0.2.1"', gate["command"][2])
-        self.assertIn("port=443", gate["command"][2])
+        self.assertIn('[["192.0.2.1", 443], ["192.0.2.3", 443]]', gate["command"][2])
 
     def test_no_gate_without_the_setting(self):
         spec = k8s.pod_overrides("cipool-x", "alice/api", self.worker(egress_gate=None), RUNNER)["spec"]
         self.assertNotIn("initContainers", spec)
 
     def test_gate_setting_is_validated(self):
-        self.assertEqual(self.worker(egress_gate="[2001:db8::1]:443")["egress_gate"], "[2001:db8::1]:443")
-        for bad in ("127.0.0.1:80", "example.invalid:443", "192.0.2.1", "192.0.2.1:0", 443):
+        self.assertEqual(self.worker(egress_gate="[2001:db8:0::1]:443")["egress_gate"], ["[2001:db8::1]:443"])
+        for bad in ("127.0.0.1:80", "example.invalid:443", "192.0.2.1", "192.0.2.1:0", 443, [],
+                    ["192.0.2.1:443", "192.0.2.1:443"], [f"192.0.2.{i}:443" for i in range(1, 10)]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.worker(egress_gate=bad)
 
@@ -410,9 +410,21 @@ class EgressGate(unittest.TestCase):
         self.assertEqual(k8s_rows(FakeKubectl())["k8s_egress_gate"]["status"], "pass")
         rows = k8s_rows(FakeKubectl(), row=machine(egress_gate=None))
         self.assertEqual(rows["k8s_egress_gate"]["status"], "fail")
-        rows = k8s_rows(FakeKubectl(), listening=lambda host, port: host != "192.0.2.1")
+        rows = k8s_rows(FakeKubectl(), listening=lambda host, port: host != "192.0.2.3")
         self.assertEqual(rows["k8s_egress_gate"]["status"], "fail")
         self.assertTrue(rows["k8s_egress_gate"]["required"])
+        rows = k8s_rows(FakeKubectl(), row=machine(egress_gate="192.0.2.1:443"))
+        self.assertEqual(rows["k8s_egress_gate"]["status"], "fail", "the API server alone could carry its own ACL")
+
+    def test_api_server_matching_normalises_addresses_and_names(self):
+        run = FakeKubectl()
+        run.server = "https://[2001:db8:0:0::1]:443"
+        rows = k8s_rows(run, row=machine(egress_gate=["[2001:db8::1]:443", "192.0.2.3:443"]))
+        self.assertEqual(rows["k8s_egress_gate"]["status"], "pass")
+        run = FakeKubectl()
+        run.server = "https://api.example.test:443"
+        with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("192.0.2.1", 443))]):
+            self.assertEqual(k8s_rows(run)["k8s_egress_gate"]["status"], "pass")
 
     def test_launch_is_refused_while_the_gate_endpoint_is_down(self):
         from cipool import machines
@@ -429,11 +441,11 @@ class EgressGate(unittest.TestCase):
         status, _reason, _rows = egress.checks(None, RUNNER, egress.targets_from_args(TARGET_ARGS), launch=launch)
         self.assertEqual(status, "unknown", "nothing may be listening")
 
-    def test_gate_script_releases_on_denial_and_fails_while_reachable(self):
-        script = egress.gate_script("192.0.2.1", 443)
-        self.assertIn("if(!open)process.exit(0)", script)
+    def test_gate_script_releases_only_when_every_endpoint_is_denied(self):
+        script = egress.gate_script([("192.0.2.1", 443), ("192.0.2.3", 80)])
+        self.assertIn("if(!open.some(Boolean))process.exit(0)", script)
         self.assertIn("policy not in force", script)
-        self.assertIn('"192.0.2.1"', script)
+        self.assertIn('[["192.0.2.1", 443], ["192.0.2.3", 80]]', script)
 
     def test_endpoint_listening_never_raises(self):
         self.assertFalse(egress.endpoint_listening("192.0.2.1", 443, timeout=0.01))
