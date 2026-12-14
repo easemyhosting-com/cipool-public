@@ -578,4 +578,4 @@ NAME --probe-egress --egress-target KIND=IP:PORT ...` with one listening fixture
 `kubernetes-namespace` profile with the worker's kubeconfig: least-privilege access (SelfSubjectRulesReview),
 a refused privileged dry run and an accepted runner dry run, then one short probe pod that proves the image pull and
 egress isolation ([details](REFERENCE.md#live-mode-and-startup)). Name several namespace workers with
-`[readiness] workers = [...]`. See the [GitHub App guide](GITHUB_APP.md) for permissions and troubleshooting.
+`[readiness] workers = [...]` and several repositories with `[readiness] repositories = [...]`. See the [GitHub App guide](GITHUB_APP.md) for permissions and troubleshooting.

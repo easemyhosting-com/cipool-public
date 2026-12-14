@@ -266,8 +266,9 @@ Live mode has its own gates: a verified runner image, rootless workers on shared
 a rollback drill. See [Going live](guides/going-live.md), [rollback and drain](guides/rollback-and-drain.md) and
 the [roadmap](ROADMAP.md). On a shared host, confirm the container runtime operates in rootless mode.
 See [worker runtime setup](DOCKER.md#choose-a-worker-runtime) for Podman and Docker context selection.
-After dry-run acceptance, configure the [live profile](REFERENCE.md#live-mode-and-startup) with one approved
-repository, worker and approved egress fixtures. Run `cipool readiness --configured` to see each required check.
+After dry-run acceptance, configure the [live profile](REFERENCE.md#live-mode-and-startup) with the approved
+repositories, workers and egress fixtures. To bring more projects onto a live pool, or switch one between the pool
+and hosted runners, follow the [onboarding skill](../skills/cipool-onboard-repo/SKILL.md). Run `cipool readiness --configured` to see each required check.
 The gate verifies rootless Docker through the selected login, including for saved live mode on restart.
 Get started summarizes setup progress. Live mode requires all checks and the typed, owner-approved confirmation.
 The registry pull check currently lacks an evidence source, so this profile stays in dry run.

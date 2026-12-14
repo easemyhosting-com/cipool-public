@@ -31,7 +31,7 @@ Current limits:
   Managed Users. The CLI and dashboard report either the invitation or the access CIPool verified. A direct grant
   confirms only that the recipient now has the approved role, which can predate the request. Dry run has been verified on real GitHub accounts and
   Linux workers. Invitation and direct-grant behavior is simulated only and still needs a disposable GitHub fixture.
-- **Live mode is gated.** It requires one approved private repository, the approved workers (rootless Linux Docker
+- **Live mode is gated.** It requires the approved private repositories, the approved workers (rootless Linux Docker
   or Kubernetes namespaces), fresh readiness evidence for every worker and explicit owner-approved confirmation.
   Kubernetes workers prove least-privilege access, Pod Security admission, an image pull and egress isolation from a
   short probe pod; Docker workers still have no registry pull evidence. The Kubernetes profile is simulated only.
@@ -206,7 +206,8 @@ components and trust boundaries, and [Reference](docs/REFERENCE.md#how-it-works)
 | [Roadmap](docs/ROADMAP.md) | Phase priorities and real-service acceptance gates |
 | [Feature catalog](docs/FEATURES.md) | Scoped work items and their acceptance criteria |
 
-See [skills/](skills/) for CIPool dashboard, HTTP API and CLI operations and for attaching Playwright CLI to a signed-in browser.
+See [skills/](skills/) for CIPool dashboard, HTTP API and CLI operations, for onboarding a project and switching it
+between the pool and hosted runners, and for attaching Playwright CLI to a signed-in browser.
 
 ## Contributing and security
 

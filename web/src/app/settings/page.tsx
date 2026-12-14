@@ -68,7 +68,7 @@ function PoolWithoutWorker({ data, action }: { data: FleetState; action: Action 
 function ReadinessScopeHint() {
   return (
     <p className="text-[13px] leading-5">
-      Set <code className="font-mono">[readiness]</code> in config.toml to one approved repository and worker,
+      Set <code className="font-mono">[readiness]</code> in config.toml to the approved repositories and workers,
       then restart the controller. Run <code className="font-mono">cipool readiness --configured</code> for details.
     </p>
   );

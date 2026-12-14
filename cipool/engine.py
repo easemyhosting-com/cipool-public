@@ -124,6 +124,21 @@ def backend_summary(machine):
             "measures_headroom": kind_type != "unknown" and measures_headroom(machine)}
 
 
+def fair_order(jobs, active_by_repo):
+    """Queued jobs in dispatch order: a prioritized job, then a higher repository priority, wins first. Within one tier,
+    the next job comes from the repository with the fewest tracked runners at that moment, oldest job first, so a
+    burst from one repository cannot hold every slot while another repository waits. active_by_repo is read as the
+    caller updates it during the pass. jobs is in demand() order."""
+    tiers = {}
+    for position, job in enumerate(jobs):
+        tiers.setdefault((job["prioritized"], job["priority"]), []).append((position, job))
+    for tier in tiers.values():
+        while tier:
+            pick = min(tier, key=lambda item: (active_by_repo.get(item[1]["repo"], 0), item[0]))
+            tier.remove(pick)
+            yield pick[1]
+
+
 class Engine:
     def __init__(self, db, gh=None, cfg=None, run=_run, now=None):
         self.db = db
@@ -791,7 +806,7 @@ class Engine:
         active_by_repo = {r["repo"]: r["c"] for r in self.db.q(
             "SELECT repo, COUNT(*) c FROM runners WHERE state!='gone' GROUP BY repo")}
         plan = []
-        for j in self.demand():
+        for j in fair_order(self.demand(), active_by_repo):
             repo = j["repo"]
             item = {"job_id": j["id"], "repo": repo, "job": j["job_name"], "priority": j["priority"], "action": "", "machine": "", "reason": ""}
             matches = covered.get(repo, [])

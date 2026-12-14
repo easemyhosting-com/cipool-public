@@ -17,72 +17,108 @@ UNAVAILABLE = "Readiness could not be evaluated. Check controller state and prob
 
 
 MAX_WORKERS = 8
+MAX_REPOSITORIES = 16
 # Worst wins when the same (check, scope) is reported for several workers. Unknown statuses count as failures.
 SEVERITY = {"not_applicable": 0, "configured": 0, "pass": 0, "unknown": 2, "fail": 3}
 
 
 def scope(cfg):
-    """(repository, workers) from [readiness]: one repository and either `worker` or a `workers` list."""
+    """(repositories, workers) from [readiness]: `repository` or a `repositories` list, and `worker` or a `workers`
+    list."""
     section = cfg.get("readiness")
     if not isinstance(section, dict):
-        raise ValueError("Set [readiness] repository and worker (or workers) in config.toml for the approved scope.")
-    repo, worker, workers = section.get("repository"), section.get("worker"), section.get("workers")
+        raise ValueError("Set [readiness] repository (or repositories) and worker (or workers) in config.toml for the "
+                         "approved scope.")
+    repo, repos = section.get("repository"), section.get("repositories")
+    worker, workers = section.get("worker"), section.get("workers")
+    if (repo is None) == (repos is None):
+        raise ValueError("Set exactly one of [readiness] repository or repositories.")
     if (worker is None) == (workers is None):
         raise ValueError("Set exactly one of [readiness] worker or workers.")
+    repos = [repo] if repos is None else repos
     workers = [worker] if workers is None else workers
-    if (not isinstance(repo, str) or not isinstance(workers, list) or not 1 <= len(workers) <= MAX_WORKERS
+    if (not isinstance(repos, list) or not 1 <= len(repos) <= MAX_REPOSITORIES
+            or any(not isinstance(r, str) for r in repos) or len({r.casefold() for r in repos}) != len(repos)):
+        raise ValueError(f"Set [readiness] repository to OWNER/REPO, or repositories to 1-{MAX_REPOSITORIES} distinct "
+                         "OWNER/REPO names.")
+    if (not isinstance(workers, list) or not 1 <= len(workers) <= MAX_WORKERS
             or any(not isinstance(w, str) or not NAME_RE.fullmatch(w) for w in workers)
             or len(set(workers)) != len(workers)):
-        raise ValueError(f"Set [readiness] repository to OWNER/REPO and worker or workers to 1-{MAX_WORKERS} distinct "
-                         "registered worker names.")
-    return readiness.repository(repo), tuple(workers)
+        raise ValueError(f"Set [readiness] worker or workers to 1-{MAX_WORKERS} distinct registered worker names.")
+    return tuple(readiness.repository(r) for r in repos), tuple(workers)
 
 
 def confirmation(cfg):
+    """The phrase names every repository, then every worker. Repository names contain a slash; worker names cannot."""
     try:
-        repo, workers = scope(cfg)
+        repos, workers = scope(cfg)
     except ValueError:
         return None
-    return f"GO LIVE {repo} {' '.join(workers)}"
+    return f"GO LIVE {' '.join(repos)} {' '.join(workers)}"
 
 
-def inventory(query, repo, workers):
-    repos = query("""SELECT r.*, o.enabled AS owner_enabled FROM repos r
+def inventory(query, repos, workers):
+    """(stored rows by listed repository, selected workers, any other enabled repository, any other enabled worker)."""
+    marks = ",".join("?" * len(repos))
+    rows = query(f"""SELECT r.*, o.enabled AS owner_enabled FROM repos r
                      LEFT JOIN owners o ON o.login=r.owner
-                     WHERE r.full_name=? COLLATE NOCASE OR r.enabled=1""", (repo,))
+                     WHERE r.full_name COLLATE NOCASE IN ({marks}) OR r.enabled=1""", tuple(repos))
     marks = ",".join("?" * len(workers))
     machines = query(f"SELECT * FROM machines WHERE name IN ({marks}) OR enabled=1", tuple(workers))
-    stored = next((row for row in repos if row["full_name"].casefold() == repo.casefold()), {})
+    listed = {r.casefold() for r in repos}
+    stored = {r: next((row for row in rows if row["full_name"].casefold() == r.casefold()), {}) for r in repos}
     selected = {w: next((row for row in machines if row["name"] == w), {}) for w in workers}
-    other_repos = any(row["enabled"] and row["full_name"] != stored.get("full_name") for row in repos)
+    other_repos = any(row["enabled"] and row["full_name"].casefold() not in listed for row in rows)
     other_workers = any(row["enabled"] and row["name"] not in workers for row in machines)
     return stored, selected, other_repos, other_workers
 
 
-def scope_checks(cfg, repo, workers, state):
+def enabled_repositories(repos, stored):
+    """Listed repositories that are admitted now. A listed repository may be disabled at any time: CIPool then routes it
+    hosted and starts no runner for it, and the approval stays valid for the others."""
+    return [repo for repo in repos if (stored.get(repo) or {}).get("enabled") == 1]
+
+
+def scope_checks(cfg, repos, workers, state):
     stored, machines, other_repos, other_workers = state
     repo_fields = ("enabled", "private", "accessible", "workflow_verified", "owner_enabled")
-    repo_ready = all(stored.get(key) == 1 for key in repo_fields) and stored.get("archived") == 0
     exclusive = not (other_repos or other_workers)
     explicit = not cfg.get("auto_enable_private")
+    admitted = enabled_repositories(repos, stored)
+    repo_rows = []
+    for repo in repos:
+        row = stored.get(repo) or {}
+        if row and row.get("enabled") == 0:
+            repo_rows.append(readiness.result(
+                "repository_admission", repo, "not_applicable", "controller inventory",
+                "Listed but disabled: CIPool routes it to hosted runners and starts no runner for it.", required=False))
+            continue
+        ready = all(row.get(key) == 1 for key in repo_fields) and row.get("archived") == 0
+        repo_rows.append(readiness.result(
+            "repository_admission", repo, "pass" if ready else "fail", "controller inventory",
+            "The private repository and its account are enabled and the workflow is marked trusted." if ready else
+            "Refresh discovery and verify the private repository, account, workflow trust and explicit opt-in."))
     worker_rows = []
     for worker in workers:
         machine = machines.get(worker) or {}
-        ready = machine.get("enabled") == 1 and (machine.get("slots") or 0) > 0 and machine_allows(machine, repo)
+        blocked = [repo for repo in (admitted or repos) if not machine_allows(machine, repo)]
+        ready = machine.get("enabled") == 1 and (machine.get("slots") or 0) > 0 and not blocked
         worker_rows.append(readiness.result(
             "worker_admission", worker, "pass" if ready else "fail", "controller inventory",
-            "The selected worker is enabled with slots and permits this repository." if ready else
-            "Enable the selected worker with at least one slot and permit this repository in its allow-list."))
+            "The selected worker is enabled with slots and permits every enabled listed repository." if ready else
+            "Enable the selected worker with at least one slot and permit every enabled listed repository in its "
+            "allow-list."))
     return [
-        readiness.result("repository_admission", repo, "pass" if repo_ready else "fail", "controller inventory",
-                         "The private repository and its account are enabled and the workflow is marked trusted."
-                         if repo_ready else
-                         "Refresh discovery and verify the private repository, account, workflow trust and explicit opt-in."),
+        *repo_rows,
+        readiness.result("enabled_repositories", "controller", "pass" if admitted else "fail", "controller inventory",
+                         f"{len(admitted)} of {len(repos)} listed repositories are enabled." if admitted else
+                         "Enable at least one listed repository."),
         *worker_rows,
         readiness.result("exclusive_scope", "controller", "pass" if exclusive else "fail",
                          "controller inventory",
-                         "Only the selected repository and workers may be admitted." if exclusive else
-                         "Disable other enabled repositories and workers before confirming this scope."),
+                         "Only the listed repositories and workers may be admitted." if exclusive else
+                         "Disable other enabled repositories and workers, or list them in [readiness], before "
+                         "confirming this scope."),
         readiness.result("automatic_admission", "controller", "pass" if explicit else "fail",
                          "controller configuration",
                          "Automatic repository admission is off." if explicit else
@@ -93,16 +129,20 @@ def scope_checks(cfg, repo, workers, state):
 def report(cfg, query, *, run=readiness._run, clock=time.time):
     """Use the existing scoped probes. A report can never persist a mode or approval."""
     try:
-        repo, workers = scope(cfg)
+        repos, workers = scope(cfg)
     except ValueError as error:
         return outcome(None, (), [readiness.result("scope", "controller", "fail", "controller configuration",
                                                     str(error))])
     checks = []
     try:
-        state = inventory(query, repo, workers)
+        state = inventory(query, repos, workers)
     except (OSError, sqlite3.Error):
-        return outcome(repo, workers, [unavailable()])
-    checks.extend(scope_checks(cfg, repo, workers, state))
+        return outcome(repos, workers, [unavailable()])
+    checks.extend(scope_checks(cfg, repos, workers, state))
+    # The worker profile runs once per worker, with the first enabled listed repository; GitHub checks run for each
+    # other enabled one. Disabled listed repositories start no runner and are not checked.
+    admitted = enabled_repositories(repos, state[0]) or list(repos[:1])
+    repo = admitted[0]
     try:
         fixtures = cfg["readiness"].get("egress_targets", [])
         if not isinstance(fixtures, list) or not fixtures or any(not isinstance(item, str) for item in fixtures):
@@ -114,50 +154,64 @@ def report(cfg, query, *, run=readiness._run, clock=time.time):
                                        "Set [readiness] egress_targets to approved listening fixtures. " + RETRY))
     profiles = []
     index = {(check["check"], check["scope"]): i for i, check in enumerate(checks)}
+
+    def merge(evidence):
+        # Controller- and repository-level checks repeat for every worker. Show each (check, scope) once, but keep the
+        # worst result: a later failure of a shared check must still block live mode.
+        if not any(check["required"] for check in evidence):
+            raise ValueError("Missing required probe evidence")
+        for check in evidence:
+            key = (check["check"], check["scope"])
+            if key not in index:
+                index[key] = len(checks)
+                checks.append(check)
+            elif SEVERITY.get(check["status"], 3) > SEVERITY.get(checks[index[key]]["status"], 3) \
+                    or (check["required"] and not checks[index[key]]["required"]):
+                checks[index[key]] = check
+
     for worker in workers:
         try:
-            evidence = readiness.report(cfg, repo, worker, state[0], state[1].get(worker) or {}, probe_worker=True,
-                                        probe_github=True, egress_targets=targets, run=run, clock=clock)
-            probe_checks = evidence["checks"]
-            if not any(check["required"] for check in probe_checks):
-                raise ValueError("Missing required probe evidence")
+            evidence = readiness.report(cfg, repo, worker, state[0][repo], state[1].get(worker) or {},
+                                        probe_worker=True, probe_github=True, egress_targets=targets, run=run,
+                                        clock=clock)
+            merge(evidence["checks"])
             profiles.append(evidence.get("profile", PROFILE))
-            # Controller- and repository-level checks repeat for every worker. Show each (check, scope) once, but
-            # keep the worst result: a later failure of a shared check must still block live mode.
-            for check in probe_checks:
-                key = (check["check"], check["scope"])
-                if key not in index:
-                    index[key] = len(checks)
-                    checks.append(check)
-                elif SEVERITY.get(check["status"], 3) > SEVERITY.get(checks[index[key]]["status"], 3) \
-                        or (check["required"] and not checks[index[key]]["required"]):
-                    checks[index[key]] = check
         except Exception:
             # Probe transport, parsing and configuration failures must never permit live or prevent dry startup.
             checks.append(unavailable())
-    return outcome(repo, workers, checks, profiles)
+    for other in admitted[1:]:
+        try:
+            merge(readiness.repository_checks(cfg, other, state[0][other], clock=clock))
+        except Exception:
+            checks.append(unavailable())
+    return outcome(repos, workers, checks, profiles)
 
 
 def unavailable():
     return readiness.result("readiness", "controller", "unknown", "controller readiness", UNAVAILABLE)
 
 
-def outcome(repo, workers, checks, profiles=()):
+def outcome(repos, workers, checks, profiles=()):
     profile = " + ".join(dict.fromkeys(profiles)) or PROFILE
-    return {"profile": profile, "repository": repo, "worker": " ".join(workers) if workers else None,
-            "workers": list(workers or ()), "ready": readiness.passed(checks), "checks": checks}
+    return {"profile": profile, "repository": " ".join(repos) if repos else None, "repositories": list(repos or ()),
+            "worker": " ".join(workers) if workers else None, "workers": list(workers or ()),
+            "ready": readiness.passed(checks), "checks": checks}
 
 
 def stamp(cfg, query):
-    """Bind persisted intent to the selected repository, worker connections, fixtures and runner configuration."""
-    repo, workers = scope(cfg)
-    stored, machines, others, other_workers = inventory(query, repo, workers)
+    """Bind persisted intent to the listed repositories, worker connections, fixtures and runner configuration.
+
+    Enabling or disabling a listed repository leaves the stamp unchanged; enabling an unlisted one voids it."""
+    repos, workers = scope(cfg)
+    stored, machines, others, other_workers = inventory(query, repos, workers)
     if others or other_workers or cfg.get("auto_enable_private"):
         return None
+    identities = [[(stored.get(repo) or {}).get(key) for key in ("github_id", "owner")] for repo in repos]
     identity = (
         cfg["readiness"], cfg["runner"], cfg["fleet_labels"],
         [cfg.get("ssh_hosts", {}).get(worker) for worker in workers],
-        [stored.get(key) for key in ("github_id", "owner")],
+        # One repository keeps the earlier shape, so an existing single-repository approval stays valid.
+        identities[0] if len(repos) == 1 else identities,
         [[(machines.get(worker) or {}).get(key) for key in ("kind", "host", "ssh_user", "container_runtime", "node_id",
                                                              "backend")] for worker in workers],
     )
@@ -203,20 +257,20 @@ def enable(engine, provided, *, saved=None, expected=UNSET):
         before = stamp(cfg, db.q)
         decision = report(cfg, db.q, run=engine.run, clock=engine.now)
         if saved is not None and saved != before:
-            decision = outcome(decision["repository"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
+            decision = outcome(decision["repositories"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
                 readiness.result("live_intent", "controller", "fail", "saved operator confirmation",
                                  "Saved approval is missing or belongs to a different canary. " + RETRY)])
         if not decision["ready"]:
             return decision
         with db.operation("mode"):
-            repo, workers = scope(cfg)
-            current = inventory(db.q, repo, workers)
+            repos, workers = scope(cfg)
+            current = inventory(db.q, repos, workers)
             if (before is not None and db.get(INTENT) == expected and not engine.draining.is_set()
-                    and before == stamp(cfg, db.q) and readiness.passed(scope_checks(cfg, repo, workers, current))):
+                    and before == stamp(cfg, db.q) and readiness.passed(scope_checks(cfg, repos, workers, current))):
                 save(db, True, before)
                 db.resolve_alert(PARKED, "controller")
                 return decision
-        return outcome(decision["repository"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
+        return outcome(decision["repositories"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
             readiness.result("scope_changed", "controller", "unknown", "controller state",
                              "Mode or scope changed while readiness was checked. " + RETRY)])
     except (OSError, ValueError, TypeError, sqlite3.Error):

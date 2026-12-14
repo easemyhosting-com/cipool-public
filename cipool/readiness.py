@@ -521,6 +521,12 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
                      required=False)
 
 
+def repository_checks(cfg, repo_name, stored_repo, *, clock=time.time, app=None, tokens=None):
+    """GitHub App, access and permission checks for one more repository in a multi-repository live scope."""
+    return github_checks(repo_name, stored_repo, clock(), cfg["discovery_interval_s"] * 3,
+                         AppAuth() if app is None else app, TokenProvider() if tokens is None else tokens, True)
+
+
 def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, probe_github=False,
            min_free_gib=5, egress_targets=None, run=_run, clock=time.time, app=None, tokens=None):
     now = clock()
