@@ -157,7 +157,8 @@ class ProbePods(unittest.TestCase):
         runner = k8s.pod_overrides("cipool-readiness-x", "", worker, RUNNER)
         labels = spec["metadata"]["labels"]
         self.assertEqual(labels[k8s.READINESS_LABEL], "1")
-        self.assertNotIn("cipool.runner", labels)
+        self.assertEqual({k: v for k, v in labels.items() if k != k8s.READINESS_LABEL},
+                         runner["metadata"]["labels"], "NetworkPolicies see the probe exactly as a runner")
         self.assertEqual(labels["cipool.worker"], "cluster-a")
         self.assertEqual(spec["spec"]["containers"][0]["command"], ["node", "-e", "1"])
         self.assertEqual(spec["spec"]["activeDeadlineSeconds"], k8s.PROBE_DEADLINE_S)
@@ -227,6 +228,32 @@ class KubernetesProfile(unittest.TestCase):
         overrides = json.loads(next(a for a in argv if a.startswith("--overrides="))[len("--overrides="):])
         self.assertEqual(overrides["spec"]["containers"][0]["imagePullPolicy"], "Always")
 
+    def test_admission_accepts_the_unmodified_runner_spec(self):
+        run = FakeKubectl()
+        k8s_rows(run)
+        specs = [json.loads(next(a for a in argv if a.startswith("--overrides="))[len("--overrides="):])
+                 for argv, _ in run.calls if "--dry-run=server" in argv]
+        runner_spec = next(s for s in specs if not s["spec"]["automountServiceAccountToken"]
+                           and not s["spec"]["containers"][0]["securityContext"].get("privileged"))
+        self.assertEqual(runner_spec["spec"]["activeDeadlineSeconds"], k8s.MAX_JOB_SECONDS)
+        self.assertEqual(runner_spec["spec"]["containers"][0]["command"], [RUNNER["entrypoint"]])
+        self.assertNotIn(k8s.READINESS_LABEL, runner_spec["metadata"]["labels"])
+
+    def test_incomplete_review_of_another_namespace_fails_access(self):
+        run = FakeKubectl()
+        real = run.__call__
+
+        def incomplete_elsewhere(argv, input=None, timeout=60):
+            r = real(argv, input, timeout)
+            body_in = json.loads(input) if input else None
+            if isinstance(body_in, dict) and body_in["spec"]["namespace"] == "kube-system":
+                body = json.loads(r.stdout)
+                body["status"]["incomplete"] = True
+                return res(0, out=json.dumps(body))
+            return r
+        rows = k8s_rows(incomplete_elsewhere)
+        self.assertEqual(rows["k8s_access"]["status"], "fail")
+
     def test_stale_probe_pods_are_removed_before_probing(self):
         old = {"metadata": {"name": "cipool-readiness-old-probe", "creationTimestamp": "2000-01-01T00:00:00Z"}}
         run = FakeKubectl(probes_listed=[old])
@@ -234,8 +261,9 @@ class KubernetesProfile(unittest.TestCase):
         deletes = [a for a, _ in run.calls if "delete" in a]
         self.assertEqual(len(deletes), 1)
         self.assertIn("cipool-readiness-old-probe", deletes[0])
-        self.assertLess(run.calls.index(next(c for c in run.calls if "delete" in c[0])),
-                        run.calls.index(next(c for c in run.calls if "--rm" in c[0])))
+        first_dry_run = next(i for i, c in enumerate(run.calls) if "--dry-run=server" in c[0])
+        self.assertLess(run.calls.index(next(c for c in run.calls if "delete" in c[0])), first_dry_run,
+                        "cleanup frees the quota before the admission dry runs")
 
     def test_refusal_for_a_non_policy_reason_or_quota_is_not_a_pass(self):
         rows = k8s_rows(FakeKubectl(privileged=res(1, err="Unable to connect to the server")))

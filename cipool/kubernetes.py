@@ -438,8 +438,8 @@ class KubernetesBackend(WorkerBackend):
         for namespace in ("default", "kube-system"):
             if namespace == self.worker["namespace"]:
                 continue
-            rules, _ = self.access_rules(namespace)
-            extra = [p for p in access_problems(rules, False) if not p.startswith("missing ")]
+            rules, incomplete = self.access_rules(namespace)
+            extra = [p for p in access_problems(rules, incomplete) if not p.startswith("missing ")]
             found.extend(f"{namespace}: {p}" for p in extra)
             found.extend(f"{namespace}: pods" for rule in rules if isinstance(rule, dict)
                          and "pods" in (rule.get("resources") or []))
@@ -487,11 +487,13 @@ class KubernetesBackend(WorkerBackend):
                         input=stdin, timeout=timeout)
 
 
-def readiness_overrides(name, worker, runner_cfg, command):
-    """The runner pod spec with a probe command: same image, user, security context, scratch and resources."""
-    spec = pod_overrides(name, "", worker, runner_cfg)
+def readiness_overrides(name, worker, runner_cfg, command, repo=""):
+    """The runner pod spec with a probe command: same image, user, security context, scratch, resources and labels.
+
+    It keeps the runner's labels (NetworkPolicies select on them) and adds READINESS_LABEL, which list() excludes.
+    """
+    spec = pod_overrides(name, repo, worker, runner_cfg)
     labels = spec["metadata"]["labels"]
-    labels.pop("cipool.runner", None)
     labels[READINESS_LABEL] = "1"
     container = spec["spec"]["containers"][0]
     container["command"] = list(command)

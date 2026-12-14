@@ -228,10 +228,10 @@ controller's ServiceAccount with `in_cluster = true`. All five checks are requir
 and attach), `k8s_access` (a SelfSubjectRulesReview grants nothing beyond pods and pods/attach in the namespace, and
 nothing cluster-wide or in `default` or `kube-system`), `k8s_admission` (server-side dry runs: Pod Security refuses
 a privileged root pod, the CIPool runner pod policy refuses a pod that mounts a service account token, and the
-runner pod spec is accepted; a quota or other refusal is unknown), `image_pull` and `egress`. On a multi-node
+unmodified runner pod spec, with its configured deadline, is accepted; a quota or other refusal is unknown), `image_pull` and `egress`. On a multi-node
 cluster the probe pod's evidence covers the node it ran on. The last two come from one short probe
-pod built from the runner pod spec and the pinned digest. It runs the same egress probe as Docker workers, carries
-the `cipool.readiness` label so the reaper ignores it, and `kubectl run --rm` deletes it on exit.
+pod built from the runner pod spec, labels and pinned digest (`imagePullPolicy: Always`). It runs the same egress
+probe as Docker workers, adds the `cipool.readiness` label so the reaper ignores it, and `kubectl run --rm` deletes it on exit.
 `activeDeadlineSeconds` 180 stops it if kubectl is interrupted; the periodic namespace audit and the next probe
 delete any probe pod older than its deadline plus two minutes. A
 running runner pod can hold the namespace's pod quota; then admission and the probe report unknown, so retry later.

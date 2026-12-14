@@ -378,7 +378,7 @@ KUBERNETES_PROFILE = "kubernetes-namespace"
 K8S_UNPROBED = "Use --probe-worker to check the namespace with the worker's own kubeconfig."
 
 
-def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_targets=None, run=_run):
+def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_targets=None, run=_run, repo=""):
     """Evidence that a Kubernetes namespace worker isolates runner pods like the rootless Docker profile does.
 
     Every check uses the worker's own credential. Apart from one short probe pod (pinned image, runner security
@@ -420,12 +420,16 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
         status, reason = "unknown", "The SelfSubjectRulesReview did not answer. Retry when the API is reachable."
     yield result("k8s_access", worker, status, "SelfSubjectRulesReview in the runner namespace", reason, clock())
 
+    try:
+        backend.remove_stale_probes(clock())  # a leftover probe would hold the quota the dry runs and probe need
+    except (*PROBE_ERRORS, RuntimeError):
+        pass  # The checks below still run; a held quota shows up as unknown.
     stem = f"cipool-readiness-{uuid4().hex[:10]}"
     try:
         refused = backend.dry_run(stem + "-priv", kubernetes.privileged_overrides(stem + "-priv", backend.worker,
                                                                                   runner))
-        accepted = backend.dry_run(stem + "-ok", kubernetes.readiness_overrides(stem + "-ok", backend.worker, runner,
-                                                                                [runner.get("entrypoint", "true")]))
+        # The unmodified runner pod spec (its deadline, command and labels), as dispatch would launch it.
+        accepted = backend.dry_run(stem + "-ok", kubernetes.pod_overrides(stem + "-ok", repo, backend.worker, runner))
         token = backend.dry_run(stem + "-sa", kubernetes.token_overrides(stem + "-sa", backend.worker, runner))
 
         def text(response):
@@ -456,12 +460,8 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
         for name in names[3:]:
             yield result(name, worker, "unknown", "runner configuration", "Configure a pinned runner image first.")
         return
-    try:
-        backend.remove_stale_probes(clock())
-    except (*PROBE_ERRORS, RuntimeError):
-        pass  # The probe below still runs; a held quota shows up as an unknown pull.
     name = stem + "-probe"
-    overrides = kubernetes.readiness_overrides(name, backend.worker, runner, [egress.NODE, "-e", egress.PROBE])
+    overrides = kubernetes.readiness_overrides(name, backend.worker, runner, [egress.NODE, "-e", egress.PROBE], repo)
 
     def launch(stdin):
         try:
@@ -507,7 +507,7 @@ def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, 
     if machine.get("kind") == kubernetes.KIND:
         profile = KUBERNETES_PROFILE
         checks.extend(kubernetes_checks(worker, machine, runner, image["status"] == "configured", probe_worker,
-                                        clock, egress_targets, run))
+                                        clock, egress_targets, run, repo_name))
     else:
         profile = DOCKER_PROFILE
         executor = worker_executor(machine, cfg, run)
