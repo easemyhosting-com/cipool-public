@@ -36,8 +36,8 @@ Do not go live until every item holds:
       `read:packages` as the worker's `cipool` login. Kubernetes workers: a public package only; the runner
       namespace holds no Secrets, image pull secrets included ([threat model](../security/THREAT_MODEL.md#kubernetes-pod-worker-backend)).
 - [ ] Kubernetes workers: the runner namespace enforces restricted Pod Security, binds the CIPool runner pod policy,
-      and has a default-deny NetworkPolicy that allows only DNS and public HTTPS; the worker kubeconfig can manage
-      only pods there ([namespace setup](../KUBERNETES.md#kubernetes-namespace-as-a-worker)).
+      and has a default-deny NetworkPolicy that allows only DNS and public HTTPS; the worker sets `egress_gate` to a
+      listening egress fixture; the worker kubeconfig can manage only pods there ([namespace setup](../KUBERNETES.md#kubernetes-namespace-as-a-worker)).
 - [ ] Set the approved repository, workers (rootless Linux Docker or Kubernetes namespaces) and listening egress fixtures in
       [the live profile](../REFERENCE.md#live-mode-and-startup). Run `cipool readiness --configured` and resolve every
       required failure or unknown. Live entry and restart use these same checks.

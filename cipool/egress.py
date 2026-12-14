@@ -9,8 +9,13 @@ SOURCE = "TCP and TLS checks from the cached runner image"
 OUTCOMES = {
     "connected": ("fail", "The prohibited TCP endpoint accepted a connection."),
     "blocked": ("pass", "The TCP attempt timed out or the network or policy denied it."),
+    "refused": ("unknown", "The endpoint refused the connection. Confirm the fixture is listening."),
     "unknown": ("unknown", "The TCP attempt was inconclusive. Confirm the fixture is listening."),
 }
+# Kubernetes NetworkPolicy (kube-router in k3s) rejects with a TCP reset or ICMP, so a listening fixture answers
+# "connection refused" once the policy applies.
+REFUSED_BY_POLICY = ("pass", "A network policy rejected the connection to the listening fixture.")
+GATE_SECONDS = 60
 
 # The GitHub runner image includes Node.js at this path for Node 24 actions.
 NODE = "/home/runner/externals/node24/bin/node"
@@ -30,14 +35,16 @@ function connect([category, family, host, port]) {
       : net.connect(options);
     const finish = outcome => { socket.destroy(); resolve(outcome); };
     socket.once(secure ? 'secureConnect' : 'connect', () => finish('connected'));
-    socket.once('error', error => finish(denied.has(error.code) ? 'blocked' : 'unknown'));
+    socket.once('error', error => finish(denied.has(error.code) ? 'blocked'
+      : error.code === 'ECONNREFUSED' ? 'refused' : 'unknown'));
     socket.setTimeout(3000, () => finish('blocked'));
   });
 }
 
 const deadline = setTimeout(() => process.exit(2), 8000);
+// Link-local fe80::/10 addresses exist on most interfaces but cannot reach the fixtures; they do not count.
 const ipv6 = Object.values(os.networkInterfaces()).flat().some(
-  entry => entry.family === 'IPv6' && !entry.internal
+  entry => entry.family === 'IPv6' && !entry.internal && !/^fe[89ab]/i.test(entry.address)
 );
 Promise.all(JSON.parse(fs.readFileSync(0, 'utf8')).map(connect)).then(outcomes => {
   clearTimeout(deadline);
@@ -107,7 +114,23 @@ def run_probe(run, runner, targets, launch=None):
     return data["ipv6"], dict(zip((probe[:2] for probe in probes), outcomes))
 
 
-def checks(run, runner, targets, launch=None):
+def gate_script(host, port, deadline=GATE_SECONDS):
+    """Node.js for an init container: exit 0 once host:port no longer accepts connections, 1 if it still does.
+
+    A Kubernetes network policy can attach to a new pod seconds after it starts. Run as the first init container,
+    this holds the runner back until the pod's egress rules are in force. host and port are validated values.
+    """
+    return (
+        "const net=require('node:net');"
+        f"const host={json.dumps(str(host))},port={int(port)},end=Date.now()+{int(deadline)}*1000;"
+        "const attempt=()=>{const s=net.connect({host,port});const done=open=>{s.destroy();"
+        "if(!open)process.exit(0);if(Date.now()>end){console.error('egress policy not in force');process.exit(1);}"
+        "setTimeout(attempt,1000);};s.once('connect',()=>done(true));s.once('error',()=>done(false));"
+        "s.setTimeout(2000,()=>done(false));};attempt();"
+    )
+
+
+def checks(run, runner, targets, launch=None, refused_is_blocked=False):
     evidence = run_probe(run, runner, targets, launch)
     if evidence is None:
         return "unknown", "The probe did not return evidence. Check the image, Node.js and the runner network.", []
@@ -124,6 +147,8 @@ def checks(run, runner, targets, launch=None):
                 status, reason = "not_applicable", "The container reported no non-loopback IPv6 interface."
             elif outcome is None:
                 status, reason = "unknown", "Supply an approved listening fixture with --egress-target."
+            elif outcome == "refused" and refused_is_blocked:
+                status, reason = REFUSED_BY_POLICY
             else:
                 status, reason = OUTCOMES[outcome]
             rows.append((category, family, status, reason))

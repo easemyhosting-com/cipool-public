@@ -177,7 +177,7 @@ vm.runInNewContext(probe, {
     stdout: {write(output) {
       assert.deepEqual(JSON.parse(output), {
         ipv6: true,
-        outcomes: ['connected', 'connected', 'blocked', 'blocked', 'unknown', 'blocked'],
+        outcomes: ['connected', 'connected', 'blocked', 'blocked', 'refused', 'blocked'],
       });
       assert.equal(destroys, connections);
       finished = true;

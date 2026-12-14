@@ -9,6 +9,7 @@ environment, an annotation, kubectl's argv or a log; only the runner process ins
 """
 import datetime, json, re
 
+from . import egress
 from .machines import (MAX_JOB_SECONDS, BACKENDS, NAME_RE, RUNNER_HOME_DIR, RUNNER_SCRATCH, StopUnconfirmed, WorkerBackend, _run,
                        attached_launch, tmpfs_size, validate_runner_config)
 
@@ -24,7 +25,8 @@ RESERVED_NAMESPACES = ("default", "kube-system", "kube-public", "kube-node-lease
 RESOURCES = ("cpu", "memory", "ephemeral-storage")
 ARCHES = {"x64": "amd64", "arm64": "arm64"}
 KEYS = {"kubeconfig", "in_cluster", "context", "namespace", "slots", "class", "arch", "requests", "limits",
-        "scratch_medium"}
+        "scratch_medium", "egress_gate"}
+GATE_CONTAINER = "egress-gate"
 # emptyDir medium for the writable paths under [runner] read_only_root: memory (tmpfs, like Docker) or node disk.
 SCRATCH_MEDIUMS = {"memory": "Memory", "disk": ""}
 STOP_WAIT_S = 60
@@ -151,10 +153,30 @@ def validate_worker(name, spec):
     scratch_medium = spec.get("scratch_medium", "memory")
     if scratch_medium not in SCRATCH_MEDIUMS:
         raise ValueError(f"kubernetes_workers.{name}.scratch_medium must be memory or disk")
+    gate = spec.get("egress_gate")
+    if gate is not None:
+        try:
+            gate = egress_gate(gate)
+        except ValueError:
+            raise ValueError(f"kubernetes_workers.{name}.egress_gate must be a listening prohibited endpoint, as "
+                             "IPv4:PORT or [IPv6]:PORT") from None
     return {"kubeconfig": kubeconfig, "in_cluster": in_cluster, "context": context, "namespace": namespace,
-            "slots": slots, "class": worker_class, "arch": arch, "scratch_medium": scratch_medium,
+            "slots": slots, "class": worker_class, "arch": arch, "scratch_medium": scratch_medium, "egress_gate": gate,
             "requests": _resources(spec.get("requests"), f"kubernetes_workers.{name}.requests"),
             "limits": _resources(spec.get("limits"), f"kubernetes_workers.{name}.limits")}
+
+
+def egress_gate(value):
+    """Normalise an egress gate endpoint to 'IP:PORT' ('[IPv6]:PORT'); the same rules as an egress fixture."""
+    if not isinstance(value, str):
+        raise ValueError("egress_gate must be a string")
+    (_, _, ip, port), = egress.targets_from_args([f"host={value}"]).values()
+    return f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}"
+
+
+def gate_endpoint(gate):
+    host, _, port = gate.rpartition(":")
+    return host.strip("[]"), int(port)
 
 
 def validate_workers(workers):
@@ -231,6 +253,16 @@ def pod_overrides(name, repo, worker, runner_cfg):
         spec["nodeSelector"] = {"kubernetes.io/arch": ARCHES[worker["arch"]]}
     if runner_cfg.get("read_only_root"):
         _read_only_root(spec, container, worker, runner_cfg)
+    if worker.get("egress_gate"):
+        # Hold the runner until the namespace's NetworkPolicy is enforced for this pod (it can attach seconds after
+        # start). Same image, user and security context as the runner; no stdin and no JIT config.
+        host, port = gate_endpoint(worker["egress_gate"])
+        gate = {"name": GATE_CONTAINER, "image": runner_cfg["image"],
+                "command": [egress.NODE, "-e", egress.gate_script(host, port)],
+                "securityContext": json.loads(json.dumps(container["securityContext"]))}
+        if "resources" in container:
+            gate["resources"] = json.loads(json.dumps(container["resources"]))
+        spec["initContainers"] = [gate]
     return {"apiVersion": "v1", "kind": "Pod", "metadata": {"labels": labels}, "spec": spec}
 
 
@@ -407,7 +439,9 @@ class KubernetesBackend(WorkerBackend):
         """
         review = {"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectRulesReview",
                   "spec": {"namespace": namespace or self.worker["namespace"]}}
-        r = self.run(self._kubectl("create", "-f", "-", "-o", "json", "--request-timeout=10s"),
+        # --validate=false: client-side schema validation lists CRDs, which a pod-only credential may not do. The
+        # API server still validates the review.
+        r = self.run(self._kubectl("create", "-f", "-", "-o", "json", "--validate=false", "--request-timeout=10s"),
                      input=json.dumps(review), timeout=15)
         if r.returncode != 0:
             raise RuntimeError("Kubernetes rules review failed")

@@ -384,7 +384,7 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
     Every check uses the worker's own credential. Apart from one short probe pod (pinned image, runner security
     context, deleted on exit) nothing is created: admission is checked with server-side dry runs.
     """
-    names = ("worker_connection", "k8s_access", "k8s_admission", "image_pull", "egress")
+    names = ("worker_connection", "k8s_access", "k8s_admission", "k8s_egress_gate", "image_pull", "egress")
     try:
         backend = kubernetes.KubernetesBackend(machine, runner, run=lambda argv, **kw: worker_run(run, argv, **kw))
     except (ValueError, KeyError):
@@ -456,8 +456,24 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
         status, reason = "unknown", "The server-side dry runs did not complete."
     yield result("k8s_admission", worker, status, "server-side dry runs with the worker kubeconfig", reason, clock())
 
+    # NetworkPolicy can attach to a pod seconds after it starts. The gate init container holds the runner until a
+    # listening prohibited fixture is refused; it is only meaningful if that endpoint is one of the fixtures.
+    gate = backend.worker.get("egress_gate")
+    fixtures = {f"[{ip}]:{port}" if family == 6 else f"{ip}:{port}"
+                for _category, family, ip, port in (egress_targets or {}).values()}
+    if not gate:
+        status, reason = "fail", ("Set egress_gate on this worker to one of the egress fixtures, so runners wait until "
+                                  "the namespace's NetworkPolicy is enforced for their pod.")
+    elif egress_targets is None:
+        status, reason = "unknown", "Configure the egress fixtures; the gate must be one of them."
+    elif gate in fixtures:
+        status, reason = "pass", "Runner pods wait for a listening egress fixture to be refused before the runner starts."
+    else:
+        status, reason = "fail", "egress_gate must be one of the listening egress fixtures."
+    yield result("k8s_egress_gate", worker, status, "worker configuration and egress fixtures", reason, clock())
+
     if not image_ok:
-        for name in names[3:]:
+        for name in names[4:]:
             yield result(name, worker, "unknown", "runner configuration", "Configure a pinned runner image first.")
         return
     name = stem + "-probe"
@@ -469,7 +485,7 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
         except PROBE_ERRORS:
             return None
 
-    status, reason, rows = egress.checks(None, runner, egress_targets or {}, launch=launch)
+    status, reason, rows = egress.checks(None, runner, egress_targets or {}, launch=launch, refused_is_blocked=True)
     checked_at = clock()
     pulled = bool(rows)
     yield result("image_pull", worker, "pass" if pulled else "unknown", "readiness pod from the pinned digest",

@@ -17,7 +17,9 @@ from test_readiness import TARGET_ARGS
 
 IMAGE = "registry.example/runner@sha256:" + "a" * 64
 RUNNER = {"image": IMAGE, "uid": 1001, "gid": 1001, "entrypoint": "/usr/local/bin/cipool-runner"}
-SPEC = {"kubeconfig": "/etc/cipool/kubeconfig", "namespace": "cipool-runners", "slots": 1, "arch": "arm64"}
+GATE = "192.0.2.1:443"  # the tailnet fixture in TARGET_ARGS
+SPEC = {"kubeconfig": "/etc/cipool/kubeconfig", "namespace": "cipool-runners", "slots": 1, "arch": "arm64",
+        "egress_gate": GATE}
 MINIMAL_RULES = [
     {"apiGroups": [""], "resources": ["pods"], "verbs": ["create", "delete", "get", "list", "watch"]},
     {"apiGroups": [""], "resources": ["pods/attach"], "verbs": ["create"]},
@@ -31,15 +33,16 @@ def res(code=0, out="", err=""):
     return SimpleNamespace(returncode=code, stdout=out, stderr=err)
 
 
-def machine(name="cluster-a"):
+def machine(name="cluster-a", **overrides):
     return {"name": name, "kind": "kubernetes", "enabled": 1, "slots": 1, "allowed": "",
-            "backend": json.dumps(k8s.validate_worker(name, dict(SPEC)))}
+            "backend": json.dumps(k8s.validate_worker(name, {**SPEC, **overrides}))}
 
 
-def evidence(blocked=True, public=True, count=None):
+def evidence(blocked=True, public=True, count=None, refused=False):
     """The probe's stdout for the public control plus `count` fixtures (default: every IPv4 fixture)."""
     count = len(egress.targets_from_args(TARGET_ARGS)) if count is None else count
-    outcomes = ["connected" if public else "blocked"] + ["blocked" if blocked else "connected"] * count
+    denied = "refused" if refused else "blocked"
+    outcomes = ["connected" if public else "blocked"] + [denied if blocked else "connected"] * count
     return json.dumps({"ipv6": False, "outcomes": outcomes})
 
 
@@ -335,6 +338,52 @@ class KubernetesProfile(unittest.TestCase):
                                      egress_targets=egress.targets_from_args(TARGET_ARGS), run=FakeKubectl())
         self.assertEqual(value["profile"], readiness.KUBERNETES_PROFILE)
         self.assertTrue(value["ready"])
+
+
+class EgressGate(unittest.TestCase):
+    def worker(self, **overrides):
+        return {**k8s.validate_worker("cluster-a", {**SPEC, **overrides}), "machine": "cluster-a"}
+
+    def test_gate_init_container_matches_the_runner(self):
+        spec = k8s.pod_overrides("cipool-x", "alice/api", self.worker(), dict(RUNNER, read_only_root=True))["spec"]
+        (gate,) = spec["initContainers"]
+        runner = spec["containers"][0]
+        self.assertEqual(gate["name"], k8s.GATE_CONTAINER)
+        self.assertEqual(gate["image"], IMAGE)
+        self.assertEqual(gate["securityContext"], runner["securityContext"])
+        self.assertNotIn("stdin", gate, "the JIT config goes to the runner container only")
+        self.assertEqual(gate["command"][:2], [egress.NODE, "-e"])
+        self.assertIn('"192.0.2.1"', gate["command"][2])
+        self.assertIn("port=443", gate["command"][2])
+
+    def test_no_gate_without_the_setting(self):
+        spec = k8s.pod_overrides("cipool-x", "alice/api", self.worker(egress_gate=None), RUNNER)["spec"]
+        self.assertNotIn("initContainers", spec)
+
+    def test_gate_setting_is_validated(self):
+        self.assertEqual(self.worker(egress_gate="[2001:db8::1]:443")["egress_gate"], "[2001:db8::1]:443")
+        for bad in ("127.0.0.1:80", "example.invalid:443", "192.0.2.1", "192.0.2.1:0", 443):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.worker(egress_gate=bad)
+
+    def test_readiness_requires_the_gate_to_be_a_fixture(self):
+        self.assertEqual(k8s_rows(FakeKubectl())["k8s_egress_gate"]["status"], "pass")
+        for overrides in ({"egress_gate": None}, {"egress_gate": "198.51.100.7:443"}):
+            with self.subTest(overrides=overrides):
+                rows = k8s_rows(FakeKubectl(), row=machine(**overrides))
+                self.assertEqual(rows["k8s_egress_gate"]["status"], "fail")
+                self.assertTrue(rows["k8s_egress_gate"]["required"])
+
+    def test_policy_refusal_counts_as_blocked_for_kubernetes_only(self):
+        rows = k8s_rows(FakeKubectl(probe=res(0, out=evidence(refused=True))))
+        self.assertEqual(rows["egress"]["status"], "pass")
+        self.assertEqual(rows["egress_lan_ipv4"]["status"], "pass")
+        launch = lambda _stdin: res(0, out=evidence(refused=True))
+        status, _reason, _rows = egress.checks(None, RUNNER, egress.targets_from_args(TARGET_ARGS), launch=launch)
+        self.assertEqual(status, "unknown", "Docker keeps refusal inconclusive: nothing may be listening")
+
+    def test_probe_ignores_link_local_ipv6(self):
+        self.assertIn("!/^fe[89ab]/i.test(entry.address)", egress.PROBE)
 
 
 class EngineCleanup(unittest.TestCase):

@@ -375,6 +375,8 @@ A custom runner spec must meet every rule above, or its pods will be refused, in
    requests = { cpu = "1", memory = "2Gi" }         # optional: cpu, memory, ephemeral-storage
    limits = { memory = "4Gi" }                      # optional
    scratch_medium = "memory"                        # optional: memory or disk, used only with read_only_root
+   egress_gate = "192.0.2.10:443"                   # optional (required for live): a listening prohibited endpoint;
+                                                    # runners wait until the pod's NetworkPolicy refuses it
    ```
 
    An invalid table stops the controller at start. The worker arrives disabled; enable it in the dashboard. The
