@@ -401,13 +401,12 @@ class KubernetesBackend(WorkerBackend):
 
 
     # --- readiness evidence (read-only apart from one short probe pod) -----------------------------------------
-    def access_rules(self):
-        """The credential's resource rules in the runner namespace, from a SelfSubjectRulesReview.
-
-        Returns (rules, incomplete). Raises RuntimeError if the API did not answer.
+    def access_rules(self, namespace=None):
+        """The credential's resource rules in a namespace (default: the runner namespace), from a
+        SelfSubjectRulesReview. Returns (rules, incomplete). Raises RuntimeError if the API did not answer.
         """
         review = {"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectRulesReview",
-                  "spec": {"namespace": self.worker["namespace"]}}
+                  "spec": {"namespace": namespace or self.worker["namespace"]}}
         r = self.run(self._kubectl("create", "-f", "-", "-o", "json", "--request-timeout=10s"),
                      input=json.dumps(review), timeout=15)
         if r.returncode != 0:
@@ -420,6 +419,31 @@ class KubernetesBackend(WorkerBackend):
         if not isinstance(rules, list):
             raise RuntimeError("Kubernetes rules review failed")
         return rules, bool(status.get("incomplete"))
+
+    def cluster_grants(self):
+        """Broad grants outside the runner namespace, as readable strings: cluster-wide and in system namespaces.
+
+        A pod-only credential cannot list namespaces, so RoleBindings in arbitrary other namespaces stay invisible;
+        this covers cluster-wide bindings and the namespaces where a stray grant matters most.
+        """
+        found = []
+        for verb, resource in (("*", "*"), ("get", "secrets"), ("list", "secrets"), ("create", "pods")):
+            r = self.run(self._kubectl("auth", "can-i", verb, resource, "--all-namespaces", "--request-timeout=10s"),
+                         timeout=15)
+            answer = (r.stdout or "").strip()
+            if answer == "yes":
+                found.append(f"{verb} {resource} in all namespaces")
+            elif answer != "no":
+                raise RuntimeError("Kubernetes access review failed")
+        for namespace in ("default", "kube-system"):
+            if namespace == self.worker["namespace"]:
+                continue
+            rules, _ = self.access_rules(namespace)
+            extra = [p for p in access_problems(rules, False) if not p.startswith("missing ")]
+            found.extend(f"{namespace}: {p}" for p in extra)
+            found.extend(f"{namespace}: pods" for rule in rules if isinstance(rule, dict)
+                         and "pods" in (rule.get("resources") or []))
+        return sorted(set(found))
 
     def dry_run(self, name, overrides):
         """Server-side dry run of a pod: admission (Pod Security, policies, quota) runs and nothing is created."""

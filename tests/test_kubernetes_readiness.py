@@ -51,8 +51,10 @@ class FakeKubectl:
         self.can_i, self.rules, self.incomplete = can_i, rules, incomplete
         self.privileged = privileged or res(1, err='pods "x" is forbidden: violates PodSecurity "restricted:latest"')
         self.runner_pod = runner_pod or res(0, out="pod/x")
-        self.token = token or res(1, err='admission webhook denied: ValidatingAdmissionPolicy '
-                                         '"cipool-runner-pod-policy" denied request')
+        self.token = token or res(1, err='pods "x" is forbidden: ValidatingAdmissionPolicy '
+                                         "'cipool-runner-pod-policy' with binding 'b' denied request")
+        self.cluster = {}  # "verb resource" -> "yes" to simulate a broad grant
+        self.namespace_rules = {}  # namespace -> rules for that SelfSubjectRulesReview
         self.probes_listed = list(probes_listed)
         self.probe = probe  # None: answer like the real probe, one outcome per probe sent
         self.calls = []
@@ -60,12 +62,18 @@ class FakeKubectl:
     def __call__(self, argv, input=None, timeout=60):
         self.calls.append((argv, input))
         assert argv[0] == "kubectl" and "--namespace" in argv
+        if "can-i" in argv and "--all-namespaces" in argv:
+            key = " ".join(argv[argv.index("can-i") + 1:argv.index("can-i") + 3])
+            answer = self.cluster.get(key, "no")
+            return res(0 if answer == "yes" else 1, out=answer + "\n")
         if "can-i" in argv:
             return res(0 if self.can_i == "yes" else 1, out=self.can_i + "\n")
         if argv[argv.index("--namespace") + 2] == "create":
             review = json.loads(input)
             assert review["kind"] == "SelfSubjectRulesReview"
-            return res(0, out=json.dumps({"status": {"resourceRules": self.rules, "incomplete": self.incomplete}}))
+            namespace = review["spec"]["namespace"]
+            rules = self.rules if namespace == "cipool-runners" else self.namespace_rules.get(namespace, MINIMAL_RULES[2:])
+            return res(0, out=json.dumps({"status": {"resourceRules": rules, "incomplete": self.incomplete}}))
         if "--dry-run=server" in argv:
             overrides = json.loads(next(a for a in argv if a.startswith("--overrides="))[len("--overrides="):])
             if overrides["spec"]["containers"][0]["securityContext"].get("privileged"):
@@ -185,6 +193,26 @@ class KubernetesProfile(unittest.TestCase):
     def test_admitted_privileged_pod_fails(self):
         rows = k8s_rows(FakeKubectl(privileged=res(0, out="pod/x")))
         self.assertEqual(rows["k8s_admission"]["status"], "fail")
+
+    def test_quota_or_unrelated_refusals_do_not_prove_policy(self):
+        quota = res(1, err='pods "x" is forbidden: exceeded quota: cipool-runner-pods')
+        for kwargs in ({"privileged": quota}, {"token": quota},
+                       {"privileged": res(1, err='pods "x" is forbidden: User cannot create pods')}):
+            with self.subTest(kwargs=kwargs):
+                rows = k8s_rows(FakeKubectl(**kwargs))
+                self.assertEqual(rows["k8s_admission"]["status"], "unknown")
+
+    def test_grants_outside_the_runner_namespace_fail_access(self):
+        for setup in ({"cluster": {"get secrets": "yes"}}, {"cluster": {"* *": "yes"}},
+                      {"namespace_rules": {"kube-system": MINIMAL_RULES[2:] + [
+                          {"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]}]}},
+                      {"namespace_rules": {"default": MINIMAL_RULES}}):
+            with self.subTest(setup=setup):
+                run = FakeKubectl()
+                for key, value in setup.items():
+                    setattr(run, key, value)
+                rows = k8s_rows(run)
+                self.assertEqual(rows["k8s_access"]["status"], "fail")
 
     def test_missing_runner_pod_policy_fails_even_with_pod_security(self):
         """Restricted Pod Security allows a service account token; only the CIPool runner pod policy refuses it."""

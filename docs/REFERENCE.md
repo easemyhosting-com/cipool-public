@@ -223,10 +223,13 @@ repositories and workers are disabled. Set `auto_enable_private = false`. The re
 admission or routing. For Docker workers, keep the controller in dry run while the required `image_pull` check has
 no evidence source.
 
-The `kubernetes-namespace` profile uses only the worker's own kubeconfig. All five checks are required:
-`worker_connection` (pod create and attach), `k8s_access` (a SelfSubjectRulesReview grants nothing beyond pods and
-pods/attach in the namespace), `k8s_admission` (a server-side dry run of a privileged root pod is refused for a
-policy reason and the runner pod spec is accepted), `image_pull` and `egress`. The last two come from one short probe
+The `kubernetes-namespace` profile uses the credential runners are launched with: the worker's kubeconfig, or the
+controller's ServiceAccount with `in_cluster = true`. All five checks are required: `worker_connection` (pod create
+and attach), `k8s_access` (a SelfSubjectRulesReview grants nothing beyond pods and pods/attach in the namespace, and
+nothing cluster-wide or in `default` or `kube-system`), `k8s_admission` (server-side dry runs: Pod Security refuses
+a privileged root pod, the CIPool runner pod policy refuses a pod that mounts a service account token, and the
+runner pod spec is accepted; a quota or other refusal is unknown), `image_pull` and `egress`. On a multi-node
+cluster the probe pod's evidence covers the node it ran on. The last two come from one short probe
 pod built from the runner pod spec and the pinned digest. It runs the same egress probe as Docker workers, carries
 the `cipool.readiness` label so the reaper ignores it, and `kubectl run --rm` deletes it on exit.
 `activeDeadlineSeconds` 180 stops it if kubectl is interrupted; the periodic namespace audit and the next probe

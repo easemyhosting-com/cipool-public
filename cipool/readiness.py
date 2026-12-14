@@ -410,10 +410,12 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
         return
 
     try:
-        problems = kubernetes.access_problems(*backend.access_rules())
+        problems = kubernetes.access_problems(*backend.access_rules()) + backend.cluster_grants()
         status = "fail" if problems else "pass"
-        reason = ("The credential is limited to runner pods in this namespace." if not problems else
-                  "Grant only pod create/get/list/watch/delete and pods/attach; found: " + "; ".join(problems[:6]))
+        reason = ("The credential is limited to runner pods in this namespace, with no cluster-wide grants and none "
+                  "in default or kube-system." if not problems else
+                  "Grant only pod create/get/list/watch/delete and pods/attach in the runner namespace; found: "
+                  + "; ".join(problems[:6]))
     except (*PROBE_ERRORS, RuntimeError):
         status, reason = "unknown", "The SelfSubjectRulesReview did not answer. Retry when the API is reachable."
     yield result("k8s_access", worker, status, "SelfSubjectRulesReview in the runner namespace", reason, clock())
@@ -426,11 +428,14 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
                                                                                 [runner.get("entrypoint", "true")]))
         token = backend.dry_run(stem + "-sa", kubernetes.token_overrides(stem + "-sa", backend.worker, runner))
 
-        def denied(response):
-            text = f"{response.stderr or ''} {response.stdout or ''}".lower()
-            return response.returncode != 0 and any(word in text for word in ("forbidden", "denied", "violates"))
-        quota = "exceeded quota" in f"{accepted.stderr or ''}".lower()
-        if denied(refused) and denied(token) and accepted.returncode == 0:
+        def text(response):
+            return f"{response.stderr or ''} {response.stdout or ''}".lower()
+
+        def denied(response, marker):
+            # Each specimen must be refused by its own control; a quota or other 403 proves nothing about policy.
+            return response.returncode != 0 and marker in text(response) and "exceeded quota" not in text(response)
+        quota = any("exceeded quota" in text(r) for r in (refused, token, accepted))
+        if denied(refused, "podsecurity") and denied(token, "validatingadmissionpolicy") and accepted.returncode == 0:
             status, reason = "pass", ("Admission refused a privileged root pod and a pod with a service account "
                                       "token, and accepted the runner pod spec (server-side dry runs).")
         elif refused.returncode == 0:
