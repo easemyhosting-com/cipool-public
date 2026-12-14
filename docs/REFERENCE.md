@@ -278,8 +278,9 @@ approval, an unavailable probe or any failed required check, it starts dry, logs
 blocking check is `unknown` (could not be evaluated: for example, a runner pod still holds the namespace's pod quota,
 so the probe pod cannot start, or GitHub is briefly unreachable), the service retries the saved approval every
 `live_retry_s` seconds (default 300, 60 to 86400) with the same full readiness check, and returns to live mode once
-it passes. It stops retrying when a check fails outright, when the scope or runner configuration no longer matches
-the approval, or when the operator chooses a mode. Dry run does not reap tracked runners; if runners remain, startup
+it passes. A restart before then resumes the retry. It stops retrying, and the alert then says what to do, when a
+check fails outright or the scope or runner configuration no longer matches the approval; any mode the operator
+chooses also ends it. `cipool serve --live` asks for fresh approval and is not retried. Dry run does not reap tracked runners; if runners remain, startup
 also opens a `live-parked-runners` alert ([manual cleanup](guides/rollback-and-drain.md#switch-back-to-dry-run)),
 and both alerts close when live mode returns. Restart or upgrade a live controller when no runner pod or container
 exists, so the startup check can run at once.
