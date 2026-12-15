@@ -1,6 +1,6 @@
 # CIPool features
 
-**Planning catalog, 2026-12-05.** Baseline: public `main` at `b2b2759`. Order of work: [ROADMAP.md](ROADMAP.md). Why each feature matters: [USER_JOURNEYS.md](USER_JOURNEYS.md).
+**Planning catalog, 2026-12-05.** Baseline: public `main` at `574a853` (`b2b2759` before the 2026-12-15 history rewrite). Order of work: [ROADMAP.md](ROADMAP.md). Why each feature matters: [USER_JOURNEYS.md](USER_JOURNEYS.md).
 
 - **Epics.** Use F01–F25 as stable outcome IDs.
 - **Child items.** Child IDs preserve the review backlog. Size and acceptance are provisional. Open issues only for agreed work in the current phase.
@@ -98,7 +98,7 @@ The CLI reports scoped readiness evidence. Settings, the API, CLI and startup sh
 
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
-| FIX-06 | Enforce scoped readiness and live intent | P0 | M | IMPLEMENTED · SIMULATED | API, CLI and startup require all scoped checks and explicit confirmation. Startup verifies saved approval and falls back to dry run if blocked. Kubernetes workers have a `kubernetes-namespace` profile (access, admission, image pull and egress from a probe pod) and `[readiness] workers` admits several workers, `[readiness] repositories` several repositories; simulated only. Docker registry pull evidence is still unavailable. Dry mode and manual rollback remain accessible |
+| FIX-06 | Enforce scoped readiness and live intent | P0 | M | IMPLEMENTED · SIMULATED | API, CLI and startup require all scoped checks and explicit confirmation. Startup verifies saved approval and falls back to dry run if blocked. Kubernetes workers have a `kubernetes-namespace` profile (access, admission, image pull and egress from a probe pod), verified on two real K3s workers (2026-12-14). `[readiness] workers` admits several workers (verified with two) and `[readiness] repositories` several repositories (simulated only). Docker registry pull evidence is still unavailable. Dry mode and manual rollback remain accessible |
 | CTL-02 | Reuse existing checks in a readiness report, callable by the CLI | P0 | M | SIMULATED | `cipool readiness` reports App and repository access, rootless mode, egress, disk, cached image version and pull evidence, host keys, permissions, Tailscale version and the `gh` fallback. The opt-in egress check reports evidence by destination and IP version. Fresh registry pull remains unknown. Verify the selected profile on real services |
 | ISO-03 | Egress and isolation probe from a throwaway container | P0 | S | SIMULATED | From the cached runner image, public TLS passes and approved tailnet, LAN, metadata, sibling and worker-host TCP endpoints are unreachable, including applicable IPv6 paths. Any reachable prohibited endpoint fails readiness. Verify on a real worker |
 | ISO-04 | Verify rootless admission for the initial Linux profile | P0 | S+check | SIMULATED | A rootful or unknown worker fails that canary profile; only a fresh rootless Linux Docker daemon probe passes. Real worker verification remains open |

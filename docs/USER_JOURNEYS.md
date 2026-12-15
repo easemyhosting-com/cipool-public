@@ -1,6 +1,6 @@
 # CIPool user journeys
 
-**Current and planned journeys, 2026-12-06.** Baseline: public `main` at `b2b2759`. Epics (F01-F25) and child items are in [FEATURES.md](FEATURES.md), and the order of work is in [ROADMAP.md](ROADMAP.md).
+**Current and planned journeys, 2026-12-06.** Baseline: public `main` at `574a853` (`b2b2759` before the 2026-12-15 history rewrite). Epics (F01-F25) and child items are in [FEATURES.md](FEATURES.md), and the order of work is in [ROADMAP.md](ROADMAP.md).
 
 Use J-01 to J-03 and J-07 for first run, J-08 for the canary, and J-21/J-23 for exit and rollback. The remaining IDs are scenarios to test when their parent feature is scheduled.
 
@@ -85,7 +85,7 @@ Bootstrap it as an *opportunistic* worker with few slots. Set its schedule: nigh
 
 ### J-06 · Use a Kubernetes namespace as a worker (Operator)
 Apply the dedicated namespace, launcher Role, admission policy and egress. Verify the selected image and any image admission rule separately. Run the connection check. Confirm a real approved job uses the intended namespace, image and limits.
-**Today:** *Simulated,* plus real ARM64 jobs on two K3s clusters. The policy was checked on a throwaway cluster only. The `kubernetes-namespace` readiness profile (access, admission dry runs, a probe pod for image pull and egress) and multi-worker live scope are simulated only.
+**Today:** *Real* on two K3s clusters (arm64): the `kubernetes-namespace` readiness profile (access, admission dry runs, a probe pod for image pull and egress) passed on both, and a two-worker live scope has run private CI jobs since 2026-12-14, each in a runner pod deleted after the job. The admission policy was checked on a throwaway cluster.
 **Complete when:** the profile admits only the intended runner pods, denies the rest, and cleans up. A missing or inconclusive policy check keeps the worker out of live use.
 **Epics:** F09
 
@@ -104,7 +104,7 @@ Apply the dedicated namespace, launcher Role, admission policy and egress. Verif
 3. Run the job. Watch registration, assignment, limits and cleanup. Drain mid-job and confirm the job finishes.
 4. Roll back (J-23).
 
-**Today:** *Simulated.* API, CLI and startup use the same decision. A scope may list several repositories; disabling a listed one keeps the approval for the rest ([onboarding skill](../skills/cipool-onboard-repo/SKILL.md)). On restart the service stays dry if the saved approval is missing, the scope changed, or any required check fails or is unknown. Settings shows how to configure `[readiness]` when a refusal has no repository or worker scope, alongside the failed checks. Docker workers have no fresh registry pull evidence yet, so they stay dry; Kubernetes workers get it from the readiness probe pod (simulated only). The App and worker checks still need real-service verification.
+**Today:** *Simulated.* API, CLI and startup use the same decision. A scope may list several repositories; disabling a listed one keeps the approval for the rest ([onboarding skill](../skills/cipool-onboard-repo/SKILL.md)). On restart the service stays dry if the saved approval is missing, the scope changed, or any required check fails or is unknown. Settings shows how to configure `[readiness]` when a refusal has no repository or worker scope, alongside the failed checks. Docker workers have no fresh registry pull evidence yet, so they stay dry; Kubernetes workers get it from the readiness probe pod, verified on two real workers (2026-12-14) together with the App and repository checks. Several repositories in one scope and the automatic retry after a refused restart are simulated only.
 **Complete when:** every item on the roadmap's canary checklist is recorded.
 **Epics:** F06, F07, F08, F10, F11, F13, F14
 

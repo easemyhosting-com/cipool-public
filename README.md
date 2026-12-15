@@ -34,9 +34,9 @@ Current limits:
 - **Live mode is gated.** It requires the approved private repositories, the approved workers (rootless Linux Docker
   or Kubernetes namespaces), fresh readiness evidence for every worker and explicit owner-approved confirmation.
   Kubernetes workers prove least-privilege access, Pod Security admission, an image pull and egress isolation from a
-  short probe pod; Docker workers still have no registry pull evidence. The Kubernetes profile is simulated only.
-  Earlier canaries ran private ARM64 jobs on two K3s workers and one rootless Docker worker.
-  Hosted fallback and drain during an active job still need end-to-end verification. [Live canary guide](docs/guides/going-live.md)
+  short probe pod; Docker workers still have no registry pull evidence. The Kubernetes profile passed on two real
+  K3s workers, which have run private ARM64 CI jobs live since 2026-12-14; an earlier canary also used one rootless
+  Docker worker. Several repositories in one scope, and drain during an active job, still need end-to-end verification. [Live canary guide](docs/guides/going-live.md)
 - **Personal accounts and organizations.** Personal accounts are verified in dry run. Organization support is
   built but has been tested only against simulated GitHub, never a real organization.
 
