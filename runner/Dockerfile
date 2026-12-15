@@ -4,8 +4,8 @@
 # The base is pinned by version tag AND by the digest of its multi-arch index. Bump both together:
 #   docker buildx imagetools inspect ghcr.io/actions/actions-runner:<version>
 # The weekly runner-image workflow compares RUNNER_VERSION with the latest actions/runner release.
-ARG RUNNER_VERSION=2.338.2
-ARG RUNNER_BASE_DIGEST=sha256:6d0b2d80d80f143f77dcb676e50920100bbb547e39e883454d57f45ab8c31300
+ARG RUNNER_VERSION=2.339.0
+ARG RUNNER_BASE_DIGEST=sha256:10b27a808cadac719f97ba54e0aad3f97de2809fae33a9d7c0e7173147952359
 
 FROM ghcr.io/actions/actions-runner:${RUNNER_VERSION}@${RUNNER_BASE_DIGEST} AS runtime
 

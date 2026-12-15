@@ -26,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- Runner image base: actions/runner 2.339.0 (was 2.338.2), pinned by digest.
 - Dispatch shares slots fairly within one priority: the next free slot goes to the repository with the fewest runners, oldest job first, instead of strictly the oldest job. Boosted jobs and higher repository priority still go first.
 - The runner image workflow publishes to `ghcr.io/OWNER/REPOSITORY-runner`, the source repository's own package, like the controller image. Existing deployments keep their pinned digest until they repin.
 
