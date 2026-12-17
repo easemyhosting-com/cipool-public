@@ -1640,10 +1640,13 @@ class Engine:
             where, args = " AND u.owner=?", args + (owner,)
         # Only private repositories the controller tracks; the ledger never stores public ones, but check again.
         rows = self.db.q(f"""SELECT u.owner, u.repo, u.workflow, u.job_name, u.kind, u.minutes,
-                                    u.timing_runner, u.run_seconds, u.queue_seconds FROM usage_jobs u
-                             JOIN repos r ON r.full_name=u.repo AND r.owner=u.owner AND r.private=1
+                                    u.timing_runner, u.run_seconds, u.queue_seconds, u.completed_at, runner.machine
+                             FROM usage_jobs u
+                             JOIN repos r ON r.full_name=u.repo AND r.owner=u.owner AND r.private=1 AND r.accessible=1
+                             LEFT JOIN jobs j ON j.id=u.job_id AND j.repo=u.repo AND u.kind='pool'
+                             LEFT JOIN runners runner ON runner.name=j.runner_name AND runner.repo=u.repo
                              WHERE u.completed_at>=? AND u.completed_at<=?{where}""", args)
-        owners = self.db.q("SELECT login, allowance_minutes, remaining FROM owners"
+        owners = self.db.q("SELECT login, allowance_minutes, remaining, ledger_synced_at FROM owners"
                            + (" WHERE login=?" if owner is not None else "") + " ORDER BY login",
                            (owner,) if owner is not None else ())
         rates_usd = usage.rates(usage_settings(self.cfg))
@@ -1664,7 +1667,8 @@ class Engine:
         if owner is not None:
             where, args = " AND u.owner=?", args + (owner,)
         rows = self.db.q(f"""SELECT u.repo, u.workflow, u.job_name, u.kind, u.minutes, u.run_seconds, u.queue_seconds
-                             FROM usage_jobs u JOIN repos r ON r.full_name=u.repo AND r.owner=u.owner AND r.private=1
+                             FROM usage_jobs u JOIN repos r ON r.full_name=u.repo AND r.owner=u.owner
+                                  AND r.private=1 AND r.accessible=1
                              WHERE u.completed_at>=? AND u.completed_at<=?{where}""", args)
         return recommend.compare(rows, usage.rates(usage_settings(self.cfg)), window={
             "start": start, "end": now, "days": opts["lookback_days"],
@@ -1790,10 +1794,16 @@ class Engine:
                          FROM owners ORDER BY login""")
         for owner in owners:
             try:
-                summary = self.router.ledger.summary(owner["login"])
+                repos = tuple(repo for repo, _ in self.router.ledger.scope(owner["login"]))
+                summary = self.router.ledger.summary(owner["login"], repos=repos)
+                comparison = self.comparison(owner["login"], days=0)["totals"]
+                summary["pool_saved_usd"] = comparison["saved_usd"]
             except ValueError:
                 summary = {}  # Invalid configured rates: show the totals as unavailable, keep the dashboard up.
-            for field in ("hosted_usd", "pool_minutes", "pool_saved_usd"):
+            # These totals come from completed jobs in accessible private repositories. They are
+            # distinct from `used`, which can come from account-level billing data.
+            for field in ("hosted_minutes", "hosted_jobs", "unknown_minutes", "hosted_usd",
+                          "pool_minutes", "pool_jobs", "pool_saved_usd"):
                 owner[field] = summary.get(field)
         return {
             "now": now, "live": self.db.is_live(), "version": "0.0.1", "health": self.health(),

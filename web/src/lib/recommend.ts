@@ -12,6 +12,8 @@ export interface AccountAdvice {
   owner: string;
   allowance: number | null;
   remaining: number | null;
+  ledgerSyncedAt?: number | null;
+  latestTimedJobAt?: number | null;
   saved_minutes: number;
   saved_usd: number;
   groups: Record<Verdict, Recommendation[]>;
@@ -29,7 +31,11 @@ export function byAccount(r: Recommendations): AccountAdvice[] {
     }
     return a;
   };
-  for (const o of r.owners) entry(o.owner, o.allowance_minutes, o.remaining_minutes);
+  for (const o of r.owners) {
+    const account = entry(o.owner, o.allowance_minutes, o.remaining_minutes);
+    account.ledgerSyncedAt = o.ledger_synced_at;
+    account.latestTimedJobAt = o.latest_timed_job_at;
+  }
   for (const rec of r.recommendations) {
     const a = entry(rec.owner);
     a.groups[rec.recommendation].push(rec); // the controller already orders rows, largest saving first
@@ -48,6 +54,9 @@ export function advice(rec: Recommendation): string {
     case "keep_hosted":
       return `Leave \`runs-on\` as it is: ${rec.reason}.`;
     case "already_pool":
+      if (rec.timing.self_hosted?.at_runtime_limit || rec.timing.self_hosted?.near_runtime_limit) {
+        return "Review worker capacity and the workflow timeout.";
+      }
       return "No change needed.";
     case "insufficient_data":
       return `Wait for more runs before deciding (${rec.reason}).`;

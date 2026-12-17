@@ -297,10 +297,20 @@ def worker_checks(worker, machine, executor, runner, image_ok, probe, min_free_g
         yield result("ssh_host_key", worker, "not_applicable" if local else "unknown", "worker inventory",
                      "This worker uses a local connection." if local else reason, required=not local)
 
-    if eligible:
-        yield disk_check(executor, worker, clock(), min_free_gib, endpoint)
+    disk = (disk_check(executor, worker, clock(), min_free_gib, endpoint) if eligible else
+            result("disk", worker, "unknown", "Docker data-root filesystem", reason))
+    yield disk
+    if egress_targets:
+        yield image_pull_check(worker, executor, runner, endpoint, image_ok, disk["status"], clock)
+        if endpoint is not None and image_ok and disk["status"] == "pass":
+            # An uncached pull can consume enough of the Docker data root to invalidate the earlier check.
+            yield disk_check(executor, worker, clock(), min_free_gib, endpoint)
     else:
-        yield result("disk", worker, "unknown", "Docker data-root filesystem", reason)
+        reason = ("Supply approved --egress-target fixtures with --probe-egress."
+                  if egress_targets is not None else
+                  "Use --probe-egress with approved listening fixtures to verify egress isolation.")
+        yield result("image_pull", worker, "unknown", "Docker image pull for the configured digest",
+                     reason)
     yield from image_checks(worker, executor if eligible else None, runner, image_ok, clock, endpoint)
     yield from egress_checks(worker, executor, runner, endpoint if image_ok else None, clock, egress_targets)
 
@@ -328,6 +338,20 @@ def egress_checks(worker, executor, runner, endpoint, clock, targets):
                      required=False)
 
 
+def image_pull_check(worker, executor, runner, endpoint, image_ok, disk_status, clock):
+    source = "Docker image pull for the configured digest"
+    if endpoint is None or not image_ok or disk_status != "pass":
+        return result("image_pull", worker, "unknown", source,
+                      "Verify rootless Linux Docker, available disk space and the pinned runner image first.")
+    argv = "docker image pull --quiet -- " + shlex.quote(runner["image"])
+    response = command(executor._wrap, pinned_docker(endpoint, argv), timeout=60)
+    pulled = response is not None and response.returncode == 0
+    return result("image_pull", worker, "pass" if pulled else "unknown", source,
+                  "The worker pulled the configured digest from its registry." if pulled else
+                  "The pull did not complete. Check registry connectivity and pull authorization on this worker.",
+                  clock())
+
+
 def image_checks(worker, executor, runner, image_ok, clock, endpoint=None):
     if executor is None or not image_ok:
         yield result("image_cached", worker, "unknown", "worker image store",
@@ -349,8 +373,6 @@ def image_checks(worker, executor, runner, image_ok, clock, endpoint=None):
     yield result("image_version", worker, "pass" if version else "unknown", "cached image runner-version label",
                  f"The cached digest declares runner version {label}. Check the GitHub support window separately."
                  if version else "Inspect a verified runner build with the runner-version label.", checked)
-    yield result("image_pull", worker, "unknown", "registry pull evidence",
-                 "Verify a registry pull of the exact digest on this worker. CIPool has no source for this evidence yet.")
 
 
 def tailscale_check(required, run, now):

@@ -415,6 +415,23 @@ Differences from the Docker path:
   controller and the cluster's own components when they share that node. Give the controller a CPU request that
   reflects its share.
 
+### Size a worker from observed jobs
+
+Compare node capacity with node allocatable CPU and memory. Allocatable already reflects the configured
+kubelet reservations. Within allocatable, budget for the controller, other pods, and all runner slots that
+can be busy at once. CPU and memory requests affect scheduling, while limits cap what a job can use. A tight CPU limit
+can slow a build through throttling. A tight memory limit can kill it. Account for memory-backed scratch and node
+disk space for disk-backed scratch.
+
+Use **Recommendations** or `cipool recommend` for per-worker job timings where CIPool has a runner match.
+Compare them with sustained CPU use, CPU throttling, memory use, and pod evictions in your cluster metrics.
+If the node has insufficient room for the kubelet and OS during busy periods, review kubelet `systemReserved`
+and `kubeReserved` with the cluster operator. On 2 vCPU nodes in one canary, jobs took 3.4–10.5 times as
+long as on hosted runners. Review jobs approaching 40 minutes or the workflow timeout. Compare repeated
+runs of the same job with the same worker configuration before using the history to guide placement. Use
+a larger worker only if it meets the job's labels, repository access and capacity requirements. Keep heavy
+jobs on GitHub-hosted runners when eligible workers lack headroom.
+
 ### Runner hardening
 
 The `[runner]` setting `read_only_root = true` (see [DOCKER.md](DOCKER.md#read-only-root-filesystem)) also applies

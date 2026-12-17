@@ -56,6 +56,8 @@ def fake_runner(argv, **kwargs):
     if "df -Pk" in cmd:
         return process("Filesystem 1024-blocks Used Available Capacity Mounted on\n"
                        "/dev/sample 20000000 3000000 17000000 15% /var/lib/docker\n")
+    if "image pull" in cmd:
+        return process()
     if "image inspect" in cmd:
         return process("2.338.2\n")
     raise AssertionError(argv)
@@ -81,11 +83,11 @@ class ReadinessTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch("cipool.readiness.tailscale_configured", return_value=False).start()
 
-    def report(self, **options):
+    def report(self, *, ready=False, **options):
         options = {"probe_worker": True, "probe_github": True, "app": self.app, "tokens": self.tokens} | options
         value = readiness.report(self.cfg, REPO, WORKER, self.stored_repo, self.machine,
                                  run=self.runtime, clock=lambda: NOW, **options)
-        self.assertFalse(value["ready"])
+        self.assertEqual(value["ready"], ready)
         self.assertNotIn("fixture-credential", json.dumps(value))
         return by_name(value["checks"])
 
@@ -119,13 +121,6 @@ class ReadinessTests(unittest.TestCase):
 
     def test_egress_readiness_fails_for_reachable_prohibited_fixture(self):
         targets = egress.targets_from_args(TARGET_ARGS)
-        base_image_checks = readiness.image_checks
-
-        def image_checks(*args):
-            for evidence in base_image_checks(*args):
-                # Isolate the effect of the egress gate after independent pull evidence passes.
-                yield evidence | {"status": "pass"} if evidence["check"] == "image_pull" else evidence
-
         def run(argv, **kwargs):
             if "run --rm" in argv[-1]:
                 self.assertTrue(argv[-1].startswith(readiness.pinned_docker(SOCKET, "docker run")))
@@ -134,20 +129,20 @@ class ReadinessTests(unittest.TestCase):
             return fake_runner(argv, **kwargs)
 
         self.runtime.side_effect = run
-        with patch("cipool.readiness.image_checks", side_effect=image_checks):
-            for denied in (True, False):
-                with self.subTest(denied=denied):
-                    outcomes = ["connected", "blocked" if denied else "connected", *(["blocked"] * 4)]
-                    value = readiness.report(self.cfg, REPO, WORKER, self.stored_repo, self.machine,
-                                             probe_worker=True, probe_github=True, egress_targets=targets,
-                                             run=self.runtime, app=self.app, tokens=self.tokens, clock=lambda: NOW)
-                    self.assertEqual(value["ready"], denied)
-                    rows = by_name(value["checks"])
-                    self.assertEqual(rows["egress"]["status"], "pass" if denied else "fail")
-                    self.assertTrue(rows["egress"]["required"])
-                    self.assertEqual(rows["egress"]["checked_at"], NOW)
-                    self.assertEqual(rows["egress_tailnet_ipv4"]["status"], rows["egress"]["status"])
-                    self.assertNotIn("192.0.2.", json.dumps(value))
+        for denied in (True, False):
+            with self.subTest(denied=denied):
+                outcomes = ["connected", "blocked" if denied else "connected", *(["blocked"] * 4)]
+                value = readiness.report(self.cfg, REPO, WORKER, self.stored_repo, self.machine,
+                                         probe_worker=True, probe_github=True, egress_targets=targets,
+                                         run=self.runtime, app=self.app, tokens=self.tokens, clock=lambda: NOW)
+                self.assertEqual(value["ready"], denied)
+                rows = by_name(value["checks"])
+                self.assertEqual(rows["image_pull"]["status"], "pass")
+                self.assertEqual(rows["egress"]["status"], "pass" if denied else "fail")
+                self.assertTrue(rows["egress"]["required"])
+                self.assertEqual(rows["egress"]["checked_at"], NOW)
+                self.assertEqual(rows["egress_tailnet_ipv4"]["status"], rows["egress"]["status"])
+                self.assertNotIn("192.0.2.", json.dumps(value))
 
     def test_egress_launches_on_the_daemon_that_passed_the_rootless_check(self):
         verified = "unix:///run/user/2000/docker.sock"
@@ -156,7 +151,7 @@ class ReadinessTests(unittest.TestCase):
         def run(argv, **kwargs):
             if "SecurityOptions" in argv[-1]:
                 return docker_info(endpoint=verified)
-            if "df -Pk" in argv[-1] or "image inspect" in argv[-1]:
+            if any(probe in argv[-1] for probe in ("df -Pk", "image inspect", "image pull")):
                 pinned.append(argv[-1])
             if "run --rm" in argv[-1]:
                 launches.append(argv[-1])
@@ -164,12 +159,13 @@ class ReadinessTests(unittest.TestCase):
             return fake_runner(argv, **kwargs)
 
         self.runtime.side_effect = run
-        self.report(egress_targets=egress.targets_from_args(TARGET_ARGS))
+        self.report(ready=True, egress_targets=egress.targets_from_args(TARGET_ARGS))
         self.assertEqual(len(launches), 1)
         prefix = f"unset DOCKER_CONTEXT DOCKER_HOST\nexport DOCKER_HOST={verified}\n"
         self.assertTrue(launches[0].startswith(prefix + "docker run"))
-        # Disk and image cache evidence come from the same daemon; none re-resolves the Docker context.
-        self.assertEqual(len(pinned), 2)
+        # Disk, registry pull, and image cache evidence all use the same daemon.
+        self.assertEqual(len(pinned), 4)
+        self.assertEqual(pinned[1], prefix + "docker image pull --quiet -- " + IMAGE)
         self.assertTrue(all(cmd.startswith(prefix) and "context inspect" not in cmd for cmd in pinned + launches))
 
     def test_no_container_on_unverified_worker_or_invalid_image(self):
@@ -178,7 +174,52 @@ class ReadinessTests(unittest.TestCase):
         self.assertIn("Verify rootless", rows["egress"]["reason"])
         self.cfg["runner"]["image"] = "latest"
         self.assertEqual(self.report(**probes)["egress"]["status"], "unknown")
-        self.assertTrue(all("run --rm" not in call.args[0][-1] for call in self.runtime.call_args_list))
+        self.assertTrue(all("run --rm" not in call.args[0][-1] and "image pull" not in call.args[0][-1]
+                            for call in self.runtime.call_args_list))
+
+    def test_cached_image_cannot_substitute_for_registry_pull(self):
+        targets = egress.targets_from_args(TARGET_ARGS)
+
+        def run(argv, **kwargs):
+            if "image pull" in argv[-1]:
+                return process(err="private registry error detail", code=1)
+            if "run --rm" in argv[-1]:
+                return process(json.dumps({"ipv6": False, "outcomes": ["connected", *(["blocked"] * 5)]}))
+            return fake_runner(argv, **kwargs)
+
+        self.runtime.side_effect = run
+        rows = self.report(egress_targets=targets)
+        self.assertEqual(rows["image_cached"]["status"], "pass")
+        self.assertEqual(rows["egress"]["status"], "pass")
+        self.assertEqual(rows["image_pull"]["status"], "unknown")
+        self.assertNotIn("private registry error detail", json.dumps(rows))
+
+        self.runtime.reset_mock()
+        rows = self.report(egress_targets=targets, min_free_gib=100)
+        self.assertEqual(rows["disk"]["status"], "fail")
+        self.assertEqual(rows["image_pull"]["status"], "unknown")
+        self.assertTrue(all("image pull" not in call.args[0][-1] for call in self.runtime.call_args_list))
+
+    def test_disk_headroom_is_checked_again_after_image_pull(self):
+        targets = egress.targets_from_args(TARGET_ARGS)
+        disk_reads = 0
+
+        def run(argv, **kwargs):
+            nonlocal disk_reads
+            if "df -Pk" in argv[-1]:
+                disk_reads += 1
+                available = 6_000_000 if disk_reads == 1 else 4_000_000
+                return process(f"Filesystem 1024-blocks Used Available Capacity Mounted on\n"
+                               f"/dev/sample 20000000 3000000 {available} 15% /var/lib/docker\n")
+            if "run --rm" in argv[-1]:
+                return process(json.dumps({"ipv6": False, "outcomes": ["connected", *( ["blocked"] * 5)]}))
+            return fake_runner(argv, **kwargs)
+
+        self.runtime.side_effect = run
+        rows = self.report(egress_targets=targets, min_free_gib=5)
+        self.assertEqual(disk_reads, 2)
+        self.assertEqual(rows["image_pull"]["status"], "pass")
+        self.assertEqual(rows["disk"]["status"], "fail")
 
     def test_offline_and_stale_discovery(self):
         self.machine["kind"] = "manual"

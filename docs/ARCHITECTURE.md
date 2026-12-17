@@ -10,6 +10,7 @@ marked *planned* and tracked in the [roadmap](ROADMAP.md).
 ```mermaid
 flowchart LR
   owner([Owner's browser])
+  workstation([Workstation CLI])
   readiness[Operator CLI<br/>cipool readiness --configured / mode live]
   subgraph controller [Controller: one process, one SQLite replica]
     dash[Dashboard + JSON API<br/>loopback only]
@@ -42,6 +43,7 @@ flowchart LR
     cimage[cipool controller image<br/>optional, pinned by digest]
   end
   owner -- "SSH tunnel, or tailnet HTTPS + Google sign-in" --> dash
+  workstation -- "Existing SSH or Kubernetes exec access" --> readiness
   dash --> loops
   dash -- "Typed scope confirmation" --> gate
   readiness --> gate
@@ -65,7 +67,7 @@ flowchart LR
   pod -. "opt-in: components/egress" .-> netpol
   netpol -. "DNS + HTTPS to public addresses" .-> actions
   vap -- "admits only pods with automount false and the default ServiceAccount" --> pod
-  image -. "docker pull (digest)" .-> login
+  image -. "docker pull (digest), including full readiness" .-> login
   cimage -. "docker pull (digest), instead of a local build" .-> controller
   runner -- "outbound HTTPS (direct when no firewall)" --> actions
   runner -. "opt-in: [runner] network" .-> fw
@@ -272,6 +274,9 @@ sequenceDiagram
 
 - **Owner-controlled:** the controller host and its loopback interface, the private volume, worker hosts, and the
   GitHub accounts that installed the App.
+- **Workstation CLI.** The local client forwards arguments to the CLI installed on the controller using existing
+  OpenSSH or Kubernetes exec credentials. The installed CLI executes in the controller environment and uses its
+  state. Access is governed by the operator's existing host or cluster permissions.
 - **Untrusted input:** everything from the GitHub API (labels, names, events, billing JSON), workflow code in
   enabled repositories, tailnet peer names and hosts, and browser requests to the dashboard.
 - **Enforced in code:**

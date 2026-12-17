@@ -166,9 +166,9 @@ describe("Overview page", () => {
     data.owners[0] = { ...data.owners[0]!, usage_source: "estimated", pool_minutes: 240, pool_saved_usd: 1.44 };
     routes["/api/v1/state"] = { body: data };
     render(<OverviewPage />);
-    expect(await screen.findByText(/Estimated from job history/)).toBeInTheDocument();
+    expect(await screen.findByText(/Estimated from private repo job history/)).toBeInTheDocument();
     expect(screen.getByText("$1.44")).toBeInTheDocument();
-    expect(screen.getByText(/Pool jobs recorded by the usage ledger/)).toBeInTheDocument();
+    expect(screen.getByText(/Job history from accessible private repositories/)).toBeInTheDocument();
   });
 
   it("keeps the Overview available when an account has an incomplete usage scan", async () => {

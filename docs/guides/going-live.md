@@ -14,8 +14,9 @@ one worker, and keep the [rollback](rollback-and-drain.md) steps at hand.
 > An isolated repository fixture, the network and effective-limit checks, delayed-write and restart recovery,
 > and the remaining Phase 1 acceptance items are still open.
 
-Docker workers stay dry while the required check for a fresh registry pull has no evidence source. Kubernetes
-namespace workers get that evidence from the readiness probe pod and can go live once every check passes.
+Full readiness checks registry access by pulling the pinned digest on the verified rootless Docker daemon.
+Success and registry failure were checked on a disposable local rootless daemon. Verify the selected worker and its registry before a canary. Kubernetes
+namespace workers get pull evidence from the readiness probe pod.
 Use the checklist to prepare the canary in dry run.
 
 ## Before you start
@@ -89,7 +90,7 @@ contract and needs the owner's approval ([Runner image required for live mode](.
 
 The gate requires the approved repositories and workers to be the only enabled ones. A scope may list several
 repositories (`[readiness] repositories = [...]`); to add a project later, follow the
-[onboarding skill](../../skills/cipool-onboard-repo/SKILL.md). Check the `use` column in
+[onboarding skill](https://github.com/easemyhosting-com/cipool-public/blob/main/skills/cipool-onboard-repo/SKILL.md). Check the `use` column in
 `cipool repos` and `cipool machines`. When every required check passes, use the owner's explicit approval
 to confirm the same scope in the CLI or Settings.
 

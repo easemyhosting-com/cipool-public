@@ -17,6 +17,8 @@ import math
 from .usage import ROUTER_WEIGHT
 
 DEFAULTS = {"max_pool_minutes": 15, "min_runs": 3, "lookback_days": 0}
+RUNTIME_LIMIT_SECONDS = 40 * 60
+RUNTIME_WARNING_SECONDS = 32 * 60
 # Hosted kinds a pool runner (a Linux Docker container) can stand in for.
 POOL_ELIGIBLE = ("linux", "linux_slim")
 REASONS = {
@@ -73,7 +75,10 @@ def _timing_summary(samples):
     return {"samples": len(runs), "run_p50_seconds": percentile(runs, 50),
             "run_p90_seconds": percentile(runs, 90), "queue_samples": len(queues),
             "queue_p50_seconds": percentile(queues, 50) if queues else None,
-            "queue_p90_seconds": percentile(queues, 90) if queues else None}
+            "queue_p90_seconds": percentile(queues, 90) if queues else None,
+            "run_max_seconds": max(runs),
+            "near_runtime_limit": sum(RUNTIME_WARNING_SECONDS <= r < RUNTIME_LIMIT_SECONDS for r in runs),
+            "at_runtime_limit": sum(r >= RUNTIME_LIMIT_SECONDS for r in runs)}
 
 
 def recommend(rows, opts, rates_usd, *, window=None, owners=()):
@@ -97,11 +102,15 @@ def recommend(rows, opts, rates_usd, *, window=None, owners=()):
     Timing compares actual execution and queue seconds for assigned jobs. Missing timestamps are omitted.
     """
     groups, unattributed = {}, {"jobs": 0, "minutes": 0}
+    latest_timing = {}
     for row in rows:
         minutes = row["minutes"] or 0
         timing_runner = row.get("timing_runner")
         run_seconds = row.get("run_seconds")
         measured = timing_runner in ("hosted", "self_hosted", "unknown") and run_seconds is not None
+        if measured and row.get("completed_at") is not None:
+            owner = row["owner"]
+            latest_timing[owner] = max(row["completed_at"], latest_timing.get(owner, row["completed_at"]))
         if minutes <= 0 and not measured:
             continue  # no billed or measured time
         if not row.get("workflow") or not row.get("job_name"):
@@ -109,9 +118,12 @@ def recommend(rows, opts, rates_usd, *, window=None, owners=()):
             unattributed["minutes"] += minutes
             continue
         key = (row["owner"], row["repo"], row["workflow"], row["job_name"])
-        group = groups.setdefault(key, {"minutes": [], "kinds": {}, "timing": {}})
+        group = groups.setdefault(key, {"minutes": [], "kinds": {}, "timing": {}, "machines": {}})
         if measured:
-            group["timing"].setdefault(timing_runner, []).append((run_seconds, row.get("queue_seconds")))
+            sample = (run_seconds, row.get("queue_seconds"))
+            group["timing"].setdefault(timing_runner, []).append(sample)
+            if timing_runner == "self_hosted" and row.get("machine"):
+                group["machines"].setdefault(row["machine"], []).append(sample)
         group["minutes"].append(minutes)
         group["kinds"][row["kind"]] = group["kinds"].get(row["kind"], 0) + minutes
 
@@ -120,6 +132,9 @@ def recommend(rows, opts, rates_usd, *, window=None, owners=()):
         durations, kinds = group["minutes"], group["kinds"]
         p90 = percentile(durations, 90)
         verdict, reason = _verdict(set(kinds), len(durations), p90, opts)
+        timing = {kind: _timing_summary(samples) for kind, samples in sorted(group["timing"].items())}
+        if verdict == "pool" and timing.get("self_hosted", {}).get("at_runtime_limit"):
+            verdict, reason = "keep_hosted", "a self-hosted run reached the 40-minute planning limit"
         minutes_saved, usd = 0, 0.0
         if verdict == "pool":
             for kind in POOL_ELIGIBLE:
@@ -130,7 +145,9 @@ def recommend(rows, opts, rates_usd, *, window=None, owners=()):
         out.append({"owner": owner, "repo": repo, "workflow": workflow, "job": job, "runs": len(durations),
                     "minutes": sum(durations), "median_minutes": percentile(durations, 50), "p90_minutes": p90,
                     "kinds": sorted(kinds), "recommendation": verdict, "reason": reason,
-                    "timing": {kind: _timing_summary(samples) for kind, samples in sorted(group["timing"].items())},
+                    "timing": timing,
+                    "pool_workers": [{"worker": name, **_timing_summary(samples)}
+                                     for name, samples in sorted(group["machines"].items())],
                     "saved_minutes": minutes_saved, "saved_usd": round(usd, 2)})
     out.sort(key=lambda r: (ORDER[r["recommendation"]], -r["saved_minutes"], -r["minutes"],
                             r["repo"], r["workflow"], r["job"]))
@@ -142,6 +159,8 @@ def recommend(rows, opts, rates_usd, *, window=None, owners=()):
                    "candidates": sum(r["recommendation"] == "pool" for r in out),
                    "unattributed_jobs": unattributed["jobs"], "unattributed_minutes": unattributed["minutes"]},
         "owners": [{"owner": o["login"], "allowance_minutes": o["allowance_minutes"],
+                    "ledger_synced_at": o.get("ledger_synced_at"),
+                    "latest_timed_job_at": latest_timing.get(o["login"]),
                     "remaining_minutes": None if o["remaining"] is None else math.floor(o["remaining"])}
                    for o in owners],
     }

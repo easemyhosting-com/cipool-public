@@ -248,6 +248,22 @@ export default function SettingsPage() {
       {error ? <Banner tone="error">Could not load settings: {error}</Banner> : null}
       {loading && !data ? <p className="text-sm text-slate">Loading settings…</p> : null}
       <FeedbackLine feedback={action.feedback} />
+      <Section id="workstation" title="Workstation connection">
+        <p className="text-[13px] leading-5">
+          In a CIPool checkout on your workstation, run <code className="font-mono">python -m pip install .</code>.
+          On Windows use <code className="font-mono">py</code> in place of <code className="font-mono">python</code>.
+          Check the connection with one of these commands.
+        </p>
+        <pre className="overflow-x-auto rounded-lg bg-surface p-3 text-xs leading-5"><code>{`cipool remote --ssh ci-host -- status
+cipool remote --kube-context production -- status
+cipool remote --k3s k3s-host -- status`}</code></pre>
+        <p className="text-xs leading-5 text-slate">
+          SSH uses your OpenSSH config and known_hosts. Configure a verified SSH alias for a direct or Tailscale address.
+          Kubernetes uses your local kubectl credentials. The K3s form runs
+          <code className="font-mono"> sudo -n k3s kubectl exec </code> over SSH. Commands run with the controller&apos;s installed CLI and state.
+          See <Link href="/get-started/" className="underline underline-offset-2">Get started</Link> for deployment steps.
+        </p>
+      </Section>
       {data ? (
         <>
           <section aria-labelledby="mode" className="flex flex-col gap-3">

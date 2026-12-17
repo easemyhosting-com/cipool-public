@@ -8,6 +8,7 @@ import {
   AppStartSchema,
   BillingStartSchema,
   CheckMachineSchema,
+  ComparisonSchema,
   FleetStateSchema,
   IntegrationsSchema,
   LiveReadinessSchema,
@@ -119,6 +120,7 @@ export const api = {
   state: () => request("/api/v1/state", FleetStateSchema),
   /** Advice only. `days` 0 is this month to date (the controller's default window). */
   recommendations: (days = 0) => request(`/api/v1/recommendations?days=${days}`, RecommendationsSchema),
+  comparison: (days: number) => request(`/api/v1/comparison?days=${days}`, ComparisonSchema),
   discover: () => post("discover", {}, OkSchema),
   connectTailscale: () => post("tailscale-connect", {}, TailscaleConnectSchema, 35_000),
   /** `from` null keeps the controller's default key restriction; "" allows any address. */

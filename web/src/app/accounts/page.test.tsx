@@ -30,7 +30,9 @@ describe("Accounts page", () => {
     for (const text of ["Personal account", "Enabled", "Repository access works", "Signed in", "Pool"]) {
       expect(within(alice).getByText(text)).toBeInTheDocument();
     }
-    expect(alice).toHaveTextContent("1,820of 2,000 min used");
+    expect(alice).toHaveTextContent("1,820of 2,000 min account usage");
+    expect(alice).toHaveTextContent("Account usage comes from GitHub billing; public repositories are excluded when identifiable");
+    expect(alice).toHaveTextContent("Private repo job history this month:");
     expect(alice).toHaveTextContent("180min left · at or below reserve");
     expect(within(alice).getByRole("meter", { name: "alice allowance used" })).toHaveAttribute("aria-valuenow", "1820");
     expect(within(await section("bob")).getByText("Estimated from job history")).toBeInTheDocument();

@@ -9,12 +9,27 @@ let posts: Post[];
 beforeEach(() => {
   ({ routes, posts } = fakeController());
   routes["/api/v1/recommendations?days=0"] = { body: structuredClone(fixture) };
+  routes["/api/v1/comparison?days=0"] = { body: {
+    jobs: [
+      { repo: "alice/api", workflow: "CI", job: "Build", hosted: { runs: 2, run_p50_seconds: 90 },
+        pool: { runs: 1, run_p50_seconds: 420 }, saving_basis: "hosted median", saved_minutes: 2, saved_usd: 0.01 },
+    ],
+    totals: { saved_minutes: 2, saved_usd: 0.01, extra_run_minutes: 5.5, pool_runs_priced_from_pool_time: 1 },
+  } };
 });
 afterEach(() => vi.unstubAllGlobals());
 
 const { default: RecommendationsPage } = await import("./page");
 
 describe("Recommendations page", () => {
+  it("shows per-job hosted and pool timings and labels the fallback estimate", async () => {
+    render(<RecommendationsPage />);
+    const table = await screen.findByRole("table");
+    expect(within(table).getByRole("row", { name: /Build/ })).toHaveTextContent("1.5 min (2 runs)");
+    expect(within(table).getByRole("row", { name: /Build/ })).toHaveTextContent("7 min (1 run)");
+    expect(within(table).getByText("hosted median")).toBeInTheDocument();
+    expect(screen.getByText(/CIPool estimates the savings from pool runtime/)).toBeInTheDocument();
+  });
   it("groups each account's jobs and says it is advice only", async () => {
     render(<RecommendationsPage />);
     const alice = (await screen.findByRole("heading", { level: 2, name: "alice" })).closest("section") as HTMLElement;
@@ -36,12 +51,18 @@ describe("Recommendations page", () => {
       queue_p50_seconds: 3, queue_p90_seconds: 3 };
     const selfHosted = { samples: 1, run_p50_seconds: 12, run_p90_seconds: 12, queue_samples: 0,
       queue_p50_seconds: null, queue_p90_seconds: null };
+    const worker = { ...selfHosted, worker: "worker-a", run_p50_seconds: 2460, run_p90_seconds: 2460,
+      run_max_seconds: 2460, near_runtime_limit: 0, at_runtime_limit: 1 };
     const recommendations = fixture.recommendations.map((job, index) =>
-      index === 0 ? { ...job, timing: { hosted, self_hosted: selfHosted } } : job);
-    routes["/api/v1/recommendations?days=0"] = { body: { ...fixture, recommendations } };
+      index === 0 ? { ...job, timing: { hosted, self_hosted: selfHosted }, pool_workers: [worker] } : job);
+    const owners = fixture.owners.map((owner, index) =>
+      index === 0 ? { ...owner, latest_timed_job_at: 1797321600, ledger_synced_at: null } : owner);
+    routes["/api/v1/recommendations?days=0"] = { body: { ...fixture, recommendations, owners } };
     render(<RecommendationsPage />);
     expect(await screen.findByText(/GitHub-hosted · 2 measured · run p50 40s/)).toHaveTextContent("queue p50 3s");
     expect(screen.getByText(/Self-hosted · 1 measured · run p50 12s/)).toBeInTheDocument();
+    expect(screen.getByText(/worker-a · 1 measured/)).toHaveTextContent("1 reached 40 min");
+    expect(screen.getByText(/Latest measured completion/)).toHaveTextContent("verified usage scan through unknown");
   });
 
   it("loads another window when asked", async () => {

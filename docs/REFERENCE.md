@@ -3,6 +3,27 @@
 Commands, configuration, files, behavior details and limitations. For a first run, start with the README's
 five-minute dry run or [Onboarding](ONBOARDING.md); for a task, pick a [guide](guides/index.md).
 
+## Workstation CLI access
+
+`cipool remote` runs the existing CLI on a controller over SSH or Kubernetes exec. It dispatches before local database setup,
+so the workstation does not need the controller database or start a local service. Put `--` before the controller command.
+
+```sh
+cipool remote --ssh ci-host -- status
+cipool remote --ssh ops@ci-host -- settings get
+cipool remote --kube-context production -- status
+cipool remote --k3s k3s-host -- status
+```
+
+SSH uses batch authentication, a known host key, and the workstation's OpenSSH identity and proxy settings.
+The SSH form runs the CLI installed on the target host; for a Docker Compose deployment, use the Compose helper
+shown in [Onboarding](ONBOARDING.md#1-deploy-the-controller) so commands run against the container's database and credentials.
+Kubernetes exec uses the local `kubectl` context and credentials. The K3s form uses SSH and runs
+`sudo -n k3s kubectl exec` on the selected host. Both exec paths default to `deployment/cipool` in namespace `cipool`
+and container `cipool`. Use `--pod` for a specific replica or `--namespace` and `--container` for custom names.
+The workstation forwards stdin, output and exit status. Commands that open a browser run on the controller.
+The controller must already have `cipool` installed, and requires the same operator permissions as a direct login.
+
 ## Requirements
 
 Python 3.11+ (standard library plus `prometheus-client` and OpenTelemetry packages for service metrics and traces).
@@ -161,8 +182,9 @@ Check runner and Tailscale versions against their applicable support and advisor
 
 ### Worker egress probe
 
-Use `--probe-egress` to include worker checks and launch one throwaway container with the
-worker's cached digest-pinned runner image, configured Docker network and non-root user. It uses the image's
+With approved fixtures, `--probe-egress` checks disk space and attempts a pull of the pinned digest on
+the verified rootless Docker daemon. The pull may populate the worker's image cache. The egress check launches
+one throwaway container with that digest, the configured Docker network and the non-root runner user. It uses the image's
 bundled Node.js 24. The probe verifies TLS to `api.github.com:443` over IPv4 and attempts a TCP connection to
 each supplied fixture. The prohibited checks send no application data. The container removes itself on exit.
 
@@ -190,10 +212,10 @@ attempts and this public TLS endpoint. Check other ports, protocols and services
 
 The report includes each check's scope, source and observation time when available. Required failed, stale or
 unknown evidence makes it exit 1. Complete passing evidence exits 0. Use `--json` for automation. For Docker
-workers, fresh registry pull evidence is still unavailable, so their report remains incomplete even when the
-available checks pass; the Docker egress probe does not pull its image. For Kubernetes workers the probe pod uses
-`imagePullPolicy: Always`, so a passing `image_pull` shows the node fetched the digest from the registry. Neither
-probe registers a runner. The command makes no routing,
+workers, a successful bounded pull from the registry is required even if the digest is already cached.
+An incomplete pull leaves `image_pull` unknown. The Docker egress container uses the cached image. For
+Kubernetes workers the probe pod uses `imagePullPolicy: Always` to check the pinned digest. Both probes run
+without registering a runner. The command makes no routing,
 mode, permission or admission changes. See the [canary checklist](ROADMAP.md#phase-1--one-owner-approved-live-canary)
 for real worker verification and approval.
 
@@ -299,8 +321,10 @@ See [rollback](guides/rollback-and-drain.md#roll-back-a-repository) for restorin
    `["self-hosted","fleet"]`. It writes only when the value changes. Unreadable usage pauses variable writes and alerts after 3 failures.
    No pool machine online but minutes left: hosted. Nothing left and nothing online follows `pool_without_worker`
    (see [Routing settings](#routing-settings)): by default the pool anyway, with an alert.
-   **Usage ledger:** each cycle also records finished jobs in the account's private repos (installation token, Actions read),
-   rounds each job up to whole minutes, and prices it. While exact usage is readable, the ledger is calibrated against it.
+   **Usage ledger:** each cycle also records finished jobs in accessible private repos (installation token, Actions read),
+   rounds each job up to whole minutes, and prices it. The dashboard labels this private-repository job history separately
+   from account usage. Exact account billing excludes known public repositories when GitHub attributes an item to one; billing
+   items without repository attribution may still include public-repository usage. While exact usage is readable, the ledger is calibrated against it.
    If the exact reading later fails (expired or revoked token), routing continues on the calibrated estimate, as long as the
    ledger saw at least half of the real usage, and the usage alert says so. Accounts whose owners won't do the read-only
    sign-in can use `usage_mode = estimate`: routing uses the ledger plus a safety margin (25% by default) and never calls the
@@ -351,7 +375,8 @@ workflow and job and labels each group:
 - `pool`: every hosted run used a standard Linux runner (`ubuntu-*` or `ubuntu-slim`), there are at least
   `min_runs` runs, and the 90th-percentile duration is at most `max_pool_minutes`. The saving is that job's hosted
   Linux minutes in the window, weighted and priced like the ledger.
-- `keep_hosted`: Windows, macOS, Arm, larger or other unrecognized runners, or a p90 over the threshold.
+- `keep_hosted`: Windows, macOS, Arm, larger or other unrecognized runners, a p90 over the threshold,
+  or a measured self-hosted run of at least 40 minutes for an otherwise eligible candidate.
 - `already_pool`: every run used the pool. `insufficient_data`: too few runs.
 
 The window defaults to this month to date, since the hosted allowance resets monthly. Settings, all optional:
@@ -363,9 +388,14 @@ min_runs = 3
 lookback_days = 0       # 0 = month to date
 ```
 
-The dashboard's **Recommendations** screen shows the same data per account. This is advice only. CIPool never edits
-workflows or routing because of it; the owner changes `runs-on` (for
-example with `cipool workflow patch`). The ledger stores workflow and job names from this version on. Jobs recorded
+The dashboard's **Recommendations** screen and CLI show the longest measured run, the number between 32 and 40 minutes,
+and the number at or above 40 minutes for each runner type. The 40-minute planning limit leaves workflow timeouts and
+placement unchanged. Use the observations when reviewing compatible worker capacity or editing `runs-on`.
+Where the recorded job and its CIPool runner can be linked, the same statistics show how it performed on each worker.
+The worker rows cover only those linked samples.
+Timing requires a runner assignment and trustworthy start and end timestamps. Each account shows the latest measured
+completion in the selected window and the verified usage scan cutoff, which can be unknown even when timings exist.
+The ledger stores workflow and job names. Jobs recorded
 earlier are fetched once more on the next scan to fill in this month's names without counting their minutes twice;
 anything older shows only as "unattributed minutes". Verified with simulated job history only.
 
@@ -380,10 +410,10 @@ when the pool is slower. `extra_run_minutes` adds up how much longer the pool ru
 totals give pool runs, saved minutes and USD, and the extra run time. Other runner kinds (Windows, macOS, Arm) are
 left out, because a pool job replaces a standard Linux job.
 
-The account-level `pool_saved_usd` on the dashboard prices the pool's own billed minutes at the Linux rate, so it is
-an upper bound when the pool is slower than hosted runners; `compare` is the per-job estimate. Both read only jobs
-the ledger has recorded: a job GitHub reports as finishing before it started counts 0 minutes with no timing, and a
-finished job reported without an end time is collected again on a later scan.
+Overview uses the same month-to-date savings estimate. Open **Recommendations → Hosted versus pool** for the
+per-job comparison and the estimate basis. Both surfaces use jobs recorded in accessible private repositories.
+If GitHub reports a job as finishing before it started, CIPool counts zero minutes with no timing. It retries
+collection for a finished job reported without an end time.
 
 ## Worker health
 
@@ -483,6 +513,8 @@ private repositories when routing is disabled. With `self_hosted_counts_against_
 estimate count self-hosted minutes toward the allowance. The `apply_sku_multipliers` setting controls whether the
 billing response still needs weighting. The ledger always weights raw job durations. If a job with recorded runtime
 has an unrecognized runner label, the affected estimate is unavailable until the runner can be identified.
+The collector revisits older completed attempts with unclassified billable minutes for the current month,
+including in cached history. It updates the classification when GitHub supplies recognizable runner metadata.
 `ubuntu-slim` jobs are priced at their own rate. If GitHub reports an executed job without a start time, the
 collector reads that attempt again on later scans, and the estimate is unavailable until the duration is known.
 Rates in `[usage].rates_usd` must be non-negative numbers. Before writing a routing variable, the router confirms that

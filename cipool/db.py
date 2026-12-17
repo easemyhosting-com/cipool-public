@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS usage_runs(
   run_id INTEGER, run_attempt INTEGER, repo TEXT, PRIMARY KEY(run_id, run_attempt));
 CREATE TABLE IF NOT EXISTS usage_frozen_history(
   owner TEXT PRIMARY KEY, month INTEGER NOT NULL, version TEXT NOT NULL DEFAULT (hex(randomblob(16))),
-  scan_cutoff INTEGER NOT NULL DEFAULT 0, windows TEXT NOT NULL DEFAULT '{}');
+  scan_cutoff INTEGER NOT NULL DEFAULT 0, windows TEXT NOT NULL DEFAULT '{}',
+  unknown_rechecked TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS usage_calibration(
   owner TEXT, month TEXT, exact REAL, estimate REAL, checked_at REAL, repositories TEXT,
   count_self_hosted INTEGER, billing_preweighted INTEGER, PRIMARY KEY(owner, month));
@@ -155,6 +156,7 @@ class DB:
                     "alerts": {"notification_pending": "INTEGER NOT NULL DEFAULT 0"},
                     "usage_calibration": {"repositories": "TEXT", "count_self_hosted": "INTEGER",
                                           "billing_preweighted": "INTEGER"},
+                    "usage_frozen_history": {"unknown_rechecked": "TEXT NOT NULL DEFAULT '[]'"},
                     # Only new rows inserted by discovery opt in. Preserve existing allowances during migration.
                     "owners": {"allowance_pending": "INTEGER NOT NULL DEFAULT 0",
                                "usage_mode": "TEXT DEFAULT 'auto'", "usage_source": "TEXT DEFAULT ''",
