@@ -3,10 +3,11 @@
 For the owner who wants to stop pooling a repository or remove CIPool, and for a machine keeper who needs to take
 a worker offline without breaking running jobs.
 
-> **Verified on.** Simulated only. Draining, resuming and switching to dry run are covered by the Python tests and
-> by the dashboard end-to-end tests against the simulated preview controller. Drain behavior with real jobs is
-> still open in the dry-run acceptance, and the rollback drill (stop pooling, delete `CI_RUNNER`, confirm a hosted
-> run) has never been run. See the [planned canary](../ROADMAP.md#phase-1-one-owner-approved-live-canary).
+> **Verification.** On 2026-12-07 a rootless Docker canary finished an active job after drain, with no
+> new runner on that worker. The operator deleted `CI_RUNNER`, verified its absence and observed a new
+> run start without a pool runner. The [offline rehearsals](../ROADMAP.md#offline-rehearsals-2026-12-18)
+> simulate Kubernetes drain and a delayed write arriving after a manual restore and controller restart.
+> Both scenarios still need separate real-service checks.
 
 ## Before you start
 

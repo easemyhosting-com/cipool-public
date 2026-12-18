@@ -63,7 +63,7 @@ Keep the existing primary controller in dry run. Code, simulation and isolated-s
 
 These can be selected independently of the larger first-batch fixes. They do not require enabling live mode.
 
-## Phase 1 · One owner-approved live canary
+## Phase 1. One owner-approved live canary
 
 Use one disposable rootless Linux worker, one private repository and one reviewed non-deployment test workflow. No pooled workload from an unrelated trust domain. Other runtime profiles have their own acceptance.
 
@@ -143,7 +143,7 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    configuration. Any time-based preference applies only among workers that meet the job's existing labels,
    access restrictions and capacity requirements.
 5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. Builds and fake-JIT smoke tests passed locally on amd64 and arm64. Publish after the pin lands, repin the deployment, rerun readiness and confirm the approved scope again. A `[runner]` change voids the saved approval by design.
-6. **Phase 1 items still open** (above): isolated repository fixture, delayed-write and restart recovery rehearsal, drain during an active job on Kubernetes workers.
+6. **Phase 1 real-service checks.** The [offline rehearsals](#offline-rehearsals-2026-12-18) cover the local fixture, delayed-write recovery after restart and active drain. Verify the remote fixture and rehearse recovery and Kubernetes drain under owner supervision.
 7. **Docker workers in live mode.** The full readiness check now pulls the exact digest on the verified rootless daemon. A disposable local daemon passed a pull and reported unknown with the digest cached after the registry stopped. Verify the full profile on the selected worker before a live canary. The new daemon identity and context-change checks have simulated coverage only.
 8. **Contributor tooling.** Ruff and Pyright remain scheduled after Phase 0. The `uv` pilot is complete.
 

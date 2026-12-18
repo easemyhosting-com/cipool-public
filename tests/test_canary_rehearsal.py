@@ -55,6 +55,12 @@ class CanaryFixture(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unmodified"):
             check(self.repo, self.commit())
 
+    def test_matching_content_with_executable_mode_is_refused(self):
+        self.git("update-index", "--chmod=+x", WORKFLOW)
+        self.git("commit", "-qm", "Mark the workflow executable")
+        with self.assertRaisesRegex(ValueError, "regular file"):
+            check(self.repo, self.git("rev-parse", "HEAD"))
+
     def test_symbolic_and_abbreviated_revisions_are_refused(self):
         for revision in ("HEAD", self.reviewed[:10], "--help"):
             with self.subTest(revision=revision), self.assertRaisesRegex(ValueError, "full reviewed"):

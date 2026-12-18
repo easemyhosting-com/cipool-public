@@ -31,7 +31,7 @@ class SavingsRehearsal(unittest.TestCase):
         self.assertEqual((owner["unknown_minutes"], owner["hosted_minutes"]), (2, 0))
         self.assertEqual(owner["pool_saved_usd"], 0.08)  # (10 + 3) * 0.006
         # A legacy completed-attempt marker must not hide this month's unknown job.
-        self.db.x("INSERT OR IGNORE INTO usage_runs(run_id,run_attempt,repo) VALUES(1,1,'alice/api')")
+        self.db.x("INSERT INTO usage_runs(run_id,run_attempt,repo) VALUES(1,1,'alice/api')")
         self.github.all_jobs[1][1]["labels"] = ["ubuntu-latest"]
         for _ in range(2):  # repeated collection must not duplicate jobs or revert the repair
             self.assertIsNotNone(self.ledger.sync("alice"))
@@ -46,6 +46,7 @@ class SavingsRehearsal(unittest.TestCase):
     def test_loss_of_repository_access_hides_history_without_deleting_it(self):
         self.assertIsNotNone(self.ledger.sync("alice"))
         self.assertEqual(self.overview()["pool_jobs"], 2)
+        self.assertTrue(self.controller.recommendations("alice", days=0)["recommendations"])
         self.db.x("UPDATE repos SET accessible=0 WHERE full_name='alice/api'")
         self.assertEqual(self.controller.comparison("alice", days=0)["jobs"], [])
         self.assertEqual(self.controller.recommendations("alice", days=0)["recommendations"], [])

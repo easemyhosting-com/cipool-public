@@ -11,7 +11,7 @@ one worker, and keep the [rollback](rollback-and-drain.md) steps at hand.
 > A watched canary on 2026-12-07 also confirmed the routing-variable write and rollback: the router wrote
 > `CI_RUNNER`, the rollback deleted it and read it back as absent, and the follow-up run started without a pool
 > runner. A canary job finished after its worker was drained, and no new runner started on that worker.
-> An isolated repository fixture, the network and effective-limit checks, delayed-write and restart recovery,
+> A private remote fixture, the Docker network and effective-limit checks, delayed-write and restart recovery,
 > and the remaining Phase 1 acceptance items are still open.
 
 Full readiness checks registry access by pulling the pinned digest on the verified rootless Docker daemon.
@@ -63,9 +63,13 @@ that supports `--no-lazy-fetch`:
 
 ```sh
 python3 scripts/check_canary.py /path/to/fixture FULL_REVIEWED_COMMIT_ID
+cipool workflow lint /path/to/fixture/.github/workflows/canary.yml
 ```
 
-The check compares the fixture's local HEAD and committed file mode, path and contents against the template.
+The template is already routed. Expect one `routed` line. Skip the patch example below and keep
+`canary.yml` as the fixture's only file. Lint reads the working copy and classifies lines only.
+
+The Git check compares the fixture's local HEAD and committed file mode, path and contents against the template.
 It ignores uncommitted changes. It cannot verify GitHub visibility, refs, permissions, pending jobs or runner
 access. Check those in GitHub separately. Restrict dispatch to the reviewed default branch and trusted
 operators. Check all branches and tags for other jobs that could match the labels. Stop if the revision
@@ -80,8 +84,8 @@ never authorizes live mode.
 ## Make a repository routable
 
 A workflow job reads its target from the `CI_RUNNER` repository variable. With the variable unset it stays on its
-hosted runner. The example in `templates/ci.yml` routes trusted `push` and `workflow_dispatch` events only; pull
-requests stay hosted.
+hosted runner. For an existing project with a workflow named `ci.yml`, the following example routes trusted
+pushes and leaves pull requests hosted. Use it outside the isolated fixture.
 
 ```sh
 cipool workflow lint .github/workflows/ci.yml           # each runs-on line: routed, routable or left alone
@@ -89,7 +93,7 @@ cipool workflow patch .github/workflows/ci.yml          # preview the one-line c
 cipool workflow patch .github/workflows/ci.yml --write  # apply it
 ```
 
-Merge the change. Then review every workflow in the repository that can request the pool labels, because an
+Merge any patch before review. For both an existing project and the fixture, review every workflow in the repository that can request the pool labels, because an
 available runner can take any matching job in that repository. Only then mark it verified:
 
 ```sh

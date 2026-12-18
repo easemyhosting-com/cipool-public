@@ -90,7 +90,7 @@ Apply the dedicated namespace, launcher Role, admission policy and egress. Verif
 **Epics:** F09
 
 ### J-07 · Make a repository routable (Operator, Repository maintainer)
-1. `cipool workflow lint` shows each `runs-on` line and flags dangerous patterns. Planned advisory checks report deploy, OIDC, release and agent patterns. The maintainer verifies which workflows can match runner labels in GitHub.
+1. `cipool workflow lint` classifies simple `runs-on` lines as routed, hosted Linux or other. Planned advisory checks report deploy, OIDC, release and agent patterns. The maintainer verifies which workflows can match runner labels in GitHub.
 2. Review the suggested one-line diff and apply it in GitHub. Pull-request events stay hosted.
 3. Enable the repository with its priority and caps. A workflow change triggers a new trust decision (J-25).
 
