@@ -40,7 +40,7 @@ Current limits:
   requires operator confirmation. These checks have simulated coverage.
   The Kubernetes profile passed on two real
   K3s workers, which have run private ARM64 CI jobs live since 2026-12-14; an earlier canary also used one rootless
-  Docker worker. Several repositories in one scope, and drain during an active job, still need end-to-end verification. [Live canary guide](docs/guides/going-live.md)
+  Docker worker. Several repositories in one scope, and drain during an active job, still need end-to-end verification. [Check an isolated canary fixture](docs/guides/going-live.md#check-an-isolated-canary-fixture) before live testing.
 - **Personal accounts and organizations.** Personal accounts are verified in dry run. Organization support is
   built but has been tested only against simulated GitHub, never a real organization.
 

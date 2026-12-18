@@ -1,0 +1,17 @@
+name: Isolated runner canary
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  canary:
+    runs-on: ${{ fromJSON((contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '"ubuntu-latest"') }}
+    timeout-minutes: 5
+    steps:
+      - name: Observe assignment and allow time to drain
+        shell: sh
+        run: |
+          printf 'Runner environment: %s\n' "$RUNNER_ENVIRONMENT"
+          sleep 90
+          echo 'Canary complete'
