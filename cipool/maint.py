@@ -1,6 +1,7 @@
 """Fleet maintenance and workflow contract helper."""
 import difflib, json, re, shlex
 
+from . import live
 from .machines import Executor, executor_for, validate_runner_config
 
 CONTRACT = "${{ fromJSON((contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '%s') }}"
@@ -33,6 +34,13 @@ def maintain(db, cfg, run, apply=False, machine=None):
             # Disk and image maintenance is Docker-only; a cluster pulls and garbage-collects images itself.
             continue
         row = {"machine": m["name"], "actions": []}
+        try:
+            ex.docker_binding = live.worker_binding(db, m["name"])
+            if ex.docker_binding and ex.engine != "docker":
+                raise ValueError("Approved Docker worker changed runtime")
+        except ValueError:
+            out.append({**row, "disk": "", "docker": "Docker approval invalid. Verify worker readiness."})
+            continue
         r = ex._wrap("df -h / | tail -1")
         row["disk"] = (r.stdout or r.stderr).strip()[:120]
         r = ex.container_command("system df --format '{{.Type}}: {{.Size}} (reclaimable {{.Reclaimable}})'")

@@ -224,6 +224,18 @@ def docker_bindings(db):
     return bindings
 
 
+def worker_binding(db, worker, *, launching=False):
+    """Keep maintenance and cleanup on the approved store until the last runner is gone."""
+    enabled = db.get("apply") == "1"
+    if not launching and not enabled and not db.one(
+            "SELECT 1 FROM runners WHERE machine=? AND state!='gone'", (worker,)):
+        return None
+    binding = docker_bindings(db).get(worker)
+    if db.live_guard and not binding:
+        raise ValueError("Missing approved Docker daemon")
+    return binding
+
+
 def stamp(cfg, query, bindings=None):
     """Bind persisted intent to the listed repositories, worker connections, fixtures and runner configuration.
 

@@ -585,11 +585,7 @@ class Engine:
         from . import live
         executor = executor_for(machine, runner_cfg, self.run)
         if isinstance(executor, Executor):
-            if launching or self.db.get("apply") == "1" or self.db.one(
-                    "SELECT 1 FROM runners WHERE machine=? AND state!='gone'", (machine["name"],)):
-                executor.docker_binding = live.docker_bindings(self.db).get(machine["name"])
-            if launching and self.db.live_guard and not executor.docker_binding:
-                raise ValueError("Missing approved Docker daemon")
+            executor.docker_binding = live.worker_binding(self.db, machine["name"], launching=launching)
         return executor
 
     def reconcile_machines(self):

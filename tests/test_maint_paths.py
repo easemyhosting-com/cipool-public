@@ -1,10 +1,10 @@
 """SIMULATED: fleet maintenance with a fake shell. No SSH or Docker."""
-import os, sys, unittest
+import json, os, sys, unittest
 from types import SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from cipool import maint
+from cipool import live, maint
 from test_cipool import FakeShell, add_machine, make_engine
 
 
@@ -17,6 +17,44 @@ class FailingPull(FakeShell):
 
 
 class Maintain(unittest.TestCase):
+    def test_maintenance_uses_approved_daemon_until_drained(self):
+        e, db, _, sh = make_engine()
+        self.addCleanup(db._mem.close)
+        add_machine(db, "m1")
+        db.put(live.DOCKER, json.dumps({"m1": ["unix:///approved.sock", "fixture"]}))
+        for state in ("live", "draining", "drained"):
+            if state == "draining":
+                live.dry(db)
+                db.x("INSERT INTO runners(name,machine,state,spawned_at) VALUES('r1','m1','starting',0)")
+            if state == "drained":
+                db.x("UPDATE runners SET state='gone'")
+            sh.cmds.clear()
+            maint.maintain(db, e.cfg, sh, apply=True)
+            commands = [argv[-1] for argv in sh.cmds if "docker " in argv[-1]]
+            self.assertEqual(len(commands), 3)
+            for command in commands:
+                self.assertEqual("export DOCKER_HOST=unix:///approved.sock" in command, state != "drained")
+                self.assertEqual("fixture|linux|rootless" in command, state != "drained")
+
+    def test_invalid_approval_or_runtime_cannot_fall_back_to_another_store(self):
+        e, db, _, sh = make_engine()
+        self.addCleanup(db._mem.close)
+        add_machine(db, "m1")
+        db.live_guard = lambda: live.active(e.cfg, db)
+        for value, runtime in (({}, "docker"), ({"m1": ["unix:///bad.sock"]}, "docker"),
+                               ({"m1": ["unix:///approved.sock", "fixture"]}, "podman")):
+            db.put(live.DOCKER, json.dumps(value))
+            db.x("UPDATE machines SET container_runtime=?", (runtime,))
+            rows = maint.maintain(db, e.cfg, sh, apply=True)
+            self.assertIn("approval invalid", rows[0]["docker"])
+            self.assertEqual(sh.cmds, [])
+        live.dry(db)
+        db.put(live.DOCKER, "{}")
+        db.x("UPDATE machines SET container_runtime='docker'")
+        db.x("INSERT INTO runners(name,machine,state,spawned_at) VALUES('r1','m1','starting',0)")
+        maint.maintain(db, e.cfg, sh, apply=True)
+        self.assertEqual(sh.cmds, [])
+
     def test_apply_without_image_does_nothing(self):
         e, db, _, sh = make_engine()
         self.addCleanup(db._mem.close)

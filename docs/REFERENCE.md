@@ -180,8 +180,10 @@ the Docker data filesystem and inspects the cached digest and runner-version lab
 egress probe use the socket that passed the rootless check, so a Docker context change during the report
 cannot mix evidence from two daemons.
 
-A live approval records the verified socket and Docker daemon ID for each Docker worker. Launch and cleanup
-select that socket and check the Linux daemon ID and rootless status. A changed CLI context cannot redirect
+A live approval records the verified socket and Docker daemon ID for each Docker worker. Launch, cleanup and
+`maintain` select that socket and check the Linux daemon ID and rootless status. Maintenance keeps this binding
+in dry mode while CIPool still tracks a runner on that worker. After drain in dry mode, maintenance uses the
+worker login's selected runtime so a replacement daemon can be prepared. A changed CLI context cannot redirect
 a launch. A restart that selects another daemon stays dry. Older Docker approvals lack identity evidence and
 need fresh owner confirmation. Before replacing a daemon, drain its runners and select dry mode. Then repeat
 readiness and obtain approval for the replacement. Kubernetes-only approvals retain their existing format.

@@ -284,6 +284,9 @@ What rootless mode changes:
   back to the slow `vfs` driver and the script warns. Keep enough disk in the worker's home.
 - **Runner container.** No change: the image already runs as a non-root UID with `--cap-drop ALL` and
   `no-new-privileges`, and gets no Docker socket. Its UID maps into `cipool`'s subordinate range on the host.
+- **Maintenance target.** While live or tracking runners, CIPool checks the approved socket, daemon ID and
+  rootless mode before Docker maintenance commands. In dry mode after drain, verify the worker login's
+  selected Docker context before running `cipool maintain --apply`.
 - **Disk reporting.** `cipool maintain` still reports `df -h /`; if the worker's home is on another filesystem,
   that figure is not the rootless store's.
 
