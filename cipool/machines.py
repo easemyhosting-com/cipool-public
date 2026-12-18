@@ -909,13 +909,26 @@ class Executor(WorkerBackend):
     def __init__(self, machine, runner_cfg, run=_run):
         super().__init__(machine, runner_cfg, run)
         self.runtime = machine.get("container_runtime") or ""
+        self.docker_binding = None
+
+    def _bound_command(self, command):
+        if self.docker_binding is None:
+            return command
+        endpoint, daemon_id = self.docker_binding
+        if self.engine != "docker":
+            raise ValueError("Approved Docker worker changed runtime")
+        # Keep the watchdog on the same socket. The identity probe must never consume JIT stdin.
+        template = '{{.ID}}|{{.OSType}}|{{range .SecurityOptions}}{{if eq . "name=rootless"}}rootless{{end}}{{end}}'
+        return ("unset DOCKER_CONTEXT DOCKER_HOST\nexport DOCKER_HOST=" + shlex.quote(endpoint)
+                + "\nidentity=$(docker info --format " + shlex.quote(template) + " </dev/null) || exit 1\n"
+                + '[ "$identity" = ' + shlex.quote(daemon_id + "|linux|rootless") + " ] || exit 1\n" + command)
 
     @property
     def engine(self):
         return "podman" if self.runtime == "podman" else "docker"
 
     def container_command(self, command, input=None, timeout=60):
-        return self._wrap(f"{self.engine} {command}", input=input, timeout=timeout)
+        return self._wrap(self._bound_command(f"{self.engine} {command}"), input=input, timeout=timeout)
 
     def _probe(self, timeout):
         docker_info = ("info --format '{{.ServerVersion}}|{{.Architecture}}|"
@@ -1018,7 +1031,7 @@ class Executor(WorkerBackend):
         if lifetime is not None:
             cmd = with_lifetime_watchdog(self.engine, name, cmd, lifetime, late_create_s=self.late_create_s)
             refusal = NO_BOUND_EXIT
-        self._launch(cmd, input=jit + "\n", on_failure=on_failure, name=name, refusal_exit=refusal, on_spawn=on_spawn,
+        self._launch(self._bound_command(cmd), input=jit + "\n", on_failure=on_failure, name=name, refusal_exit=refusal, on_spawn=on_spawn,
                      on_exit=on_exit)
 
     def _launch(self, cmd, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None, on_exit=None):

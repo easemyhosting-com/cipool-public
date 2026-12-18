@@ -197,6 +197,11 @@ class FrozenHistory:
     windows: dict[str, int]  # inclusive upper bounds starting at the month's lookback boundary
     unknown_rechecked: set[str]
 
+    def marker(self, month):
+        # Older releases can rebuild windows without touching this column.
+        return json.dumps({"version": self.version, "month": int(month), "windows": self.windows,
+                           "repos": sorted(self.unknown_rechecked)})
+
 
 @dataclass
 class Scan:
@@ -316,11 +321,10 @@ class Ledger:
         self.db.x("""INSERT INTO usage_frozen_history(owner,month) VALUES(?,?)
                      ON CONFLICT(owner) DO UPDATE SET month=excluded.month,version=excluded.version,
                        scan_cutoff=excluded.scan_cutoff,windows=excluded.windows,
-                       unknown_rechecked=CASE WHEN usage_frozen_history.month<>excluded.month
-                         THEN '[]' ELSE usage_frozen_history.unknown_rechecked END
+                       unknown_rechecked='[]'
                      WHERE usage_frozen_history.month<>excluded.month OR usage_frozen_history.scan_cutoff>?""",
                   (owner, month, cutoff))
-        row = self.db.one("SELECT version,windows,unknown_rechecked FROM usage_frozen_history WHERE owner=? AND month=?",
+        row = self.db.one("SELECT version,month,windows,unknown_rechecked FROM usage_frozen_history WHERE owner=? AND month=?",
                           (owner, month))
         if row is None:
             return None
@@ -331,20 +335,25 @@ class Ledger:
         if isinstance(windows, dict) and all(type(end) is int and start <= end <= freeze_through
                                             and (end + 1) % DAY == 0 for end in windows.values()):
             try:
-                rechecked = json.loads(row["unknown_rechecked"] or "[]")
+                marker = json.loads(row["unknown_rechecked"] or "null")
             except (TypeError, ValueError):
-                rechecked = []
-            if not isinstance(rechecked, list) or not all(isinstance(repo, str) for repo in rechecked):
-                rechecked = []
-            return FrozenHistory(row["version"], windows, set(rechecked))
+                marker = None
+            rechecked = set()
+            if (isinstance(marker, dict) and marker.get("version") == row["version"]
+                    and marker.get("month") == row["month"] and marker.get("windows") == windows
+                    and isinstance(marker.get("repos"), list)
+                    and all(isinstance(repo, str) for repo in marker["repos"])):
+                rechecked = set(marker["repos"])
+            return FrozenHistory(row["version"], windows, rechecked)
         # This is derived data. Drop a bad entry and collect from GitHub again.
         self.db.x("DELETE FROM usage_frozen_history WHERE owner=? AND version=?", (owner, row["version"]))
         return None
 
     def _save_frozen(self, owner, scan):
-        return self.db.x("""UPDATE usage_frozen_history SET windows=?,scan_cutoff=?
+        return self.db.x("""UPDATE usage_frozen_history SET windows=?,scan_cutoff=?,unknown_rechecked=?
                             WHERE owner=? AND version=?""",
-                         (json.dumps(scan.frozen.windows), scan.cutoff, owner, scan.frozen.version))
+                         (json.dumps(scan.frozen.windows), scan.cutoff, scan.frozen.marker(scan.month), owner,
+                          scan.frozen.version))
 
     def _scan(self, scope, owner, start, end, frozen, freeze_through):
         for repo, github_id in scope:
@@ -361,7 +370,7 @@ class Ledger:
                 frozen.unknown_rechecked.add(repo)
                 self.db.x("""UPDATE usage_frozen_history SET unknown_rechecked=?,windows=?
                              WHERE owner=? AND version=?""",
-                          (json.dumps(sorted(frozen.unknown_rechecked)), json.dumps(frozen.windows), owner, frozen.version))
+                          (frozen.marker(month_start(end)), json.dumps(frozen.windows), owner, frozen.version))
             verified_through = frozen.windows.get(repo, start - 1)
             if verified_through < freeze_through:
                 complete = yield from self._scan_window(owner, repo, verified_through + 1, freeze_through)

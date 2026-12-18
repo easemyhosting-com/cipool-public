@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.scripts]
-cipool = "cipool.cli:main"
+cipool = "cipool.entrypoint:main"
 
 [tool.setuptools]
 packages = ["cipool"]

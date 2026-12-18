@@ -9,14 +9,17 @@ five-minute dry run or [Onboarding](ONBOARDING.md); for a task, pick a [guide](g
 so the workstation does not need the controller database or start a local service. Put `--` before the controller command.
 
 ```sh
-cipool remote --ssh ci-host -- status
-cipool remote --ssh ops@ci-host -- settings get
+cipool remote --ssh ci-host --systemd -- status
+cipool remote --ssh custom-host -- status
 cipool remote --kube-context production -- status
 cipool remote --k3s k3s-host -- status
 ```
 
 SSH uses batch authentication, a known host key, and the workstation's OpenSSH identity and proxy settings.
-The SSH form runs the CLI installed on the target host; for a Docker Compose deployment, use the Compose helper
+For the shipped service, `--systemd` uses `sudo -n -H -u cipool` and `/usr/local/bin/cipool` with
+`CIPOOL_HOME=/var/lib/cipool`, `CIPOOL_APP_DIR=/var/lib/cipool/app` and `CIPOOL_TOKEN_DIR=/etc/cipool/tokens`.
+Plain `--ssh` uses the login's CLI and environment. Check the inventory before changing a custom installation.
+For a Docker Compose deployment, use the Compose helper
 shown in [Onboarding](ONBOARDING.md#1-deploy-the-controller) so commands run against the container's database and credentials.
 Kubernetes exec uses the local `kubectl` context and credentials. The K3s form uses SSH and runs
 `sudo -n k3s kubectl exec` on the selected host. Both exec paths default to `deployment/cipool` in namespace `cipool`
@@ -176,6 +179,13 @@ the bootstrap setting cannot pass the check. With rootless mode verified, the re
 the Docker data filesystem and inspects the cached digest and runner-version label. These checks and the
 egress probe use the socket that passed the rootless check, so a Docker context change during the report
 cannot mix evidence from two daemons.
+
+A live approval records the verified socket and Docker daemon ID for each Docker worker. Launch and cleanup
+select that socket and check the Linux daemon ID and rootless status. A changed CLI context cannot redirect
+a launch. A restart that selects another daemon stays dry. Older Docker approvals lack identity evidence and
+need fresh owner confirmation. Before replacing a daemon, drain its runners and select dry mode. Then repeat
+readiness and obtain approval for the replacement. Kubernetes-only approvals retain their existing format.
+
 Use `--min-free-gib N` to set the disk threshold for this report. The default is 5 GiB.
 Tailscale-discovered workers require a version reported by the connected controller daemon.
 Check runner and Tailscale versions against their applicable support and advisory information.

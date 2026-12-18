@@ -37,17 +37,18 @@ E=~/.config/cipool/docker.env
 cip() { docker compose --env-file "$E" exec -T cipool cipool "$@"; }
 ```
 
-On a host install without containers, use `cipool` directly instead of `cip`. From a workstation, use the SSH
-alias and controller command after `--`:
+For the supplied systemd unit, use an SSH alias with a verified host key and permission to run the CLI as
+the service account via noninteractive sudo. From a workstation, run:
 
 ```sh
-cipool remote --ssh ci-host -- status
-cipool remote --ssh ci-host -- readiness --configured
+cipool remote --ssh ci-host --systemd -- status
+cipool remote --ssh ci-host --systemd -- readiness --configured
 ```
 
-The local SSH client uses its configured identity and verified `known_hosts` entries.
-`cipool remote --ssh` runs the CLI installed on the target host. For Docker Compose, use the Compose helper above
-to ensure commands use the container's database and credentials.
+`--systemd` runs the installed CLI as `cipool` with the state and credential directories from
+[the shipped unit](../deploy/cipool.service). It does not read unit overrides. For custom host installs, omit
+`--systemd` and configure the SSH login with the controller environment. Verify the expected inventory with
+`status` first. For Compose, use the helper above to reach the container's database and credentials.
 
 **On Kubernetes,** items 1-3 above do not apply. Follow the [Kubernetes guide](guides/controller-kubernetes.md)
 instead: the SSH key and `known_hosts` go in the `cipool-ssh` Secret, token files in `cipool-tokens`, and the
@@ -59,7 +60,9 @@ cip() { kubectl -n cipool exec -i deployment/cipool -c cipool -- cipool "$@"; }
 ```
 
 Install the CLI on a workstation with Python 3.11 or later using `python -m pip install .` from this checkout.
-On Windows, use `py -m pip install .` with OpenSSH or kubectl installed. Check the connection before making changes:
+The `cipool remote` entry point loads only the small remote client before connecting; other `cipool` commands load
+the controller runtime. On Windows, use `py -m pip install .` with OpenSSH or kubectl installed. Check the connection
+before making changes:
 
 ```sh
 cipool remote --kube-context CONTEXT -- status

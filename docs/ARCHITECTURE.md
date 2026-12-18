@@ -56,7 +56,7 @@ flowchart LR
   loops -- "App user token (Plan: read): personal billing" --> api
   loops -- "App installation token (org Administration: read): org billing" --> api
   loops -- "tailscale status: peer discovery" --> ts
-  loops -- "SSH as cipool, container run/ps/rm" --> login
+  loops -- "SSH as cipool, run/ps/rm on approved Docker socket" --> login
   login --> runner
   gate -. "Local or strict SSH worker connection" .-> login
   login -. "Opt-in egress check" .-> probe
@@ -111,7 +111,9 @@ flowchart LR
   - Token files and `gh` logins are fallbacks.
 - **Workers.** Container workers run Docker or Podman under the worker login, locally or over SSH. An SSH worker
   can be a tailnet peer, a LAN host or a host declared in `[ssh_hosts]`. CIPool stores the selected CLI after a
-  successful probe and uses it consistently for runner lifecycle and maintenance.
+  successful probe and uses it consistently for runner lifecycle and maintenance. For Docker, live approval
+  binds the worker to the probed Unix socket and daemon ID. Runner launch and cleanup select that socket and
+  verify the ID and rootless mode. The lifetime watchdog inherits the selected socket.
   - The bootstrap script creates a dedicated `cipool` login with Docker access and installs the controller's key
     with `restrict`, limited to tailnet addresses when the controller uses Tailscale.
   - Each job runs in a fresh, non-root, digest-pinned runner container that receives its JIT config on stdin and

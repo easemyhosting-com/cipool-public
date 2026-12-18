@@ -35,6 +35,7 @@ Current limits:
   or Kubernetes namespaces), fresh readiness evidence for every worker and explicit owner-approved confirmation.
   Kubernetes workers prove least-privilege access, Pod Security admission, an image pull and egress isolation from a
   short probe pod. The Docker profile checks the pinned image with a registry pull, tested on a disposable local daemon.
+  Launch and cleanup use the approved Docker socket and recheck the rootless daemon ID (simulated tests).
   The Kubernetes profile passed on two real
   K3s workers, which have run private ARM64 CI jobs live since 2026-12-14; an earlier canary also used one rootless
   Docker worker. Several repositories in one scope, and drain during an active job, still need end-to-end verification. [Live canary guide](docs/guides/going-live.md)

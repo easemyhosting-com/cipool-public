@@ -5,11 +5,12 @@ import sqlite3
 import time
 from uuid import uuid4
 
-from . import egress, readiness
+from . import egress, kubernetes, readiness
 from .machines import NAME_RE, machine_allows
 
 PROFILE = "rootless-linux-docker"
 INTENT = "live_intent"
+DOCKER = "live_docker_bindings"
 # The listed repositories whose GitHub checks passed for the saved approval (casefolded JSON list).
 CHECKED = "live_checked_repositories"
 BLOCKED = "Live mode refused. Review the readiness checks."
@@ -129,7 +130,7 @@ def scope_checks(cfg, repos, workers, state):
     ]
 
 
-def report(cfg, query, *, run=readiness._run, clock=time.time):
+def report(cfg, query, *, run=readiness._run, clock=time.time, bindings=None):
     """Use the existing scoped probes. A report can never persist a mode or approval."""
     try:
         repos, workers = scope(cfg)
@@ -179,8 +180,14 @@ def report(cfg, query, *, run=readiness._run, clock=time.time):
         try:
             evidence = readiness.report(cfg, repo, worker, state[0][repo], state[1].get(worker) or {},
                                         probe_worker=True, probe_github=True, egress_targets=targets, run=run,
-                                        clock=clock)
+                                        clock=clock, capture_binding=True)
             merge(evidence["checks"])
+            if state[1][worker].get("kind") != kubernetes.KIND and readiness.passed(evidence["checks"]):
+                binding = evidence.get("docker_binding")
+                if not binding:
+                    raise ValueError("Missing Docker identity")
+                if bindings is not None:
+                    bindings[worker] = binding
             profiles.append(evidence.get("profile", PROFILE))
         except Exception:
             # Probe transport, parsing and configuration failures must never permit live or prevent dry startup.
@@ -206,7 +213,18 @@ def outcome(repos, workers, checks, profiles=(), checked=()):
             "ready": readiness.passed(checks), "checks": checks}
 
 
-def stamp(cfg, query):
+def docker_bindings(db):
+    bindings = json.loads(db.get(DOCKER, "{}"))
+    if not isinstance(bindings, dict):
+        raise ValueError("Invalid Docker approval")
+    for binding in bindings.values():
+        if (not isinstance(binding, list) or len(binding) != 2 or not all(isinstance(s, str) and s for s in binding)
+                or not readiness.DOCKER_ENDPOINT.fullmatch(binding[0])):
+            raise ValueError("Invalid Docker approval")
+    return bindings
+
+
+def stamp(cfg, query, bindings=None):
     """Bind persisted intent to the listed repositories, worker connections, fixtures and runner configuration.
 
     Enabling or disabling a listed repository leaves the stamp unchanged; enabling an unlisted one voids it."""
@@ -223,6 +241,11 @@ def stamp(cfg, query):
         [[(machines.get(worker) or {}).get(key) for key in ("kind", "host", "ssh_user", "container_runtime", "node_id",
                                                              "backend")] for worker in workers],
     )
+    docker_workers = {w for w in workers if machines[w].get("kind") != kubernetes.KIND}
+    if bindings is not None and docker_workers:
+        if set(bindings) != docker_workers:
+            return None
+        identity += (bindings,)
     digest = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return f"approved:{digest}"
 
@@ -231,7 +254,7 @@ def active(cfg, db):
     """Keep other processes using the database from activating this controller with a different scope, or with an
     enabled listed repository whose checks were not part of the approval (it was disabled when readiness ran)."""
     try:
-        expected = stamp(cfg, db.q)
+        expected = stamp(cfg, db.q, docker_bindings(db))
         if expected is None or expected != db.get(INTENT):
             return False
         repos, workers = scope(cfg)
@@ -253,10 +276,13 @@ def approved_repositories(db, repos):
 PARKED = "live-parked-runners"
 
 
-def save(db, live, intent, checked=()):
+def save(db, live, intent, checked=(), bindings=None):
     names = json.dumps(sorted({repo.casefold() for repo in checked}))
-    db.x("""INSERT INTO settings(key,value) VALUES ('apply', ?), (?, ?), (?, ?)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (str(int(live)), INTENT, intent, CHECKED, names))
+    values = [("apply", str(int(live))), (INTENT, intent), (CHECKED, names)]
+    if bindings is not None:
+        values.append((DOCKER, json.dumps(bindings)))
+    db.atomic([("INSERT INTO settings(key,value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                pair) for pair in values])
 
 
 def dry(db):
@@ -279,8 +305,10 @@ def enable(engine, provided, *, saved=None, expected=UNSET):
         if expected is UNSET:
             expected = db.get(INTENT)
         before = stamp(cfg, db.q)
-        decision = report(cfg, db.q, run=engine.run, clock=engine.now)
-        if saved is not None and saved != before:
+        bindings = {}
+        decision = report(cfg, db.q, run=engine.run, clock=engine.now, bindings=bindings)
+        previous = docker_bindings(db)
+        if saved is not None and (saved != stamp(cfg, db.q, previous) or (decision["ready"] and previous != bindings)):
             decision = outcome(decision["repositories"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
                 readiness.result("live_intent", "controller", "fail", "saved operator confirmation",
                                  "Saved approval is missing or belongs to a different canary. " + RETRY)])
@@ -291,9 +319,21 @@ def enable(engine, provided, *, saved=None, expected=UNSET):
             current = inventory(db.q, repos, workers)
             # A listed repository enabled while readiness ran was not checked: ask for a fresh run.
             unchecked = set(enabled_repositories(repos, current[0])) - set(decision.get("checked_repositories", ()))
-            if (before is not None and db.get(INTENT) == expected and not engine.draining.is_set() and not unchecked
+            approved = stamp(cfg, db.q, bindings)
+            if previous != bindings and db.get("apply") == "1":
+                return outcome(repos, workers, decision["checks"] + [readiness.result(
+                    "docker_identity", "controller", "fail", "live approval",
+                    "Drain runners and select dry mode before changing Docker daemons.")])
+            for row in db.q("SELECT DISTINCT machine FROM runners WHERE state!='gone'"):
+                worker = row["machine"]
+                if previous.get(worker) != bindings.get(worker):
+                    return outcome(repos, workers, decision["checks"] + [readiness.result(
+                        "docker_identity", worker, "fail", "tracked runners",
+                        "Drain tracked runners on the approved Docker daemon before changing it.")])
+            if (approved is not None and before is not None and db.get(INTENT) == expected
+                    and not engine.draining.is_set() and not unchecked
                     and before == stamp(cfg, db.q) and readiness.passed(scope_checks(cfg, repos, workers, current))):
-                save(db, True, before, decision["checked_repositories"])
+                save(db, True, approved, decision["checked_repositories"], bindings)
                 clear_pending(db)
                 db.resolve_alert(PARKED, "controller")
                 db.resolve_alert(REFUSED, "controller")

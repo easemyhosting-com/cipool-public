@@ -1,3 +1,5 @@
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
@@ -33,7 +35,7 @@ class RemoteCliTests(unittest.TestCase):
     @patch("cipool.remote.subprocess.run")
     def test_pod_name_allows_valid_dns_subdomain_over_63_characters(self, run):
         run.return_value.returncode = 0
-        pod = "cipool." + "a" * 60
+        pod = "a" * 64
         remote.main(["--kube-context", "production", "--pod", pod, "--", "status"])
         self.assertEqual(run.call_args.args[0][6], pod)
 
@@ -51,12 +53,59 @@ class RemoteCliTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 remote.main(args)
 
+    @patch("cipool.remote.subprocess.run")
+    def test_rejects_empty_route_values_and_malformed_ipv6(self, run):
+        for args in (("--ssh", "", "--", "status"), ("--k3s", "", "--", "status"),
+                     ("--kube-context", "ctx", "--pod", "", "--", "status"),
+                     ("--kube-context", "ctx", "--container", "", "--", "status"),
+                     ("--kube-context", "ctx", "--pod", "a"*254, "--", "status"),
+                     ("--kube-context", "", "--", "status"),
+                     ("--kube-context", "ctx", "--namespace", "", "--", "status"),
+                     ("--ssh", "[]", "--", "status"),
+                     ("--ssh", "[not-ipv6]", "--", "status")):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                remote.main(list(args))
+
+        run.assert_not_called()
+
+    @patch("cipool.remote.subprocess.run")
+    def test_systemd_uses_service_account_and_state(self, run):
+        run.return_value.returncode = 0
+        remote.main(["--ssh", "controller", "--systemd", "--", "status"])
+        self.assertEqual(run.call_args.args[0][-1],
+                         "sudo -n -H -u cipool -- env CIPOOL_HOME=/var/lib/cipool CIPOOL_APP_DIR=/var/lib/cipool/app "
+                         "CIPOOL_TOKEN_DIR=/etc/cipool/tokens /usr/local/bin/cipool status")
+
+    def test_ipv6_ssh_destination(self):
+        with patch("cipool.remote.subprocess.run") as run:
+            run.return_value.returncode = 0
+            remote.main(["--ssh", "ops@[2001:db8::1]", "--", "status"])
+            self.assertEqual(run.call_args.args[0][-2], "ops@2001:db8::1")
+            remote.main(["--k3s", "::1", "--", "status"])
+            self.assertEqual(run.call_args.args[0][-2], "::1")
+
     @patch("cipool.cli.DB")
     @patch("cipool.remote.subprocess.run")
     def test_dispatch_happens_before_local_database_open(self, run, db):
         run.return_value.returncode = 0
         self.assertEqual(cli.main(["remote", "--ssh", "controller", "--", "status"]), 0)
         db.assert_not_called()
+
+    def test_workstation_import_without_unix_controller_dependencies(self):
+        script = """import sys
+sys.modules['fcntl'] = None
+from cipool.entrypoint import main
+main(['remote', '--help'])
+"""
+        result = subprocess.run([sys.executable, "-c", script], text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--systemd", result.stdout)
+
+    def test_lightweight_entrypoint_dispatches_remote(self):
+        from cipool import entrypoint
+        with patch("cipool.remote.main", return_value=0) as remote_main:
+            self.assertEqual(entrypoint.main(["remote", "--ssh", "controller", "--", "status"]), 0)
+        remote_main.assert_called_once_with(["--ssh", "controller", "--", "status"])
 
 
 if __name__ == "__main__":

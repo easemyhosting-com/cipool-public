@@ -4,6 +4,7 @@ from io import StringIO
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -19,6 +20,8 @@ REPO = "alice/api"
 WORKER = "box"
 PHRASE = f"GO LIVE {REPO} {WORKER}"
 PASS = readiness.result("image_pull", WORKER, "pass", "simulation", "Synthetic digest pull.")
+BINDING = ["unix:///run/docker.sock", "fixture"]
+PASSING = {"docker_binding": BINDING, "checks": [PASS]}
 UNKNOWN = PASS | {"status": "unknown", "reason": "Verify the registry pull."}
 FAILED = readiness.result("worker_rootless", WORKER, "fail", "simulation", "Select a rootless daemon.")
 
@@ -38,7 +41,7 @@ class LiveGateTests(unittest.TestCase):
         self.db.live_guard = lambda: live.active(self.cfg, self.db)
 
     def decide(self, evidence=PASS, provided=PHRASE):
-        with patch.object(readiness, "report", return_value={"checks": [evidence]}):
+        with patch.object(readiness, "report", return_value={"docker_binding": BINDING, "checks": [evidence]}):
             return live.enable(self.e, provided)
 
     def test_configuration_and_confirmation(self):
@@ -78,6 +81,65 @@ class LiveGateTests(unittest.TestCase):
         self.db.x("UPDATE machines SET host='different.example.invalid'")
         self.assertFalse(self.db.is_live())
 
+    def test_docker_approval_requires_identity_and_refuses_daemon_changes(self):
+        with patch.object(readiness, "report", return_value={"checks": [PASS]}):
+            self.assertFalse(live.enable(self.e, PHRASE)["ready"])
+        for binding in (["unix:///other.sock", "fixture"], [BINDING[0], "other"]):
+            self.assertTrue(self.decide()["ready"])
+            self.assertEqual(live.docker_bindings(self.db), {WORKER: BINDING})
+            with patch.object(readiness, "report", return_value=PASSING | {"docker_binding": binding}):
+                self.assertEqual(rows(live.startup(self.e))["live_intent"], "fail")
+            self.assertFalse(self.db.is_live())
+        self.assertTrue(self.decide()["ready"])
+        self.db.put(live.DOCKER, "{}")
+        self.assertFalse(self.db.is_live())
+
+    def test_docker_replacement_requires_drain_and_new_approval(self):
+        self.assertTrue(self.decide()["ready"])
+        replacement = PASSING | {"docker_binding": ["unix:///new.sock", "replacement"]}
+        with patch.object(readiness, "report", return_value=replacement):
+            self.assertEqual(rows(live.enable(self.e, PHRASE))["docker_identity"], "fail")
+            live.dry(self.db)
+            self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at)
+                         VALUES('cipool-test',?,?,'starting',0)""", (WORKER, REPO))
+            self.assertEqual(rows(live.enable(self.e, PHRASE))["docker_identity"], "fail")
+            self.assertEqual(live.docker_bindings(self.db)[WORKER], BINDING)
+            self.db.x("UPDATE runners SET state='gone'")
+            self.assertTrue(live.enable(self.e, PHRASE)["ready"])
+            self.assertTrue(self.db.is_live())
+
+    def test_docker_launch_and_cleanup_ignore_context_and_check_identity_before_stdin(self):
+        self.assertTrue(self.decide()["ready"])
+        machine = self.db.one("SELECT * FROM machines WHERE name=?", (WORKER,))
+        executor = self.e._worker_executor(machine, self.cfg["runner"])
+        with patch.object(executor, "_launch") as launch:
+            executor.start("cipool-test", REPO, "synthetic")
+        command = launch.call_args.args[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            docker = Path(tmp) / "docker"
+            docker.write_text("""#!/bin/sh
+[ -z "$DOCKER_CONTEXT" ] && [ "$DOCKER_HOST" = unix:///run/docker.sock ] || exit 2
+case "$1" in
+  info) read -r payload && exit 3
+        echo "$FIXTURE" ;;
+  run) read -r payload && echo "$payload" ;;
+  ps|rm) echo "$1" ;;
+esac
+""")
+            docker.chmod(0o700)
+            for identity, ok in (("fixture|linux|rootless", True), ("other|linux|rootless", False),
+                                 ("fixture|linux|", False)):
+                env = {"PATH": tmp, "DOCKER_CONTEXT": "other", "DOCKER_HOST": "unix:///other.sock",
+                       "FIXTURE": identity}
+                result = subprocess.run(["/bin/sh", "-c", command], env=env, input=launch.call_args.kwargs["input"],
+                                        text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, ok)
+                self.assertEqual(result.stdout, "synthetic\n" if ok else "")
+            for action in ("ps", "rm"):
+                executor.run = Mock(return_value=subprocess.CompletedProcess([], 0, ""))
+                executor.container_command(action)
+                self.assertIn("export DOCKER_HOST=" + BINDING[0], executor.run.call_args.args[0][-1])
+
     def test_scope_requires_opt_in_and_excludes_other_admissions(self):
         add_repo(self.db, "bob/other")
         add_machine(self.db, "other")
@@ -101,7 +163,7 @@ class LiveGateTests(unittest.TestCase):
     def test_missing_or_invalid_fixtures_block_without_an_egress_attempt(self):
         for fixtures in (None, [], ["bad"], [True]):
             self.cfg["readiness"]["egress_targets"] = fixtures
-            with self.subTest(fixtures=fixtures), patch.object(readiness, "report", return_value={"checks": [PASS]}) as probe:
+            with self.subTest(fixtures=fixtures), patch.object(readiness, "report", return_value=PASSING) as probe:
                 self.assertEqual(rows(live.enable(self.e, PHRASE))["egress_config"], "fail")
                 self.assertIsNone(probe.call_args.kwargs["egress_targets"])
         self.assertFalse(self.db.is_live())
@@ -127,7 +189,7 @@ class LiveGateTests(unittest.TestCase):
     def test_emergency_dry_wins_over_a_concurrent_live_check(self):
         def probe(*args, **kwargs):
             live.dry(self.db)
-            return {"checks": [PASS]}
+            return PASSING
 
         with patch.object(readiness, "report", side_effect=probe):
             decision = live.enable(self.e, PHRASE)
@@ -146,7 +208,7 @@ class LiveGateTests(unittest.TestCase):
 
             def probe(*args, **kwargs):
                 change()
-                return {"checks": [PASS]}
+                return PASSING
 
             with self.subTest(change=change), patch.object(readiness, "report", side_effect=probe):
                 decision = live.enable(self.e, PHRASE)
@@ -158,7 +220,7 @@ class LiveGateTests(unittest.TestCase):
 
         def probe(*args, **kwargs):
             self.assertEqual(self.db.get("apply"), "0")
-            return {"checks": [PASS]}
+            return PASSING
 
         with patch.object(readiness, "report", side_effect=probe):
             self.assertTrue(live.startup(self.e)["ready"])
@@ -167,7 +229,7 @@ class LiveGateTests(unittest.TestCase):
     def test_restart_refuses_stale_scope_and_unavailable_readiness(self):
         self.assertTrue(self.decide()["ready"])
         self.cfg["runner"]["network"] = "changed"
-        with patch.object(readiness, "report", return_value={"checks": [PASS]}):
+        with patch.object(readiness, "report", return_value=PASSING):
             self.assertEqual(rows(live.startup(self.e))["live_intent"], "fail")
         self.assertFalse(self.db.is_live())
 
@@ -187,7 +249,7 @@ class LiveGateTests(unittest.TestCase):
         alert = self.db.one("SELECT detail FROM alerts WHERE kind=? AND resolved_at IS NULL", (live.PARKED,))
         self.assertIn("1 tracked runner", alert["detail"])
 
-        with patch.object(readiness, "report", return_value={"checks": [PASS]}):
+        with patch.object(readiness, "report", return_value=PASSING):
             self.assertTrue(live.startup(self.e, requested=True, provided=PHRASE)["ready"])
         self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind=? AND resolved_at IS NULL", (live.PARKED,)))
 
@@ -219,7 +281,7 @@ class LiveGateTests(unittest.TestCase):
         with patch.object(readiness, "report", return_value={"checks": [UNKNOWN]}):
             self.assertFalse(live.retry(self.e, saved, parked), "still unknown: keep retrying")
         self.assertFalse(self.db.is_live())
-        with patch.object(readiness, "report", return_value={"checks": [PASS]}):
+        with patch.object(readiness, "report", return_value=PASSING):
             self.assertTrue(live.retry(self.e, saved, parked))
         self.assertTrue(self.db.is_live())
         self.assertTrue(live.active(self.cfg, self.db))
@@ -253,7 +315,7 @@ class LiveGateTests(unittest.TestCase):
             live.startup(self.e)
         saved, parked = self.e.live_retry
         self.cfg["runner"]["network"] = "changed"
-        with patch.object(readiness, "report", return_value={"checks": [PASS]}):
+        with patch.object(readiness, "report", return_value=PASSING):
             self.assertTrue(live.retry(self.e, saved, parked))
         self.assertFalse(self.db.is_live())
 
@@ -285,7 +347,7 @@ class LiveGateTests(unittest.TestCase):
         with patch.object(readiness, "report", return_value={"checks": [UNKNOWN]}):
             self.assertFalse(live.startup(self.e)["ready"])
         self.assertIsNotNone(self.e.live_retry, "the next start resumes the retry")
-        with patch.object(readiness, "report", return_value={"checks": [PASS]}):
+        with patch.object(readiness, "report", return_value=PASSING):
             self.assertTrue(live.startup(self.e)["ready"])
         self.assertTrue(self.db.is_live())
         self.assertIsNone(self.db.get(live.PENDING))
@@ -308,7 +370,7 @@ class LiveGateTests(unittest.TestCase):
             live.startup(self.e)
         self.cfg["live_retry_s"] = 0.01
         service = Service(self.e, stop_grace_s=1)
-        with patch.object(readiness, "report", return_value={"checks": [PASS]}), \
+        with patch.object(readiness, "report", return_value=PASSING), \
                 patch.object(service, "_loop"), patch.object(service, "_watch"):
             service.start()
             retry = next(t for t in service.threads if t.name == "live-retry")
@@ -337,7 +399,7 @@ class ConfiguredReportTests(unittest.TestCase):
             config.write_text(f'[readiness]\nrepository = "{REPO}"\nworker = "{WORKER}"\negress_targets = {json.dumps(TARGET_ARGS)}\n')
             original = path.read_bytes()
             argv = ["--db", str(path), "--config", str(config), "readiness", "--configured", "--json"]
-            with contextlib.redirect_stdout(StringIO()) as stream, patch.object(readiness, "report", return_value={"checks": [PASS]}):
+            with contextlib.redirect_stdout(StringIO()) as stream, patch.object(readiness, "report", return_value=PASSING):
                 main(argv)
             result = json.loads(stream.getvalue())
             self.assertTrue(result["ready"])

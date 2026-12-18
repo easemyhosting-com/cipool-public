@@ -36,10 +36,12 @@ Never reuse one account's billing authorization for another.
 
 Before adding a repository, confirm its owner and selected account in the controller with `cipool app status`,
 `cipool auth check`, and `cipool repos`. Confirm the repository is private and belongs to the intended trust domain.
-For another account, review its billing source and allowance independently. Before discovery, check
-`cipool settings get auto_enable_private` and confirm it is `false`; when it is true, discovery can auto-enable
-personal private repositories. Keep discovered repositories disabled until their workflows, worker compatibility,
-and access scope have been reviewed.
+For another account, review its billing source and allowance independently. Before discovery, inspect the controller's
+effective configuration file read-only (normally `~/.config/cipool/config.toml`, unless overridden by `CIPOOL_CONFIG`
+or `--config`). Confirm the top-level `auto_enable_private` is false or omitted (the default is false).
+When true, discovery can auto-enable personal private repositories.
+`auto_enable_private` is a configuration option, not a `cipool settings` key. Keep discovered repositories disabled
+until their workflows, worker compatibility, and access scope have been reviewed.
 The account installation and billing steps are documented in the
 [GitHub App and billing guide](https://github.com/easemyhosting-com/cipool-public/blob/main/docs/guides/github-app-and-billing.md).
 

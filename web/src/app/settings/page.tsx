@@ -254,11 +254,15 @@ export default function SettingsPage() {
           On Windows use <code className="font-mono">py</code> in place of <code className="font-mono">python</code>.
           Check the connection with one of these commands.
         </p>
-        <pre className="overflow-x-auto rounded-lg bg-surface p-3 text-xs leading-5"><code>{`cipool remote --ssh ci-host -- status
+        <pre className="overflow-x-auto rounded-lg bg-surface p-3 text-xs leading-5"><code>{`cipool remote --ssh ci-host --systemd -- status
 cipool remote --kube-context production -- status
 cipool remote --k3s k3s-host -- status`}</code></pre>
         <p className="text-xs leading-5 text-slate">
-          SSH uses your OpenSSH config and known_hosts. Configure a verified SSH alias for a direct or Tailscale address.
+          SSH uses your OpenSSH config and known_hosts. The systemd example uses noninteractive sudo to run as
+          the service account with the shipped paths. Omit --systemd for a custom SSH login environment.
+          For Compose, use the{" "}
+          <a className="underline underline-offset-2" href="https://github.com/easemyhosting-com/cipool-public/blob/main/docs/ONBOARDING.md#1-deploy-the-controller">container helper</a>{" "}
+          on the host to run the CLI inside the controller container.
           Kubernetes uses your local kubectl credentials. The K3s form runs
           <code className="font-mono"> sudo -n k3s kubectl exec </code> over SSH. Commands run with the controller&apos;s installed CLI and state.
           See <Link href="/get-started/" className="underline underline-offset-2">Get started</Link> for deployment steps.

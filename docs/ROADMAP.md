@@ -98,6 +98,16 @@ After the Phase 0 foundation delivery, handle contributor tooling and release op
 
 The work is tracked as follow-up items in Linear. The public release checklist belongs in `docs/RELEASING.md`. Do not start these PRs until the current Phase 0 delivery is complete.
 
+## PR #52 review follow-up (2026-12-18)
+
+All ten CodeRabbit findings were confirmed against the branch. Docker approval and ledger rollback changes are
+tracked below. The workstation client now loads without the Unix controller imports, rejects empty destinations,
+normalizes IPv6 for OpenSSH and accepts Kubernetes pod names up to 253 characters. The shipped host unit has
+an explicit `--systemd` route over SSH. Compose instructions use container exec. Tests simulate dispatch and
+missing Unix modules. Native Windows, SSH to a service host and Kubernetes exec still need deployment checks.
+The onboarding skill checks automatic admission in the configuration file. Contributor instructions cover
+refreshing the Python lock. These changes remain under review.
+
 ## Next work, in priority order
 
 Each item names what done looks like. Keep evidence levels separate (simulated, checked against the code, real).
@@ -109,7 +119,7 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    used because there is no hosted match. Deployment verification remains open. On 2026-12-17 the reachable
    controller image predates `cipool compare`, and the dashboard has no local host port mapping; the deployed
    Overview and Recommendations estimates could not be checked.
-3. **Ledger estimate fallback.** Legacy completed-attempt markers and cached history could skip jobs with billable `unknown` rows. The collector revisits them and reclassifies only when runner metadata supports it. Unresolved minutes still block estimates. Simulated coverage added. Verify against real job metadata; the current deployment is older than this fix and provides no usable real-service evidence.
+3. **Ledger estimate fallback.** Legacy completed-attempt markers and cached history could skip jobs with billable `unknown` rows. The collector revisits them and reclassifies only when runner metadata supports it. A recheck marker applies only to the same month, cache version and frozen windows, so an older collector rebuilding a window cannot suppress another check. Unresolved minutes still block estimates. Simulated coverage added. Verify against real job metadata; the current deployment is older than this fix and provides no usable real-service evidence.
 4. **Worker sizing guidance.** The [Kubernetes sizing guide](KUBERNETES.md#size-a-worker-from-observed-jobs) covers CPU and memory limits, kubelet reservations and keeping heavy jobs hosted. Pool jobs ran 3.4-10.5x slower on 2 vCPU nodes.
    Use the Recommendations page or CLI to compare measured job times across workers and spot runs approaching
    40 minutes. Before using history to influence placement, verify enough samples for the same job and worker
@@ -117,7 +127,7 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    access restrictions and capacity requirements.
 5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. Builds and fake-JIT smoke tests passed locally on amd64 and arm64. Publish after the pin lands, repin the deployment, rerun readiness and confirm the approved scope again. A `[runner]` change voids the saved approval by design.
 6. **Phase 1 items still open** (above): isolated repository fixture, delayed-write and restart recovery rehearsal, drain during an active job on Kubernetes workers.
-7. **Docker workers in live mode.** The full readiness check now pulls the exact digest on the verified rootless daemon. A disposable local daemon passed a pull and reported unknown with the digest cached after the registry stopped. Verify the full profile on the selected worker before a live canary.
+7. **Docker workers in live mode.** The full readiness check now pulls the exact digest on the verified rootless daemon. A disposable local daemon passed a pull and reported unknown with the digest cached after the registry stopped. Verify the full profile on the selected worker before a live canary. The new daemon identity and context-change checks have simulated coverage only.
 8. **Contributor tooling.** Ruff and Pyright remain scheduled after Phase 0. The `uv` pilot is complete.
 
 ## Conditional work
@@ -130,6 +140,7 @@ Keep the watchdog, worker-agent rewrite, signer integrations, VM execution, cach
 
 | Claim | Verdict and planning effect |
 | --- | --- |
+| Docker context changes could redirect an approved launch | **Fixed on the branch, simulated only.** Approval includes the worker socket and daemon ID. The launch shell checks Linux, rootless mode and identity on that socket before Docker receives the bootstrap. Cleanup uses the same binding. Repeat on a disposable worker with two daemons. |
 | Runner pods can reach prohibited endpoints at start | **Found on both K3s clusters 2026-12-14; fixed (egress gate) and verified on both after rollout.** NetworkPolicy attached seconds after pod start: at t=0 the tailnet, VCN, metadata, in-cluster API and kubelet fixtures connected, at t=15 s all were refused. `egress_gate` adds an init container that holds the runner until a listening fixture is refused; the Kubernetes readiness profile requires it. |
 | Live mode cannot admit Kubernetes workers | **Fixed; verified on two real K3s workers 2026-12-14, live since.** The only readiness profile was rootless Linux Docker, and its `image_pull` check had no evidence source, so no worker could pass. A `kubernetes-namespace` profile now proves least-privilege access, admission through dry runs, and image pull plus egress isolation from a probe pod; `[readiness] workers` admits several workers. Docker `image_pull` was checked on a disposable local daemon. Full deployment verification remains open. |
 | Cluster-wide grants to every authenticated identity | **Found by `k8s_access` on 2026-12-14.** A stock Sealed Secrets install bound a Role with `services/proxy` in `kube-system` to `system:authenticated`, so the worker credential could reach that controller's HTTP API. The deployment removed the binding; readiness then passed. Expect similar findings on other clusters: the check reports them, the fix belongs to the cluster. |

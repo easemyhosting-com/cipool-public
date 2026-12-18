@@ -43,7 +43,7 @@ The 2026-12-05 source review identified the following open risks. The [roadmap](
   public or internal in this interval may still accept the invitation. The PUT addresses the repository and recipient
   by name. If either name changes hands after the final check, a mismatched result can stop the batch only after
   GitHub has processed the request. Verify these races on disposable fixtures.
-- Live entry requires every check for the configured repositories and workers and explicit owner-approved confirmation naming each of them. Several repositories in one scope share the workers, so each listed repository's trusted workflows run beside the others' on the same hosts; list only repositories in one trust domain. Startup rechecks saved approval and fresh evidence before dispatch and routing can write. An unavailable or unknown required check keeps startup dry. The Docker gate pulls the configured digest on the same rootless daemon used for disk, cache and egress checks. A disposable local daemon confirmed that a cached digest cannot pass when the registry is down. Kubernetes uses the digest-pinned readiness pod for pull evidence. GitHub may assign an already registered runner any matching job in its scope, so workflow lint alone does not enforce assignment.
+- Live entry requires every check for the configured repositories and workers and explicit owner-approved confirmation naming each of them. Several repositories in one scope share the workers, so each listed repository's trusted workflows run beside the others' on the same hosts; list only repositories in one trust domain. Startup rechecks saved approval and fresh evidence before dispatch and routing can write. An unavailable or unknown required check keeps startup dry. The Docker gate pulls the configured digest on the same rootless daemon used for disk, cache and egress checks. Approval binds the Unix socket and daemon ID. Launch and cleanup check identity and rootless mode on that socket. This protects against context drift. A trusted worker login, Docker CLI and host are still required. A malicious host can replace the socket between the check and use. A disposable local daemon confirmed that a cached digest cannot pass when the registry is down. Kubernetes uses the digest-pinned readiness pod for pull evidence. GitHub may assign an already registered runner any matching job in its scope, so workflow lint alone does not enforce assignment.
 - Routing health is fleet-wide while placement checks repository allow-lists. Persisting unknown workloads can occupy capacity. Report blocked capacity without treating unknown workloads as available or assuming ownership for cleanup.
 
 The Kubernetes worker admission policy bounds active time and termination grace. The grace limit
@@ -73,7 +73,7 @@ unchanged.
 
 Mitigated when enabled (2026-12-01): runner network egress limits and a read-only root filesystem for runner
 containers are opt-in settings, off by default. Until an operator turns them on, the gap stays as reviewed. See
-[runner hardening](#runner-hardening-opt-in). Still open: the runner image (item 7), and verifying rootless Docker on a real shared worker. The controller now reports each worker's Docker mode, but that report is advisory and does not enforce rootless on shared hosts.
+[runner hardening](#runner-hardening-opt-in). Still open: the runner image (item 7), and verifying rootless Docker on a real shared worker. The dashboard mode report is advisory. Live Docker admission and runner launch independently require rootless operation.
 
 ### Worker trust boundary in rootless mode
 
@@ -87,8 +87,7 @@ This changes the worker trust boundary for workers bootstrapped with `CIPOOL_ROO
   escape lands in `cipool`'s user namespace (a subordinate UID, or `cipool` itself at most).
 - **New exposure:** the host must allow unprivileged user namespaces, which widens the kernel attack surface for
   every local user; files owned by `cipool` (its home, the rootless image store) are now inside what a compromised
-  job could reach after an escape; and the controller reports each worker's Docker mode, but placing
-  shared hosts only in rootless mode is an operator check, not enforced in code.
+  job could reach after an escape. Operators remain responsible for host isolation and login permissions.
 - **Verification:** simulated tests only (fake commands and files). Not run on a real host.
 
 ### Docker Compose network namespace

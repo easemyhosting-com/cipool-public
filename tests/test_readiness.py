@@ -31,8 +31,8 @@ SOCKET = "unix:///run/user/1000/docker.sock"
 
 
 def info_json(security=("name=seccomp,profile=builtin", "name=rootless"), *,
-              daemon_type="linux", daemon_system="Sample Linux"):
-    return json.dumps({"type": daemon_type, "system": daemon_system, "security": security})
+              daemon_type="linux", daemon_system="Sample Linux", daemon_id="fixture"):
+    return json.dumps({"id": daemon_id, "type": daemon_type, "system": daemon_system, "security": security})
 
 
 def docker_info(*args, endpoint=SOCKET, **kwargs):
@@ -135,6 +135,7 @@ class ReadinessTests(unittest.TestCase):
                 value = readiness.report(self.cfg, REPO, WORKER, self.stored_repo, self.machine,
                                          probe_worker=True, probe_github=True, egress_targets=targets,
                                          run=self.runtime, app=self.app, tokens=self.tokens, clock=lambda: NOW)
+                self.assertNotIn("docker_binding", value)
                 self.assertEqual(value["ready"], denied)
                 rows = by_name(value["checks"])
                 self.assertEqual(rows["image_pull"]["status"], "pass")
@@ -143,6 +144,14 @@ class ReadinessTests(unittest.TestCase):
                 self.assertEqual(rows["egress"]["checked_at"], NOW)
                 self.assertEqual(rows["egress_tailnet_ipv4"]["status"], rows["egress"]["status"])
                 self.assertNotIn("192.0.2.", json.dumps(value))
+
+    def test_daemon_binding_is_only_returned_to_the_live_gate(self):
+        for capture in (False, True):
+            report = readiness.report(self.cfg, REPO, WORKER, self.stored_repo, self.machine,
+                                      probe_worker=True, run=self.runtime, clock=lambda: NOW,
+                                      app=self.app, tokens=self.tokens, capture_binding=capture)
+            self.assertEqual(report.get("docker_binding"), [SOCKET, "fixture"] if capture else None)
+            self.assertNotIn(SOCKET, json.dumps(report["checks"]))
 
     def test_egress_launches_on_the_daemon_that_passed_the_rootless_check(self):
         verified = "unix:///run/user/2000/docker.sock"
@@ -357,6 +366,8 @@ class ReadinessTests(unittest.TestCase):
         self.machine = {"kind": "local", "container_runtime": "docker", "docker_mode": "rootless"}
         for info, status in ((docker_info(["name=seccomp,profile=builtin", "name=userns"]), "fail"),
                              (docker_info(), "pass"),
+                             (docker_info(daemon_id=""), "unknown"),
+                             (docker_info(daemon_id=None), "unknown"),
                              (docker_info(daemon_type="windows"), "fail"),
                              (docker_info(daemon_system="Docker Desktop"), "fail"),
                              (docker_info(daemon_type=None), "unknown"),

@@ -581,6 +581,17 @@ class Engine:
                               (state, g["id"], m["name"]))
 
     # --- machines -----------------------------------------------------------
+    def _worker_executor(self, machine, runner_cfg, *, launching=False):
+        from . import live
+        executor = executor_for(machine, runner_cfg, self.run)
+        if isinstance(executor, Executor):
+            if launching or self.db.get("apply") == "1" or self.db.one(
+                    "SELECT 1 FROM runners WHERE machine=? AND state!='gone'", (machine["name"],)):
+                executor.docker_binding = live.docker_bindings(self.db).get(machine["name"])
+            if launching and self.db.live_guard and not executor.docker_binding:
+                raise ValueError("Missing approved Docker daemon")
+        return executor
+
     def reconcile_machines(self):
         # Health settings are read once per pass, so a change applies on the next pass without a restart.
         table = health.stored(self.db)
@@ -597,9 +608,9 @@ class Engine:
                 "SELECT 1 FROM runners WHERE machine=? AND state!='gone'", (m["name"],)
             ):
                 m["container_runtime"] = "docker"
-            ex = executor_for(m, self.cfg["runner"], self.run)
             failure = "Worker runtime or SSH probe failed"
             try:
+                ex = self._worker_executor(m, self.cfg["runner"])
                 ok, detail = ex.ping()
                 if not ok:
                     if isinstance(ex, Executor) and detail != "Container engine unavailable":
@@ -909,7 +920,7 @@ class Engine:
                 # The executor is never called: keep the slot for cleanup, but this row cannot produce a runner.
                 self._mark_never_launched(name)
                 return False
-            executor = executor_for(m, runner_cfg, self.run)
+            executor = self._worker_executor(m, runner_cfg, launching=True)
             if isinstance(executor, Executor):
                 # The worker-side watchdog watches for a late container as long as the controller's launch window.
                 executor.late_create_s = self._launch_settle_s()
@@ -1230,7 +1241,7 @@ class Engine:
             listed = reads[machine["name"]]
         else:
             try:
-                listed = executor_for(machine, self.cfg["runner"], self.run).list()
+                listed = self._worker_executor(machine, self.cfg["runner"]).list()
             except (RuntimeError, ValueError, TimeoutError, OSError):
                 listed = None
             if reads is not None:
@@ -1274,7 +1285,7 @@ class Engine:
         """
         repo = r["repo"]
         owner = repo.split("/")[0] if repo else None
-        executor = executor_for(m, self.cfg["runner"], self.run)
+        executor = self._worker_executor(m, self.cfg["runner"])
         self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (r["name"],))
         def allowed():
             return not self.draining.is_set() and (can_apply is None or can_apply())

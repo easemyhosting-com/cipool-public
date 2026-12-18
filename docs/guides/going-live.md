@@ -17,6 +17,9 @@ one worker, and keep the [rollback](rollback-and-drain.md) steps at hand.
 Full readiness checks registry access by pulling the pinned digest on the verified rootless Docker daemon.
 Success and registry failure were checked on a disposable local rootless daemon. Verify the selected worker and its registry before a canary. Kubernetes
 namespace workers get pull evidence from the readiness probe pod.
+Docker approval also records the Unix socket and daemon ID. If the service selects a different daemon on
+restart, it stays dry. Drain before replacing a daemon. Repeat readiness and obtain fresh owner approval after
+replacement or when upgrading from an approval without a Docker identity. These checks have simulated coverage.
 Use the checklist to prepare the canary in dry run.
 
 ## Before you start

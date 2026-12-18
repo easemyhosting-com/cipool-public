@@ -1,2 +1,3 @@
-from .cli import main
-main()
+from .entrypoint import main
+
+raise SystemExit(main())

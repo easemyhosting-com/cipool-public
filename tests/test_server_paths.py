@@ -245,7 +245,7 @@ class Writes(Base):
         self.assertEqual(body["readiness"]["checks"][-2:], checks)
         self.assertEqual((body["readiness"]["repository"], body["readiness"]["worker"]), ("alice/api", "box"))
         self.assertEqual(self.db.get("apply"), "0")
-        passed = {"checks": [row | {"status": "pass"} for row in checks]}
+        passed = {"docker_binding": ["unix:///run/docker.sock", "fixture"], "checks": [row | {"status": "pass"} for row in checks]}
         with patch("cipool.readiness.report", return_value=passed):
             self.assertEqual(self.post("/api/v1/mode", {"live": True, "confirmation": phrase}), (200, {"ok": True}))
         self.assertEqual(self.db.get("apply"), "1")

@@ -478,6 +478,7 @@ class MultiWorkerScope(unittest.TestCase):
         add_repo(self.db, "alice/api")
         add_machine(self.db, "box")
         add_machine(self.db, "box2")
+        self.db.x("UPDATE machines SET kind=?", (k8s.KIND,))
         self.db.live_guard = lambda: live.active(self.cfg, self.db)
 
     def test_scope_parsing_and_phrase(self):
@@ -580,6 +581,7 @@ class MultiRepositoryScope(unittest.TestCase):
             add_repo(self.db, repo)
         add_machine(self.db, "box")
         add_machine(self.db, "box2")
+        self.db.x("UPDATE machines SET kind=?", (k8s.KIND,))
         self.db.live_guard = lambda: live.active(self.cfg, self.db)
 
     def go_live(self, repo_status="pass"):

@@ -192,7 +192,7 @@ DOCKER_ENDPOINT = re.compile(r"unix:///[A-Za-z0-9._/@+-]+")
 DOCKER_RUNTIME = DOCKER_LOCAL_SOCKET + """
 printf '%s\\n' "$endpoint"
 unset DOCKER_CONTEXT DOCKER_HOST
-docker --host "$endpoint" info --format '{"type":{{json .OSType}},"system":{{json .OperatingSystem}},"security":{{json .SecurityOptions}}}'"""
+docker --host "$endpoint" info --format '{"id":{{json .ID}},"type":{{json .OSType}},"system":{{json .OperatingSystem}},"security":{{json .SecurityOptions}}}'"""
 DOCKER_STORE = '''
 store=$(docker info --format '{{.DockerRootDir}}') || exit 1
 case "$store" in /*) ;; *) exit 1 ;; esac
@@ -252,6 +252,9 @@ def probe_rootless(executor):
         return unknown
     if "name=rootless" not in security:
         return "fail", "The Docker daemon reports rootful operation. Select its rootless context for the worker login.", None
+    if not isinstance(info.get("id"), str) or not info["id"]:
+        return unknown
+    executor.docker_binding = [endpoint, info["id"]]
     return "pass", "The Docker daemon reports rootless mode on the Linux worker.", endpoint
 
 
@@ -550,7 +553,7 @@ def repository_checks(cfg, repo_name, stored_repo, *, clock=time.time, app=None,
 
 
 def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, probe_github=False,
-           min_free_gib=5, egress_targets=None, run=_run, clock=time.time, app=None, tokens=None):
+           min_free_gib=5, egress_targets=None, run=_run, clock=time.time, app=None, tokens=None, capture_binding=False):
     now = clock()
     app = AppAuth() if app is None else app
     tokens = TokenProvider() if tokens is None else tokens
@@ -577,8 +580,11 @@ def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, 
         checks.extend(worker_checks(worker, machine, executor, runner, image["status"] == "configured", probe_worker,
                                     min_free_gib, clock, egress_targets))
     checks.append(tailscale_check(machine.get("kind") == "ssh", run, clock()))
-    return {"profile": profile, "repository": repo_name, "worker": worker, "checked_at": now,
-            "ready": passed(checks), "checks": checks}
+    report_data = {"profile": profile, "repository": repo_name, "worker": worker, "checked_at": now,
+                   "ready": passed(checks), "checks": checks}
+    if capture_binding and profile == DOCKER_PROFILE and executor is not None:
+        report_data["docker_binding"] = executor.docker_binding
+    return report_data
 
 
 def cli(a, load_config):
