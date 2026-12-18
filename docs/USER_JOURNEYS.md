@@ -90,7 +90,7 @@ Apply the dedicated namespace, launcher Role, admission policy and egress. Verif
 **Epics:** F09
 
 ### J-07 · Make a repository routable (Operator, Repository maintainer)
-1. `cipool workflow lint` shows each `runs-on` line and flags dangerous patterns. Planned advisory checks report deploy, OIDC, release and agent patterns. The maintainer verifies which workflows can match runner labels in GitHub.
+1. `cipool workflow lint` classifies simple `runs-on` lines as routed, hosted Linux or other. Planned advisory checks report deploy, OIDC, release and agent patterns. The maintainer verifies which workflows can match runner labels in GitHub.
 2. Review the suggested one-line diff and apply it in GitHub. Pull-request events stay hosted.
 3. Enable the repository with its priority and caps. A workflow change triggers a new trust decision (J-25).
 
@@ -99,7 +99,7 @@ Apply the dedicated namespace, launcher Role, admission policy and egress. Verif
 **Epics:** F11
 
 ### J-08 · Decide on and run a canary (Operator)
-1. Configure the [live profile](REFERENCE.md#live-mode-and-startup) for the isolated repository, rootless Linux Docker worker and approved listening fixtures. Run `cipool readiness --configured`. Check the approved workflow scope and revision for every matching job. Unknown or changed scope and hosted-only matches block new provisioning. GitHub controls assignment to runners that already exist.
+1. [Check the isolated fixture](guides/going-live.md#check-an-isolated-canary-fixture) locally and review the remote scope separately. Configure the [live profile](REFERENCE.md#live-mode-and-startup) for the isolated repository, rootless Linux Docker worker and approved listening fixtures. Run `cipool readiness --configured`. Check the approved workflow scope and revision for every matching job. Keep provisioning off if the scope is unknown, changed or includes a hosted-only match. The local check does not enforce this on GitHub. GitHub controls assignment to runners that already exist.
 2. Get owner approval for the canary. When all readiness checks pass, type the confirmation naming the repository and worker in Settings or the CLI.
 3. Run the job. Watch registration, assignment, limits and cleanup. Drain mid-job and confirm the job finishes.
 4. Roll back (J-23).

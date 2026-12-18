@@ -63,7 +63,7 @@ Keep the existing primary controller in dry run. Code, simulation and isolated-s
 
 These can be selected independently of the larger first-batch fixes. They do not require enabling live mode.
 
-## Phase 1 · One owner-approved live canary
+## Phase 1. One owner-approved live canary
 
 Use one disposable rootless Linux worker, one private repository and one reviewed non-deployment test workflow. No pooled workload from an unrelated trust domain. Other runtime profiles have their own acceptance.
 
@@ -77,6 +77,22 @@ If any prerequisite is inconclusive, keep that profile in dry run. A fresh first
 **Evidence so far (2026-12-07, partial).** A watched live canary on one rootless Docker worker confirmed the digest-pinned non-root image accepts its JIT payload through stdin, the router wrote `CI_RUNNER` and the rollback deleted and read it back as absent, an active job finished after the worker was drained with no new runner spawned, and the follow-up run started without a pool runner. The isolated repository fixture, network egress checks, effective resource-limit evidence, delayed-write and restart recovery, and the remaining items above are still open.
 
 **Evidence on Kubernetes workers (2026-12-14 and 2026-12-15).** The `kubernetes-namespace` profile passed every required check on two real K3s workers, including egress denial for the tailnet, LAN, metadata, sibling and host fixtures with each fixture confirmed listening. Real CI jobs were assigned to runner pods, completed, and the pods were deleted. Found and fixed on the way: a cluster-wide Sealed Secrets RoleBinding granted every authenticated identity `services/proxy` (`k8s_access` failed until the deployment removed it); a disk-backed scratch volume of 1Gi evicted a job during dependency install (`tmpfs_size` raised in the deployment); a restart while a runner held the namespace's one-pod quota left the controller in dry run (#47). Still open from the list above: the isolated repository fixture, delayed-write recovery and drain during an active job on these workers.
+
+### Offline rehearsals (2026-12-18)
+
+From the repository root with the controller dependencies installed, run
+`python -m unittest discover -s tests -p 'test_*_rehearsal.py' -v`. The fixture check uses local Git.
+The controller tests use SQLite with simulated GitHub, billing and worker responses.
+
+| Scenario | Evidence and outstanding acceptance |
+| --- | --- |
+| [Isolated fixture](guides/going-live.md#check-an-isolated-canary-fixture) | Local Git rejects a different revision, workflow edits and extra files. A private remote, reviewed refs and a real dispatch remain open. |
+| Delayed write and rollback | A delayed pool write overwrites an offline hosted restore after SQLite reopens. Confirmation stays blocked until a second restore. Rehearse with a bounded disposable GitHub fixture. |
+| Contention | Two repositories each get a slot before the older burst finishes. A pending pod deletion holds its slot. Repeat on two real workers. |
+| Active drain | A busy pod finishes and is removed. New work waits for the other worker. Repeat on Kubernetes. |
+| Busy restart | A quota refusal parks the approval across startup. Retry resumes after the pod finishes. Observe this transition on a deployed controller. |
+| Ledger backfill | An unknown job crossing the month boundary gains a hosted label on rescan despite a completed-attempt marker. Compare with real job metadata. |
+| Savings | Overview and comparison agree after backfill, retaining pool-time pricing for the unmatched job. Verify a full month against billing and the deployed dashboard. |
 
 ## Phase 2 · Dependable everyday operation
 
@@ -127,7 +143,7 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    configuration. Any time-based preference applies only among workers that meet the job's existing labels,
    access restrictions and capacity requirements.
 5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. Builds and fake-JIT smoke tests passed locally on amd64 and arm64. Publish after the pin lands, repin the deployment, rerun readiness and confirm the approved scope again. A `[runner]` change voids the saved approval by design.
-6. **Phase 1 items still open** (above): isolated repository fixture, delayed-write and restart recovery rehearsal, drain during an active job on Kubernetes workers.
+6. **Phase 1 real-service checks.** The [offline rehearsals](#offline-rehearsals-2026-12-18) cover the local fixture, delayed-write recovery after restart and active drain. Verify the remote fixture and rehearse recovery and Kubernetes drain under owner supervision.
 7. **Docker workers in live mode.** The full readiness check now pulls the exact digest on the verified rootless daemon. A disposable local daemon passed a pull and reported unknown with the digest cached after the registry stopped. Verify the full profile on the selected worker before a live canary. The new daemon identity and context-change checks have simulated coverage only.
 8. **Contributor tooling.** The `uv` pilot is complete. The [Ruff and Pyright pilot](#contributor-tooling-and-release-operations) checks `cipool/capacity.py`. Expand coverage one module at a time.
 

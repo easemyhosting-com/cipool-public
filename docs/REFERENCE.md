@@ -229,7 +229,7 @@ workers, a successful bounded pull from the registry is required even if the dig
 An incomplete pull leaves `image_pull` unknown. The Docker egress container uses the cached image. For
 Kubernetes workers the probe pod uses `imagePullPolicy: Always` to check the pinned digest. Both probes run
 without registering a runner. The command makes no routing,
-mode, permission or admission changes. See the [canary checklist](ROADMAP.md#phase-1--one-owner-approved-live-canary)
+mode, permission or admission changes. See the [canary checklist](ROADMAP.md#phase-1-one-owner-approved-live-canary)
 for real worker verification and approval.
 
 ### Live mode and startup

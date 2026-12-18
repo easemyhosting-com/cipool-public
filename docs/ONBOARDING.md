@@ -291,7 +291,7 @@ real Docker/Podman host behavior remains unverified.
 Confirm slot sharing across accounts and repositories before expanding to multi-account live operation.
 
 Live mode has its own gates: a verified runner image, rootless workers on shared hosts, a canary repository and
-a rollback drill. See [Going live](guides/going-live.md), [rollback and drain](guides/rollback-and-drain.md) and
+a rollback drill. [Check the isolated fixture](guides/going-live.md#check-an-isolated-canary-fixture) before requesting approval. See [Going live](guides/going-live.md), [rollback and drain](guides/rollback-and-drain.md) and
 the [roadmap](ROADMAP.md). On a shared host, confirm the container runtime operates in rootless mode.
 See [worker runtime setup](DOCKER.md#choose-a-worker-runtime) for Podman and Docker context selection.
 After dry-run acceptance, configure the [live profile](REFERENCE.md#live-mode-and-startup) with the approved
