@@ -511,6 +511,13 @@ def cmd_health(e, a):
     print(f"\nauto_unblock: {mode['value']} (from {mode['source']})")
 
 
+def cmd_retire_runner(e, a):
+    err = e.retire_runner(a.runner, a.worker, a.confirm)
+    if err:
+        sys.exit("error: " + err)
+    print(f"{a.runner}: retired local reservation, worker remains drained")
+
+
 def cmd_unblock(e, a):
     err = e.unblock(a.runner, force=a.force)
     if err:
@@ -683,6 +690,11 @@ def main(argv=None):
     ub.add_argument("runner", help="runner name, as shown by `cipool health`")
     ub.add_argument("--force", action="store_true", help="reap even if the runner is not classified stuck")
     ub.set_defaults(fn=cmd_unblock)
+    retire = sub.add_parser("retire-runner", help="retire a local reservation after permanent Docker daemon loss")
+    retire.add_argument("runner")
+    retire.add_argument("--worker", required=True)
+    retire.add_argument("--confirm", required=True, help="DAEMON DESTROYED WORKER RETIRE RUNNER")
+    retire.set_defaults(fn=cmd_retire_runner)
     se = sub.add_parser("settings", help="health and routing settings: get, set or unset (health keys also per worker with --machine)")
     se.add_argument("action", choices=["get", "set", "unset"]); se.add_argument("key", nargs="?")
     se.add_argument("value", nargs="?"); se.add_argument("--machine", help="read or write this worker's override")

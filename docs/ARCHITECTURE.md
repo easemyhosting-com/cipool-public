@@ -114,6 +114,8 @@ flowchart LR
   successful probe and uses it consistently for runner lifecycle and maintenance. For Docker, live approval
   binds the worker to the probed Unix socket and daemon ID. Runner launch, cleanup and maintenance select that socket and
   verify the ID and rootless mode while live or tracking runners. The lifetime watchdog inherits the selected socket.
+  After permanent daemon loss, the CLI can retire one drained reservation in explicit dry mode using operator
+  confirmation and GitHub reads. It records that decision in SQLite without contacting a replacement daemon.
   - The bootstrap script creates a dedicated `cipool` login with Docker access and installs the controller's key
     with `restrict`, limited to tailnet addresses when the controller uses Tailscale.
   - Each job runs in a fresh, non-root, digest-pinned runner container that receives its JIT config on stdin and

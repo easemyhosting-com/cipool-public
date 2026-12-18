@@ -1544,6 +1544,65 @@ class Engine:
         self.db.resolve_alert("stuck-runner", r["name"])
         return None
 
+    def retire_runner(self, name, worker, confirmation):
+        """Release one local reservation after permanent Docker daemon loss. Never contact a replacement."""
+        from . import live
+
+        if confirmation != f"DAEMON DESTROYED {worker} RETIRE {name}":
+            return "confirm permanent daemon destruction and the exact worker and runner names"
+
+        def parked():
+            return (self.db.get("apply") == "0" and self.db.get(live.INTENT) == intent
+                    and not live.pending_approval(self.db)
+                    and self.db.one("SELECT 1 FROM machines WHERE name=? AND enabled=0 AND kind!=?"
+                                    " AND container_runtime IN ('','docker')", (worker, kubernetes.KIND)))
+
+        with self.db.operation("dispatch"):
+            intent = self.db.get(live.INTENT, "")
+            if not intent.startswith("dry:") or not parked():
+                return "select mode dry and drain the Docker worker first"
+            row = self.db.one("SELECT * FROM runners WHERE name=? AND machine=? AND state!='gone'", (name, worker))
+            if not row:
+                return "no matching tracked runner on this worker"
+            if launch_pending(name) or self._client_elsewhere(name) or self._launch_settling(name):
+                return "launch is still pending or settling, keep the reservation and retry later"
+            repo = row["repo"]
+            if repo:
+                stored = self.db.one("SELECT github_id,owner FROM repos WHERE full_name=?", (repo,))
+                if not stored or not stored["github_id"]:
+                    return "cannot verify the original repository identity"
+                owner = stored["owner"]
+                try:
+                    self.gh.require_private_repo(owner, repo, stored["github_id"])
+                    for runner in self.gh.runners(owner, repo):
+                        if not runner.get("name") or type(runner.get("id")) is not int:
+                            return "incomplete GitHub runner inventory"
+                        if runner["name"] == name or runner["id"] == row["runner_id"]:
+                            return "remove the matching GitHub registration first"
+                    for job in self.db.q("SELECT id FROM jobs WHERE repo=? AND runner_name=? AND status!='completed'",
+                                         (repo, name)):
+                        _, data = self.gh.request(owner, "GET", f"/repos/{repo}/actions/jobs/{job['id']}")
+                        if not isinstance(data, dict) or data.get("id") != job["id"] or data.get("status") != "completed":
+                            return "wait for the assigned GitHub job to finish"
+                except (GHError, TimeoutError, OSError):
+                    return "cannot verify GitHub cleanup, reservation retained"
+            elif row["state"] != "orphan" or row["runner_id"] is not None:
+                return "cannot identify the runner's repository"
+            # Do not hold the mode lock across GitHub reads. An intervening mode change voids the check.
+            with self.db.operation("mode", blocking=False) as locked:
+                if not locked or not parked():
+                    return "mode or worker changed during verification, retry"
+                self.db.atomic([
+                    ("UPDATE runners SET state='gone', ended_at=?, runner_id=NULL WHERE name=? AND machine=?",
+                     (self.now(), name, worker)),
+                    ("INSERT INTO decisions(ts,owner,repo,target,reason,applied) VALUES(?,?,?,?,?,1)",
+                     (self.now(), repo.split("/")[0] if repo else "", repo or "", "retire",
+                      f"operator confirmed daemon destruction on {worker} and retired {name}")),
+                ])
+            for kind in ("cleanup-failed", "job-deadline", "stuck-runner"):
+                self.db.resolve_alert(kind, name)
+            return None
+
     def unblock(self, name, force=False):
         """Operator unblock of one runner. Refuses a runner that is not classified stuck unless forced, and refuses
         in dry run: removing a container and deregistering a runner are writes that dry run does not make."""

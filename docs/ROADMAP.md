@@ -86,7 +86,7 @@ Promote work when the canary or later operator evidence exposes demand. Prove tw
 
 **Built: hosted versus pool time and saving per job** (`cipool compare`, `GET /api/v1/comparison`). Run against real ledger data on 2026-12-15. Still open: compare a month of a pooled repository's jobs with GitHub's own job durations and billing, and verify the Overview and Recommendations estimates on the deployed dashboard. The checkout uses the same hosted-median estimate as `compare` when a hosted match exists.
 
-**Planned, not built: per-device job duration tracking.** Record how long each completed job took, grouped by worker and repository, so the controller can later set per-device timers from observed history. Acceptance: real-service evidence from completed jobs is required before any adaptive timer is trusted; simulated data does not count.
+**Partially implemented worker timing history.** Recommendations groups completed job timings by worker when the job and runner records match the same repository. Tests use simulated history. Verify these samples on deployed workers before using them for adaptive timers, which remain planned.
 
 ### Contributor tooling and release operations (after Phase 0)
 
@@ -106,7 +106,8 @@ normalizes IPv6 for OpenSSH and accepts Kubernetes pod names up to 253 character
 an explicit `--systemd` route over SSH. Compose instructions use container exec. Tests simulate dispatch and
 missing Unix modules. Native Windows, SSH to a service host and Kubernetes exec still need deployment checks.
 The onboarding skill checks automatic admission in the configuration file. Contributor instructions cover
-refreshing the Python lock. These changes remain under review.
+refreshing the Python lock. The second review added provider-generated kubeconfig context support and corrected the worker timing status.
+The Docker recovery command below has simulated coverage only.
 
 ## Next work, in priority order
 
@@ -140,6 +141,7 @@ Keep the watchdog, worker-agent rewrite, signer integrations, VM execution, cach
 
 | Claim | Verdict and planning effect |
 | --- | --- |
+| Permanent daemon loss blocked replacement approval | **Fixed on the branch, simulated only.** After explicit dry mode and drain, [retire-runner](guides/rollback-and-drain.md#recover-after-permanent-docker-daemon-loss) records the operator's confirmation of destruction, checks launch and GitHub state and releases one local reservation. A replacement still needs readiness and new owner approval. Verify with disposable infrastructure. |
 | Docker context changes could redirect an approved launch | **Fixed on the branch, simulated only.** Approval includes the worker socket and daemon ID. The launch shell checks Linux, rootless mode and identity on that socket before Docker receives the bootstrap. The follow-up review confirmed that launch and cleanup reload the saved binding. It found that maintenance still used the current context. The report, pull and prune now use the approved daemon while live or tracking runners (simulated tests). Repeat on a disposable worker with two daemons. |
 | Runner pods can reach prohibited endpoints at start | **Found on both K3s clusters 2026-12-14; fixed (egress gate) and verified on both after rollout.** NetworkPolicy attached seconds after pod start: at t=0 the tailnet, VCN, metadata, in-cluster API and kubelet fixtures connected, at t=15 s all were refused. `egress_gate` adds an init container that holds the runner until a listening fixture is refused; the Kubernetes readiness profile requires it. |
 | Live mode cannot admit Kubernetes workers | **Fixed; verified on two real K3s workers 2026-12-14, live since.** The only readiness profile was rootless Linux Docker, and its `image_pull` check had no evidence source, so no worker could pass. A `kubernetes-namespace` profile now proves least-privilege access, admission through dry runs, and image pull plus egress isolation from a probe pod; `[readiness] workers` admits several workers. Docker `image_pull` was checked on a disposable local daemon. Full deployment verification remains open. |

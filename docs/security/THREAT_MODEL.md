@@ -75,6 +75,15 @@ Mitigated when enabled (2026-12-01): runner network egress limits and a read-onl
 containers are opt-in settings, off by default. Until an operator turns them on, the gap stays as reviewed. See
 [runner hardening](#runner-hardening-opt-in). Still open: the runner image (item 7), and verifying rootless Docker on a real shared worker. The dashboard mode report is advisory. Live Docker admission and runner launch independently require rootless operation.
 
+### Recovery after daemon destruction
+
+A replacement daemon cannot establish absence on an old one. Only the operator can attest that the original
+daemon and containers can never return. A false attestation can release a slot prematurely. The CLI confines
+retirement to one named runner on a disabled Docker worker in explicit dry mode. A pending launch, live retry
+or unverified repository registration blocks retirement. For an unregistered orphan with no repository,
+external cleanup rests entirely on the operator. The reservation change and decision commit together.
+The command cannot start a replacement, change admission or authorize live mode.
+
 ### Worker trust boundary in rootless mode
 
 This changes the worker trust boundary for workers bootstrapped with `CIPOOL_ROOTLESS=1`

@@ -210,7 +210,7 @@ Inspect scheduler state after routing changes. Verify how a fresh run reads the 
 4. Decide what to do with jobs already queued.
 5. Uninstall removes the login, containers, network and rules.
 
-**Today:** *Partial and manual.* The late-write timing is unmeasured.
+**Today:** *Partial and manual.* The late-write timing is unmeasured. If a Docker daemon was permanently destroyed, follow [reservation retirement](guides/rollback-and-drain.md#recover-after-permanent-docker-daemon-loss) before approving a replacement. Tests simulate daemon loss and GitHub cleanup.
 **Complete when:** a new run uses hosted, the variable stays as intended, and old jobs are accounted for.
 **Epics:** F13, F16
 

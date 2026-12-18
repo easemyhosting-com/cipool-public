@@ -731,6 +731,13 @@ class WorkflowTests(CLITestCase):
 class MaintainTests(CLITestCase):
     ROWS = [{"machine": "worker-a", "disk": "40% used", "docker": "3 images", "actions": ["pulled image", "pruned 2GB"]}]
 
+    def test_retire_runner_forwards_confirmation(self):
+        phrase = "DAEMON DESTROYED box RETIRE cipool-test"
+        with mock.patch.object(Engine, "retire_runner", return_value=None) as retire:
+            _, out, _ = self.run_cli("retire-runner", "cipool-test", "--worker", "box", "--confirm", phrase)
+        retire.assert_called_once_with("cipool-test", "box", phrase)
+        self.assertIn("retired local reservation", out)
+
     def test_maintain_report_only(self):
         with mock.patch.object(cli.maint, "maintain", return_value=self.ROWS) as m:
             _, out, _ = self.run_cli("maintain", "--machine", "worker-a")

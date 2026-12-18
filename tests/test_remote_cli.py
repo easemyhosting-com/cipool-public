@@ -33,6 +33,14 @@ class RemoteCliTests(unittest.TestCase):
                                 "cipool-0", "-c", "cipool", "--", "cipool", "status"])
 
     @patch("cipool.remote.subprocess.run")
+    def test_kube_context_accepts_arn_and_long_names_as_single_argv_item(self, run):
+        run.return_value.returncode = 0
+        for context in ("arn:aws:eks:us-east-1:123456789012:cluster/prod", "x" * 300):
+            with self.subTest(context=context):
+                remote.main(["--kube-context", context, "--", "status"])
+                self.assertEqual(run.call_args.args[0][1], f"--context={context}")
+
+    @patch("cipool.remote.subprocess.run")
     def test_pod_name_allows_valid_dns_subdomain_over_63_characters(self, run):
         run.return_value.returncode = 0
         pod = "a" * 64
@@ -60,6 +68,7 @@ class RemoteCliTests(unittest.TestCase):
                      ("--kube-context", "ctx", "--container", "", "--", "status"),
                      ("--kube-context", "ctx", "--pod", "a"*254, "--", "status"),
                      ("--kube-context", "", "--", "status"),
+                     ("--kube-context", "   ", "--", "status"),
                      ("--kube-context", "ctx", "--namespace", "", "--", "status"),
                      ("--ssh", "[]", "--", "status"),
                      ("--ssh", "[not-ipv6]", "--", "status")):

@@ -24,6 +24,14 @@ def _pod_name(value):
     return value
 
 
+def _kube_context(value):
+    # Context names come from kubeconfig and may be ARNs or longer than DNS
+    # names. They are passed as one argv item, so only reject unusable values.
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise SystemExit(f"cipool remote: invalid Kubernetes context: {value!r}")
+    return value
+
+
 def _parser():
     p = argparse.ArgumentParser(prog="cipool remote", description="Run cipool on an existing controller")
     route = p.add_mutually_exclusive_group(required=True)
@@ -78,7 +86,7 @@ def main(argv=None):
         argv = ["ssh", *_SSH_OPTIONS, _ssh_target(a.ssh), shlex.join(controller)]
     else:
         if a.kube_context is not None:
-            _validate(a.kube_context, _NAME, "Kubernetes context")
+            _kube_context(a.kube_context)
         _validate(a.namespace, _NAME, "Kubernetes namespace")
         _validate(a.container, _NAME, "Kubernetes container")
         resource = _pod_name(a.pod) if a.pod is not None else "deployment/cipool"

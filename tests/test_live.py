@@ -104,7 +104,11 @@ class LiveGateTests(unittest.TestCase):
                          VALUES('cipool-test',?,?,'starting',0)""", (WORKER, REPO))
             self.assertEqual(rows(live.enable(self.e, PHRASE))["docker_identity"], "fail")
             self.assertEqual(live.docker_bindings(self.db)[WORKER], BINDING)
-            self.db.x("UPDATE runners SET state='gone'")
+            self.db.x("UPDATE machines SET enabled=0")
+            self.db.x("UPDATE repos SET github_id=11")
+            self.e.gh.transport.repos[REPO] = {"id": 11}
+            self.assertIsNone(self.e.retire_runner("cipool-test", WORKER, "DAEMON DESTROYED box RETIRE cipool-test"))
+            self.db.x("UPDATE machines SET enabled=1")
             self.assertTrue(live.enable(self.e, PHRASE)["ready"])
             self.assertTrue(self.db.is_live())
 
@@ -385,6 +389,86 @@ esac
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 validate_live_retry(bad)
         validate_live_retry(300)
+
+
+class LostDaemonTests(unittest.TestCase):
+    phrase = "DAEMON DESTROYED box RETIRE cipool-test"
+
+    def setUp(self):
+        self.e, self.db, self.github, self.shell = make_engine(live=False)
+        self.addCleanup(self.db._mem.close)
+        add_repo(self.db, REPO)
+        self.db.x("UPDATE repos SET github_id=11")
+        self.github.repos[REPO] = {"id": 11}
+        add_machine(self.db, WORKER, enabled=0)
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,runner_id,spawned_at)
+                     VALUES('cipool-test',?,?,'stopping',7,0)""", (WORKER, REPO))
+        self.db.put(live.DOCKER, json.dumps({WORKER: BINDING}))
+        live.dry(self.db)
+
+    def retire(self):
+        return self.e.retire_runner("cipool-test", WORKER, self.phrase)
+
+    def test_verified_retirement_only_releases_local_reservation(self):
+        self.assertIsNone(self.retire())
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "gone")
+        self.assertEqual(self.db.one("SELECT target FROM decisions")["target"], "retire")
+        self.assertEqual(self.db.one("SELECT enabled FROM machines")["enabled"], 0)
+        self.assertFalse(self.db.is_live())
+        self.assertEqual(live.docker_bindings(self.db)[WORKER], BINDING)
+        self.assertEqual([method for method, _ in self.github.calls], ["GET", "GET"])
+        self.assertFalse(self.shell.cmds)
+        self.assertIsNotNone(self.retire())
+
+    def test_refuses_live_enabled_unconfirmed_pending_and_wrong_backend(self):
+        self.assertIsNotNone(self.e.retire_runner("cipool-test", WORKER, "yes"))
+        self.db.put("apply", "1")
+        self.assertIsNotNone(self.retire())
+        live.dry(self.db)
+        self.db.put(live.PENDING, json.dumps({"parked": self.db.get(live.INTENT), "saved": "approved:old"}))
+        self.assertIsNotNone(self.retire())
+        live.dry(self.db)
+        for enabled, runtime in ((1, "docker"), (0, "podman")):
+            self.db.x("UPDATE machines SET enabled=?,container_runtime=?", (enabled, runtime))
+            self.assertIsNotNone(self.retire())
+        self.db.x("UPDATE machines SET container_runtime='docker'")
+        self.db.x("UPDATE runners SET launch_until=?", (self.e.now() + 60,))
+        self.assertIn("pending", self.retire())
+        self.assertFalse(self.github.calls)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+
+    def test_launch_client_and_orphan_guards(self):
+        with patch("cipool.engine.launch_pending", return_value=True):
+            self.assertIn("pending", self.retire())
+        with patch.object(self.e, "_client_elsewhere", return_value=True):
+            self.assertIn("pending", self.retire())
+        self.db.x("UPDATE runners SET repo=NULL, state='orphan'")
+        self.assertIsNotNone(self.retire())
+        self.db.x("UPDATE runners SET runner_id=NULL")
+        self.assertIsNone(self.retire())
+        self.assertFalse(self.github.calls)
+        self.assertFalse(self.shell.cmds)
+
+    def test_registration_job_or_uncertain_identity_keeps_reservation(self):
+        for runner in ({"name": "cipool-test", "id": 8}, {"name": "renamed", "id": 7}, {}):
+            self.github.runners_[REPO] = [runner]
+            self.assertIsNotNone(self.retire())
+        self.github.runners_[REPO] = []
+        self.github.repos[REPO] = {"id": 12}
+        self.assertIsNotNone(self.retire())
+        self.github.repos[REPO] = {"id": 11}
+        self.db.x("INSERT INTO jobs(id,repo,runner_name,status) VALUES(9,?,'cipool-test','in_progress')", (REPO,))
+        self.assertIsNotNone(self.retire())
+        request = self.e.gh.request
+        def changed(owner, method, path, **kwargs):
+            if path.endswith("/jobs/9"):
+                live.dry(self.db)
+                return 200, {"id": 9, "status": "completed"}
+            return request(owner, method, path, **kwargs)
+        with patch.object(self.e.gh, "request", side_effect=changed):
+            self.assertIn("changed", self.retire())
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+        self.assertFalse(self.shell.cmds)
 
 
 class ConfiguredReportTests(unittest.TestCase):

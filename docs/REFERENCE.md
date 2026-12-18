@@ -21,7 +21,7 @@ For the shipped service, `--systemd` uses `sudo -n -H -u cipool` and `/usr/local
 Plain `--ssh` uses the login's CLI and environment. Check the inventory before changing a custom installation.
 For a Docker Compose deployment, use the Compose helper
 shown in [Onboarding](ONBOARDING.md#1-deploy-the-controller) so commands run against the container's database and credentials.
-Kubernetes exec uses the local `kubectl` context and credentials. The K3s form uses SSH and runs
+Kubernetes exec uses local credentials and the exact nonblank kubeconfig context supplied, including provider-generated ARNs. The K3s form uses SSH and runs
 `sudo -n k3s kubectl exec` on the selected host. Both exec paths default to `deployment/cipool` in namespace `cipool`
 and container `cipool`. Use `--pod` for a specific replica or `--namespace` and `--container` for custom names.
 The workstation forwards stdin, output and exit status. Commands that open a browser run on the controller.
@@ -110,6 +110,7 @@ Everything in the dashboard is also in the CLI:
 | `compare [--owner X] [--days N] [--all]` | Per job: hosted runs and median run time, pool runs and median run time, how much slower the pool is, and the hosted minutes and USD the pool saved (default: this month to date) |
 | `recommend [--owner X] [--days N]` | Advice only: which jobs are small enough for the pool, which should stay hosted, and the hosted minutes and USD moving them would save (default: this month to date) |
 | `health` | Read-only worker health: last heartbeat age, load, RAM, failed probes in the last hour, stuck runners and why |
+| `retire-runner RUNNER --worker WORKER --confirm PHRASE` | Retire one local reservation after [permanent Docker daemon loss](guides/rollback-and-drain.md#recover-after-permanent-docker-daemon-loss). Requires explicit dry mode, a drained worker and confirmation of destruction. |
 | `unblock RUNNER [--force]` | Remove a stuck runner's container and deregister it; refuses a runner not classified stuck unless `--force`, and refuses (keeping the slot) while the controller's launch client for that runner is still running. That refusal names the client's process group and refers to the identity checks in [DOCKER.md](DOCKER.md) before any signal; it prints no signal command, because the group number may have been reused by then. When the controller ends a hung client itself, it sends SIGTERM and then SIGKILL to the launch's process group, so a process that outlives SIGTERM is ended too, and the slot stays reserved for one more launch window. A client that exits on its own during the unblock is left alone, and its exit opens the window. While that window is open, reap passes keep the slot reserved. They leave a runner that has not come online or taken a job untouched, but can still deregister and stop one that was already seen online. After the window ends, reap retries cleanup on each pass and releases the slot only once it confirms the runner is gone from the worker runtime and from GitHub. While either is unreachable, the slot stays reserved |
 | `settings get\|set\|unset KEY [VALUE] [--machine NAME]` | Health settings (below); `--machine` reads or writes that worker's override |
 
@@ -301,7 +302,7 @@ the separate [owner approval checklist](guides/going-live.md#before-you-start).
 With owner approval and all required checks passing, use
 `cipool mode live --confirm-live 'GO LIVE OWNER/CANARY WORKER'` or type the same phrase in Settings. The phrase
 lists every repository, then every worker, in configured order: `GO LIVE OWNER/A OWNER/B WORKER-A WORKER-B`.
-A single-repository `[readiness]` table keeps its earlier phrase and saved approval.
+A single-repository `[readiness]` table keeps its earlier phrase. Older Docker approvals require fresh confirmation.
 Both HTTP mode routes accept `{"live":true,"confirmation":"GO LIVE OWNER/CANARY WORKER"}` with the
 `X-CiPool: 1` header. HTTP 409 includes the readiness report if live mode is refused.
 Keep the scope and runner configuration identical in the CLI and running controller.

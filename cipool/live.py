@@ -454,4 +454,4 @@ def parked_runners_alert(db):
         db.raise_alert(PARKED, "controller",
                        f"Saved live mode started in dry run with {tracked} tracked runner(s). Dry run does not reap "
                        "or unblock them. Remove their containers on the worker and their registrations in GitHub; "
-                       "see Roll back or drain a worker. Their rows clear on the first reap after live mode returns.")
+                       "see Roll back or drain a worker. For a permanently destroyed Docker daemon, see retire-runner.")
