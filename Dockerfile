@@ -17,7 +17,7 @@ RUN --mount=type=cache,id=cipool-pip,target=/root/.cache/pip,sharing=locked \
     python -m venv /opt/cipool && /opt/cipool/bin/pip install .
 
 # Tailscale CLI only. tailscaled runs in a sidecar (see deploy/docker/compose.yaml); cipool reads its socket.
-FROM tailscale/tailscale:v1.106.4@sha256:f35eb2bb8142b452a8f3bd04b163406200c3a28cb11437b539efdec9bad23a9c AS tailscale
+FROM tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45 AS tailscale
 
 FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc AS kubectl
 ARG TARGETARCH
