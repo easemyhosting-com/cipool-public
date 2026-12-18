@@ -64,8 +64,8 @@ The Python static checks start with `cipool/capacity.py`. Run the same checks as
 with uv and Node 24.22.1:
 
 ```sh
-uvx ruff@0.17.7 check cipool/capacity.py
-uvx ruff@0.17.7 format --check cipool/capacity.py
+uvx ruff@0.17.7 check
+uvx ruff@0.17.7 format --check
 npx --yes --package pyright@1.1.414 pyright
 ```
 

@@ -96,8 +96,8 @@ jobs:
           enable-cache: false
       - name: Check Python source
         run: |
-          uvx ruff@0.17.7 check cipool/capacity.py
-          uvx ruff@0.17.7 format --check cipool/capacity.py
+          uvx ruff@0.17.7 check
+          uvx ruff@0.17.7 format --check
           npx --yes --package pyright@1.1.414 pyright
 
   dashboard:

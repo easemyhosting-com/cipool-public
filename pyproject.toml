@@ -25,6 +25,7 @@ packages = ["cipool"]
 cipool = ["web_dist/**/*", "worker_bootstrap/*.sh"]
 
 [tool.ruff]
+include = ["cipool/capacity.py"]
 target-version = "py311"
 
 [tool.pyright]
