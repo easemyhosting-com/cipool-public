@@ -88,19 +88,19 @@ Promote work when the canary or later operator evidence exposes demand. Prove tw
 
 **Partially implemented worker timing history.** Recommendations groups completed job timings by worker when the job and runner records match the same repository. Tests use simulated history. Verify these samples on deployed workers before using them for adaptive timers, which remain planned.
 
-### Contributor tooling and release operations (after Phase 0)
+### Contributor tooling and release operations
 
-After the Phase 0 foundation delivery, handle contributor tooling and release operations in separate, focused PRs. These improvements must not change or require the end-user `pip install .` path, and they are not prerequisites for the Phase 1 canary.
+The contributor pilots run alongside outstanding Phase 0 verification in separate, focused PRs. They do not close any acceptance checks. These improvements must not change or require the end-user `pip install .` path, and they are not prerequisites for the Phase 1 canary.
 
 - **Repeatable development environment.** The `uv` pilot is complete. On Python 3.11 and 3.14, fresh environments installed with `uv sync --frozen`, ran the Python suite, and verified the installed CLI and packaged worker bootstrap. The Python 3.14 CI job continues to check the lock. `pip install .` remains the supported user and deployment path.
-- **Lint and static types.** Add Ruff for linting and formatting, and Pyright for gradual static type checking. Configure a manageable starting scope, then tighten it without mass reformatting or broad type-check suppressions. Pydantic is for runtime input validation, not static type checking; introduce models only at boundaries where validation is useful.
+- **Lint and static types.** Ruff lint and format checks and Pyright basic type checks start with `cipool/capacity.py`. Expand the scope as modules are ready. Use Pydantic at boundaries that need runtime validation.
 - **Documentation and release cadence.** Keep operator and contributor docs updated in the PR that changes the described behavior. Publish the current docs site after each merge to `main` and retain manual dispatch for recovery. Address security and critical fixes promptly; target a user-facing release about every 4–6 weeks only when a coherent release has passed its acceptance gates. Before release, update the changelog and notes; verify required checks, review, version/tag, artifact digest, provenance, SBOM, architecture and install smoke; confirm docs publication; and record simulated and real-service evidence separately. Keep docs unversioned until multiple supported versions justify versioned docs.
 
-The work is tracked as follow-up items in Linear. The public release checklist belongs in `docs/RELEASING.md`. Do not start these PRs until the current Phase 0 delivery is complete.
+The work is tracked as follow-up items in Linear. The public release checklist belongs in `docs/RELEASING.md`. Keep release operations gated on Phase 0 completion.
 
 ## PR #52 review follow-up (2026-12-18)
 
-All ten CodeRabbit findings were confirmed against the branch. Docker approval and ledger rollback changes are
+PR #52 merged into `main` at `b67d36e` after review of all ten CodeRabbit findings. Docker approval and ledger rollback changes are
 tracked below. The workstation client now loads without the Unix controller imports, rejects empty destinations,
 normalizes IPv6 for OpenSSH and accepts Kubernetes pod names up to 253 characters. The shipped host unit has
 an explicit `--systemd` route over SSH. Compose instructions use container exec. Tests simulate dispatch and
@@ -129,7 +129,7 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. Builds and fake-JIT smoke tests passed locally on amd64 and arm64. Publish after the pin lands, repin the deployment, rerun readiness and confirm the approved scope again. A `[runner]` change voids the saved approval by design.
 6. **Phase 1 items still open** (above): isolated repository fixture, delayed-write and restart recovery rehearsal, drain during an active job on Kubernetes workers.
 7. **Docker workers in live mode.** The full readiness check now pulls the exact digest on the verified rootless daemon. A disposable local daemon passed a pull and reported unknown with the digest cached after the registry stopped. Verify the full profile on the selected worker before a live canary. The new daemon identity and context-change checks have simulated coverage only.
-8. **Contributor tooling.** Ruff and Pyright remain scheduled after Phase 0. The `uv` pilot is complete.
+8. **Contributor tooling.** The `uv` pilot is complete. The [Ruff and Pyright pilot](#contributor-tooling-and-release-operations) checks `cipool/capacity.py`. Expand coverage one module at a time.
 
 ## Conditional work
 
@@ -141,8 +141,8 @@ Keep the watchdog, worker-agent rewrite, signer integrations, VM execution, cach
 
 | Claim | Verdict and planning effect |
 | --- | --- |
-| Permanent daemon loss blocked replacement approval | **Fixed on the branch, simulated only.** After explicit dry mode and drain, [retire-runner](guides/rollback-and-drain.md#recover-after-permanent-docker-daemon-loss) records the operator's confirmation of destruction, checks launch and GitHub state and releases one local reservation. A replacement still needs readiness and new owner approval. Verify with disposable infrastructure. |
-| Docker context changes could redirect an approved launch | **Fixed on the branch, simulated only.** Approval includes the worker socket and daemon ID. The launch shell checks Linux, rootless mode and identity on that socket before Docker receives the bootstrap. The follow-up review confirmed that launch and cleanup reload the saved binding. It found that maintenance still used the current context. The report, pull and prune now use the approved daemon while live or tracking runners (simulated tests). Repeat on a disposable worker with two daemons. |
+| Permanent daemon loss blocked replacement approval | **Merged in `main` via #52, simulated only.** After explicit dry mode and drain, [retire-runner](guides/rollback-and-drain.md#recover-after-permanent-docker-daemon-loss) records the operator's confirmation of destruction, checks launch and GitHub state and releases one local reservation. A replacement still needs readiness and new owner approval. Verify with disposable infrastructure. |
+| Docker context changes could redirect an approved launch | **Merged in `main` via #52, simulated only.** Approval includes the worker socket and daemon ID. The launch shell checks Linux, rootless mode and identity on that socket before Docker receives the bootstrap. The follow-up review confirmed that launch and cleanup reload the saved binding. It found that maintenance still used the current context. The report, pull and prune now use the approved daemon while live or tracking runners (simulated tests). Repeat on a disposable worker with two daemons. |
 | Runner pods can reach prohibited endpoints at start | **Found on both K3s clusters 2026-12-14; fixed (egress gate) and verified on both after rollout.** NetworkPolicy attached seconds after pod start: at t=0 the tailnet, VCN, metadata, in-cluster API and kubelet fixtures connected, at t=15 s all were refused. `egress_gate` adds an init container that holds the runner until a listening fixture is refused; the Kubernetes readiness profile requires it. |
 | Live mode cannot admit Kubernetes workers | **Fixed; verified on two real K3s workers 2026-12-14, live since.** The only readiness profile was rootless Linux Docker, and its `image_pull` check had no evidence source, so no worker could pass. A `kubernetes-namespace` profile now proves least-privilege access, admission through dry runs, and image pull plus egress isolation from a probe pod; `[readiness] workers` admits several workers. Docker `image_pull` was checked on a disposable local daemon. Full deployment verification remains open. |
 | Cluster-wide grants to every authenticated identity | **Found by `k8s_access` on 2026-12-14.** A stock Sealed Secrets install bound a Role with `services/proxy` in `kube-system` to `system:authenticated`, so the worker credential could reach that controller's HTTP API. The deployment removed the binding; readiness then passed. Expect similar findings on other clusters: the check reports them, the fix belongs to the cluster. |
