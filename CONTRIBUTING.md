@@ -27,7 +27,7 @@ uv run --frozen python -m unittest discover -s tests
 
 Use `uv lock --check` to detect a stale lock without modifying it. When changing Python project dependencies or dependency metadata in `pyproject.toml`, refresh the lock with
 `uv lock`, then validate it with `uv sync --frozen --python 3.11` and the Python test command above. Review and include
-the resulting `uv.lock` change with the dependency change. `pip install -e .` remains the supported path for users and
+the resulting `uv.lock` change with the dependency change. `pip install .` remains the supported path for users and
 deployment. The lock covers the controller's runtime dependencies; the dashboard keeps `package-lock.json`.
 
 The dashboard is a separate Node project. Use Node 24.22.1 (the version CI pins):
@@ -59,6 +59,15 @@ Project CI uses GitHub-hosted runners. It checks Python, the dashboard and Chrom
 configuration, Git history hygiene, documentation and container packaging. Pull requests also get
 CodeQL and dependency review. Scheduled checks audit Python dependencies and rerun CodeQL.
 Dependabot proposes updates for Python, npm, GitHub Actions and base images.
+
+The Python static checks start with `cipool/capacity.py`. Run the same checks as CI from the repository root
+with uv and Node 24.22.1:
+
+```sh
+uvx ruff@0.17.7 check cipool/capacity.py
+uvx ruff@0.17.7 format --check cipool/capacity.py
+npx --yes --package pyright@1.1.414 pyright
+```
 
 Maintainers configure GitHub Pages to use GitHub Actions and run **Publish documentation** from `main`.
 Image publication also runs on demand from `main`. See [the Docker guide](docs/DOCKER.md#published-image).

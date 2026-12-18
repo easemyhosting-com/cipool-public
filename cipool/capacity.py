@@ -1,4 +1,5 @@
 """Host capacity sampling and admission for a fixed runner fleet."""
+
 import math
 
 PROBE = """LC_ALL=C; export LC_ALL
@@ -24,16 +25,21 @@ DEFAULTS = {
 }
 
 
-def parse_sample(output):
+def parse_sample(output: str) -> tuple[int, float, int, int] | None:
     """Return logical cores, 1-minute load, total RAM and available RAM in MiB."""
     try:
         first, load_line, *lines = output.splitlines()
-        platform, cores = first.split()
-        cores = int(cores)
+        platform, cores_text = first.split()
+        cores = int(cores_text)
         load = float(load_line.strip(" {}").split()[0])
         if platform == "linux":
-            values = {k.rstrip(":"): int(v) for k, v in (line.split() for line in lines)}
-            total, available = values["MemTotal"] // 1024, values["MemAvailable"] // 1024
+            values = {
+                k.rstrip(":"): int(v) for k, v in (line.split() for line in lines)
+            }
+            total, available = (
+                values["MemTotal"] // 1024,
+                values["MemAvailable"] // 1024,
+            )
         elif platform == "darwin":
             total = int(lines[0]) // (1024 * 1024)
             page_size = int(lines[1].split("page size of ")[1].split()[0])
@@ -49,7 +55,13 @@ def parse_sample(output):
             return None
     except (IndexError, ValueError, KeyError, TypeError):
         return None
-    if cores < 1 or not math.isfinite(load) or load < 0 or not 0 <= available <= total or total == 0:
+    if (
+        cores < 1
+        or not math.isfinite(load)
+        or load < 0
+        or not 0 <= available <= total
+        or total == 0
+    ):
         return None
     return cores, load, total, available
 
@@ -72,10 +84,16 @@ def limits(config):
     cpu, ram = config["cpus_per_runner"], config["memory_mib_per_runner"]
     reserve_cpu, reserve_ram = config["reserve_cpus"], config["reserve_memory_mib"]
     if (
-        type(cpu) not in (float, int) or not math.isfinite(cpu) or cpu <= 0
-        or type(ram) is not int or ram <= 0
-        or type(reserve_cpu) not in (float, int) or not math.isfinite(reserve_cpu) or reserve_cpu < 0
-        or type(reserve_ram) is not int or reserve_ram < 0
+        type(cpu) not in (float, int)
+        or not math.isfinite(cpu)
+        or cpu <= 0
+        or type(ram) is not int
+        or ram <= 0
+        or type(reserve_cpu) not in (float, int)
+        or not math.isfinite(reserve_cpu)
+        or reserve_cpu < 0
+        or type(reserve_ram) is not int
+        or reserve_ram < 0
     ):
         raise ValueError("invalid placement CPU/RAM limits")
     return cpu, ram, reserve_cpu, reserve_ram
@@ -86,8 +104,18 @@ def headroom(machine, budget):
     active, pending = machine["active"], machine["pending"]
     # Existing busy jobs contribute to the observed load. Reserve future demand
     # from starting and idle runners, and cap total fleet commitments.
-    cpu_free = min(machine["cpu_cores"] - machine["cpu_load"] - pending * cpu,
-                   machine["cpu_cores"] - active * cpu) - reserve_cpu
-    ram_free = min(machine["ram_available_mib"] - pending * ram,
-                   machine["ram_total_mib"] - active * ram) - reserve_ram
+    cpu_free = (
+        min(
+            machine["cpu_cores"] - machine["cpu_load"] - pending * cpu,
+            machine["cpu_cores"] - active * cpu,
+        )
+        - reserve_cpu
+    )
+    ram_free = (
+        min(
+            machine["ram_available_mib"] - pending * ram,
+            machine["ram_total_mib"] - active * ram,
+        )
+        - reserve_ram
+    )
     return cpu_free, ram_free

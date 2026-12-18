@@ -23,3 +23,11 @@ cipool = "cipool.entrypoint:main"
 packages = ["cipool"]
 [tool.setuptools.package-data]
 cipool = ["web_dist/**/*", "worker_bootstrap/*.sh"]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.pyright]
+include = ["cipool/capacity.py"]
+pythonVersion = "3.11"
+typeCheckingMode = "basic"
