@@ -825,6 +825,118 @@ class RouterFallback(unittest.TestCase):
         self.assertIn("alice/api", self.gh.vars)
         self.assertEqual(self.owner()["pool_minutes"], 1)
 
+    def test_estimate_revisits_legacy_unknown_jobs_in_frozen_history(self):
+        apply_change(self.db, "owner", {"login": "alice", "usage_mode": "estimate"})
+        self.db.x("UPDATE repos SET github_id=501 WHERE full_name='alice/api'")
+        created = START - usage.HISTORY_LOOKBACK
+        self.gh.runs["alice/api"] = [run(1, created=created)]
+        reported = dict(job(401, START, 60, labels=("custom",), runner="example-runner"), runner_id=17)
+        self.gh.all_jobs[1] = [reported]
+        # Mimic a legacy collector that marked the attempt and creation window complete.
+        self.db.x("INSERT INTO usage_runs VALUES(1,1,'alice/api')")
+        self.db.x("""INSERT INTO usage_frozen_history(owner,month,scan_cutoff,windows)
+                     VALUES('alice',?,?,?)""", (START, NOW, json.dumps({"alice/api": int(created + usage.DAY - 1)})))
+        self.db.x("""INSERT INTO usage_jobs(job_id,run_id,run_attempt,owner,repo,kind,minutes,completed_at,
+                                            workflow,timing_runner,run_seconds)
+                     VALUES(401,1,1,'alice','alice/api','unknown',1,?,'CI','unknown',60)""", (START + 60,))
+
+        self.assertIsNone(self.e.router.run()[0]["used"])
+        self.assertIsNone(self.owner()["ledger_synced_at"])
+        reported["labels"] = ["ubuntu-latest"]
+        self.e.router.run()
+        self.assertEqual(self.owner()["ledger_synced_at"], NOW)
+        self.assertEqual(self.e.router.ledger.summary("alice")["quota_minutes"], 1)
+        self.assertEqual(self.db.one("SELECT timing_runner FROM usage_jobs WHERE job_id=401")["timing_runner"], "hosted")
+        self.gh.calls.clear()
+        self.e.router.run()
+        self.assertFalse(any("/jobs?" in path for _, path in self.gh.calls))
+
+    def test_recent_unknown_job_does_not_discard_frozen_history(self):
+        apply_change(self.db, "owner", {"login": "alice", "usage_mode": "estimate"})
+        self.db.x("UPDATE repos SET github_id=501 WHERE full_name='alice/api'")
+        created = START - usage.HISTORY_LOOKBACK
+        frozen_through = int(created + usage.DAY - 1)
+        self.gh.runs["alice/api"] = [run(1, created=created)]
+        self.db.x("INSERT INTO usage_runs VALUES(1,1,'alice/api')")
+        self.db.x("""INSERT INTO usage_frozen_history(owner,month,scan_cutoff,windows)
+                     VALUES('alice',?,?,?)""",
+                  (START, NOW, json.dumps({"alice/api": frozen_through})))
+        version = self.db.one("SELECT version FROM usage_frozen_history WHERE owner='alice'")["version"]
+        marker = {"version": version, "month": START,
+                  "windows": {"alice/api": frozen_through}, "repos": ["alice/api"]}
+        self.db.x("UPDATE usage_frozen_history SET unknown_rechecked=? WHERE owner='alice'", (json.dumps(marker),))
+        self.db.x("""INSERT INTO usage_jobs(job_id,run_id,run_attempt,owner,repo,kind,minutes,completed_at,
+                                            workflow,timing_runner,run_seconds)
+                     VALUES(402,2,1,'alice','alice/api','unknown',1,?,'CI','unknown',60)""", (START + 60,))
+
+        self.gh.calls.clear()
+        self.e.router.run()
+        self.gh.calls.clear()
+        self.e.router.run()
+        windows = [urllib.parse.unquote(path) for _, path in self.gh.calls if "/actions/runs?created=" in path]
+        self.assertTrue(windows)
+        self.assertFalse(any(f"created={usage._iso(created)}.." in path for path in windows), windows)
+
+    def test_legacy_unknown_history_rechecks_each_repository_once(self):
+        apply_change(self.db, "owner", {"login": "alice", "usage_mode": "estimate"})
+        add_repo(self.db, "alice/site")
+        self.db.x("UPDATE repos SET github_id=501 WHERE full_name='alice/api'")
+        self.db.x("UPDATE repos SET github_id=502 WHERE full_name='alice/site'")
+        created = START - usage.HISTORY_LOOKBACK
+        frozen_through = int(created + usage.DAY - 1)
+        windows = {"alice/api": frozen_through, "alice/site": frozen_through}
+        for run_id, repo, job_id in ((1, "alice/api", 411), (2, "alice/site", 412)):
+            self.gh.runs[repo] = [run(run_id, created=created)]
+            self.db.x("INSERT INTO usage_runs VALUES(1,1,?)" if run_id == 1 else
+                       "INSERT INTO usage_runs VALUES(2,1,?)", (repo,))
+            self.gh.all_jobs[run_id] = [dict(job(job_id, START, 60, labels=("hosted",)), runner_id=17)]
+            self.db.x("""INSERT INTO usage_jobs(job_id,run_id,run_attempt,owner,repo,kind,minutes,completed_at,
+                                                workflow,timing_runner,run_seconds)
+                         VALUES(?,?,1,'alice',?,'unknown',1,?,'CI','unknown',60)""",
+                      (job_id, run_id, repo, START + 60))
+        self.db.x("""INSERT INTO usage_frozen_history(owner,month,scan_cutoff,windows)
+                     VALUES('alice',?,?,?)""", (START, NOW, json.dumps(windows)))
+
+        self.e.router.run()
+
+        job_paths = [path for _, path in self.gh.calls if "/jobs?filter=all" in path]
+        self.assertTrue(any("/runs/1/jobs?" in path for path in job_paths), job_paths)
+        self.assertTrue(any("/runs/2/jobs?" in path for path in job_paths), job_paths)
+
+    def test_recheck_marker_must_match_month_and_version(self):
+        ledger = self.e.router.ledger
+        start = int(START) - usage.HISTORY_LOOKBACK
+        for version, month in (("old", START), ("current", START - 31 * usage.DAY)):
+            marker = usage.FrozenHistory(version, {}, {"alice/api"}).marker(month)
+            self.db.x("""INSERT OR REPLACE INTO usage_frozen_history(owner,month,version,unknown_rechecked)
+                         VALUES('alice',?,'current',?)""", (START, marker))
+            self.assertFalse(ledger._load_frozen("alice", START, NOW, start, NOW).unknown_rechecked)
+
+    def test_rollback_refreeze_invalidates_unknown_recheck_marker(self):
+        self.db.x("UPDATE repos SET github_id=501 WHERE full_name='alice/api'")
+        created = START - usage.HISTORY_LOOKBACK
+        windows = json.dumps({"alice/api": int(created + usage.DAY - 1)})
+        self.gh.runs["alice/api"] = [run(1, created=created)]
+        self.gh.all_jobs[1] = [job(401, START, 60, labels=("ubuntu-latest",))]
+        self.db.x("INSERT INTO usage_runs VALUES(1,1,'alice/api')")
+        self.db.x("""INSERT INTO usage_jobs(job_id,run_id,run_attempt,owner,repo,kind,minutes,completed_at)
+                     VALUES(401,1,1,'alice','alice/api','unknown',1,?)""", (START + 60,))
+        self.db.x("""INSERT INTO usage_frozen_history(owner,month,scan_cutoff,windows)
+                     VALUES('alice',?,?,?)""", (START, NOW, windows))
+        ledger = self.e.router.ledger
+        # Interrupt after invalidating the old window, before the first GitHub request.
+        budget = usage.RequestBudget(ledger.cfg)
+        budget.remaining = 0
+        ledger.sync("alice", budget)
+        row = self.db.one("SELECT * FROM usage_frozen_history WHERE owner='alice'")
+        self.assertEqual(json.loads(row["windows"]), {})
+        self.assertEqual(json.loads(row["unknown_rechecked"])["repos"], ["alice/api"])
+        # A previous release rebuilds the window without fetching the recorded attempt.
+        self.db.x("UPDATE usage_frozen_history SET windows=? WHERE owner='alice'", (windows,))
+        restarted = usage.Ledger(self.db, ledger.gh, ledger.cfg, ledger.now)
+        restarted.sync("alice")
+        self.assertEqual(self.db.one("SELECT kind FROM usage_jobs WHERE job_id=401")["kind"], "linux")
+
     def finish_jobs_after_cutoff(self):
         def transport(method, url, headers, body):
             if "/actions/runs/1/jobs" in url:
@@ -1457,6 +1569,7 @@ class Surfaces(unittest.TestCase):
 
     def test_snapshot_savings_roll_over_for_disabled_accounts(self):
         e, db, _ = engine()
+        add_repo(db, "alice/api")
         db.x("UPDATE owners SET enabled=0, pool_minutes=20, pool_saved_usd=0.12 WHERE login='alice'")
         db.x("""INSERT INTO usage_jobs(job_id,run_id,run_attempt,owner,repo,kind,minutes,completed_at)
                 VALUES(1,1,1,'alice','alice/api','pool',20,?)""", (NOW,))

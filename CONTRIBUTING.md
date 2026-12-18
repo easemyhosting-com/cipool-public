@@ -21,11 +21,14 @@ pip install -e .
 If you use [uv](https://docs.astral.sh/uv/), the checked-in `uv.lock` pins the runtime dependencies used by the tests:
 
 ```sh
-uv sync --python 3.11
-uv run python -m unittest discover -s tests
+uv sync --frozen --python 3.11
+uv run --frozen python -m unittest discover -s tests
 ```
 
-`pip install -e .` remains the supported path for users and deployment. The lock covers the controller's runtime dependencies; the dashboard keeps `package-lock.json`.
+Use `uv lock --check` to detect a stale lock without modifying it. When changing Python project dependencies or dependency metadata in `pyproject.toml`, refresh the lock with
+`uv lock`, then validate it with `uv sync --frozen --python 3.11` and the Python test command above. Review and include
+the resulting `uv.lock` change with the dependency change. `pip install -e .` remains the supported path for users and
+deployment. The lock covers the controller's runtime dependencies; the dashboard keeps `package-lock.json`.
 
 The dashboard is a separate Node project. Use Node 24.22.1 (the version CI pins):
 

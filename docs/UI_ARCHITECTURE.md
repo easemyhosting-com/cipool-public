@@ -99,7 +99,7 @@ Implemented endpoints. Integration and onboarding status values come from the sn
 | `GET /api/v1/collaborator-invitations` | The configured recipient and locally eligible repositories with recorded GitHub IDs and available roles, plus the batch limit in `max_grants`. Read may appear for a personal repository if the saved owner type is stale; live preview rejects that role for personal repositories |
 | `POST /api/v1/collaborator-invitations` | Send `grants` with `repo`, `github_id` from GET, and `role` to get a single-use preview token. Send `preview` with `action` set to `apply` or `cancel` to use it. See the [request and response contract](REFERENCE.md#collaborator-invitations). |
 | `GET /api/v1/recommendations?days=N` | Read-only advice from the usage ledger (`cipool/recommend.py`), shown on the Recommendations screen |
-| `GET /api/v1/comparison?owner=X&days=N` | Read-only hosted versus pool run time and saving per job (`cipool.recommend.compare`); not shown in the dashboard yet |
+| `GET /api/v1/comparison?owner=X&days=N` | Read-only hosted versus pool run time and estimated savings per job, shown on Recommendations |
 | `GET /github/app/callback` | Finishes App creation, then redirects to `/get-started/` on the current origin (a plain-text confirmation when the dashboard isn't built). Dashboard creation behind a proxy builds the callback from `CIPOOL_DASHBOARD_URL`; the terminal flow uses its loopback callback server. |
 | `GET /` without a build | 503, plain text: build `web/` or use the published image |
 | `HEAD /...` | Next.js prefetches routes with `HEAD`. Only static dashboard files answer it; other paths return 405 |

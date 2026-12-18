@@ -34,9 +34,11 @@ def cmd_status(e, a):
         print("  " + TAILSCALE_WHY)
     print("\nowners")
     _table([{"owner": o["login"], "type": o.get("account_type") or "user", "target": o["last_target"] or "?",
-             "used": "?" if o["used"] is None else round(o["used"]),
+             "account usage": "?" if o["used"] is None else round(o["used"]),
+             "private hosted min": "?" if o["hosted_minutes"] is None or (
+                 o["ledger_synced_at"] is None and not o["hosted_jobs"]) else round(o["hosted_minutes"]),
              "allowance": o["allowance_minutes"], "token": "ok" if o["token_ok"] else "BAD"} for o in s["owners"] if o["enabled"]],
-           ["owner", "type", "target", "used", "allowance", "token"])
+           ["owner", "type", "target", "account usage", "allowance", "token", "private hosted min"])
     for o in s["owners"]:
         if o["enabled"] and o.get("billing_note"):
             print(f"  {o['login']}: {o['billing_note']}")
@@ -439,20 +441,31 @@ def cmd_recommend(e, a):
     timing_rows = [{"repo": x["repo"], "workflow": x["workflow"], "job": x["job"],
                     "runner": kind, "samples": timing["samples"],
                     "run p50/p90 (s)": f"{timing['run_p50_seconds']:g}/{timing['run_p90_seconds']:g}",
+                    "max (s)": f"{timing['run_max_seconds']:g}",
+                    "32–<40 min": timing["near_runtime_limit"],
+                    "40+ min": timing["at_runtime_limit"],
                     "queue samples": timing["queue_samples"],
                     "queue p50/p90 (s)": (f"{timing['queue_p50_seconds']:g}/{timing['queue_p90_seconds']:g}"
                                          if timing["queue_samples"] else "")}
-                   for x in r["recommendations"] for kind, timing in x["timing"].items()]
+                   for x in r["recommendations"]
+                   for kind, timing in [*x["timing"].items(),
+                                        *((worker["worker"], worker) for worker in x["pool_workers"])]]
     if timing_rows:
         print("\nMeasured job timing")
         _table(timing_rows, ["repo", "workflow", "job", "runner", "samples", "run p50/p90 (s)",
-                             "queue samples", "queue p50/p90 (s)"])
+                             "max (s)", "32–<40 min", "40+ min", "queue samples", "queue p50/p90 (s)"])
+        print("Review compatible worker capacity for self-hosted jobs approaching or reaching 40 minutes.")
     t = r["totals"]
     print(f"\n{r['window']['label']}: moving {t['candidates']} job(s) to the pool would save about "
           f"{t['saved_minutes']} hosted minutes (${t['saved_usd']:.2f}).")
     for o in r["owners"]:
         if o["remaining_minutes"] is not None:
             print(f"  {o['owner']}: {o['remaining_minutes']} of {o['allowance_minutes']} hosted minutes left")
+        for key, title in (("latest_timed_job_at", "latest measured completion"),
+                           ("ledger_synced_at", "verified usage scan through")):
+            timestamp = o[key]
+            stamp = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(timestamp)) if timestamp is not None else "unknown"
+            print(f"  {o['owner']} {title}: {stamp}")
     if t["unattributed_minutes"]:
         print(f"{t['unattributed_minutes']} minutes from {t['unattributed_jobs']} job(s) have no workflow name "
               "yet (recorded by an older version); the next ledger scan fills in this month's.")
@@ -496,6 +509,13 @@ def cmd_health(e, a):
     _table(rows, ["machine", "heartbeat", "load", "ram MiB", "failed 1h", "silent", "stuck"])
     mode = e.health_settings()["auto_unblock"]
     print(f"\nauto_unblock: {mode['value']} (from {mode['source']})")
+
+
+def cmd_retire_runner(e, a):
+    err = e.retire_runner(a.runner, a.worker, a.confirm)
+    if err:
+        sys.exit("error: " + err)
+    print(f"{a.runner}: retired local reservation, worker remains drained")
 
 
 def cmd_unblock(e, a):
@@ -580,7 +600,14 @@ def cmd_worker(e, a):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="cipool", description="Shared CI runner pool with billing-aware routing")
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "remote":
+        from .remote import main as remote_main
+        return remote_main(args[1:])
+    p = argparse.ArgumentParser(
+        prog="cipool", description="Shared CI runner pool with billing-aware routing",
+        epilog="Use 'cipool remote --help' to run commands against an existing controller.",
+    )
     p.add_argument("--db"); p.add_argument("--config")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("serve", help="run the service (router, dispatcher, dashboard)")
@@ -663,6 +690,11 @@ def main(argv=None):
     ub.add_argument("runner", help="runner name, as shown by `cipool health`")
     ub.add_argument("--force", action="store_true", help="reap even if the runner is not classified stuck")
     ub.set_defaults(fn=cmd_unblock)
+    retire = sub.add_parser("retire-runner", help="retire a local reservation after permanent Docker daemon loss")
+    retire.add_argument("runner")
+    retire.add_argument("--worker", required=True)
+    retire.add_argument("--confirm", required=True, help="DAEMON DESTROYED WORKER RETIRE RUNNER")
+    retire.set_defaults(fn=cmd_retire_runner)
     se = sub.add_parser("settings", help="health and routing settings: get, set or unset (health keys also per worker with --machine)")
     se.add_argument("action", choices=["get", "set", "unset"]); se.add_argument("key", nargs="?")
     se.add_argument("value", nargs="?"); se.add_argument("--machine", help="read or write this worker's override")
@@ -683,7 +715,7 @@ def main(argv=None):
     rd.add_argument("--min-free-gib", type=int, default=5, help="required free space in the Docker data root (default: 5)")
     rd.add_argument("--json", action="store_true", help="emit a machine-readable report")
     rd.set_defaults(fn=cmd_readiness)
-    a = p.parse_args(argv)
+    a = p.parse_args(args)
     if a.fn is cmd_readiness:
         a.fn(a)
         return
@@ -698,4 +730,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    exit_code = main()
+    if exit_code:
+        raise SystemExit(exit_code)

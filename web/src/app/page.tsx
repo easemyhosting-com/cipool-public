@@ -95,7 +95,8 @@ function MinutesCard({ owner }: { owner: FleetState["owners"][number] }) {
           <strong className="font-mono text-4xl leading-none font-bold text-ink">{format(owner.used)}</strong>{" "}
           <span>of <span className="font-mono">{format(owner.allowance_minutes)}</span> min used</span>
         </>}
-        {row.source === "estimated" ? <span>· Estimated from job history</span> : null}
+        {row.source === "estimated" ? <span>· Estimated from private repo job history</span>
+          : row.source === "exact" ? <span>· Account billing; public usage may be partly unattributed</span> : null}
       </p>
       {row.fraction !== null ? (
         <div className="relative h-4 overflow-hidden rounded-full bg-line" aria-hidden="true">
@@ -127,7 +128,10 @@ function PoolSection({ state }: { state: FleetState }) {
     <section aria-labelledby="pool" className="flex flex-wrap items-baseline gap-x-10 gap-y-3 rounded-[14px] border border-line bg-surface px-5 py-4">
       <div className="flex flex-col gap-0.5">
         <h2 id="pool" className="text-[13px] font-semibold">CIPool this month</h2>
-        <p className="text-[13px] text-slate">Pool jobs recorded by the usage ledger. Totals can lag while jobs are collected.</p>
+        <p className="text-[13px] text-slate">Job history from accessible private repositories. Totals can lag while jobs are collected.</p>
+        <Link href="/recommendations/#comparison" className="text-[13px] font-semibold text-primary underline-offset-2 hover:underline">
+          Compare hosted and pool runs
+        </Link>
       </div>
       <p className="text-sm">
         <span className="tabular font-mono text-lg font-semibold">{totals.minutes.toLocaleString()}</span>{" "}

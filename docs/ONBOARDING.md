@@ -27,16 +27,28 @@ Follow [Docker Compose deployment](DOCKER.md), or the [Compose guide](guides/con
 To run without containers, install the package and use `deploy/cipool.service`. The host's own Tailscale is then
 used.
 
-**Run every `cipool` command inside the controller container.** The controller's database and App credentials
-live in its volumes, so a `cipool` installed on the host would read and change a different, empty state. From
-`deploy/docker`, define a helper once per shell and use it for every command below:
+The controller's database and App credentials live in its volumes. A workstation's ordinary `cipool` commands use
+local state. You can either run commands inside the controller with the helper below, or use `cipool remote` from a
+workstation with the CLI installed. The remote form runs the controller's existing CLI and does not open local state.
+For the Docker deployment, from `deploy/docker` define a helper once per shell:
 
 ```sh
 E=~/.config/cipool/docker.env
 cip() { docker compose --env-file "$E" exec -T cipool cipool "$@"; }
 ```
 
-On a host install without containers, use `cipool` directly instead of `cip`.
+For the supplied systemd unit, use an SSH alias with a verified host key and permission to run the CLI as
+the service account via noninteractive sudo. From a workstation, run:
+
+```sh
+cipool remote --ssh ci-host --systemd -- status
+cipool remote --ssh ci-host --systemd -- readiness --configured
+```
+
+`--systemd` runs the installed CLI as `cipool` with the state and credential directories from
+[the shipped unit](../deploy/cipool.service). It does not read unit overrides. For custom host installs, omit
+`--systemd` and configure the SSH login with the controller environment. Verify the expected inventory with
+`status` first. For Compose, use the helper above to reach the container's database and credentials.
 
 **On Kubernetes,** items 1-3 above do not apply. Follow the [Kubernetes guide](guides/controller-kubernetes.md)
 instead: the SSH key and `known_hosts` go in the `cipool-ssh` Secret, token files in `cipool-tokens`, and the
@@ -46,6 +58,21 @@ the `cip access apply` confirmation prompt.
 ```sh
 cip() { kubectl -n cipool exec -i deployment/cipool -c cipool -- cipool "$@"; }
 ```
+
+Install the CLI on a workstation with Python 3.11 or later using `python -m pip install .` from this checkout.
+The `cipool remote` entry point loads only the small remote client before connecting; other `cipool` commands load
+the controller runtime. On Windows, use `py -m pip install .` with OpenSSH or kubectl installed. Check the connection
+before making changes:
+
+```sh
+cipool remote --kube-context CONTEXT -- status
+cipool remote --k3s HOST -- status
+```
+
+The first command uses your existing kubectl context. The second uses SSH and runs `sudo -n k3s kubectl exec`
+on the host. An SSH alias can point to a Tailscale address, a direct address, or a configured jump host.
+Both Kubernetes commands find the pod for `deployment/cipool` each time. Use `--namespace`, `--pod` or
+`--container` for custom installations. The dashboard lists these commands under **Settings → Workstation connection**.
 
 Where a later section says to seed the private volume or runs `docker compose`, use the Kubernetes step it links to:
 [Tailscale sidecar](guides/tailscale.md#kubernetes-sidecar) for section 2, `kubectl port-forward` for section 3, and an
@@ -93,6 +120,7 @@ The dashboard has no login of its own and listens only on loopback.
 
 To open it from any device on your tailnet without a tunnel, turn on
 [remote access](DOCKER.md#remote-access): Tailscale Serve plus Google sign-in limited to the addresses you list.
+For Kubernetes, use the [loopback port-forward](KUBERNETES.md) or an authorized authenticated HTTPS proxy.
 It needs a Google OAuth client and HTTPS certificates enabled for the tailnet.
 
 ## 4. Create the GitHub App
@@ -268,10 +296,11 @@ the [roadmap](ROADMAP.md). On a shared host, confirm the container runtime opera
 See [worker runtime setup](DOCKER.md#choose-a-worker-runtime) for Podman and Docker context selection.
 After dry-run acceptance, configure the [live profile](REFERENCE.md#live-mode-and-startup) with the approved
 repositories, workers and egress fixtures. To bring more projects onto a live pool, or switch one between the pool
-and hosted runners, follow the [onboarding skill](../skills/cipool-onboard-repo/SKILL.md). Run `cipool readiness --configured` to see each required check.
+and hosted runners, follow the [onboarding skill](https://github.com/easemyhosting-com/cipool-public/blob/main/skills/cipool-onboard-repo/SKILL.md). Run `cipool readiness --configured` to see each required check.
 The gate verifies rootless Docker through the selected login, including for saved live mode on restart.
 Get started summarizes setup progress. Live mode requires all checks and the typed, owner-approved confirmation.
-The registry pull check currently lacks an evidence source, so this profile stays in dry run.
+Full readiness pulls the configured digest on the same rootless Docker daemon it inspected.
+The pull check passed on a disposable local daemon. Verify it with the selected worker and its registry before a live canary.
 The runner image is cipool's own, published by the runner-image
 workflow: pin its digest under `[runner]` with `uid = 1001` and `gid = 1001`, and give each worker's `cipool` login a
 GHCR pull login unless the package is public ([Runner image](DOCKER.md#runner-image)). Workflows that rely on tools

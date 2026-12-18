@@ -15,6 +15,8 @@ const WINDOWS = [
 
 const TONE: Record<Verdict, "ok" | "warn" | "neutral"> = { pool: "ok", keep_hosted: "neutral", already_pool: "ok", insufficient_data: "neutral" };
 const min = (n: number) => `${Number.isInteger(n) ? n.toLocaleString("en") : n.toFixed(1)} min`;
+const utc = (seconds: number | null | undefined) =>
+  seconds == null ? "unknown" : new Date(seconds * 1000).toISOString().slice(0, 16).replace("T", " ") + " UTC";
 
 /** Advice text with `code` spans for commands. */
 function Advice({ text }: { text: string }) {
@@ -48,10 +50,20 @@ function Row({ rec }: { rec: Recommendation }) {
         return (
           <p key={kind} className="tabular text-xs text-slate">
             {label} · {stats.samples} measured · run p50 {stats.run_p50_seconds}s / p90 {stats.run_p90_seconds}s
+            {stats.run_max_seconds !== undefined ? ` / longest ${min(stats.run_max_seconds / 60)}` : ""}
             {stats.queue_p50_seconds !== null ? ` · queue p50 ${stats.queue_p50_seconds}s / p90 ${stats.queue_p90_seconds}s (${stats.queue_samples} measured)` : ""}
+            {stats.near_runtime_limit ? ` · ${stats.near_runtime_limit} near 40 min (32 to under 40)` : ""}
+            {stats.at_runtime_limit ? ` · ${stats.at_runtime_limit} reached 40 min` : ""}
           </p>
         );
       })}
+      {rec.pool_workers?.map((stats) => (
+        <p key={stats.worker} className="tabular text-xs text-slate">
+          {stats.worker} · {stats.samples} measured · run p90 {min(stats.run_p90_seconds / 60)}
+          {stats.run_max_seconds !== undefined ? ` / longest ${min(stats.run_max_seconds / 60)}` : ""}
+          {stats.at_runtime_limit ? ` · ${stats.at_runtime_limit} reached 40 min` : ""}
+        </p>
+      ))}
       <Advice text={advice(rec)} />
     </li>
   );
@@ -71,6 +83,11 @@ function AccountSection({ account }: { account: AccountAdvice }) {
           <span className="tabular text-[13px] text-ok">Moving the candidates saves about {min(account.saved_minutes)} ({usd(account.saved_usd)})</span>
         ) : null}
       </div>
+      {account.latestTimedJobAt !== undefined || account.ledgerSyncedAt !== undefined ? (
+        <p className="tabular text-xs text-slate">
+          Latest measured completion {utc(account.latestTimedJobAt)} · verified usage scan through {utc(account.ledgerSyncedAt)}
+        </p>
+      ) : null}
       {seen ? (
         VERDICTS.map((v) => {
           const rows = account.groups[v.id];
@@ -87,6 +104,53 @@ function AccountSection({ account }: { account: AccountAdvice }) {
       ) : (
         <p className="text-[13px] text-slate">No named jobs from this account in the window yet.</p>
       )}
+    </section>
+  );
+}
+
+function Comparison({ days }: { days: number }) {
+  const { data, error } = usePoll(() => api.comparison(days), 60000);
+  const jobs = data?.jobs.filter((job) => job.pool.runs > 0) ?? [];
+  const duration = (seconds: number | null) => seconds === null ? "—" : min(seconds / 60);
+  const runCount = (count: number) => `${count} ${count === 1 ? "run" : "runs"}`;
+
+  return (
+    <section aria-labelledby="comparison" className="flex flex-col gap-3 border-t border-line pt-5">
+      <h2 id="comparison" className="text-lg font-semibold">Hosted versus pool</h2>
+      {error ? <Banner tone="error">Could not load comparison: {error}</Banner> : null}
+      {data ? (
+        <>
+          <p className="text-sm text-slate">
+            Estimated savings {min(data.totals.saved_minutes)} ({usd(data.totals.saved_usd)}).
+            {data.totals.extra_run_minutes !== null ? ` Net change in matched pool runtime ${min(data.totals.extra_run_minutes)}.` : ""}
+          </p>
+          {data.totals.pool_runs_priced_from_pool_time > 0 ? (
+            <p className="text-sm text-slate">For {data.totals.pool_runs_priced_from_pool_time} pool runs without a hosted match,
+              CIPool estimates the savings from pool runtime. That can overstate savings.</p>
+          ) : null}
+          {jobs.length ? (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-sm">
+                <thead><tr>{["Job", "Hosted median", "Pool median", "Estimated savings", "Basis"].map((header) => (
+                  <th key={header} scope="col" className="px-2 py-2 font-semibold">{header}</th>
+                ))}</tr></thead>
+                <tbody>{jobs.map((job) => (
+                  <tr key={JSON.stringify([job.repo, job.workflow, job.job])} className="border-t border-line">
+                    <th scope="row" className="px-2 py-2 font-normal">
+                      <span className="block text-xs text-slate">{job.repo}</span>
+                      {[job.workflow, job.job].filter(Boolean).join(" / ") || "Unnamed job"}
+                    </th>
+                    <td className="px-2 py-2">{duration(job.hosted.run_p50_seconds)} ({runCount(job.hosted.runs)})</td>
+                    <td className="px-2 py-2">{duration(job.pool.run_p50_seconds)} ({runCount(job.pool.runs)})</td>
+                    <td className="px-2 py-2">{min(job.saved_minutes)} ({usd(job.saved_usd)})</td>
+                    <td className="px-2 py-2">{job.saving_basis}</td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            </div>
+          ) : <p className="text-sm text-slate">No recorded pool jobs in this window.</p>}
+        </>
+      ) : error ? null : <p className="text-sm text-slate">Loading comparison…</p>}
     </section>
   );
 }
@@ -122,6 +186,7 @@ export default function RecommendationsPage() {
         You change <code className="font-mono text-xs">runs-on</code> in the workflow yourself. Savings assume the job had run
         on the pool for the whole window.
       </p>
+      <Comparison key={days} days={days} />
       {error ? <Banner tone="error">Could not load recommendations: {error}</Banner> : null}
       {(loading || !current) && !error ? <p className="text-sm text-slate">Loading recommendations…</p> : null}
       {current ? (

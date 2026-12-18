@@ -581,6 +581,13 @@ class Engine:
                               (state, g["id"], m["name"]))
 
     # --- machines -----------------------------------------------------------
+    def _worker_executor(self, machine, runner_cfg, *, launching=False):
+        from . import live
+        executor = executor_for(machine, runner_cfg, self.run)
+        if isinstance(executor, Executor):
+            executor.docker_binding = live.worker_binding(self.db, machine["name"], launching=launching)
+        return executor
+
     def reconcile_machines(self):
         # Health settings are read once per pass, so a change applies on the next pass without a restart.
         table = health.stored(self.db)
@@ -597,9 +604,9 @@ class Engine:
                 "SELECT 1 FROM runners WHERE machine=? AND state!='gone'", (m["name"],)
             ):
                 m["container_runtime"] = "docker"
-            ex = executor_for(m, self.cfg["runner"], self.run)
             failure = "Worker runtime or SSH probe failed"
             try:
+                ex = self._worker_executor(m, self.cfg["runner"])
                 ok, detail = ex.ping()
                 if not ok:
                     if isinstance(ex, Executor) and detail != "Container engine unavailable":
@@ -909,7 +916,7 @@ class Engine:
                 # The executor is never called: keep the slot for cleanup, but this row cannot produce a runner.
                 self._mark_never_launched(name)
                 return False
-            executor = executor_for(m, runner_cfg, self.run)
+            executor = self._worker_executor(m, runner_cfg, launching=True)
             if isinstance(executor, Executor):
                 # The worker-side watchdog watches for a late container as long as the controller's launch window.
                 executor.late_create_s = self._launch_settle_s()
@@ -1230,7 +1237,7 @@ class Engine:
             listed = reads[machine["name"]]
         else:
             try:
-                listed = executor_for(machine, self.cfg["runner"], self.run).list()
+                listed = self._worker_executor(machine, self.cfg["runner"]).list()
             except (RuntimeError, ValueError, TimeoutError, OSError):
                 listed = None
             if reads is not None:
@@ -1274,7 +1281,7 @@ class Engine:
         """
         repo = r["repo"]
         owner = repo.split("/")[0] if repo else None
-        executor = executor_for(m, self.cfg["runner"], self.run)
+        executor = self._worker_executor(m, self.cfg["runner"])
         self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (r["name"],))
         def allowed():
             return not self.draining.is_set() and (can_apply is None or can_apply())
@@ -1537,6 +1544,65 @@ class Engine:
         self.db.resolve_alert("stuck-runner", r["name"])
         return None
 
+    def retire_runner(self, name, worker, confirmation):
+        """Release one local reservation after permanent Docker daemon loss. Never contact a replacement."""
+        from . import live
+
+        if confirmation != f"DAEMON DESTROYED {worker} RETIRE {name}":
+            return "confirm permanent daemon destruction and the exact worker and runner names"
+
+        def parked():
+            return (self.db.get("apply") == "0" and self.db.get(live.INTENT) == intent
+                    and not live.pending_approval(self.db)
+                    and self.db.one("SELECT 1 FROM machines WHERE name=? AND enabled=0 AND kind!=?"
+                                    " AND container_runtime IN ('','docker')", (worker, kubernetes.KIND)))
+
+        with self.db.operation("dispatch"):
+            intent = self.db.get(live.INTENT, "")
+            if not intent.startswith("dry:") or not parked():
+                return "select mode dry and drain the Docker worker first"
+            row = self.db.one("SELECT * FROM runners WHERE name=? AND machine=? AND state!='gone'", (name, worker))
+            if not row:
+                return "no matching tracked runner on this worker"
+            if launch_pending(name) or self._client_elsewhere(name) or self._launch_settling(name):
+                return "launch is still pending or settling, keep the reservation and retry later"
+            repo = row["repo"]
+            if repo:
+                stored = self.db.one("SELECT github_id,owner FROM repos WHERE full_name=?", (repo,))
+                if not stored or not stored["github_id"]:
+                    return "cannot verify the original repository identity"
+                owner = stored["owner"]
+                try:
+                    self.gh.require_private_repo(owner, repo, stored["github_id"])
+                    for runner in self.gh.runners(owner, repo):
+                        if not runner.get("name") or type(runner.get("id")) is not int:
+                            return "incomplete GitHub runner inventory"
+                        if runner["name"] == name or runner["id"] == row["runner_id"]:
+                            return "remove the matching GitHub registration first"
+                    for job in self.db.q("SELECT id FROM jobs WHERE repo=? AND runner_name=? AND status!='completed'",
+                                         (repo, name)):
+                        _, data = self.gh.request(owner, "GET", f"/repos/{repo}/actions/jobs/{job['id']}")
+                        if not isinstance(data, dict) or data.get("id") != job["id"] or data.get("status") != "completed":
+                            return "wait for the assigned GitHub job to finish"
+                except (GHError, TimeoutError, OSError):
+                    return "cannot verify GitHub cleanup, reservation retained"
+            elif row["state"] != "orphan" or row["runner_id"] is not None:
+                return "cannot identify the runner's repository"
+            # Do not hold the mode lock across GitHub reads. An intervening mode change voids the check.
+            with self.db.operation("mode", blocking=False) as locked:
+                if not locked or not parked():
+                    return "mode or worker changed during verification, retry"
+                self.db.atomic([
+                    ("UPDATE runners SET state='gone', ended_at=?, runner_id=NULL WHERE name=? AND machine=?",
+                     (self.now(), name, worker)),
+                    ("INSERT INTO decisions(ts,owner,repo,target,reason,applied) VALUES(?,?,?,?,?,1)",
+                     (self.now(), repo.split("/")[0] if repo else "", repo or "", "retire",
+                      f"operator confirmed daemon destruction on {worker} and retired {name}")),
+                ])
+            for kind in ("cleanup-failed", "job-deadline", "stuck-runner"):
+                self.db.resolve_alert(kind, name)
+            return None
+
     def unblock(self, name, force=False):
         """Operator unblock of one runner. Refuses a runner that is not classified stuck unless forced, and refuses
         in dry run: removing a container and deregistering a runner are writes that dry run does not make."""
@@ -1640,10 +1706,13 @@ class Engine:
             where, args = " AND u.owner=?", args + (owner,)
         # Only private repositories the controller tracks; the ledger never stores public ones, but check again.
         rows = self.db.q(f"""SELECT u.owner, u.repo, u.workflow, u.job_name, u.kind, u.minutes,
-                                    u.timing_runner, u.run_seconds, u.queue_seconds FROM usage_jobs u
-                             JOIN repos r ON r.full_name=u.repo AND r.owner=u.owner AND r.private=1
+                                    u.timing_runner, u.run_seconds, u.queue_seconds, u.completed_at, runner.machine
+                             FROM usage_jobs u
+                             JOIN repos r ON r.full_name=u.repo AND r.owner=u.owner AND r.private=1 AND r.accessible=1
+                             LEFT JOIN jobs j ON j.id=u.job_id AND j.repo=u.repo AND u.kind='pool'
+                             LEFT JOIN runners runner ON runner.name=j.runner_name AND runner.repo=u.repo
                              WHERE u.completed_at>=? AND u.completed_at<=?{where}""", args)
-        owners = self.db.q("SELECT login, allowance_minutes, remaining FROM owners"
+        owners = self.db.q("SELECT login, allowance_minutes, remaining, ledger_synced_at FROM owners"
                            + (" WHERE login=?" if owner is not None else "") + " ORDER BY login",
                            (owner,) if owner is not None else ())
         rates_usd = usage.rates(usage_settings(self.cfg))
@@ -1664,7 +1733,8 @@ class Engine:
         if owner is not None:
             where, args = " AND u.owner=?", args + (owner,)
         rows = self.db.q(f"""SELECT u.repo, u.workflow, u.job_name, u.kind, u.minutes, u.run_seconds, u.queue_seconds
-                             FROM usage_jobs u JOIN repos r ON r.full_name=u.repo AND r.owner=u.owner AND r.private=1
+                             FROM usage_jobs u JOIN repos r ON r.full_name=u.repo AND r.owner=u.owner
+                                  AND r.private=1 AND r.accessible=1
                              WHERE u.completed_at>=? AND u.completed_at<=?{where}""", args)
         return recommend.compare(rows, usage.rates(usage_settings(self.cfg)), window={
             "start": start, "end": now, "days": opts["lookback_days"],
@@ -1790,10 +1860,16 @@ class Engine:
                          FROM owners ORDER BY login""")
         for owner in owners:
             try:
-                summary = self.router.ledger.summary(owner["login"])
+                repos = tuple(repo for repo, _ in self.router.ledger.scope(owner["login"]))
+                summary = self.router.ledger.summary(owner["login"], repos=repos)
+                comparison = self.comparison(owner["login"], days=0)["totals"]
+                summary["pool_saved_usd"] = comparison["saved_usd"]
             except ValueError:
                 summary = {}  # Invalid configured rates: show the totals as unavailable, keep the dashboard up.
-            for field in ("hosted_usd", "pool_minutes", "pool_saved_usd"):
+            # These totals come from completed jobs in accessible private repositories. They are
+            # distinct from `used`, which can come from account-level billing data.
+            for field in ("hosted_minutes", "hosted_jobs", "unknown_minutes", "hosted_usd",
+                          "pool_minutes", "pool_jobs", "pool_saved_usd"):
                 owner[field] = summary.get(field)
         return {
             "now": now, "live": self.db.is_live(), "version": "0.0.1", "health": self.health(),

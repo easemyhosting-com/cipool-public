@@ -195,6 +195,12 @@ def _iso(epoch):
 class FrozenHistory:
     version: str
     windows: dict[str, int]  # inclusive upper bounds starting at the month's lookback boundary
+    unknown_rechecked: set[str]
+
+    def marker(self, month):
+        # Older releases can rebuild windows without touching this column.
+        return json.dumps({"version": self.version, "month": int(month), "windows": self.windows,
+                           "repos": sorted(self.unknown_rechecked)})
 
 
 @dataclass
@@ -314,10 +320,11 @@ class Ledger:
     def _load_frozen(self, owner, month, cutoff, start, freeze_through):
         self.db.x("""INSERT INTO usage_frozen_history(owner,month) VALUES(?,?)
                      ON CONFLICT(owner) DO UPDATE SET month=excluded.month,version=excluded.version,
-                       scan_cutoff=excluded.scan_cutoff,windows=excluded.windows
+                       scan_cutoff=excluded.scan_cutoff,windows=excluded.windows,
+                       unknown_rechecked='[]'
                      WHERE usage_frozen_history.month<>excluded.month OR usage_frozen_history.scan_cutoff>?""",
                   (owner, month, cutoff))
-        row = self.db.one("SELECT version,windows FROM usage_frozen_history WHERE owner=? AND month=?",
+        row = self.db.one("SELECT version,month,windows,unknown_rechecked FROM usage_frozen_history WHERE owner=? AND month=?",
                           (owner, month))
         if row is None:
             return None
@@ -327,21 +334,43 @@ class Ledger:
             windows = None
         if isinstance(windows, dict) and all(type(end) is int and start <= end <= freeze_through
                                             and (end + 1) % DAY == 0 for end in windows.values()):
-            return FrozenHistory(row["version"], windows)
+            try:
+                marker = json.loads(row["unknown_rechecked"] or "null")
+            except (TypeError, ValueError):
+                marker = None
+            rechecked = set()
+            if (isinstance(marker, dict) and marker.get("version") == row["version"]
+                    and marker.get("month") == row["month"] and marker.get("windows") == windows
+                    and isinstance(marker.get("repos"), list)
+                    and all(isinstance(repo, str) for repo in marker["repos"])):
+                rechecked = set(marker["repos"])
+            return FrozenHistory(row["version"], windows, rechecked)
         # This is derived data. Drop a bad entry and collect from GitHub again.
         self.db.x("DELETE FROM usage_frozen_history WHERE owner=? AND version=?", (owner, row["version"]))
         return None
 
     def _save_frozen(self, owner, scan):
-        return self.db.x("""UPDATE usage_frozen_history SET windows=?,scan_cutoff=?
+        return self.db.x("""UPDATE usage_frozen_history SET windows=?,scan_cutoff=?,unknown_rechecked=?
                             WHERE owner=? AND version=?""",
-                         (json.dumps(scan.frozen.windows), scan.cutoff, owner, scan.frozen.version))
+                         (json.dumps(scan.frozen.windows), scan.cutoff, scan.frozen.marker(scan.month), owner,
+                          scan.frozen.version))
 
     def _scan(self, scope, owner, start, end, frozen, freeze_through):
         for repo, github_id in scope:
             if frozen is None or github_id is None or freeze_through < start:
                 yield from self._scan_window(owner, repo, start, end)
                 continue
+            frozen_through = frozen.windows.get(repo)
+            if repo not in frozen.unknown_rechecked and frozen_through is not None and self.db.one(
+                """SELECT 1 FROM usage_jobs WHERE owner=? AND repo=? AND completed_at>=?
+                   AND kind='unknown' AND minutes>0 LIMIT 1""", (owner, repo, month_start(end))
+            ):
+                # Older collectors could freeze a range containing jobs they had not classified.
+                frozen.windows.pop(repo)
+                frozen.unknown_rechecked.add(repo)
+                self.db.x("""UPDATE usage_frozen_history SET unknown_rechecked=?,windows=?
+                             WHERE owner=? AND version=?""",
+                          (frozen.marker(month_start(end)), json.dumps(frozen.windows), owner, frozen.version))
             verified_through = frozen.windows.get(repo, start - 1)
             if verified_through < freeze_through:
                 complete = yield from self._scan_window(owner, repo, verified_through + 1, freeze_through)
@@ -371,7 +400,7 @@ class Ledger:
         for run in runs:
             recorded = self.db.one("SELECT 1 FROM usage_runs WHERE run_id=? AND run_attempt=? AND repo=?",
                                    (run["id"], run["run_attempt"], repo))
-            if recorded and not self._jobs_need_backfill(repo, run["id"]):
+            if recorded and not self._jobs_need_backfill(owner, repo, run["id"]):
                 all_completed = all_completed and run["status"] == "completed"
                 continue
             jobs = yield from self._pages(f"{base}/{run['id']}/jobs?filter=all", "jobs")
@@ -386,11 +415,11 @@ class Ledger:
                           (run["id"], repo))
         return all_completed
 
-    def _jobs_need_backfill(self, repo, run_id):
+    def _jobs_need_backfill(self, owner, repo, run_id):
         """Fetch older records again within the current billing month and the usual request budget."""
-        return self.db.one("""SELECT 1 FROM usage_jobs WHERE run_id=? AND repo=?
-                              AND (workflow IS NULL OR timing_runner IS NULL)
-                              AND completed_at>=? LIMIT 1""", (run_id, repo, month_start(self.now()))) is not None
+        return self.db.one("""SELECT 1 FROM usage_jobs WHERE owner=? AND repo=? AND run_id=? AND completed_at>=?
+                              AND (workflow IS NULL OR timing_runner IS NULL OR (kind='unknown' AND minutes>0))
+                              LIMIT 1""", (owner, repo, run_id, month_start(self.now()))) is not None
 
     @staticmethod
     def _pages(path, key, limit=None):
@@ -454,7 +483,9 @@ class Ledger:
                            workflow=COALESCE(usage_jobs.workflow,excluded.workflow),
                            job_name=COALESCE(usage_jobs.job_name,excluded.job_name),
                            labels=COALESCE(usage_jobs.labels,excluded.labels),
-                           timing_runner=COALESCE(NULLIF(usage_jobs.timing_runner,''),excluded.timing_runner),
+                           timing_runner=CASE WHEN usage_jobs.timing_runner='unknown'
+                             THEN COALESCE(NULLIF(excluded.timing_runner,''),usage_jobs.timing_runner)
+                             ELSE COALESCE(NULLIF(usage_jobs.timing_runner,''),excluded.timing_runner) END,
                            run_seconds=COALESCE(usage_jobs.run_seconds,excluded.run_seconds),
                            queue_seconds=COALESCE(usage_jobs.queue_seconds,excluded.queue_seconds)
                          WHERE usage_jobs.owner=excluded.owner AND usage_jobs.run_id=excluded.run_id""",

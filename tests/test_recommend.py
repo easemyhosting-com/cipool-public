@@ -43,8 +43,22 @@ class Pure(unittest.TestCase):
                 row(5)]
         timing = by_job(recommend.recommend(rows, OPTS, RATES))["lint"]["timing"]
         self.assertEqual(timing["hosted"], {"samples": 2, "run_p50_seconds": 20, "run_p90_seconds": 28,
-                                          "queue_samples": 1, "queue_p50_seconds": 0, "queue_p90_seconds": 0})
+                                          "queue_samples": 1, "queue_p50_seconds": 0, "queue_p90_seconds": 0,
+                                          "run_max_seconds": 30, "near_runtime_limit": 0, "at_runtime_limit": 0})
         self.assertEqual(timing["self_hosted"]["run_p50_seconds"], 0)
+
+    def test_self_hosted_outlier_prevents_pool_recommendation_even_with_a_low_p90(self):
+        rows = [row(2) for _ in range(50)]
+        rows += [dict(row(minutes, kind="pool"), timing_runner="self_hosted", run_seconds=seconds)
+                 for minutes, seconds in ((32, 1919), (32, 1920), (40, 2399), (40, 2400), (41, 2410))]
+        result = by_job(recommend.recommend(rows, OPTS, RATES))["lint"]
+        self.assertEqual(result["timing"]["self_hosted"]["near_runtime_limit"], 2)
+        self.assertEqual(result["timing"]["self_hosted"]["at_runtime_limit"], 2)
+        self.assertEqual(result["timing"]["self_hosted"]["run_max_seconds"], 2410)
+        self.assertEqual(result["p90_minutes"], 2)
+        self.assertEqual(result["recommendation"], "keep_hosted")
+        self.assertIn("40-minute", result["reason"])
+        self.assertEqual(result["saved_minutes"], 0)
 
     def test_threshold_is_inclusive_on_p90(self):
         rows = [row(15, job_name="edge") for _ in range(3)] + [row(16, job_name="over") for _ in range(3)]
@@ -120,8 +134,12 @@ class Pure(unittest.TestCase):
         owners = [{"login": "acme", "allowance_minutes": 2000, "remaining": 812.7},
                   {"login": "other", "allowance_minutes": 2000, "remaining": None}]
         result = recommend.recommend([], OPTS, RATES, owners=owners)
-        self.assertEqual(result["owners"], [{"owner": "acme", "allowance_minutes": 2000, "remaining_minutes": 812},
-                                            {"owner": "other", "allowance_minutes": 2000, "remaining_minutes": None}])
+        self.assertEqual(result["owners"], [
+            {"owner": "acme", "allowance_minutes": 2000, "remaining_minutes": 812,
+             "ledger_synced_at": None, "latest_timed_job_at": None},
+            {"owner": "other", "allowance_minutes": 2000, "remaining_minutes": None,
+             "ledger_synced_at": None, "latest_timed_job_at": None},
+        ])
 
     def test_settings_validation(self):
         self.assertEqual(OPTS, {"max_pool_minutes": 15, "min_runs": 3, "lookback_days": 0})
@@ -165,6 +183,26 @@ class EngineQuery(unittest.TestCase):
         self.assertEqual([o["owner"] for o in only["owners"]], ["alice"])
         self.assertEqual(self.e.recommendations(days=30)["recommendations"][0]["runs"], 4)
 
+    def test_fresh_measured_job_is_visible_without_a_verified_usage_scan(self):
+        store(self.db, 1, 2)
+        store(self.db, 2, 2, completed=START + 7200)
+        self.db.x("UPDATE usage_jobs SET timing_runner='hosted', run_seconds=60 WHERE job_id=1")
+        owner = self.e.recommendations("alice")["owners"][0]
+        self.assertEqual(owner["latest_timed_job_at"], START + 3600)
+        self.assertIsNone(owner["ledger_synced_at"])
+
+    def test_worker_timing_uses_only_a_matching_cipool_runner_record(self):
+        store(self.db, 1, 36, kind="pool")
+        store(self.db, 2, 28, kind="pool")
+        self.db.x("UPDATE usage_jobs SET timing_runner='self_hosted', run_seconds=minutes*60")
+        self.db.x("INSERT INTO jobs(id,repo,runner_name) VALUES(1,'alice/api','cipool-1'),(2,'alice/api','cipool-2')")
+        self.db.x("""INSERT INTO runners(name,machine,repo,state)
+                     VALUES('cipool-1','worker-a','alice/api','gone'),('cipool-2','other-worker','bob/app','gone')""")
+        result = by_job(self.e.recommendations("alice"))["lint"]
+        self.assertEqual(result["timing"]["self_hosted"]["samples"], 2)
+        self.assertEqual([(r["worker"], r["samples"], r["run_max_seconds"]) for r in result["pool_workers"]],
+                         [("worker-a", 1, 2160)])
+
     def test_rejects_bad_days_and_writes_nothing(self):
         with self.assertRaises(ValueError):
             self.e.recommendations(days=-1)
@@ -172,6 +210,18 @@ class EngineQuery(unittest.TestCase):
         store(self.db, 1, 2)
         self.e.recommendations()
         self.assertEqual(before, (self.db.q("SELECT * FROM repos ORDER BY full_name"), self.db.q("SELECT * FROM settings")))
+
+    def test_snapshot_uses_hosted_median_and_excludes_inaccessible_repo(self):
+        store(self.db, 1, 3)
+        store(self.db, 2, 20, kind="pool")
+        add_repo(self.db, "alice/old")
+        self.db.x("UPDATE repos SET accessible=0 WHERE full_name='alice/old'")
+        store(self.db, 3, 40, repo="alice/old", kind="pool")
+        self.db.x("UPDATE usage_jobs SET run_seconds=125 WHERE job_id=1")
+        owner = next(o for o in self.e.snapshot()["owners"] if o["login"] == "alice")
+        self.assertEqual(owner["pool_minutes"], 20)
+        self.assertEqual(owner["pool_saved_usd"], 0.02)
+        self.assertEqual(self.e.comparison("alice", days=0)["totals"]["pool_runs"], 1)
 
     def test_bad_recommend_config_fails_at_startup(self):
         from test_cipool import make_engine

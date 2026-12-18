@@ -118,7 +118,12 @@ export const OwnerSchema = z.object({
   estimate_used: z.number().nullable(),
   coverage: z.number().nullable(),
   hosted_usd: z.number().nullable(),
+  hosted_minutes: z.number().nullable().default(null),
+  hosted_jobs: z.number().int().nullable().default(null),
+  unknown_minutes: z.number().nullable().default(null),
+  ledger_synced_at: time,
   pool_minutes: z.number().nullable().transform((v) => v ?? 0),
+  pool_jobs: z.number().int().nullable().default(null),
   pool_saved_usd: z.number().nullable().transform((v) => v ?? 0),
   account_type: z.string().nullish().transform((v) => (v === "organization" ? ("organization" as const) : ("user" as const))),
   // Routing settings and the latest usage read. Older controllers omit some of these.
@@ -367,6 +372,9 @@ const JobTimingSchema = z.object({
   queue_samples: z.number().int(),
   queue_p50_seconds: z.number().nullable(),
   queue_p90_seconds: z.number().nullable(),
+  run_max_seconds: z.number().optional(),
+  near_runtime_limit: z.number().int().optional(),
+  at_runtime_limit: z.number().int().optional(),
 });
 
 export const RecommendationSchema = z.object({
@@ -383,6 +391,7 @@ export const RecommendationSchema = z.object({
     self_hosted: JobTimingSchema.optional(),
     unknown: JobTimingSchema.optional(),
   }).default({}),
+  pool_workers: z.array(JobTimingSchema.extend({ worker: z.string() })).default([]),
   kinds: z.array(z.string()),
   recommendation: VerdictSchema,
   reason: z.string(),
@@ -400,7 +409,36 @@ export const RecommendationsSchema = z.object({
     unattributed_jobs: z.number().int(),
     unattributed_minutes: z.number(),
   }),
-  owners: z.array(z.object({ owner: z.string(), allowance_minutes: z.number(), remaining_minutes: z.number().nullable() })),
+  owners: z.array(z.object({
+    owner: z.string(),
+    allowance_minutes: z.number(),
+    remaining_minutes: z.number().nullable(),
+    ledger_synced_at: z.number().nullable().optional(),
+    latest_timed_job_at: z.number().nullable().optional(),
+  })),
+});
+
+const ComparisonSideSchema = z.object({
+  runs: z.number().int(),
+  run_p50_seconds: z.number().nullable(),
+});
+export const ComparisonSchema = z.object({
+  jobs: z.array(z.object({
+    repo: z.string(),
+    workflow: z.string(),
+    job: z.string(),
+    hosted: ComparisonSideSchema,
+    pool: ComparisonSideSchema,
+    saving_basis: z.enum(["hosted median", "pool time"]).nullable(),
+    saved_minutes: z.number(),
+    saved_usd: z.number(),
+  })),
+  totals: z.object({
+    saved_minutes: z.number(),
+    saved_usd: z.number(),
+    pool_runs_priced_from_pool_time: z.number().int(),
+    extra_run_minutes: z.number().nullable(),
+  }),
 });
 
 export type ConnectorStatus = z.infer<typeof ConnectorStatusSchema>;

@@ -63,6 +63,33 @@ dry run and returns only when the scoped readiness report passes. If runners wer
 runners under the repository's **Settings** > **Actions** > **Runners** in GitHub. The runner rows stay in
 **Stopping** until the first reap after live mode returns; no new runner starts in dry run.
 
+### Recover after permanent Docker daemon loss
+
+If the approved daemon was destroyed, a replacement cannot prove that the old runner is gone. CIPool refuses
+to transfer its reservation to another daemon. Restore the original daemon for ordinary cleanup whenever possible.
+A timeout, an empty replacement daemon or a changed Docker context is insufficient evidence of destruction.
+
+1. Confirm with the host operator that the old daemon, containers and data store are permanently gone and
+   cannot restart. Check that assigned jobs have ended and remove the matching registration in GitHub.
+2. Explicitly choose dry mode to cancel pending live retries. Drain the affected worker. Match the exact
+   runner and worker names to the tracked reservation in the dashboard.
+3. For each affected reservation, substitute the same two names in the arguments and confirmation below.
+
+```sh
+cipool mode dry
+cipool machine WORKER --disable
+cipool retire-runner RUNNER --worker WORKER --confirm 'DAEMON DESTROYED WORKER RETIRE RUNNER'
+```
+
+CIPool checks for outstanding launch clients and launch windows. For a repository runner it verifies the private
+repository ID and registration absence, then checks GitHub for completion of locally unfinished jobs. Missing
+evidence keeps the reservation. An orphan with no repository or registration ID relies on the operator's
+destruction confirmation alone for external cleanup. The command marks the local reservation gone and records
+a decision. It sends no worker commands or GitHub writes. The worker remains drained and the controller stays dry.
+
+Verify the replacement worker's identity, access and isolation before re-enabling it in dry mode. Run full
+readiness and obtain fresh owner approval before returning to live. This recovery path has simulated coverage only.
+
 ## Roll back a repository
 
 ```sh

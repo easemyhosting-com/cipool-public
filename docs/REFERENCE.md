@@ -3,6 +3,30 @@
 Commands, configuration, files, behavior details and limitations. For a first run, start with the README's
 five-minute dry run or [Onboarding](ONBOARDING.md); for a task, pick a [guide](guides/index.md).
 
+## Workstation CLI access
+
+`cipool remote` runs the existing CLI on a controller over SSH or Kubernetes exec. It dispatches before local database setup,
+so the workstation does not need the controller database or start a local service. Put `--` before the controller command.
+
+```sh
+cipool remote --ssh ci-host --systemd -- status
+cipool remote --ssh custom-host -- status
+cipool remote --kube-context production -- status
+cipool remote --k3s k3s-host -- status
+```
+
+SSH uses batch authentication, a known host key, and the workstation's OpenSSH identity and proxy settings.
+For the shipped service, `--systemd` uses `sudo -n -H -u cipool` and `/usr/local/bin/cipool` with
+`CIPOOL_HOME=/var/lib/cipool`, `CIPOOL_APP_DIR=/var/lib/cipool/app` and `CIPOOL_TOKEN_DIR=/etc/cipool/tokens`.
+Plain `--ssh` uses the login's CLI and environment. Check the inventory before changing a custom installation.
+For a Docker Compose deployment, use the Compose helper
+shown in [Onboarding](ONBOARDING.md#1-deploy-the-controller) so commands run against the container's database and credentials.
+Kubernetes exec uses local credentials and the exact nonblank kubeconfig context supplied, including provider-generated ARNs. The K3s form uses SSH and runs
+`sudo -n k3s kubectl exec` on the selected host. Both exec paths default to `deployment/cipool` in namespace `cipool`
+and container `cipool`. Use `--pod` for a specific replica or `--namespace` and `--container` for custom names.
+The workstation forwards stdin, output and exit status. Commands that open a browser run on the controller.
+The controller must already have `cipool` installed, and requires the same operator permissions as a direct login.
+
 ## Requirements
 
 Python 3.11+ (standard library plus `prometheus-client` and OpenTelemetry packages for service metrics and traces).
@@ -86,6 +110,7 @@ Everything in the dashboard is also in the CLI:
 | `compare [--owner X] [--days N] [--all]` | Per job: hosted runs and median run time, pool runs and median run time, how much slower the pool is, and the hosted minutes and USD the pool saved (default: this month to date) |
 | `recommend [--owner X] [--days N]` | Advice only: which jobs are small enough for the pool, which should stay hosted, and the hosted minutes and USD moving them would save (default: this month to date) |
 | `health` | Read-only worker health: last heartbeat age, load, RAM, failed probes in the last hour, stuck runners and why |
+| `retire-runner RUNNER --worker WORKER --confirm PHRASE` | Retire one local reservation after [permanent Docker daemon loss](guides/rollback-and-drain.md#recover-after-permanent-docker-daemon-loss). Requires explicit dry mode, a drained worker and confirmation of destruction. |
 | `unblock RUNNER [--force]` | Remove a stuck runner's container and deregister it; refuses a runner not classified stuck unless `--force`, and refuses (keeping the slot) while the controller's launch client for that runner is still running. That refusal names the client's process group and refers to the identity checks in [DOCKER.md](DOCKER.md) before any signal; it prints no signal command, because the group number may have been reused by then. When the controller ends a hung client itself, it sends SIGTERM and then SIGKILL to the launch's process group, so a process that outlives SIGTERM is ended too, and the slot stays reserved for one more launch window. A client that exits on its own during the unblock is left alone, and its exit opens the window. While that window is open, reap passes keep the slot reserved. They leave a runner that has not come online or taken a job untouched, but can still deregister and stop one that was already seen online. After the window ends, reap retries cleanup on each pass and releases the slot only once it confirms the runner is gone from the worker runtime and from GitHub. While either is unreachable, the slot stays reserved |
 | `settings get\|set\|unset KEY [VALUE] [--machine NAME]` | Health settings (below); `--machine` reads or writes that worker's override |
 
@@ -155,14 +180,24 @@ the bootstrap setting cannot pass the check. With rootless mode verified, the re
 the Docker data filesystem and inspects the cached digest and runner-version label. These checks and the
 egress probe use the socket that passed the rootless check, so a Docker context change during the report
 cannot mix evidence from two daemons.
+
+A live approval records the verified socket and Docker daemon ID for each Docker worker. Launch, cleanup and
+`maintain` select that socket and check the Linux daemon ID and rootless status. Maintenance keeps this binding
+in dry mode while CIPool still tracks a runner on that worker. After drain in dry mode, maintenance uses the
+worker login's selected runtime so a replacement daemon can be prepared. A changed CLI context cannot redirect
+a launch. A restart that selects another daemon stays dry. Older Docker approvals lack identity evidence and
+need fresh owner confirmation. Before replacing a daemon, drain its runners and select dry mode. Then repeat
+readiness and obtain approval for the replacement. Kubernetes-only approvals retain their existing format.
+
 Use `--min-free-gib N` to set the disk threshold for this report. The default is 5 GiB.
 Tailscale-discovered workers require a version reported by the connected controller daemon.
 Check runner and Tailscale versions against their applicable support and advisory information.
 
 ### Worker egress probe
 
-Use `--probe-egress` to include worker checks and launch one throwaway container with the
-worker's cached digest-pinned runner image, configured Docker network and non-root user. It uses the image's
+With approved fixtures, `--probe-egress` checks disk space and attempts a pull of the pinned digest on
+the verified rootless Docker daemon. The pull may populate the worker's image cache. The egress check launches
+one throwaway container with that digest, the configured Docker network and the non-root runner user. It uses the image's
 bundled Node.js 24. The probe verifies TLS to `api.github.com:443` over IPv4 and attempts a TCP connection to
 each supplied fixture. The prohibited checks send no application data. The container removes itself on exit.
 
@@ -190,10 +225,10 @@ attempts and this public TLS endpoint. Check other ports, protocols and services
 
 The report includes each check's scope, source and observation time when available. Required failed, stale or
 unknown evidence makes it exit 1. Complete passing evidence exits 0. Use `--json` for automation. For Docker
-workers, fresh registry pull evidence is still unavailable, so their report remains incomplete even when the
-available checks pass; the Docker egress probe does not pull its image. For Kubernetes workers the probe pod uses
-`imagePullPolicy: Always`, so a passing `image_pull` shows the node fetched the digest from the registry. Neither
-probe registers a runner. The command makes no routing,
+workers, a successful bounded pull from the registry is required even if the digest is already cached.
+An incomplete pull leaves `image_pull` unknown. The Docker egress container uses the cached image. For
+Kubernetes workers the probe pod uses `imagePullPolicy: Always` to check the pinned digest. Both probes run
+without registering a runner. The command makes no routing,
 mode, permission or admission changes. See the [canary checklist](ROADMAP.md#phase-1--one-owner-approved-live-canary)
 for real worker verification and approval.
 
@@ -267,7 +302,7 @@ the separate [owner approval checklist](guides/going-live.md#before-you-start).
 With owner approval and all required checks passing, use
 `cipool mode live --confirm-live 'GO LIVE OWNER/CANARY WORKER'` or type the same phrase in Settings. The phrase
 lists every repository, then every worker, in configured order: `GO LIVE OWNER/A OWNER/B WORKER-A WORKER-B`.
-A single-repository `[readiness]` table keeps its earlier phrase and saved approval.
+A single-repository `[readiness]` table keeps its earlier phrase. Older Docker approvals require fresh confirmation.
 Both HTTP mode routes accept `{"live":true,"confirmation":"GO LIVE OWNER/CANARY WORKER"}` with the
 `X-CiPool: 1` header. HTTP 409 includes the readiness report if live mode is refused.
 Keep the scope and runner configuration identical in the CLI and running controller.
@@ -299,8 +334,10 @@ See [rollback](guides/rollback-and-drain.md#roll-back-a-repository) for restorin
    `["self-hosted","fleet"]`. It writes only when the value changes. Unreadable usage pauses variable writes and alerts after 3 failures.
    No pool machine online but minutes left: hosted. Nothing left and nothing online follows `pool_without_worker`
    (see [Routing settings](#routing-settings)): by default the pool anyway, with an alert.
-   **Usage ledger:** each cycle also records finished jobs in the account's private repos (installation token, Actions read),
-   rounds each job up to whole minutes, and prices it. While exact usage is readable, the ledger is calibrated against it.
+   **Usage ledger:** each cycle also records finished jobs in accessible private repos (installation token, Actions read),
+   rounds each job up to whole minutes, and prices it. The dashboard labels this private-repository job history separately
+   from account usage. Exact account billing excludes known public repositories when GitHub attributes an item to one; billing
+   items without repository attribution may still include public-repository usage. While exact usage is readable, the ledger is calibrated against it.
    If the exact reading later fails (expired or revoked token), routing continues on the calibrated estimate, as long as the
    ledger saw at least half of the real usage, and the usage alert says so. Accounts whose owners won't do the read-only
    sign-in can use `usage_mode = estimate`: routing uses the ledger plus a safety margin (25% by default) and never calls the
@@ -351,7 +388,8 @@ workflow and job and labels each group:
 - `pool`: every hosted run used a standard Linux runner (`ubuntu-*` or `ubuntu-slim`), there are at least
   `min_runs` runs, and the 90th-percentile duration is at most `max_pool_minutes`. The saving is that job's hosted
   Linux minutes in the window, weighted and priced like the ledger.
-- `keep_hosted`: Windows, macOS, Arm, larger or other unrecognized runners, or a p90 over the threshold.
+- `keep_hosted`: Windows, macOS, Arm, larger or other unrecognized runners, a p90 over the threshold,
+  or a measured self-hosted run of at least 40 minutes for an otherwise eligible candidate.
 - `already_pool`: every run used the pool. `insufficient_data`: too few runs.
 
 The window defaults to this month to date, since the hosted allowance resets monthly. Settings, all optional:
@@ -363,9 +401,14 @@ min_runs = 3
 lookback_days = 0       # 0 = month to date
 ```
 
-The dashboard's **Recommendations** screen shows the same data per account. This is advice only. CIPool never edits
-workflows or routing because of it; the owner changes `runs-on` (for
-example with `cipool workflow patch`). The ledger stores workflow and job names from this version on. Jobs recorded
+The dashboard's **Recommendations** screen and CLI show the longest measured run, the number between 32 and 40 minutes,
+and the number at or above 40 minutes for each runner type. The 40-minute planning limit leaves workflow timeouts and
+placement unchanged. Use the observations when reviewing compatible worker capacity or editing `runs-on`.
+Where the recorded job and its CIPool runner can be linked, the same statistics show how it performed on each worker.
+The worker rows cover only those linked samples.
+Timing requires a runner assignment and trustworthy start and end timestamps. Each account shows the latest measured
+completion in the selected window and the verified usage scan cutoff, which can be unknown even when timings exist.
+The ledger stores workflow and job names. Jobs recorded
 earlier are fetched once more on the next scan to fill in this month's names without counting their minutes twice;
 anything older shows only as "unattributed minutes". Verified with simulated job history only.
 
@@ -380,10 +423,10 @@ when the pool is slower. `extra_run_minutes` adds up how much longer the pool ru
 totals give pool runs, saved minutes and USD, and the extra run time. Other runner kinds (Windows, macOS, Arm) are
 left out, because a pool job replaces a standard Linux job.
 
-The account-level `pool_saved_usd` on the dashboard prices the pool's own billed minutes at the Linux rate, so it is
-an upper bound when the pool is slower than hosted runners; `compare` is the per-job estimate. Both read only jobs
-the ledger has recorded: a job GitHub reports as finishing before it started counts 0 minutes with no timing, and a
-finished job reported without an end time is collected again on a later scan.
+Overview uses the same month-to-date savings estimate. Open **Recommendations → Hosted versus pool** for the
+per-job comparison and the estimate basis. Both surfaces use jobs recorded in accessible private repositories.
+If GitHub reports a job as finishing before it started, CIPool counts zero minutes with no timing. It retries
+collection for a finished job reported without an end time.
 
 ## Worker health
 
@@ -483,6 +526,8 @@ private repositories when routing is disabled. With `self_hosted_counts_against_
 estimate count self-hosted minutes toward the allowance. The `apply_sku_multipliers` setting controls whether the
 billing response still needs weighting. The ledger always weights raw job durations. If a job with recorded runtime
 has an unrecognized runner label, the affected estimate is unavailable until the runner can be identified.
+The collector revisits older completed attempts with unclassified billable minutes for the current month,
+including in cached history. It updates the classification when GitHub supplies recognizable runner metadata.
 `ubuntu-slim` jobs are priced at their own rate. If GitHub reports an executed job without a start time, the
 collector reads that attempt again on later scans, and the estimate is unavailable until the duration is known.
 Rates in `[usage].rates_usd` must be non-negative numbers. Before writing a routing variable, the router confirms that

@@ -104,7 +104,7 @@ Apply the dedicated namespace, launcher Role, admission policy and egress. Verif
 3. Run the job. Watch registration, assignment, limits and cleanup. Drain mid-job and confirm the job finishes.
 4. Roll back (J-23).
 
-**Today:** *Simulated.* API, CLI and startup use the same decision. A scope may list several repositories; disabling a listed one keeps the approval for the rest ([onboarding skill](../skills/cipool-onboard-repo/SKILL.md)). On restart the service stays dry if the saved approval is missing, the scope changed, or any required check fails or is unknown. Settings shows how to configure `[readiness]` when a refusal has no repository or worker scope, alongside the failed checks. Docker workers have no fresh registry pull evidence yet, so they stay dry; Kubernetes workers get it from the readiness probe pod, verified on two real workers (2026-12-14) together with the App and repository checks. Several repositories in one scope and the automatic retry after a refused restart are simulated only.
+**Today:** *Simulated.* API, CLI and startup use the same decision. Docker launch, cleanup and maintenance use the approved socket and verify the rootless daemon identity. A replacement requires a new approval. A scope may list several repositories; disabling a listed one keeps the approval for the rest ([onboarding skill](https://github.com/easemyhosting-com/cipool-public/blob/main/skills/cipool-onboard-repo/SKILL.md)). On restart the service stays dry if the saved approval is missing, the scope changed, or any required check fails or is unknown. Settings shows how to configure `[readiness]` when a refusal has no repository or worker scope, alongside the failed checks. The Docker profile obtains registry evidence by pulling the configured digest on the verified rootless daemon (checked on a disposable local daemon). Kubernetes workers get it from the readiness probe pod, verified on two real workers (2026-12-14) together with the App and repository checks. Several repositories in one scope and the automatic retry after a refused restart are simulated only.
 **Complete when:** every item on the roadmap's canary checklist is recorded.
 **Epics:** F06, F07, F08, F10, F11, F13, F14
 
@@ -210,7 +210,7 @@ Inspect scheduler state after routing changes. Verify how a fresh run reads the 
 4. Decide what to do with jobs already queued.
 5. Uninstall removes the login, containers, network and rules.
 
-**Today:** *Partial and manual.* The late-write timing is unmeasured.
+**Today:** *Partial and manual.* The late-write timing is unmeasured. If a Docker daemon was permanently destroyed, follow [reservation retirement](guides/rollback-and-drain.md#recover-after-permanent-docker-daemon-loss) before approving a replacement. Tests simulate daemon loss and GitHub cleanup.
 **Complete when:** a new run uses hosted, the variable stays as intended, and old jobs are accounted for.
 **Epics:** F13, F16
 
@@ -305,7 +305,12 @@ An upgrade takes a consistent backup, migrates, and rolls back on failure. To mo
 
 ### J-34 · Check the fleet remotely (Operator)
 Open the dashboard from a phone through Tailscale Serve and the sign-in proxy. Data shows its age and the next action. A refresh keeps edits in progress.
-**Today:** *Partial.* Unauthenticated requests are rejected in a real deployment, but a full sign-in is unverified.
+From a workstation, follow [workstation setup](REFERENCE.md#workstation-cli-access) to use the controller CLI over SSH
+or Kubernetes exec. Use `--ssh HOST --systemd` with the shipped host unit. For Compose, run the CLI inside
+the controller container. Verify that `status` shows the expected inventory before making changes.
+In the dashboard, open **Recommendations → Hosted versus pool** to see job timings and the
+basis for the savings estimate shown on Overview.
+**Today:** *Partial.* Unauthenticated requests are rejected in a real deployment, but a full sign-in is unverified. Workstation command dispatch has simulated coverage. Native Windows and deployed service access remain unverified.
 **Complete when:** authentication is required, refresh preserves edits and errors show the next action on desktop and phone.
 **Epics:** F14, F01
 

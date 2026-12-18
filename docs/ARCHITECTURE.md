@@ -10,6 +10,7 @@ marked *planned* and tracked in the [roadmap](ROADMAP.md).
 ```mermaid
 flowchart LR
   owner([Owner's browser])
+  workstation([Workstation CLI])
   readiness[Operator CLI<br/>cipool readiness --configured / mode live]
   subgraph controller [Controller: one process, one SQLite replica]
     dash[Dashboard + JSON API<br/>loopback only]
@@ -42,6 +43,7 @@ flowchart LR
     cimage[cipool controller image<br/>optional, pinned by digest]
   end
   owner -- "SSH tunnel, or tailnet HTTPS + Google sign-in" --> dash
+  workstation -- "Existing SSH or Kubernetes exec access" --> readiness
   dash --> loops
   dash -- "Typed scope confirmation" --> gate
   readiness --> gate
@@ -54,7 +56,7 @@ flowchart LR
   loops -- "App user token (Plan: read): personal billing" --> api
   loops -- "App installation token (org Administration: read): org billing" --> api
   loops -- "tailscale status: peer discovery" --> ts
-  loops -- "SSH as cipool, container run/ps/rm" --> login
+  loops -- "SSH as cipool, run/ps/rm on approved Docker socket" --> login
   login --> runner
   gate -. "Local or strict SSH worker connection" .-> login
   login -. "Opt-in egress check" .-> probe
@@ -65,7 +67,7 @@ flowchart LR
   pod -. "opt-in: components/egress" .-> netpol
   netpol -. "DNS + HTTPS to public addresses" .-> actions
   vap -- "admits only pods with automount false and the default ServiceAccount" --> pod
-  image -. "docker pull (digest)" .-> login
+  image -. "docker pull (digest), including full readiness" .-> login
   cimage -. "docker pull (digest), instead of a local build" .-> controller
   runner -- "outbound HTTPS (direct when no firewall)" --> actions
   runner -. "opt-in: [runner] network" .-> fw
@@ -109,7 +111,11 @@ flowchart LR
   - Token files and `gh` logins are fallbacks.
 - **Workers.** Container workers run Docker or Podman under the worker login, locally or over SSH. An SSH worker
   can be a tailnet peer, a LAN host or a host declared in `[ssh_hosts]`. CIPool stores the selected CLI after a
-  successful probe and uses it consistently for runner lifecycle and maintenance.
+  successful probe and uses it consistently for runner lifecycle and maintenance. For Docker, live approval
+  binds the worker to the probed Unix socket and daemon ID. Runner launch, cleanup and maintenance select that socket and
+  verify the ID and rootless mode while live or tracking runners. The lifetime watchdog inherits the selected socket.
+  After permanent daemon loss, the CLI can retire one drained reservation in explicit dry mode using operator
+  confirmation and GitHub reads. It records that decision in SQLite without contacting a replacement daemon.
   - The bootstrap script creates a dedicated `cipool` login with Docker access and installs the controller's key
     with `restrict`, limited to tailnet addresses when the controller uses Tailscale.
   - Each job runs in a fresh, non-root, digest-pinned runner container that receives its JIT config on stdin and
@@ -272,6 +278,9 @@ sequenceDiagram
 
 - **Owner-controlled:** the controller host and its loopback interface, the private volume, worker hosts, and the
   GitHub accounts that installed the App.
+- **Workstation CLI.** The local client forwards arguments to the CLI installed on the controller using existing
+  OpenSSH or Kubernetes exec credentials. The installed CLI executes in the controller environment and uses its
+  state. Access is governed by the operator's existing host or cluster permissions.
 - **Untrusted input:** everything from the GitHub API (labels, names, events, billing JSON), workflow code in
   enabled repositories, tailnet peer names and hosts, and browser requests to the dashboard.
 - **Enforced in code:**

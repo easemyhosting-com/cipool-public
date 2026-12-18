@@ -34,7 +34,11 @@ Current limits:
 - **Live mode is gated.** It requires the approved private repositories, the approved workers (rootless Linux Docker
   or Kubernetes namespaces), fresh readiness evidence for every worker and explicit owner-approved confirmation.
   Kubernetes workers prove least-privilege access, Pod Security admission, an image pull and egress isolation from a
-  short probe pod; Docker workers still have no registry pull evidence. The Kubernetes profile passed on two real
+  short probe pod. The Docker profile checks the pinned image with a registry pull, tested on a disposable local daemon.
+  Launch, cleanup and maintenance use the approved Docker socket and recheck the rootless daemon ID while live.
+  [Recovery after daemon loss](docs/guides/rollback-and-drain.md#recover-after-permanent-docker-daemon-loss)
+  requires operator confirmation. These checks have simulated coverage.
+  The Kubernetes profile passed on two real
   K3s workers, which have run private ARM64 CI jobs live since 2026-12-14; an earlier canary also used one rootless
   Docker worker. Several repositories in one scope, and drain during an active job, still need end-to-end verification. [Live canary guide](docs/guides/going-live.md)
 - **Personal accounts and organizations.** Personal accounts are verified in dry run. Organization support is
@@ -206,8 +210,9 @@ components and trust boundaries, and [Reference](docs/REFERENCE.md#how-it-works)
 | [Roadmap](docs/ROADMAP.md) | Phase priorities and real-service acceptance gates |
 | [Feature catalog](docs/FEATURES.md) | Scoped work items and their acceptance criteria |
 
-See [skills/](skills/) for CIPool dashboard, HTTP API and CLI operations, for onboarding a project and switching it
-between the pool and hosted runners, and for attaching Playwright CLI to a signed-in browser.
+Use the [CIPool repository onboarding skill](skills/cipool-onboard-repo/SKILL.md) to enable another project and switch
+it between the pool and hosted runners. [Other skills](skills/) cover dashboard and API operations and Playwright CLI
+attachment to a signed-in browser.
 
 ## Contributing and security
 

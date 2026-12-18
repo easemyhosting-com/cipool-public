@@ -128,7 +128,7 @@ function AccountSection({ owner, state, action, device, startSignIn }: {
       <div className="flex flex-col gap-1.5">
         <div className="flex flex-wrap items-baseline gap-x-2 text-[13px]">
           <span className="tabular font-mono text-[15px] font-medium">{minutes(owner.used)}</span>
-          <span className="text-slate">of {minutes(owner.allowance_minutes)} min used ·</span>
+          <span className="text-slate">of {minutes(owner.allowance_minutes)} min account usage ·</span>
           <span className={`tabular font-mono ${near ? "text-warn" : ""}`}>{minutes(owner.remaining)}</span>
           <span className={near ? "text-warn" : "text-slate"}>min left{near ? " · at or below reserve" : ""}</span>
         </div>
@@ -138,6 +138,27 @@ function AccountSection({ owner, state, action, device, startSignIn }: {
             <div className={`h-full rounded-full ${near ? "bg-orange" : "bg-green"}`} style={{ width: `${fraction * 100}%` }} />
           </div>
         ) : null}
+        <p className="text-[12px] leading-5 text-slate">
+          {owner.usage_source === "estimated"
+            ? "Account usage is estimated from the private repository job history CIPool can see."
+            : owner.usage_source === "exact"
+              ? "Account usage comes from GitHub billing; public repositories are excluded when identifiable, but some billing items may not name a repository."
+              : "No current account usage reading is available."}
+        </p>
+      </div>
+
+      <div className="flex flex-wrap items-baseline gap-x-5 gap-y-1 text-[13px] text-slate" aria-label="Private repository job history this month">
+        <span className="font-medium text-ink">Private repo job history this month:</span>
+        {owner.hosted_jobs === null || (owner.ledger_synced_at === null &&
+          !owner.hosted_jobs && !owner.pool_jobs && !owner.unknown_minutes)
+          ? <span>No collected totals yet</span>
+          : <>
+            <span><span className="font-mono">{minutes(owner.hosted_minutes)}</span> weighted hosted min across {minutes(owner.hosted_jobs)} jobs</span>
+            <span><span className="font-mono">{minutes(owner.pool_minutes)}</span> min on pool across {minutes(owner.pool_jobs)} jobs</span>
+            {owner.unknown_minutes ? <span>{minutes(owner.unknown_minutes)} min on unclassified runners</span> : null}
+            {owner.ledger_synced_at === null ? <span>Collection coverage is unverified.</span> : null}
+          </>}
+        <span>Completed jobs from accessible private repos; totals can lag collection.</span>
       </div>
 
       <dl className="grid grid-cols-2 gap-x-6 gap-y-2.5 sm:grid-cols-5">

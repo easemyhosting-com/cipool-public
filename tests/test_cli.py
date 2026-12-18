@@ -17,7 +17,7 @@ LIVE_CONFIG = GOOD_RUNNER + (
     '\n[readiness]\nrepository = "acct-one/app"\nworker = "worker-a"\n'
     'egress_targets = ["lan=192.0.2.11:443"]\n'
 )
-PASSING = {"checks": [readiness.result("synthetic", "controller", "pass", "simulation", "Verified.")]}
+PASSING = {"docker_binding": ["unix:///run/docker.sock", "fixture"], "checks": [readiness.result("synthetic", "controller", "pass", "simulation", "Verified.")]}
 
 HUB = '[fleethub]\nurl = "https://fleethub.example"\n[fleethub.machines]\nworker-a = "res_synthetic01"\n'
 
@@ -731,6 +731,13 @@ class WorkflowTests(CLITestCase):
 class MaintainTests(CLITestCase):
     ROWS = [{"machine": "worker-a", "disk": "40% used", "docker": "3 images", "actions": ["pulled image", "pruned 2GB"]}]
 
+    def test_retire_runner_forwards_confirmation(self):
+        phrase = "DAEMON DESTROYED box RETIRE cipool-test"
+        with mock.patch.object(Engine, "retire_runner", return_value=None) as retire:
+            _, out, _ = self.run_cli("retire-runner", "cipool-test", "--worker", "box", "--confirm", phrase)
+        retire.assert_called_once_with("cipool-test", "box", phrase)
+        self.assertIn("retired local reservation", out)
+
     def test_maintain_report_only(self):
         with mock.patch.object(cli.maint, "maintain", return_value=self.ROWS) as m:
             _, out, _ = self.run_cli("maintain", "--machine", "worker-a")
@@ -919,10 +926,12 @@ class EntryPointTests(CLITestCase):
         self.assertEqual((seen["cfg"]["main_account"], seen["cfg"]["loop_interval_s"]), ("acct-main", 20))
 
     def test_package_main_invokes_cli_main(self):
-        with mock.patch.object(cli, "main") as m:
+        with mock.patch.object(cli, "main", return_value=7) as m, mock.patch.object(sys, "argv", ["cipool", "status"]):
             sys.modules.pop("cipool.__main__", None)
-            runpy.run_module("cipool", run_name="__main__")
-        m.assert_called_once_with()
+            with self.assertRaises(SystemExit) as exit_status:
+                runpy.run_module("cipool", run_name="__main__")
+        m.assert_called_once_with(["status"])
+        self.assertEqual(exit_status.exception.code, 7)
 
     def test_cli_module_runs_as_script(self):
         argv = ["cipool", "--db", self.db_path, "--config", self.cfg_path, "mode", "dry"]

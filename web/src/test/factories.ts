@@ -3,7 +3,9 @@ import type { Job, Machine, Owner, Repo } from "@/lib/types";
 
 export const owner = (over: Partial<Owner> = {}): Owner => ({
   login: "acme", enabled: 1, allowance_minutes: 2000, reserve_minutes: 200, token_ok: 1, last_target: "", used: 500, remaining: 1500,
-  usage_mode: "auto", usage_source: "exact", estimate_used: null, coverage: null, hosted_usd: null, pool_minutes: 0, pool_saved_usd: 0,
+  usage_mode: "auto", usage_source: "exact", estimate_used: null, coverage: null, hosted_usd: null,
+  hosted_minutes: null, hosted_jobs: null, unknown_minutes: null, ledger_synced_at: null,
+  pool_minutes: 0, pool_jobs: null, pool_saved_usd: 0,
   account_type: "user", hysteresis_minutes: 100, reserve: 200, checked_at: 1000, fail_count: 0, billing_note: "", token_note: "",
   token_kind: "app", ...over,
 });
