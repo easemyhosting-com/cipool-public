@@ -4,6 +4,17 @@
 
 Use J-01 to J-03 and J-07 for first run, J-08 for the canary, and J-21/J-23 for exit and rollback. The remaining IDs are scenarios to test when their parent feature is scheduled.
 
+## v1.0 acceptance paths
+
+For the [release gates](RELEASING.md), follow these paths and record only the outcomes required by each gate.
+The longer journeys also describe future automation.
+
+- **Admission and isolation:** J-01–J-03, J-06–J-08, J-24–J-26, J-29–J-30. Verify both worker profiles and the GitHub trust boundary.
+- **Scheduling and recovery:** J-10–J-13, J-16–J-23, J-31. Follow a job from placement through cleanup and an independent hosted recovery.
+- **Usage and savings:** J-11–J-15. Compare the same accounts and time window through rollover.
+- **Installation and recovery:** J-27–J-28, J-33, J-38. Have another operator reproduce setup and restore privately.
+- **Reproducible release:** J-32, J-38–J-39. Verify the release digest and the documented installation path.
+
 ## The problem
 
 GitHub charges eligible CI compute against the account’s included allowance. An operator may prefer to use that allowance first, then supply approved capacity for trusted private workflows. Track budget, future routing and already queued jobs separately.
@@ -298,8 +309,8 @@ CI opens a rebuild PR. The controller warns before the pinned runner falls behin
 **Epics:** F02
 
 ### J-33 · Upgrade or move the controller (Operator)
-An upgrade takes a consistent backup, migrates, and rolls back on failure. To move hosts, restore into a clean controller in dry run, re-seed credentials from their protected source, run `doctor`, then opt workers and repositories back in.
-**Today:** *Partial.* One disposable Compose migration has been done.
+Follow the [restore drill](RELEASING.md#restore-drill). Select dry mode on the restored copy before starting the service. Check retained admissions, reconcile outstanding work and require fresh approval.
+**Today:** *Partial.* One disposable Compose migration has been done. Local SQLite tests cover clearing saved live approval and a pending retry on restore. Clean-host rollback remains open.
 **Complete when:** a disposable restore keeps intended policy without replaying stale changes.
 **Epics:** F16, F03
 
@@ -337,7 +348,7 @@ Drain the worker or stop new placements. Return repositories to hosted (J-21). V
 ## F. Community
 
 ### J-38 · An outside operator evaluates and adopts CIPool
-Read the support limits, try `cipool demo`, verify the release artifact, and follow J-01 with your own App and key. Record time and where setup stalled. With consent, report minutes moved, queue time and setup effort.
+Read the support limits, verify the release artifact, and follow J-01 with your own App and key. Record time and where setup stalled. With consent, report minutes moved, queue time and setup effort.
 **Today:** *Planned.* The five-minute path was checked on a local image only.
 **Complete when:** another operator reproduces the documented flow and the published artifact matches its build identity.
 **Epics:** F19, F02, F01

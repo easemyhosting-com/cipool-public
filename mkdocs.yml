@@ -70,4 +70,5 @@ nav:
       - Threat model: security/THREAT_MODEL.md
   - Planning:
       - Roadmap: ROADMAP.md
+      - v1.0 release checklist: RELEASING.md
       - Feature catalog: FEATURES.md

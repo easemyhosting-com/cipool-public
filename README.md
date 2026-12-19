@@ -6,6 +6,8 @@ it can reserve hosted minutes by starting a fresh runner per job on Docker, Podm
 
 **Documentation:** [CIPool docs](https://easemyhosting-com.github.io/cipool-public/)
 
+See the [v1.0 release checklist](docs/RELEASING.md) for supported targets and outstanding verification.
+
 **Start in dry run.** Connect GitHub, authorize usage reads, check a worker, review the workflow, and preview routing
 from the dashboard. Dry run reads GitHub and saves local settings. GitHub routing writes and runner starts
 require live mode.

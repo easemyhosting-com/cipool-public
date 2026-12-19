@@ -5,6 +5,21 @@
 - **Epics.** Use F01–F25 as stable outcome IDs.
 - **Child items.** Child IDs preserve the review backlog. Size and acceptance are provisional. Open issues only for agreed work in the current phase.
 
+## v1.0 scope
+
+Use the [five release gates](RELEASING.md) to decide what blocks v1.0. Each row selects outcomes
+from the catalog. An epic can retain follow-ups after its release requirement passes.
+
+| Gate | Catalog scope |
+| --- | --- |
+| 1. Admission and isolation | F01, F03–F06, F08–F12, F14, F17. Include the Kubernetes profile, scoped access, workflow review, runner identity and mutation evidence. |
+| 2. Scheduling and recovery | F07, F08, F13, F18. Verify shared slots, deadlines, offboarding and fallback with the current queue. |
+| 3. Usage and savings | F15. Reconcile observed usage and explain the estimate for the supported jobs. Forecasting and notifications can wait. |
+| 4. Installation and recovery | F01, F03, F12, F16, F19. One outside installation, restore, rollback and incident response. |
+| 5. Reproducible release | F02. Verify the exact published artifacts and installation instructions. |
+
+F20–F25 remain conditional. New adapters and reporting integrations must preserve standalone operation.
+
 ## How to read it
 
 - **Epic line:** kind · priority · phase · journeys. Kind is *fix* (a confirmed defect), *extend* (a working baseline exists), *verify* (prove the supported path on real services) or *explore* (needs evidence before any building).
@@ -215,7 +230,7 @@ The CLI reports scoped readiness evidence. Settings, the API, CLI and startup sh
 
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
-| CTL-04 | Pre-upgrade backup, migrations with rollback, scripted restore drill; keys excluded | P1 | M | NEW | Restore on a fresh host reproduces state |
+| CTL-04 | Pre-upgrade backup, migrations with rollback, scripted restore drill; keys excluded | P1 | M | PARTIAL | [Local rehearsal](RELEASING.md#restore-drill) covers saved approval and pending retry. Fresh-host restore and upgrade rollback remain open. |
 | CRED-04 | Rehearse incident recovery with approved per-repo restoration, drain/quarantine and credential revocation | P1 | M | NEW | Manual drill reports blocked repairs and accounts for active work. Consider command automation only after the drill |
 
 ---

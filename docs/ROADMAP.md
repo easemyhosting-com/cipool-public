@@ -4,6 +4,16 @@ Public source baseline `bbde15c`, checked 2026-12-15. Use [FEATURES.md](FEATURES
 
 **Commit IDs.** On 2026-12-15 `main`'s history was rewritten to remove personal addresses from commit metadata; file contents are unchanged. IDs cited here that were on `main` have been updated to the rewritten commits. IDs from review rounds on feature branches (for example `11e1a59`, `752216c`, `29b4be0`) were never on `main`; they no longer resolve and are kept only as labels for those rounds.
 
+## v1.0 acceptance
+
+The [release checklist](RELEASING.md) defines five proposed gates for the owner-operated release.
+All five remain open. Collect the billing month while preparing the worker and recovery drills.
+The [eight deployment checks](#deployment-verification-checklist) feed gates 1–3.
+Use the [restore drill](RELEASING.md#restore-drill) for gate 4. A local SQLite rehearsal verifies
+that explicitly selecting dry mode on a restored copy clears saved live intent and pending retries.
+Clean-host rollback and independent installation still need real evidence. Contributor tooling can
+continue independently of release acceptance.
+
 ## Product direction (decision recorded 2026-12-04)
 
 This plan is for one trusted operator running CIPool on their own authorized private repositories and workers. Keep the single Python controller, SQLite, polling, the authenticated loopback access boundary, explicit admission, and the Apache-2.0 core. GitHub assigns jobs to matching runners. Evaluate open core or a hosted multi-tenant controller separately after self-hosted acceptance, a successful outside-operator setup, threat-model decisions and a supported operating model.
@@ -146,7 +156,7 @@ The contributor pilots run alongside outstanding Phase 0 verification in separat
 - **Lint and static types.** Ruff lint and format checks and Pyright basic type checks cover `cipool/capacity.py` and `cipool/bootstrap.py`. Expand the scope as modules are ready. Use Pydantic at boundaries that need runtime validation.
 - **Documentation and release cadence.** Keep operator and contributor docs updated in the PR that changes the described behavior. Publish the current docs site after each merge to `main` and retain manual dispatch for recovery. Address security and critical fixes promptly; target a user-facing release about every 4–6 weeks only when a coherent release has passed its acceptance gates. Before release, update the changelog and notes; verify required checks, review, version/tag, artifact digest, provenance, SBOM, architecture and install smoke; confirm docs publication; and record simulated and real-service evidence separately. Keep docs unversioned until multiple supported versions justify versioned docs.
 
-The work is tracked as follow-up items in Linear. The public release checklist belongs in `docs/RELEASING.md`. Keep release operations gated on Phase 0 completion.
+The work is tracked as follow-up items in Linear. Use the [public release checklist](RELEASING.md). Keep release operations gated on Phase 0 completion.
 
 ## PR #52 review follow-up (2026-12-18)
 
