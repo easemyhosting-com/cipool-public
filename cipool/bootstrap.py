@@ -3,12 +3,18 @@
 The controller's SSH key comes from CIPOOL_SSH_IDENTITY (the container image sets it). Only the public half
 is read, and its comment is dropped so no host or user names travel into the script.
 """
-import ipaddress, os, re, subprocess
+
+import ipaddress
+import os
+import re
+import subprocess
 from importlib import resources
 
 SYSTEMS = ("linux", "macos")
 TAILNET_RANGES = "100.64.0.0/10,fd7a:115c:a1e0::/48"  # hygiene: allow (Tailscale's published address ranges)
-PUBKEY_RE = re.compile(r"(ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa) [A-Za-z0-9+/]+={0,3}")
+PUBKEY_RE = re.compile(
+    r"(ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa) [A-Za-z0-9+/]+={0,3}"
+)
 
 
 def controller_key_path(env=os.environ):
@@ -26,7 +32,12 @@ def controller_public_key(env=os.environ, run=subprocess.run):
             text = f.read()
     except (OSError, UnicodeDecodeError):
         try:
-            r = run(["ssh-keygen", "-y", "-f", path], capture_output=True, text=True, timeout=10)
+            r = run(
+                ["ssh-keygen", "-y", "-f", path],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
             text = r.stdout if r.returncode == 0 else None
         except (OSError, subprocess.TimeoutExpired):
             text = None
@@ -52,10 +63,15 @@ def render(system, public_key, source=""):
     if system not in SYSTEMS:
         raise ValueError(f"system must be one of {', '.join(SYSTEMS)}")
     if not public_key or not PUBKEY_RE.fullmatch(public_key):
-        raise ValueError("no controller SSH key: set CIPOOL_SSH_IDENTITY to the controller's private key path")
-    template = (resources.files(__package__) / "worker_bootstrap" / f"{system}.sh").read_text("utf-8")
-    return (template.replace("__CIPOOL_PUBKEY__", public_key)
-            .replace("__CIPOOL_ALLOW_FROM__", allow_from(source)))
+        raise ValueError(
+            "no controller SSH key: set CIPOOL_SSH_IDENTITY to the controller's private key path"
+        )
+    template = (
+        resources.files("cipool") / "worker_bootstrap" / f"{system}.sh"
+    ).read_text("utf-8")
+    return template.replace("__CIPOOL_PUBKEY__", public_key).replace(
+        "__CIPOOL_ALLOW_FROM__", allow_from(source)
+    )
 
 
 def default_source(on_tailnet):
