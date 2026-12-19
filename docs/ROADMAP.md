@@ -120,8 +120,8 @@ For the usage checks, align the account, accessible private repositories and col
 - **Ledger backfill.** Trace a completed job with initially unknown classification through a later GitHub
   metadata update and two scans. Verify the corrected category and minutes once, with no duplicate on the
   next scan. Record any remaining unknown minutes. If no qualifying job occurs, leave this check open.
-- **Dashboard parity.** Compare `cipool compare --owner OWNER` with that account's Overview for the current
-  month. Compare unfiltered `cipool compare` with Recommendations → Hosted versus pool for the same window.
+- **Dashboard parity.** Compare `cipool compare --owner OWNER --days 0` with that account's Overview for the current
+  month. Compare all accounts in `cipool compare --days 0` with Recommendations → Hosted versus pool for the same window.
   Check both a hosted median and an unmatched job priced from pool time, including the warning.
 - **Monthly reconciliation.** Retain the month-to-date comparison before rollover and record any gap to the
   end of the month. Reconcile a full month of job attempts and durations with GitHub usage and billing,
