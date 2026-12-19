@@ -94,6 +94,40 @@ The controller tests use SQLite with simulated GitHub, billing and worker respon
 | Ledger backfill | An unknown job crossing the month boundary gains a hosted label on rescan despite a completed-attempt marker. Compare with real job metadata. |
 | Savings | Overview and comparison agree after backfill, retaining pool-time pricing for the unmatched job. Verify a full month against billing and the deployed dashboard. |
 
+### Deployment verification checklist
+
+These checks remain open. Use the offline rehearsals above to prepare. Before a deployment check, record the
+controller version, UTC observation window, approved scope and expected result in a private operator log.
+Give each check a separate outcome (passed, failed, inconclusive or blocked) and record any missing evidence.
+Keep raw output and identifiers private. Publish only sanitized conclusions.
+
+Start in dry run. Confirm the deployed build supports the commands below. If access, readiness or a prerequisite
+is missing, record the blocker. Any live exercise requires explicit owner approval, the
+[canary prerequisites](guides/going-live.md) and a bounded [rollback plan](guides/rollback-and-drain.md).
+Use separate exercises for contention, restart and drain so their effects can be distinguished.
+
+| Check | Evidence to collect |
+| --- | --- |
+| Private fixture | Compare the remote revision and all matching workflows with the [reviewed fixture](guides/going-live.md#check-an-isolated-canary-fixture). Verify hosted dispatch first. During the approved canary, correlate GitHub assignment, start and completion with runner cleanup. |
+| Fair sharing | For equal-priority bursts from two approved repositories with both queues pending and two eligible one-slot workers, record queue, placement and GitHub assignment times. Each repository should get a runner before the first burst finishes. Distinguish controller placement from GitHub assignment. |
+| Busy restart | On an approved restart with a busy pod, capture the saved approval decision and readiness reasons. If quota leaves only unknown blockers, observe dry mode, job completion, pod cleanup and automatic return to live after fresh checks pass. Manual intervention leaves automatic recovery unverified. A failed required check must keep the controller dry. |
+| Active drain | Follow the [worker drain procedure](guides/rollback-and-drain.md#drain-a-worker). Correlate the drain time with the running job finishing, pod deletion and subsequent placement decisions. Confirm no new placements on the draining worker while eligible demand remains. |
+| Delayed write | Use only a disposable, owner-approved fixture. Follow the [rollback procedure](guides/rollback-and-drain.md#roll-back-a-repository) through restart and repeated read-back. Record any late change and the final stable value. Confirm a new hosted job separately from jobs already queued. If no late write occurred, leave that timing case open. |
+
+For the usage checks, align the account, accessible private repositories and collection cutoff. Keep the
+[comparison method](REFERENCE.md#what-the-pool-costs-in-time-and-saves-in-money) with the observations.
+
+- **Ledger backfill.** Trace a completed job with initially unknown classification through a later GitHub
+  metadata update and two scans. Verify the corrected category and minutes once, with no duplicate on the
+  next scan. Record any remaining unknown minutes. If no qualifying job occurs, leave this check open.
+- **Dashboard parity.** Compare `cipool compare --owner OWNER` with that account's Overview for the current
+  month. Compare unfiltered `cipool compare` with Recommendations → Hosted versus pool for the same window.
+  Check both a hosted median and an unmatched job priced from pool time, including the warning.
+- **Monthly reconciliation.** Retain the month-to-date comparison before rollover and record any gap to the
+  end of the month. Reconcile a full month of job attempts and durations with GitHub usage and billing,
+  accounting for rounding, included minutes and rates. Report discrepancies and uncovered intervals.
+  Estimated savings describe hypothetical hosted runs and cannot be read directly from an invoice.
+
 ## Phase 2 · Dependable everyday operation
 
 **Built, simulated only: several repositories under one live scope and fair slot sharing.** `[readiness] repositories` lists every pooled repository; dispatch interleaves repositories of the same priority. Still to verify on real services: two repositories queuing at once against two one-slot workers, with each getting a runner and neither waiting for the other's whole burst.
