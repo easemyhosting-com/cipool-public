@@ -257,8 +257,19 @@ egress_targets = [
 It also checks that the repository and its owner are enabled, the private repository is accessible and its
 workflow is marked trusted, the worker is enabled with slots and permits the repository, and other
 repositories and workers are disabled. Set `auto_enable_private = false`. The report changes no settings,
-admission or routing. For Docker workers, keep the controller in dry run while the required `image_pull` check has
-no evidence source.
+admission or routing. Keep the controller in dry run until every required check passes and the owner approves live use.
+
+For Docker workers, read the checks together in the same report. A single-worker probe can produce two `disk` rows.
+Check both, since the pull can consume space on the Docker data filesystem. The configured report combines repeated checks for the same scope and keeps the worst status.
+
+| Evidence | What to check before retrying |
+| --- | --- |
+| `image_pull` unknown, even with `image_cached` and `egress` passing | Check the rootless daemon, initial free space and digest pin first. If the 60-second pull timed out or failed, verify registry access as the worker login, including [private GHCR access](DOCKER.md#pulling-from-ghcr). |
+| `image_pull` passes but `image_cached` fails or is unknown | Verify that the exact digest is still present and readable on the same socket. |
+| `image_cached` passes but `image_version` is unknown | Check the verified image build for a valid `io.cipool.runner-version` label. A readable label alone cannot establish runner support. |
+
+Repeat the full probe after correcting the cause. Keep the observation time and check outcomes private.
+A cached image or an earlier successful pull cannot supply missing evidence for this run.
 
 The `kubernetes-namespace` profile uses the credential runners are launched with: the worker's kubeconfig, or the
 controller's ServiceAccount with `in_cluster = true`. All six checks are required: `worker_connection` (pod create

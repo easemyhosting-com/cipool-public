@@ -209,6 +209,42 @@ class ReadinessTests(unittest.TestCase):
         self.assertEqual(rows["image_pull"]["status"], "unknown")
         self.assertTrue(all("image pull" not in call.args[0][-1] for call in self.runtime.call_args_list))
 
+    def test_pull_timeout_and_recovery_require_fresh_cache_and_version_evidence(self):
+        targets = egress.targets_from_args(TARGET_ARGS)
+        pulls = []
+
+        def run(argv, **kwargs):
+            if "image pull" in argv[-1]:
+                pulls.append((argv[-1], kwargs["timeout"]))
+                if len(pulls) == 1:
+                    raise TimeoutError("private registry detail")
+                return process()
+            if "image inspect" in argv[-1]:
+                return inspection
+            if "run --rm" in argv[-1]:
+                return process(json.dumps({"ipv6": False, "outcomes": ["connected", *(["blocked"] * 5)]}))
+            return fake_runner(argv, **kwargs)
+
+        self.runtime.side_effect = run
+        valid = process("2.339.1\n")
+        cases = [
+            (valid, "unknown", "pass", "pass", False),
+            (process(err="No such image", code=1), "pass", "fail", "unknown", False),
+            (process("latest"), "pass", "pass", "unknown", False),
+            (valid, "pass", "pass", "pass", True),
+        ]
+        for attempt, (inspection, pull, cache, version, ready) in enumerate(cases, 1):
+            with self.subTest(attempt=attempt):
+                rows = self.report(egress_targets=targets, ready=ready)
+                self.assertEqual(len(pulls), attempt)
+                self.assertEqual(pulls[-1], (readiness.pinned_docker(SOCKET, "docker image pull --quiet -- " + IMAGE), 60))
+                self.assertEqual(rows["image_pull"]["status"], pull)
+                self.assertEqual(rows["image_pull"]["checked_at"], NOW)
+                self.assertEqual(rows["image_cached"]["status"], cache)
+                self.assertEqual(rows["image_version"]["status"], version)
+                self.assertEqual(rows["egress"]["status"], "pass")
+                self.assertNotIn("private registry detail", json.dumps(rows))
+
     def test_disk_headroom_is_checked_again_after_image_pull(self):
         targets = egress.targets_from_args(TARGET_ARGS)
         disk_reads = 0
