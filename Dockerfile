@@ -8,7 +8,7 @@ RUN --mount=type=cache,id=cipool-npm,target=/root/.npm,sharing=locked \
 COPY web/ ./
 RUN mkdir -p ../cipool && NEXT_TELEMETRY_DISABLED=1 npm run build
 
-FROM python:3.15-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c AS build
+FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc AS build
 WORKDIR /src
 COPY pyproject.toml LICENSE ./
 COPY cipool/ ./cipool/
@@ -19,7 +19,7 @@ RUN --mount=type=cache,id=cipool-pip,target=/root/.cache/pip,sharing=locked \
 # Tailscale CLI only. tailscaled runs in a sidecar (see deploy/docker/compose.yaml); cipool reads its socket.
 FROM tailscale/tailscale:v1.106.4@sha256:f35eb2bb8142b452a8f3bd04b163406200c3a28cb11437b539efdec9bad23a9c AS tailscale
 
-FROM python:3.15-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c AS kubectl
+FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc AS kubectl
 ARG TARGETARCH
 RUN <<'PYTHON'
 #!/usr/local/bin/python
@@ -46,7 +46,7 @@ with binary.open("rb") as downloaded:
 binary.chmod(0o755)
 PYTHON
 
-FROM python:3.15-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c
+FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates openssh-client openssl \
     && rm -rf /var/lib/apt/lists/* \
