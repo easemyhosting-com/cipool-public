@@ -259,7 +259,7 @@ The CLI reports scoped readiness evidence. Settings, the API, CLI and startup sh
 | RTE-06 | Per-job routing contract by labels or class | P1 | L | NEW | Two jobs in one workflow route differently, and unlabeled jobs stay hosted |
 | HW-04 | Schedules and home-machine guards (idle, AC power, temperature) where data exists | P2 | M | NEW | Outside its window a worker takes no new jobs |
 | HW-05 | Benchmark-scaled stuck and timeout thresholds | P2 | S | NEW | A slow, healthy job is not reaped |
-| HW-06 | Fair placement under contention, keeping priority, age and scopes | P2 | M | NEW | No account starves, and a maximum queue age holds |
+| HW-06 | Fair placement under contention, keeping priority, age and scopes | P2 | M | PARTIAL | Equal-priority repository sharing is simulated. Verify real contention. Cross-account starvation and maximum queue age remain open. |
 
 ### F19 · Organizations, deployment parity and outside operators
 *verify/extend · P1 · Phase 2 · J-09, J-38, J-39*

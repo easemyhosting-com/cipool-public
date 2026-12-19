@@ -83,7 +83,7 @@ The controller is operated by one trusted owner and does not provide tenant isol
 **Epics:** F04, F06, F08, F10, F12
 
 ### J-04 · Add a free Oracle Always Free instance (Operator)
-Follow the Oracle guide (arm64 shape, Tailscale). Bootstrap as in J-03. The capability report shows arm64, memory and disk. Jobs that assume x64 or `ubuntu-latest` tools are flagged, and the parity image is offered. The guide explains Oracle's idle-reclaim rule.
+Check [provider eligibility and costs](RELEASING.md#choosing-low-cost-capacity) before selecting an arm64 shape and private access path. Bootstrap as in J-03. The capability report shows arm64, memory and disk. Jobs that assume x64 or `ubuntu-latest` tools are flagged, and the parity image is offered. A provider-specific guide and parity image are planned.
 **Today:** *Planned.* Architecture labels work. Recommendations always mark arm64 as "keep hosted".
 **Complete when:** an arm64 worker runs a real approved job, and a reclaimed instance is detected and explained (J-19).
 **Epics:** F18, F02
@@ -152,7 +152,7 @@ Routing returns to hosted at rollover, and the ledger restarts.
 
 ### J-13 · A busy pool or an urgent repository (Operator)
 The queue shows each job's wait reason. Raise a repository's priority or give it a temporary boost, and see when the boost expires. Fair placement stops one account starving the others.
-**Today:** *Simulated.* Fairness beyond priority and age is planned.
+**Today:** *Simulated.* Equal-priority repositories share slots in the offline rehearsal. Validate real contention separately. [Stale queue records](ROADMAP.md#read-only-deployment-check-2026-12-19) can inflate displayed demand.
 **Complete when:** two approved accounts share the pool under contention, as the roadmap's Phase 2 requires.
 **Epics:** F18
 
@@ -164,7 +164,7 @@ Recommendations rank jobs by p90 minutes and use real worker capability. Waste f
 
 ### J-15 · Did pooling help? (Operator)
 See queue and run time on matched hosted and pool samples, and a monthly savings figure that states its assumptions: power, a possible self-hosted fee, and operator time.
-**Today:** *Partial.*
+**Today:** *Partial.* The estimate prices avoided hosted minutes. It excludes power and operator time. The [deployed API mismatch](ROADMAP.md#read-only-deployment-check-2026-12-19) and billing reconciliation remain open.
 **Complete when:** usage totals reconcile on the sample, and every claim states the sample size, rates and uncertainty.
 **Epics:** F15
 
@@ -355,7 +355,7 @@ Read the support limits, verify the release artifact, and follow J-01 with your 
 
 ### J-39 · A contributor fixes a bug or adds a backend
 Run the full suite without credentials or root, implement `WorkerBackend`, run the applicable tests and follow the current contribution policy. Security issues go through private disclosure.
-**Today:** *Partial.* The interface exists. There is no contract suite yet.
+**Today:** *Partial.* Interface tests check backend selection, method coverage and command injection through a test double. Each backend still needs runtime verification.
 **Complete when:** the contributor can run relevant offline tests and use the disclosure route without including live credentials.
 **Epics:** F02, F19
 

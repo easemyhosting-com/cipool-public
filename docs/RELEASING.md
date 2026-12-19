@@ -16,8 +16,8 @@ release. Other additions need a separate scope decision.
 | Gate | Required evidence for a pass | Current evidence and next action |
 | --- | --- | --- |
 | 1. Admission and isolation | On each profile verify billing and App scope, private state, authenticated remote access, worker identity, digest, resource limits, deadline and egress. Reject stale workflow scope, untrusted events, unknown registrations and unavailable credentials before provisioning. Demonstrate a trusted job and cleanup. | **Open.** Earlier Kubernetes jobs ran. Repeat on the candidate. Verify rootless Docker end to end, including SSH host keys, daemon replacement and refusal of the wrong daemon. |
-| 2. Scheduling and recovery | Complete the private fixture, fair sharing, busy restart, active drain and delayed-write rows in the [deployment checklist](ROADMAP.md#deployment-verification-checklist). Verify failed launch backoff, stuck alerts and reconciliation before slot reuse. Observe a new hosted job after fallback. | **Open.** Rehearsed offline. Use two private repositories, two eligible one-slot workers and a bounded rollback window. |
-| 3. Usage and savings | Complete ledger backfill, dashboard parity and monthly reconciliation from the same checklist. Explain each discrepancy by job, billing period, rate, rounding or allowance. Verify reserve and rollover decisions. Missing coverage or unexplained differences keep this open. | **Open.** Real ledger data was read on an earlier build. Capture one complete billing month and separate estimated avoided cost from actual charges. |
+| 2. Scheduling and recovery | Complete the private fixture, fair sharing, busy restart, active drain and delayed-write rows in the [deployment checklist](ROADMAP.md#deployment-verification-checklist). Verify failed launch backoff, stuck alerts and reconciliation before slot reuse. Observe a new hosted job after fallback. | **Open.** Rehearsed offline. Resolve stale queue reporting before using queue counts as demand evidence. Use two private repositories, two eligible one-slot workers and a bounded rollback window. |
+| 3. Usage and savings | Complete ledger backfill, dashboard parity and monthly reconciliation from the same checklist. Explain each discrepancy by job, billing period, rate, rounding or allowance. Verify reserve and rollover decisions. Missing coverage or unexplained differences keep this open. | **Failed on the inspected deployment.** The Overview and comparison APIs disagree. Retest the corrected candidate and capture one full billing month. |
 | 4. Installation and recovery | One independent operator follows [onboarding](ONBOARDING.md) on a clean host. Demonstrate a private backup, failed upgrade, rollback, dry restore, credential replacement and a safe response to suspected compromise. Account for every active job and unresolved write. | **Open.** Local restore tests cover saved approvals and pending retries. The clean-host and incident drills remain. |
 | 5. Reproducible release | Complete the candidate checks below for the exact source and images being shipped. | **Open.** Record the candidate only after the safety prerequisites are met. |
 
@@ -26,6 +26,26 @@ expected result, actual observations, unresolved differences and rollback outcom
 missing access, **inconclusive** for incomplete observations and **failed** for a contradicted expectation.
 Record a pass only with reproducible evidence. Publish a sanitized summary and date in the roadmap.
 Repeat affected checks when code, credentials, policy, image or worker identity changes.
+
+## Choosing low-cost capacity
+
+Prefer existing, approved capacity with no incremental charge for routine, portable jobs. Keep
+latency-sensitive jobs hosted when the extra wait outweighs the estimated saving. Check the
+[comparison basis](REFERENCE.md#what-the-pool-costs-in-time-and-saves-in-money) and sample sizes first.
+A longer run on the pool can make an unmatched job look more valuable than it is.
+
+| Resource | Decision for v1.0 |
+| --- | --- |
+| Existing K3s namespace | Use the Kubernetes profile. Verify quota, isolation and cleanup on the actual cluster. |
+| Existing Linux Docker host | Use a dedicated rootless worker after its own approval. Never mount a host Docker socket in a job. |
+| Free or credit-backed VPS | Reuse one of those profiles. Check provider permission for CI, CPU limits, transfer and storage charges, credit expiry and reclaim conditions. Start with one slot, restrict repository access and rehearse loss of the host. |
+| Managed cache, database or message service | No runner capacity. A new external dependency would also need a data-handling and failure review. |
+
+Worker class expresses availability. Within compatible, permitted workers with free slots and sufficient
+headroom, the dispatcher prefers `always_on` over `opportunistic`. Use the latter for reclaimable hosts.
+There is no price comparison between workers. Keep billable overflow capacity out of automatic placement
+unless its cost is approved. Hosted fallback for future jobs still follows the
+[routing policy](REFERENCE.md#routing-settings). A new provider does not add a release gate.
 
 ## Security decisions before a live drill
 
