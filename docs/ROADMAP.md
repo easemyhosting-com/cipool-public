@@ -211,7 +211,8 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 
 The current snapshot separates unfinished records outside the collector's scope into
 [unmonitored jobs](REFERENCE.md#command-reference). The CLI and dashboard exclude them from queue counts.
-Tests simulate a repository disabled during drain and the last tracked runner leaving. Verify on deployment
+Tests simulate a repository disabled during drain and the last tracked runner leaving. A separate simulated
+controller tick keeps an offboarded job in history while only the other repository gets a runner. Verify on deployment
 that the display agrees with the polling scope and compare uncertain job states with GitHub before recovery.
 This change preserves the stored records and leaves dispatch decisions unchanged.
 

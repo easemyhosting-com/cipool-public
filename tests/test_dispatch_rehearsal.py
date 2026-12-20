@@ -159,6 +159,25 @@ class DispatchRehearsal(unittest.TestCase):
     def worker(self, name):
         return next(worker for worker in self.engine.snapshot()["machines"] if worker["name"] == name)
 
+    def test_offboarded_job_stays_in_history_while_another_repository_dispatches(self):
+        self.queue(OLDER_REPO, 101, age=600)
+        self.queue(NEWER_REPO, 201)
+        self.engine.tick()
+        self.assertEqual(self.actions(), {101: "spawn", 201: "spawn"})
+
+        self.db.x("UPDATE repos SET enabled=0 WHERE full_name=?", (OLDER_REPO,))
+        self.db.put("apply", "1")  # Simulated approval in this disposable fixture only.
+        self.engine.tick()
+        self.assertEqual(self.actions(), {201: "spawn"})
+        self.assertEqual(self.github.jit_n, 1)
+        self.assertEqual(len(self.github.runners_[NEWER_REPO]), 1)
+        self.assertEqual(len(self.kube.launches), 1)
+        state = self.engine.snapshot()
+        self.assertEqual([j["id"] for j in state["queue"]], [201])
+        history, = state["unmonitored_queue"]
+        self.assertEqual(history["id"], 101)
+        self.assertFalse(history["can_prioritize"])
+
     def test_contending_repositories_share_both_slots_and_reuse_only_confirmed_capacity(self):
         for offset, job_id in enumerate((101, 102, 103)):
             self.queue(OLDER_REPO, job_id, age=600 - offset)
