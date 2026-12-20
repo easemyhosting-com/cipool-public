@@ -1849,9 +1849,15 @@ class Engine:
                             ORDER BY prioritized DESC,r.priority DESC,j.created_at,j.id""", (now,))
         demand = {job["id"] for job in self.demand()}
         fleet = set(self.cfg["fleet_labels"])
+        # Collection continues during drain while a runner is tracked. Keep records outside
+        # that scope for reconciliation without presenting their last status as current.
+        monitored = {repo["full_name"] for repo in self._collection_repos()}
+        queue, unmonitored = [], []
         for job in jobs:
+            in_scope = job["repo"] in monitored
+            (queue if in_scope else unmonitored).append(job)
             job["pool"] = fleet <= set(json.loads(job["labels"] or "[]"))
-            job["can_prioritize"] = job["id"] in demand
+            job["can_prioritize"] = in_scope and job["id"] in demand
         done = self.db.q("""SELECT repo, job_name, conclusion, created_at, started_at, completed_at, runner_name, html_url
                             FROM jobs WHERE status='completed' ORDER BY completed_at DESC LIMIT 15""")
         owners = self.db.q("""SELECT login,enabled,allowance_minutes,reserve_minutes,hysteresis_minutes,token_ok,token_note,
@@ -1887,7 +1893,8 @@ class Engine:
                                COALESCE(v.recovery_status,'') AS recovery_status
                                FROM repos r LEFT JOIN managed_variables v ON v.repo=r.full_name
                                ORDER BY r.enabled DESC, r.priority DESC, r.full_name"""),
-            "machines": machines, "queue": jobs, "recent": done, "plan": self.last_plan,
+            "machines": machines, "queue": queue, "unmonitored_queue": unmonitored,
+            "recent": done, "plan": self.last_plan,
             "plan_checked_at": self.plan_checked_at,
             "freshness_s": max(30, self.cfg["loop_interval_s"] * 3),
             "placement_enabled": self.placement_budget is not None, "fleet_labels": list(fleet),

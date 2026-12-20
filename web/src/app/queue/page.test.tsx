@@ -27,6 +27,16 @@ describe("Queue page", () => {
     expect(screen.getByText(/Dry run\./)).toBeInTheDocument();
   });
 
+  it("keeps unmonitored history separate from current work and priority controls", async () => {
+    const data = stateFixture();
+    routes["/api/v1/state"] = { body: { ...data, queue: [], unmonitored_queue: [data.queue[0]] } };
+    render(<QueuePage />);
+    await userEvent.click(await screen.findByText("Unmonitored jobs (1)"));
+    expect(screen.getByText("Last seen queued")).toBeVisible();
+    expect(within(await section("Waiting for the pool")).queryAllByRole("listitem")).toHaveLength(0);
+    expect(screen.queryByRole("button", { name: /Prioritize/ })).toBeNull();
+  });
+
   it("shows running pool jobs with the worker they run on", async () => {
     render(<QueuePage />);
     const running = await section("Running on the pool");

@@ -51,6 +51,7 @@ export default function QueuePage() {
   const waiting = data ? queuedPoolJobs(data).filter((j) => matchesJob(j, query)) : [];
   const running = data ? runningPoolJobs(data).filter((j) => matchesJob(j, query)) : [];
   const hosted = data ? hostedJobs(data).filter((j) => matchesJob(j, query)) : [];
+  const unmonitored = data ? data.unmonitored_queue.filter((j) => matchesJob(j, query)) : [];
   const hosts = data ? runnerHosts(data.machines) : new Map<string, string>();
 
   return (
@@ -122,6 +123,22 @@ export default function QueuePage() {
               </ul>
             ) : <p className={EMPTY}>Nothing is running on the pool.</p>}
           </Section>
+
+          {unmonitored.length ? (
+            <details className="rounded-xl bg-fog px-4 py-3">
+              <summary className="cursor-pointer text-[13px] font-medium">Unmonitored jobs ({unmonitored.length})</summary>
+              <p className="pt-2 text-sm">CIPool no longer polls these repositories. Check GitHub for current status.</p>
+              <ul className="pt-2">
+                {unmonitored.slice(0, 50).map((j) => (
+                  <li key={j.id} className="flex flex-wrap items-center gap-3 border-t border-line py-2">
+                    <span className="min-w-0 flex-1"><JobTitle job={j} /></span>
+                    <span className="text-xs text-slate">Last seen {j.status.replace("_", " ")}</span>
+                  </li>
+                ))}
+              </ul>
+              {unmonitored.length > 50 ? <p className="pt-2 text-xs text-slate">Search to narrow this list.</p> : null}
+            </details>
+          ) : null}
 
           {hosted.length ? (
             <details className="rounded-xl bg-fog px-4 py-3">

@@ -201,6 +201,17 @@ class ReadCommandTests(CLITestCase):
         self.assertRegex(lines[1], r"^101\s+boosted\s+acct-one/app\s+build\s+queued\s+3\ds\s*$")
         self.assertRegex(lines[2], r"^102\s+7\s+acct-one/app\s+test\s+in_progress\s+r1\s*$")
 
+    def test_unmonitored_jobs_are_separate_from_queue_counts(self):
+        db = self.seed()
+        db.x("UPDATE repos SET enabled=0")
+        db.x("UPDATE runners SET state='gone'")
+        _, status, _ = self.run_cli("status")
+        self.assertIn("queue: 0 queued, 0 running", status)
+        self.assertIn("2 unmonitored", status)
+        _, queue, _ = self.run_cli("queue")
+        self.assertIn("Unmonitored jobs", queue)
+        self.assertRegex(queue, r"102\s+acct-one/app\s+test\s+in_progress")
+
     def test_machines_lists_all_machines(self):
         self.seed()
         _, out, _ = self.run_cli("machines")

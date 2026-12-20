@@ -207,6 +207,14 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 7. **Docker workers in live mode.** The full readiness check now pulls the exact digest on the verified rootless daemon. A disposable local daemon passed a pull and reported unknown with the digest cached after the registry stopped. Verify the full profile on the selected worker before a live canary. The new daemon identity and context-change checks have simulated coverage only.
 8. **Contributor tooling.** The `uv` pilot is complete. The [Ruff and Pyright pilot](#contributor-tooling-and-release-operations) checks `cipool/capacity.py` and `cipool/bootstrap.py`. Expand coverage one module at a time.
 
+### Queue reporting during offboarding
+
+The current snapshot separates unfinished records outside the collector's scope into
+[unmonitored jobs](REFERENCE.md#command-reference). The CLI and dashboard exclude them from queue counts.
+Tests simulate a repository disabled during drain and the last tracked runner leaving. Verify on deployment
+that the display agrees with the polling scope and compare uncertain job states with GitHub before recovery.
+This change preserves the stored records and leaves dispatch decisions unchanged.
+
 ## Conditional work
 
 Keep the watchdog, worker-agent rewrite, signer integrations, VM execution, caches, cross-project control, HA, hosted tenancy and commercialization in the catalog. Each investment needs a concrete limitation and an acceptance path. Tailscale currency belongs in maintenance unless a published advisory or the chosen worker profile makes it urgent. An external watchdog needs real outage evidence, scoped write authority and clear ownership of the routing variable. Fork/public untrusted jobs, automatic deployment replay and public webhook ingress remain outside the approved plan.

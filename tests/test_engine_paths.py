@@ -2395,6 +2395,23 @@ class SnapshotHealthService(unittest.TestCase):
         self.assertEqual((jobs[1]["pool"], jobs[1]["can_prioritize"]), (True, True))
         self.assertEqual((jobs[2]["pool"], jobs[2]["can_prioritize"]), (False, False))
 
+    def test_queue_follows_collection_scope_through_drain_without_losing_history(self):
+        e, db, g, _ = make_engine()
+        add_repo(db, "alice/app")
+        queue_job(g, "alice/app", 1)
+        queue_job(g, "alice/app", 2, labels=("ubuntu-latest",))
+        e.collect()
+        db.x("UPDATE jobs SET status='in_progress' WHERE id=1")
+        db.x("UPDATE repos SET enabled=0")
+        db.x("INSERT INTO runners(name,repo,state) VALUES('draining','alice/app','busy')")
+        self.assertEqual({j["id"] for j in e.snapshot()["queue"]}, {1, 2})
+        db.x("UPDATE runners SET state='gone'")
+        state = e.snapshot()
+        self.assertEqual(state["queue"], [])
+        self.assertEqual({j["id"] for j in state["unmonitored_queue"]}, {1, 2})
+        self.assertFalse(any(j["can_prioritize"] for j in state["unmonitored_queue"]))
+        self.assertEqual(len(db.q("SELECT id FROM jobs")), 2)
+
     def test_snapshot_reports_repo_caps_for_the_dashboard(self):
         e, db, *_ = make_engine()
         add_repo(db, "alice/app")
