@@ -73,6 +73,16 @@ class SavingsRehearsal(unittest.TestCase):
                               output.getvalue())
                 self.assertEqual("bob/site" in output.getvalue(), not scope)
 
+    def test_snapshot_keeps_one_cutoff_when_the_month_changes_during_collection(self):
+        self.assertIsNotNone(self.ledger.sync("alice"))
+        # The snapshot starts in this month. Every subsequent clock read is in the next.
+        ticks = iter([NOW])
+        with patch.object(self.controller, "now", side_effect=lambda: next(ticks, NOW + 32 * 86400)):
+            state = self.controller.snapshot()
+        self.assertEqual(state["now"], NOW)
+        self.assertEqual(state["owners"][0]["pool_minutes"], 13)
+        self.assertEqual(state["pool_saved_usd"], 0.08)
+
     def test_loss_of_repository_access_hides_history_without_deleting_it(self):
         self.assertIsNotNone(self.ledger.sync("alice"))
         self.assertEqual(self.overview()["pool_jobs"], 2)

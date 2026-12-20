@@ -1720,14 +1720,14 @@ class Engine:
             "start": start, "end": now, "days": opts["lookback_days"],
             "label": "month to date" if not opts["lookback_days"] else f"last {opts['lookback_days']} days"})
 
-    def comparison(self, owner=None, days=None):
+    def comparison(self, owner=None, days=None, *, through=None):
         """Read-only: per job, hosted versus pool run time and the hosted cost the pool saved (cipool.recommend)."""
         opts = recommend.settings(self.cfg)
         if days is not None:
             if type(days) is not int or not 0 <= days <= 365:
                 raise ValueError("days must be a whole number from 0 to 365")
             opts["lookback_days"] = days
-        now = self.now()
+        now = self.now() if through is None else through
         start = recommend.window_start(now, opts["lookback_days"], usage.month_start)
         args, where = (start, now), ""
         if owner is not None:
@@ -1870,8 +1870,8 @@ class Engine:
         for owner in owners:
             try:
                 repos = tuple(repo for repo, _ in self.router.ledger.scope(owner["login"]))
-                summary = self.router.ledger.summary(owner["login"], repos=repos)
-                comparison = self.comparison(owner["login"], days=0)
+                summary = self.router.ledger.summary(owner["login"], repos=repos, through=now)
+                comparison = self.comparison(owner["login"], days=0, through=now)
                 fleet_rate = comparison["rate_usd_per_minute"]
                 fleet_saved_minutes += comparison["totals"]["saved_minutes"]
                 summary["pool_saved_usd"] = comparison["totals"]["saved_usd"]

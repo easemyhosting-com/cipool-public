@@ -118,7 +118,7 @@ The controller tests use SQLite with simulated GitHub, billing and worker respon
 | Active drain | A busy pod finishes and is removed. New work waits for the other worker. Repeat on Kubernetes. |
 | Busy restart | A quota refusal parks the approval across startup. Retry resumes after the pod finishes. Observe this transition on a deployed controller. |
 | Ledger backfill | An unknown job crossing the month boundary gains a hosted label on rescan despite a completed-attempt marker. Compare with real job metadata. |
-| Savings | Overview and comparison agree after backfill, retaining pool-time pricing for the unmatched job. A two-account simulation checks that Overview and the CLI round the fleet estimate once. Verify a full month against billing and the deployed dashboard. |
+| Savings | Overview and comparison agree after backfill, retaining pool-time pricing for the unmatched job. Simulations check that Overview and the CLI round the fleet estimate once and that all accounts in a snapshot share one cutoff through month rollover. Verify a full month against billing and the deployed dashboard. |
 
 ### Deployment verification checklist
 
