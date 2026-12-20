@@ -95,8 +95,8 @@ BOUND = (f"b() {{ if {TIMEOUT_WORKS}; then timeout -k 5 30 \"$@\"; "
 # Docker forwards the container's own exit status, so the watchdog wrapper maps a runtime exit of 86 to 1: only the
 # preflight can end a watchdog launch with 86. A launch without the watchdog has no preflight, so 86 means nothing there.
 NO_BOUND_EXIT = 86
-NO_BOUND_MESSAGE = ("worker has neither a timeout that accepts -k nor perl, so the lifetime watchdog cannot bound its "
-                    "runtime calls; install coreutils timeout or perl, or turn worker_lifetime_watchdog off")
+NO_BOUND_MESSAGE = ("lifetime watchdog startup failed: check process group setup and date +%s. If the worker has "
+                    "neither a timeout that accepts -k nor perl, install coreutils timeout or perl.")
 NEED_BOUND = (f"if ! {TIMEOUT_WORKS} && ! command -v perl >/dev/null 2>&1; then "
               f"echo {shlex.quote('cipool: ' + NO_BOUND_MESSAGE)} >&2; exit {NO_BOUND_EXIT}; fi")
 # The watchdog's deadline is an epoch second from `date +%s` (GNU, BSD and BusyBox date all print it). A worker whose
@@ -163,7 +163,7 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
     # wall-clock step moves the deadline by the size of the step; the grace (15 minutes by default) absorbs small ones.
     # A clock that cannot be read counts as the deadline (t=e), so a broken `date` removes early rather than never.
     body = (f"m=$1; trap '' HUP; trap 'exit 0' TERM; {BOUND}; {confirm}; "
-            f"e=$(( $(date +%s) + {int(seconds)} )); q=0; dl=0; r=1; "
+            f"e=$(( $(date +%s) + {int(seconds)} )); q=0; dl=0; r=1; echo armed; exec >/dev/null; "
             f"while :; do "
             f"t=$(date +%s) || t=$e; if [ $dl = 0 ] && [ \"$t\" -ge $e ]; then dl=1; r=1; fi; "
             f"if [ $dl = 1 ] && [ $r = 1 ]; then c; q=0; r=0; fi; "
@@ -178,8 +178,12 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
     # deadline, and the watchdog stands down only after its absence window. It stays in the launch's session. Without a
     # working perl it runs in the launch's group, as before, and a forced stop ends it with the launch.
     watchdog_cmd = f"sh -c {shlex.quote(body)} cipool-watchdog \"$m\""
-    watchdog = (f"{{ if perl -e 1 >/dev/null 2>&1; then exec perl -e 'setpgrp(0, 0); exec @ARGV' {watchdog_cmd}; "
-                f"else exec {watchdog_cmd}; fi; }} </dev/null >/dev/null 2>&1 &")
+    # The substitution waits for EOF on the child's stdout. Only the armed watchdog closes
+    # that pipe after signalling readiness. A failed exec or setpgrp leaves it empty.
+    watchdog = (f"ready=$( {{ if perl -e 1 >/dev/null 2>&1; then "
+                f"exec perl -e 'setpgrp(0, 0) or exit 1; exec @ARGV' {watchdog_cmd}; "
+                f"else exec {watchdog_cmd}; fi; }} </dev/null 2>/dev/null & ); "
+                f'[ "$ready" = armed ] || exit {NO_BOUND_EXIT};')
     return (f"{NEED_BOUND}; {NEED_CLOCK}; m=$$; {watchdog} {run_cmd}; s=$?; [ $s -eq {NO_BOUND_EXIT} ] && s=1; "
             f"exit $s")
 

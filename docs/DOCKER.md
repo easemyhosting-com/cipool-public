@@ -480,7 +480,9 @@ seconds is refused at launch the same way (its stderr names `date`; the controll
 Whether it outlives the controller depends on how the controller stops. On a local worker, the shipped supervisors
 (systemd, Compose, Kubernetes) end the launch client, and the watchdog with it. A terminal controller stopped with
 Ctrl-C leaves both running ([stopping](#stopping)). An operator's forced unblock signals the launch client's process
-group. Where `perl` works, the watchdog first moves to its own process group and survives that stop. On a worker with
+group. Where `perl` works, the watchdog first moves to its own process group and survives that stop.
+The launch waits for the watchdog to signal readiness after setting its deadline. Failed process group setup
+or a missing readiness signal when the watchdog exits prevents the runtime launch. On a worker with
 a usable `timeout -k` but no `perl`, nothing can move it, so the forced stop ends the watchdog too: a container the
 runtime creates after that stop gets no worker-side deadline and depends on controller cleanup (the slot stays
 reserved for a fresh launch window and a later reap removes it). Install `perl` on such a worker if that matters. On

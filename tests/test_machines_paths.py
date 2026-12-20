@@ -397,9 +397,9 @@ class ExecutorPaths(unittest.TestCase):
         ex.start("r1", "o/r", "SECRETJIT")
         cmd = rec.calls[0][0][2]
         # The watchdog body is passed to `sh -c` as one quoted argument, under perl's setpgrp where perl works.
-        self.assertTrue(cmd.startswith(machines.NEED_BOUND + "; " + machines.NEED_CLOCK + "; m=$$; { if perl -e 1 >/dev/null 2>&1; then exec perl "
-                                                             "-e 'setpgrp(0, 0); exec @ARGV' sh -c 'm=$1; trap '"))
-        self.assertIn("e=$(( $(date +%s) + 4500 )); q=0; dl=0; r=1; while :; do", cmd)
+        self.assertTrue(cmd.startswith(machines.NEED_BOUND + "; " + machines.NEED_CLOCK + "; m=$$; ready=$( { if perl -e 1 >/dev/null 2>&1; then exec perl "
+                                                             "-e 'setpgrp(0, 0) or exit 1; exec @ARGV' sh -c 'm=$1; trap '"))
+        self.assertIn("e=$(( $(date +%s) + 4500 )); q=0; dl=0; r=1; echo armed; exec >/dev/null; while :; do", cmd)
         self.assertIn("sleep 5; done' cipool-watchdog \"$m\"; fi; } </dev/null", cmd)
         self.assertIn("docker run -i --rm --name r1 ", cmd)
         # The launch shell never cancels the watchdog: only the watchdog's own absence window stands it down.
@@ -418,7 +418,7 @@ class ExecutorPaths(unittest.TestCase):
         ex = machines.LocalExecutor({"kind": "local", "container_runtime": "podman"},
                                     {**CFG, "worker_lifetime_watchdog": True, "worker_lifetime_grace_seconds": 60}, rec)
         ex.start("r1", "o/r", "JIT")
-        self.assertIn(f"e=$(( $(date +%s) + {machines.MAX_JOB_SECONDS + 60} )); q=0; dl=0; r=1; while :; do", rec.calls[0][0][2])
+        self.assertIn(f"e=$(( $(date +%s) + {machines.MAX_JOB_SECONDS + 60} )); q=0; dl=0; r=1; echo armed; exec >/dev/null; while :; do", rec.calls[0][0][2])
         self.assertEqual(machines.worker_lifetime_seconds({**CFG, "worker_lifetime_watchdog": True}),
                          machines.MAX_JOB_SECONDS + 900)
         self.assertIsNone(machines.worker_lifetime_seconds(CFG))
@@ -447,7 +447,7 @@ class ExecutorPaths(unittest.TestCase):
                              {**CFG, "worker_lifetime_watchdog": True}, rec).start("r1", "o/r", "JIT")
         remote = rec.calls[0][0][-1]
         self.assertTrue(remote.startswith(machines.NEED_BOUND))
-        self.assertIn("q=0; dl=0; r=1; while :; do", remote)
+        self.assertIn("q=0; dl=0; r=1; echo armed; exec >/dev/null; while :; do", remote)
 
     def test_stop_paths(self):
         rec = Recorder()
@@ -1576,6 +1576,34 @@ class LifecycleFollowups(unittest.TestCase):
         self.assertEqual(refused.returncode, machines.NO_BOUND_EXIT)
         self.assertIn("cannot print epoch seconds", refused.stderr)
         self.assertEqual(self.lines(os.path.join(tmp, "calls")), [], "nothing is started")
+
+    def test_watchdog_waits_for_process_group_setup_before_run(self):
+        perl = shutil.which("perl", path="/usr/bin:/bin")
+        if not perl:
+            self.skipTest("perl is required to separate the watchdog")
+        tmp = self.tool_dir("#!/bin/sh\n[ \"$1\" != run ] || test -e \"$FAKE_DOCKER_DIR/ready\"\n")
+        wrapper = os.path.join(tmp, "perl")
+        with open(wrapper, "w") as f:
+            f.write("#!/bin/sh\ncase \"$2\" in *setpgrp*) sleep 1; : > \"$FAKE_DOCKER_DIR/ready\" ;; esac\n"
+                    f"exec {shlex.quote(perl)} \"$@\"\n")
+        os.chmod(wrapper, 0o755)
+        env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 60,
+                                              late_create_s=1, poll_s=1)
+        result = _launch(self, ["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=15)
+        self.assertEqual(result.returncode, 0)
+
+    def test_failed_watchdog_setup_refuses_before_run(self):
+        tmp = self.tool_dir("#!/bin/sh\necho run >> \"$FAKE_DOCKER_DIR/calls\"\n")
+        wrapper = os.path.join(tmp, "perl")
+        with open(wrapper, "w") as f:
+            f.write("#!/bin/sh\n[ \"$2\" = 1 ]\n")  # Probe succeeds, process group setup fails.
+        os.chmod(wrapper, 0o755)
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 60)
+        env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+        result = subprocess.run(["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=10)
+        self.assertEqual(result.returncode, machines.NO_BOUND_EXIT)
+        self.assertEqual(self.lines(os.path.join(tmp, "calls")), [])
 
     def test_a_forced_stop_of_the_launch_group_leaves_the_watchdog_armed(self):
         # Fluffle on bd52b0e: terminate_launch signals the launch client's process group. The watchdog must not be in
