@@ -301,6 +301,7 @@ export const FleetStateSchema = z.object({
   machines: z.array(MachineSchema),
   tailscale: TailscaleStateSchema,
   queue: z.array(JobSchema),
+  unmonitored_queue: z.array(JobSchema).default([]),
   plan: z.array(PlanRowSchema),
   alerts: z.array(AlertSchema),
   freshness_s: z.number(),

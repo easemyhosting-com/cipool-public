@@ -49,6 +49,8 @@ def cmd_status(e, a):
            ["name", "state", "slots", "busy", "waiting", "class", "runtime"])
     q = [j for j in s["queue"] if j["status"] == "queued"]
     print(f"\nqueue: {len(q)} queued, {len(s['queue']) - len(q)} running")
+    if s.get("unmonitored_queue"):
+        print(f"outside queue: {len(s['unmonitored_queue'])} unmonitored (see cipool queue)")
     open_alerts = [x for x in s["alerts"] if not x["resolved_at"]]
     print(f"open alerts: {len(open_alerts)}")
     for x in open_alerts:
@@ -89,6 +91,11 @@ def cmd_queue(e, a):
              "repo": j["repo"], "job": j["job_name"], "state": j["status"],
              "age": _dur(now - j["created_at"]) if j["created_at"] else "", "runner": j["runner_name"] or ""}
             for j in s["queue"]], ["id", "pri", "repo", "job", "state", "age", "runner"])
+
+    if s.get("unmonitored_queue"):
+        print("\nUnmonitored jobs (last known state only, check GitHub):")
+        _table([{"id": j["id"], "repo": j["repo"], "job": j["job_name"], "last state": j["status"]}
+                for j in s["unmonitored_queue"]], ["id", "repo", "job", "last state"])
 
 
 def cmd_prioritize(e, a):

@@ -85,6 +85,11 @@ the same image.
 
 ## Command reference
 
+Queue counts cover repositories in the polling scope. A disabled repository can remain in scope while a runner
+is tracked. When polling no longer applies, the Queue page and `cipool queue` show unfinished records separately
+under **Unmonitored jobs**. Check their current state on GitHub. The state API returns those rows in
+`unmonitored_queue` separately from `queue`. Polling scope alone does not guarantee a recent successful poll.
+
 Everything in the dashboard is also in the CLI:
 `cipool status | queue | machines | repos | decisions | stats | recommend | watch`. Run `cipool COMMAND --help` for every flag.
 
@@ -98,7 +103,7 @@ Everything in the dashboard is also in the CLI:
 | `router [--apply] [--owner X] [--repo Y]` | Preview routing, or reconcile a full repo name with `--apply` while in live mode |
 | `readiness --repo OWNER/REPO --worker NAME` | Report evidence for one worker (rootless Linux Docker or Kubernetes namespace) and repository |
 | `readiness --configured` | Evaluate the configured live profile with the same required checks as a live request |
-| `queue` | Show jobs, their IDs, priority, and assigned runner when known |
+| `queue` | Show monitored jobs, priority and runner, then last known states for unmonitored jobs |
 | `prioritize JOB_ID [--undo]` | Move a queued pool request up the provisioning order for up to an hour |
 | `mode live\|dry` | Global safety switch |
 | `app create\|install\|status` | GitHub App (see [GitHub App setup](GITHUB_APP.md)) |
