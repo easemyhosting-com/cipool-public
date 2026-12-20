@@ -1,4 +1,5 @@
 """One dashboard routing preview at a time. Results last until the next preview or restart."""
+
 import threading
 
 from .usage import month_key
@@ -52,7 +53,9 @@ class RoutingPreview:
                 return False
             self.result = {"status": "queued"}
             self.scope = None
-            self.thread = threading.Thread(target=self._run, name="router-preview", daemon=True)
+            self.thread = threading.Thread(
+                target=self._run, name="router-preview", daemon=True
+            )
             try:
                 self.thread.start()
             except RuntimeError:
@@ -78,7 +81,7 @@ class RoutingPreview:
                     self.result = {"status": "stale"}
                 else:
                     self.result = {"status": "complete", "rows": rows}
-        except Exception:
+        except Exception:  # noqa: BLE001 - Report thread failures without exposing error details.
             with self.lock:
                 self.result = {"status": "failed"}
 

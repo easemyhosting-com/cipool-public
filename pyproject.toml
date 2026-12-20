@@ -25,10 +25,10 @@ packages = ["cipool"]
 cipool = ["web_dist/**/*", "worker_bootstrap/*.sh"]
 
 [tool.ruff]
-include = ["cipool/bootstrap.py", "cipool/capacity.py"]
+include = ["cipool/bootstrap.py", "cipool/capacity.py", "cipool/preview.py"]
 target-version = "py311"
 
 [tool.pyright]
-include = ["cipool/bootstrap.py", "cipool/capacity.py"]
+include = ["cipool/bootstrap.py", "cipool/capacity.py", "cipool/preview.py"]
 pythonVersion = "3.11"
 typeCheckingMode = "basic"

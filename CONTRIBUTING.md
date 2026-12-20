@@ -60,7 +60,7 @@ configuration, Git history hygiene, documentation and container packaging. Pull 
 CodeQL and dependency review. Scheduled checks audit Python dependencies and rerun CodeQL.
 Dependabot proposes updates for Python, npm, GitHub Actions and base images.
 
-The Python static checks cover `cipool/capacity.py` and `cipool/bootstrap.py`. Run the same checks as CI from the repository root
+The Python static checks cover `cipool/bootstrap.py`, `cipool/capacity.py` and `cipool/preview.py`. Run the same checks as CI from the repository root
 with uv and Node 24.22.1:
 
 ```sh
