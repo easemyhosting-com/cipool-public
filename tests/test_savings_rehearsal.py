@@ -1,5 +1,10 @@
 """Rehearse monthly savings with simulated GitHub responses and the real SQLite ledger."""
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from unittest.mock import patch
+
+from cipool import cli
 
 from test_usage_ledger import NOW, START, add_repo, engine, job, run
 
@@ -42,6 +47,31 @@ class SavingsRehearsal(unittest.TestCase):
                              [("build", "hosted median", 2), ("lint", "pool time", 3)])
             self.assertEqual(report["totals"]["saved_usd"], 0.03)
             self.assertEqual(owner["pool_saved_usd"], report["totals"]["saved_usd"])
+
+    def test_month_to_date_cli_and_overview_round_once_across_accounts(self):
+        add_repo(self.db, "bob/site")
+        for index, repo in enumerate(("alice/api", "bob/site"), start=3):
+            self.github.runs[repo] = [run(index, created=NOW - 300)]
+            self.github.all_jobs[index] = [
+                dict(job(index * 10, NOW - 120, 60, labels=("self-hosted",), runner="cipool-one"),
+                     workflow_name="CI", name="build")
+            ]
+            self.assertIsNotNone(self.ledger.sync(repo.split("/")[0]))
+
+        state = self.controller.snapshot()
+        self.assertEqual([o["pool_saved_usd"] for o in state["owners"]], [0.01, 0.01])
+        # Two one-minute jobs at $0.006/min cost $0.012, rounded once for the fleet.
+        self.assertEqual(state["pool_saved_usd"], 0.01)
+        self.assertEqual(state["pool_saved_usd"], self.controller.comparison(days=0)["totals"]["saved_usd"])
+        for scope, count in (([], 2), (["--owner", "alice"], 1)):
+            with self.subTest(scope=scope), redirect_stdout(StringIO()) as output, \
+                    patch.object(cli, "DB", return_value=self.db), \
+                    patch.object(cli, "load_config", return_value=self.controller.cfg), \
+                    patch.object(cli, "Engine", return_value=self.controller):
+                cli.main(["compare", "--days", "0", *scope])
+                self.assertIn(f"month to date: {count} pool run(s) saved about {count} hosted minutes ($0.01",
+                              output.getvalue())
+                self.assertEqual("bob/site" in output.getvalue(), not scope)
 
     def test_loss_of_repository_access_hides_history_without_deleting_it(self):
         self.assertIsNotNone(self.ledger.sync("alice"))

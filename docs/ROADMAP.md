@@ -118,7 +118,7 @@ The controller tests use SQLite with simulated GitHub, billing and worker respon
 | Active drain | A busy pod finishes and is removed. New work waits for the other worker. Repeat on Kubernetes. |
 | Busy restart | A quota refusal parks the approval across startup. Retry resumes after the pod finishes. Observe this transition on a deployed controller. |
 | Ledger backfill | An unknown job crossing the month boundary gains a hosted label on rescan despite a completed-attempt marker. Compare with real job metadata. |
-| Savings | Overview and comparison agree after backfill, retaining pool-time pricing for the unmatched job. Verify a full month against billing and the deployed dashboard. |
+| Savings | Overview and comparison agree after backfill, retaining pool-time pricing for the unmatched job. A two-account simulation checks that Overview and the CLI round the fleet estimate once. Verify a full month against billing and the deployed dashboard. |
 
 ### Deployment verification checklist
 
@@ -147,7 +147,8 @@ For the usage checks, align the account, accessible private repositories and col
   metadata update and two scans. Verify the corrected category and minutes once, with no duplicate on the
   next scan. Record any remaining unknown minutes. If no qualifying job occurs, leave this check open.
 - **Dashboard parity.** Compare `cipool compare --owner OWNER --days 0` with that account's Overview for the current
-  month. Compare all accounts in `cipool compare --days 0` with Recommendations → Hosted versus pool for the same window.
+  month. Compare all accounts in `cipool compare --days 0` with the Overview fleet total and Recommendations → Hosted versus pool for the same window.
+  Compare the fleet total directly. Each account rounds separately for display.
   Check both a hosted median and an unmatched job priced from pool time, including the warning.
 - **Monthly reconciliation.** Retain the month-to-date comparison before rollover and record any gap to the
   end of the month. Reconcile a full month of job attempts and durations with GitHub usage and billing,

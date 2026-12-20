@@ -439,7 +439,8 @@ when the pool is slower. `extra_run_minutes` adds up how much longer the pool ru
 totals give pool runs, saved minutes and USD, and the extra run time. Other runner kinds (Windows, macOS, Arm) are
 left out, because a pool job replaces a standard Linux job.
 
-Overview uses the same month-to-date savings estimate. Open **Recommendations → Hosted versus pool** for the
+Overview uses the same month-to-date savings estimate. The fleet total rounds to cents after combining
+saved minutes across accounts. Adding individually rounded account estimates can differ by a cent or more. Open **Recommendations → Hosted versus pool** for the
 per-job comparison and the estimate basis. Both surfaces use jobs recorded in accessible private repositories.
 If GitHub reports a job as finishing before it started, CIPool counts zero minutes with no timing. It retries
 collection for a finished job reported without an end time.

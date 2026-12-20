@@ -96,6 +96,13 @@ describe("edge wording", () => {
     fleet.machines = [machine({ slots: 4, busy: 2 }), machine({ name: "off", enabled: 0, slots: 8, busy: 3 })];
     expect(summary(fleet)).toBe("1 job queued · 2 of 4 slots busy · live");
   });
+  it("uses the fleet estimate before account rounding, including zero", () => {
+    const fleet = FleetStateSchema.parse({ ...state, pool_saved_usd: 0.01 });
+    fleet.owners = [owner({ pool_minutes: 1, pool_saved_usd: 0.01 }), owner({ login: "b", pool_minutes: 1, pool_saved_usd: 0.01 })];
+    expect(poolTotals(fleet)).toEqual({ minutes: 2, usd: 0.01 });
+    fleet.pool_saved_usd = 0;
+    expect(poolTotals(fleet).usd).toBe(0);
+  });
   it("rounds the avoided cost to cents", () => {
     const fleet = FleetStateSchema.parse(state);
     fleet.owners = [owner({ pool_minutes: 1, pool_saved_usd: 0.004 }), owner({ pool_minutes: 2, pool_saved_usd: 0.003 })];

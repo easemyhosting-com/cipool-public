@@ -88,7 +88,8 @@ export const ALERT_TITLES: Record<string, string> = {
 /** Minutes CIPool ran on the pool this month, and what they would have cost on hosted Linux runners. */
 export function poolTotals(state: FleetState) {
   const minutes = state.owners.reduce((n, o) => n + o.pool_minutes, 0);
-  const usd = state.owners.reduce((n, o) => n + o.pool_saved_usd, 0);
+  // Older controllers only supply rounded account estimates.
+  const usd = state.pool_saved_usd ?? state.owners.reduce((n, o) => n + o.pool_saved_usd, 0);
   return { minutes, usd: Math.round(usd * 100) / 100 };
 }
 

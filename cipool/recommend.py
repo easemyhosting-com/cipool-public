@@ -208,7 +208,6 @@ def compare(rows, rates_usd, *, window=None):
     jobs = []
     totals = {"pool_runs": 0, "hosted_runs": 0, "saved_minutes": 0, "saved_usd": 0.0, "extra_run_minutes": None,
               "compared_pool_runs": 0, "pool_runs_priced_from_pool_time": 0, "unrun_jobs": 0}
-    saved_usd_total = 0.0
     for (repo, workflow, job), sides in sorted(groups.items()):
         hosted, pool = summary(sides["hosted"]), summary(sides["pool"])
         hosted_p50, pool_p50 = hosted["run_p50_seconds"], pool["run_p50_seconds"]
@@ -224,7 +223,6 @@ def compare(rows, rates_usd, *, window=None):
             extra = round(sum(r - hosted_p50 for r in sides["pool"]["run"]) / 60, 1)
             totals["extra_run_minutes"] = (totals["extra_run_minutes"] or 0.0) + extra
             totals["compared_pool_runs"] += len(sides["pool"]["run"])
-        saved_usd_total += saved_minutes * rate
         saved_usd = round(saved_minutes * rate, 2)
         jobs.append({"repo": repo, "workflow": workflow, "job": job, "hosted": hosted, "pool": pool,
                      "slowdown": round(pool_p50 / hosted_p50, 1) if hosted_p50 and pool_p50 is not None else None,
@@ -234,7 +232,7 @@ def compare(rows, rates_usd, *, window=None):
         totals["hosted_runs"] += hosted["runs"]
         totals["saved_minutes"] += saved_minutes
         totals["unrun_jobs"] += sides["unrun"]
-    totals["saved_usd"] = round(saved_usd_total, 2)  # rounded once: per-job rounding would inflate the sum
+    totals["saved_usd"] = round(totals["saved_minutes"] * rate, 2)  # rounded once: per-job rounding would inflate the sum
     if totals["extra_run_minutes"] is not None:
         totals["extra_run_minutes"] = round(totals["extra_run_minutes"], 1)
     return {"window": window, "rate_usd_per_minute": rate, "jobs": jobs, "totals": totals}

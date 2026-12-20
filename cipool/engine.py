@@ -1864,13 +1864,19 @@ class Engine:
                               last_target,used,remaining,reserve,checked_at,fail_count,usage_mode,usage_source,
                               estimate_used,coverage,ledger_synced_at,token_kind,account_type,billing_note
                          FROM owners ORDER BY login""")
+        # Sum whole minutes before rounding to cents, as in the all-account comparison.
+        fleet_saved_minutes = 0
+        fleet_rate = 0.0
         for owner in owners:
             try:
                 repos = tuple(repo for repo, _ in self.router.ledger.scope(owner["login"]))
                 summary = self.router.ledger.summary(owner["login"], repos=repos)
-                comparison = self.comparison(owner["login"], days=0)["totals"]
-                summary["pool_saved_usd"] = comparison["saved_usd"]
+                comparison = self.comparison(owner["login"], days=0)
+                fleet_rate = comparison["rate_usd_per_minute"]
+                fleet_saved_minutes += comparison["totals"]["saved_minutes"]
+                summary["pool_saved_usd"] = comparison["totals"]["saved_usd"]
             except ValueError:
+                fleet_rate = None
                 summary = {}  # Invalid configured rates: show the totals as unavailable, keep the dashboard up.
             # These totals come from completed jobs in accessible private repositories. They are
             # distinct from `used`, which can come from account-level billing data.
@@ -1881,6 +1887,7 @@ class Engine:
             "now": now, "live": self.db.is_live(), "version": "0.0.1", "health": self.health(),
             "live_blocker": self.live_blocker,
             "owners": owners,
+            "pool_saved_usd": round(fleet_saved_minutes * fleet_rate, 2) if fleet_rate is not None else None,
             "repos": self.db.q("""SELECT r.full_name,r.owner,r.private,r.archived,r.enabled,r.priority,r.max_slots,
                                r.expected_job_minutes,r.concurrent_jobs,r.ci_runner,r.workflow_verified,r.accessible,
                                r.github_id,

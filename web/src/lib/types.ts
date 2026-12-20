@@ -298,6 +298,7 @@ export const FleetStateSchema = z.object({
   now: z.number(),
   live: z.boolean(),
   owners: z.array(OwnerSchema),
+  pool_saved_usd: z.number().nullish(),
   machines: z.array(MachineSchema),
   tailscale: TailscaleStateSchema,
   queue: z.array(JobSchema),

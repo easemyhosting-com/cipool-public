@@ -1557,6 +1557,7 @@ class Surfaces(unittest.TestCase):
         self.assertEqual(db.one("SELECT usage_source FROM owners WHERE login='alice'")["usage_source"], "exact")
         owner = next(o for o in e.snapshot()["owners"] if o["login"] == "alice")
         self.assertEqual((owner["hosted_usd"], owner["pool_minutes"], owner["pool_saved_usd"]), (None, None, None))
+        self.assertIsNone(e.snapshot()["pool_saved_usd"])
         self.assertEqual(github_detail({**e.snapshot(), "auth": {}})["accounts"][0]["pool_minutes"], 0)
 
         for rate in (-0.006, float("nan"), True, None):
