@@ -397,7 +397,7 @@ class ExecutorPaths(unittest.TestCase):
         ex.start("r1", "o/r", "SECRETJIT")
         cmd = rec.calls[0][0][2]
         # The watchdog body is passed to `sh -c` as one quoted argument, under perl's setpgrp where perl works.
-        self.assertTrue(cmd.startswith(machines.NEED_BOUND + "; " + machines.NEED_CLOCK + "; m=$$; ready=$( { if perl -e 1 >/dev/null 2>&1; then exec perl "
+        self.assertTrue(cmd.startswith(machines.NEED_BOUND + "; " + machines.NEED_CLOCK + "; m=$$; " + machines.BOUND + "; { { if perl -e 1 >/dev/null 2>&1; then exec perl "
                                                              "-e 'setpgrp(0, 0) or exit 1; exec @ARGV' sh -c 'm=$1; trap '"))
         self.assertIn("e=$(( $(date +%s) + 4500 )); q=0; dl=0; r=1; echo armed; exec >/dev/null; while :; do", cmd)
         self.assertIn("sleep 5; done' cipool-watchdog \"$m\"; fi; } </dev/null", cmd)
@@ -1592,6 +1592,23 @@ class LifecycleFollowups(unittest.TestCase):
                                               late_create_s=1, poll_s=1)
         result = _launch(self, ["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=15)
         self.assertEqual(result.returncode, 0)
+
+    def test_stalled_watchdog_setup_times_out_without_launching_the_runtime(self):
+        tmp = self.tool_dir("#!/bin/sh\necho run >> \"$FAKE_DOCKER_DIR/calls\"\n")
+        wrapper = os.path.join(tmp, "perl")
+        with open(wrapper, "w") as f:
+            f.write("#!/bin/sh\n[ \"$2\" = 1 ] || exec sleep 60\n")
+        os.chmod(wrapper, 0o755)
+        timeout = shutil.which("timeout", path="/usr/bin:/bin")
+        if not timeout or subprocess.run([timeout, "-k", "1", "1", "true"]).returncode:
+            self.skipTest("requires a timeout with -k")
+        cmd = machines.with_lifetime_watchdog("docker", "r1", "docker run -i --name r1 img", 60)
+        # Shorten the real timeout for this fixture. The producer outlives the read.
+        cmd = cmd.replace("timeout -k 5 30", "timeout -k 1 1")
+        env = {"PATH": f"{tmp}:/usr/bin:/bin", "FAKE_DOCKER_DIR": tmp}
+        result = _launch(self, ["sh", "-c", cmd], input="JIT\n", text=True, env=env, timeout=10)
+        self.assertEqual(result.returncode, machines.NO_BOUND_EXIT)
+        self.assertEqual(self.lines(os.path.join(tmp, "calls")), [])
 
     def test_failed_watchdog_setup_refuses_before_run(self):
         tmp = self.tool_dir("#!/bin/sh\necho run >> \"$FAKE_DOCKER_DIR/calls\"\n")

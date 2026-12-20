@@ -178,12 +178,13 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
     # deadline, and the watchdog stands down only after its absence window. It stays in the launch's session. Without a
     # working perl it runs in the launch's group, as before, and a forced stop ends it with the launch.
     watchdog_cmd = f"sh -c {shlex.quote(body)} cipool-watchdog \"$m\""
-    # The substitution waits for EOF on the child's stdout. Only the armed watchdog closes
-    # that pipe after signalling readiness. A failed exec or setpgrp leaves it empty.
-    watchdog = (f"ready=$( {{ if perl -e 1 >/dev/null 2>&1; then "
+    # Bound the readiness read just like a runtime call. The background producer has
+    # no JIT input. A failed setup closes the pipe, and a stalled one cannot hold the
+    # launch open. Only the foreground shell can proceed to the runtime.
+    watchdog = (f"{BOUND}; {{ {{ if perl -e 1 >/dev/null 2>&1; then "
                 f"exec perl -e 'setpgrp(0, 0) or exit 1; exec @ARGV' {watchdog_cmd}; "
-                f"else exec {watchdog_cmd}; fi; }} </dev/null 2>/dev/null & ); "
-                f'[ "$ready" = armed ] || exit {NO_BOUND_EXIT};')
+                f"else exec {watchdog_cmd}; fi; }} </dev/null 2>/dev/null & }} | "
+                f"""b sh -c 'IFS= read -r ready && [ "$ready" = armed ]' || exit {NO_BOUND_EXIT};""")
     return (f"{NEED_BOUND}; {NEED_CLOCK}; m=$$; {watchdog} {run_cmd}; s=$?; [ $s -eq {NO_BOUND_EXIT} ] && s=1; "
             f"exit $s")
 

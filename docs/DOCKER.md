@@ -481,8 +481,8 @@ Whether it outlives the controller depends on how the controller stops. On a loc
 (systemd, Compose, Kubernetes) end the launch client, and the watchdog with it. A terminal controller stopped with
 Ctrl-C leaves both running ([stopping](#stopping)). An operator's forced unblock signals the launch client's process
 group. Where `perl` works, the watchdog first moves to its own process group and survives that stop.
-The launch waits for the watchdog to signal readiness after setting its deadline. Failed process group setup
-or a missing readiness signal when the watchdog exits prevents the runtime launch. On a worker with
+The launch waits for the watchdog to signal readiness after setting its deadline. The readiness read uses the same
+30-second timeout as runtime calls. A failed process group setup, closed pipe or timed-out read prevents the runtime launch. On a worker with
 a usable `timeout -k` but no `perl`, nothing can move it, so the forced stop ends the watchdog too: a container the
 runtime creates after that stop gets no worker-side deadline and depends on controller cleanup (the slot stays
 reserved for a fresh launch window and a later reap removes it). Install `perl` on such a worker if that matters. On
