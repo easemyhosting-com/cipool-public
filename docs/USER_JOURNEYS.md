@@ -4,6 +4,17 @@
 
 Use J-01 to J-03 and J-07 for first run, J-08 for the canary, and J-21/J-23 for exit and rollback. The remaining IDs are scenarios to test when their parent feature is scheduled.
 
+## v1.0 acceptance paths
+
+For the [release gates](RELEASING.md), follow these paths and record only the outcomes required by each gate.
+The longer journeys also describe future automation.
+
+- **Admission and isolation:** J-01–J-03, J-06–J-08, J-24–J-26, J-29–J-30. Verify both worker profiles and the GitHub trust boundary.
+- **Scheduling and recovery:** J-10–J-13, J-16–J-23, J-31. Follow a job from placement through cleanup and an independent hosted recovery.
+- **Usage and savings:** J-11–J-15. Compare the same accounts and time window through rollover.
+- **Installation and recovery:** J-27–J-28, J-33, J-38. Have another operator reproduce setup and restore privately.
+- **Reproducible release:** J-32, J-38–J-39. Verify the release digest and the documented installation path.
+
 ## The problem
 
 GitHub charges eligible CI compute against the account’s included allowance. An operator may prefer to use that allowance first, then supply approved capacity for trusted private workflows. Track budget, future routing and already queued jobs separately.
@@ -72,7 +83,7 @@ The controller is operated by one trusted owner and does not provide tenant isol
 **Epics:** F04, F06, F08, F10, F12
 
 ### J-04 · Add a free Oracle Always Free instance (Operator)
-Follow the Oracle guide (arm64 shape, Tailscale). Bootstrap as in J-03. The capability report shows arm64, memory and disk. Jobs that assume x64 or `ubuntu-latest` tools are flagged, and the parity image is offered. The guide explains Oracle's idle-reclaim rule.
+Check [provider eligibility and costs](RELEASING.md#choosing-low-cost-capacity) before selecting an arm64 shape and private access path. Bootstrap as in J-03. The capability report shows arm64, memory and disk. Jobs that assume x64 or `ubuntu-latest` tools are flagged, and the parity image is offered. A provider-specific guide and parity image are planned.
 **Today:** *Planned.* Architecture labels work. Recommendations always mark arm64 as "keep hosted".
 **Complete when:** an arm64 worker runs a real approved job, and a reclaimed instance is detected and explained (J-19).
 **Epics:** F18, F02
@@ -141,7 +152,7 @@ Routing returns to hosted at rollover, and the ledger restarts.
 
 ### J-13 · A busy pool or an urgent repository (Operator)
 The queue shows each job's wait reason. Raise a repository's priority or give it a temporary boost, and see when the boost expires. Fair placement stops one account starving the others.
-**Today:** *Simulated.* Fairness beyond priority and age is planned.
+**Today:** *Simulated.* Equal-priority repositories share slots in the offline rehearsal. Validate real contention separately. [Stale queue records](ROADMAP.md#read-only-deployment-check-2026-12-19) can inflate displayed demand.
 **Complete when:** two approved accounts share the pool under contention, as the roadmap's Phase 2 requires.
 **Epics:** F18
 
@@ -153,7 +164,7 @@ Recommendations rank jobs by p90 minutes and use real worker capability. Waste f
 
 ### J-15 · Did pooling help? (Operator)
 See queue and run time on matched hosted and pool samples, and a monthly savings figure that states its assumptions: power, a possible self-hosted fee, and operator time.
-**Today:** *Partial.*
+**Today:** *Partial.* The estimate prices avoided hosted minutes. It excludes power and operator time. The [deployed API mismatch](ROADMAP.md#read-only-deployment-check-2026-12-19) and billing reconciliation remain open.
 **Complete when:** usage totals reconcile on the sample, and every claim states the sample size, rates and uncertainty.
 **Epics:** F15
 
@@ -298,8 +309,8 @@ CI opens a rebuild PR. The controller warns before the pinned runner falls behin
 **Epics:** F02
 
 ### J-33 · Upgrade or move the controller (Operator)
-An upgrade takes a consistent backup, migrates, and rolls back on failure. To move hosts, restore into a clean controller in dry run, re-seed credentials from their protected source, run `doctor`, then opt workers and repositories back in.
-**Today:** *Partial.* One disposable Compose migration has been done.
+Follow the [restore drill](RELEASING.md#restore-drill). Select dry mode on the restored copy before starting the service. Check retained admissions, reconcile outstanding work and require fresh approval.
+**Today:** *Partial.* One disposable Compose migration has been done. Local SQLite tests cover clearing saved live approval and a pending retry on restore. Clean-host rollback remains open.
 **Complete when:** a disposable restore keeps intended policy without replaying stale changes.
 **Epics:** F16, F03
 
@@ -337,14 +348,14 @@ Drain the worker or stop new placements. Return repositories to hosted (J-21). V
 ## F. Community
 
 ### J-38 · An outside operator evaluates and adopts CIPool
-Read the support limits, try `cipool demo`, verify the release artifact, and follow J-01 with your own App and key. Record time and where setup stalled. With consent, report minutes moved, queue time and setup effort.
+Read the support limits, verify the release artifact, and follow J-01 with your own App and key. Record time and where setup stalled. With consent, report minutes moved, queue time and setup effort.
 **Today:** *Planned.* The five-minute path was checked on a local image only.
 **Complete when:** another operator reproduces the documented flow and the published artifact matches its build identity.
 **Epics:** F19, F02, F01
 
 ### J-39 · A contributor fixes a bug or adds a backend
 Run the full suite without credentials or root, implement `WorkerBackend`, run the applicable tests and follow the current contribution policy. Security issues go through private disclosure.
-**Today:** *Partial.* The interface exists. There is no contract suite yet.
+**Today:** *Partial.* Interface tests check backend selection, method coverage and command injection through a test double. Each backend still needs runtime verification.
 **Complete when:** the contributor can run relevant offline tests and use the disclosure route without including live credentials.
 **Epics:** F02, F19
 
