@@ -82,6 +82,22 @@ class TagAdmission(unittest.TestCase):
         self.assertIsNone(apply_change(self.db, "machine", {"name": "plain", "enabled": False}, cfg=self.e.cfg))
         self.assertEqual(self.db.one("SELECT enabled FROM machines WHERE name='plain'")["enabled"], 0)
 
+    def test_a_tag_removed_after_the_check_still_refuses_the_write(self):
+        """An inventory refresh can drop the tag between the check and the UPDATE; the UPDATE re-checks it."""
+        from unittest import mock
+        real = machines.worker_tagged
+        for change in ({"slots": 2}, {"allowed": "alice"}):
+            with self.subTest(change=change):
+                calls = iter([True])  # the first check still sees the tag; later checks read the refreshed row
+                with mock.patch.object(machines, "worker_tagged",
+                                       side_effect=lambda row, tags: next(calls, None) or real(row, tags)):
+                    self.db.x("UPDATE machines SET tags='[]' WHERE name='tagged'")
+                    err = apply_change(self.db, "machine", {"name": "tagged", **change}, cfg=self.e.cfg)
+                self.assertIn(TAG, err or "")
+                row = self.db.one("SELECT slots, allowed FROM machines WHERE name='tagged'")
+                self.assertEqual((row["slots"], row["allowed"] or ""), (1, ""))
+                self.db.x("UPDATE machines SET tags=? WHERE name='tagged'", (json.dumps([TAG]),))
+
     def test_an_untagged_peer_is_never_placed_routed_or_checked(self):
         self.db.x("UPDATE machines SET enabled=1")
         self.assertEqual({m["name"] for m in self.e._free_machines()}, {"tagged"})

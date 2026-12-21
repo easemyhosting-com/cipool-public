@@ -163,7 +163,9 @@ affected.
    worker enabled before the tag was required, and still untagged, takes no new jobs until it is tagged; drain it with
    `cipool machine NAME --disable` or tag it.
 
-Removing the tag from a device and refreshing the inventory stops new jobs on it. Its running jobs finish.
+Removing the tag from a device and refreshing the inventory stops new runners from starting on it, as draining does.
+Running jobs finish, and a runner that is already waiting can still take one job before it exits after
+`idle_timeout_s`.
 
 ## Verify
 
