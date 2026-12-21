@@ -7,7 +7,7 @@ import { Fact, FeedbackLine, INPUT, isValidNumber, ModeNote, NumberField, PAGE, 
 import { Banner, PageHeader } from "@/components/PageHeader";
 import { StatusPill } from "@/components/StatusPill";
 import { api, type MachineChanges } from "@/lib/api";
-import { allowList, dockerModeLabel, healthNotes, machineState, platformLabel, workerBackend } from "@/lib/operations";
+import { allowList, dockerModeLabel, healthNotes, machineState, platformLabel, TAG_GUIDE, workerBackend } from "@/lib/operations";
 import { age, headroom } from "@/lib/overview";
 import { plural, workerConnection } from "@/lib/status";
 import type { FleetState, Machine } from "@/lib/types";
@@ -16,10 +16,28 @@ import { usePoll } from "@/lib/usePoll";
 type Action = ReturnType<typeof useAction>;
 
 const CLASS_LABEL = { always_on: "Always on", opportunistic: "Opportunistic · used last" } as const;
-const TAG_GUIDE = "https://github.com/easemyhosting-com/cipool-public/blob/main/docs/guides/tailscale.md#tag-machines-as-cipool-workers";
 
 function TagList({ tags }: { tags: string[] }) {
   return <>{tags.map((t, i) => <span key={t}>{i ? " or " : ""}<code className="font-mono text-xs">{t}</code></span>)}</>;
+}
+
+/** Runners still on a worker and any stuck ones: shown read-only so an operator can follow a drain. */
+function Runners({ m }: { m: Machine }) {
+  return (
+    <>
+      {m.runners.length ? (
+        <ul aria-label={`Runners on ${m.name}`} className="flex flex-col gap-1 text-[13px]">
+          {m.runners.map((r) => <li key={r.name} className="font-mono text-xs">{r.name} · {r.repo || "untracked"} · {r.state}</li>)}
+        </ul>
+      ) : null}
+      {m.stuck_runners.map((r) => (
+        <p key={r.name} className="rounded-lg bg-warn-wash px-3 py-2 text-[13px] text-warn">
+          <span className="font-semibold">Stuck runner {r.name}:</span> {r.reason}. Unblock it from the controller with{" "}
+          <code className="font-mono">cipool unblock {r.name}</code>.
+        </p>
+      ))}
+    </>
+  );
 }
 
 /** A discovered tailnet device without a worker tag: listed for visibility, never configurable. */
@@ -38,10 +56,11 @@ function UntaggedRow({ m, tags }: { m: Machine; tags: string[] }) {
       </p>
       {m.enabled ? (
         <p className="text-[13px] text-warn">
-          <span className="font-semibold">Attention:</span> enabled before worker tags were required. It takes no new jobs; drain it with{" "}
+          <span className="font-semibold">Attention:</span> enabled before worker tags were required. No new runners start on it, though a runner already waiting can still take one job; drain it with{" "}
           <code className="font-mono">cipool machine {m.name} --disable</code> or tag it.
         </p>
       ) : null}
+      <Runners m={m} />
     </li>
   );
 }
@@ -152,17 +171,7 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
           {notes.map((n) => <li key={n}><span className="font-semibold">Attention:</span> {n}</li>)}
         </ul>
       ) : null}
-      {m.runners.length ? (
-        <ul aria-label={`Runners on ${m.name}`} className="flex flex-col gap-1 text-[13px]">
-          {m.runners.map((r) => <li key={r.name} className="font-mono text-xs">{r.name} · {r.repo || "untracked"} · {r.state}</li>)}
-        </ul>
-      ) : null}
-      {m.stuck_runners.map((r) => (
-        <p key={r.name} className="rounded-lg bg-warn-wash px-3 py-2 text-[13px] text-warn">
-          <span className="font-semibold">Stuck runner {r.name}:</span> {r.reason}. Unblock it from the controller with{" "}
-          <code className="font-mono">cipool unblock {r.name}</code>.
-        </p>
-      ))}
+      <Runners m={m} />
       {!m.in_inventory ? (
         <p className="text-[13px] text-slate">Saved from an earlier deployment. Restore its private inventory entry to reconnect it.</p>
       ) : null}
@@ -220,8 +229,9 @@ export default function WorkersPage() {
   const workerTags = data?.worker_tags ?? [];
   const tailnetPeers = data?.machines.filter((m) => m.node_id !== "" && m.tagged) ?? [];
   const onlineTailnetPeers = tailnetPeers.filter((m) => m.online).length;
-  const untagged = data?.machines.filter((m) => !m.tagged) ?? [];
-  const shown = data ? data.machines.filter((m) => m.tagged || !registeredOnly) : [];
+  // An untagged device that still has runners stays listed, so an operator can follow its drain.
+  const untagged = data?.machines.filter((m) => !m.tagged && !m.runners.length) ?? [];
+  const shown = data ? data.machines.filter((m) => m.tagged || !registeredOnly || m.runners.length > 0) : [];
 
   async function connectTailscale() {
     setConnectingTailscale(true);

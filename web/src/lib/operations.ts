@@ -173,3 +173,6 @@ export function healthOverrides(text: string): Record<string, string | number> {
     return {};
   }
 }
+
+/** The guide section on tagging a tailnet device as a CIPool worker. */
+export const TAG_GUIDE = "https://github.com/easemyhosting-com/cipool-public/blob/main/docs/guides/tailscale.md#tag-machines-as-cipool-workers";
