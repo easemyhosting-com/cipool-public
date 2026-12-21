@@ -584,6 +584,56 @@ class RestartResilienceTests(unittest.TestCase):
         self.assertEqual(self.placeable(), set(self.workers))
         self.assertEqual(live.recheck(self.e), [])
 
+    def test_a_worker_enabled_while_readiness_runs_is_not_placeable(self):
+        """Only workers whose own probes are in the decision become placeable."""
+        self.db.x("UPDATE machines SET enabled=0 WHERE name=?", (self.KUBE,))
+
+        def probe_then_enable(cfg, repo, worker, *args, **kwargs):
+            if worker == WORKER:
+                self.db.x("UPDATE machines SET enabled=1 WHERE name=?", (self.KUBE,))
+            return self.probe(cfg, repo, worker)
+
+        with patch.object(readiness, "report", side_effect=probe_then_enable) as report:
+            self.assertTrue(live.enable(self.e, self.phrase)["ready"])
+        self.assertNotIn(self.KUBE, [call.args[2] for call in report.call_args_list])
+        self.assertTrue(self.db.is_live())
+        self.assertEqual(self.placeable(), {WORKER, "spare"})
+        with patch.object(readiness, "report", side_effect=self.probe):
+            self.assertEqual(live.recheck(self.e), [self.KUBE])
+        self.assertEqual(self.placeable(), set(self.workers))
+
+    def test_repeated_restarts_keep_deferring_the_same_busy_worker(self):
+        self.approve()
+        self.busy(self.KUBE)
+        self.status[self.KUBE] = "unknown"
+        for attempt in range(3):
+            with self.subTest(attempt=attempt):
+                self.assertTrue(self.restart()[0]["ready"])
+                self.assertTrue(self.db.is_live())
+                self.assertEqual(self.placeable(), {WORKER, "spare"})
+
+    def test_a_recheck_requires_controller_evidence_as_well(self):
+        self.approve()
+        self.busy(self.KUBE)
+        self.status[self.KUBE] = "unknown"
+        self.restart()
+
+        def worker_passes_controller_unknown(cfg, repo, worker, *args, **kwargs):
+            return {"checks": [readiness.result("image_pull", worker, "pass", "s", "r"),
+                               readiness.result("tailscale_version", "controller", "unknown", "s", "r"),
+                               readiness.result("app_installation", repo, "unknown", "s", "skipped on purpose")]}
+
+        with patch.object(readiness, "report", side_effect=worker_passes_controller_unknown):
+            self.assertEqual(live.recheck(self.e), [])
+        self.assertNotIn(self.KUBE, self.placeable())
+
+        def github_skipped_only(cfg, repo, worker, *args, **kwargs):
+            return {"checks": [readiness.result("image_pull", worker, "pass", "s", "r"),
+                               readiness.result("app_installation", repo, "unknown", "s", "skipped on purpose")]}
+
+        with patch.object(readiness, "report", side_effect=github_skipped_only):
+            self.assertEqual(live.recheck(self.e), [self.KUBE])
+
     def test_service_rechecks_in_the_background(self):
         from cipool.engine import Service
         self.approve()

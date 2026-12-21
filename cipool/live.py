@@ -17,6 +17,9 @@ CHECKED = "live_checked_repositories"
 # The listed workers whose probes passed in this live session (JSON list). Only they receive runners. A worker held
 # back at a restart, or enabled after the approval, joins once a fresh probe of the approved identity passes.
 CHECKED_WORKERS = "live_checked_workers"
+# The listed workers verified at least once under the current approval (JSON list). A restart may defer only these.
+# Unlike CHECKED_WORKERS, a deferral does not remove a worker, so repeated restarts before it rejoins stay eligible.
+VERIFIED_WORKERS = "live_verified_workers"
 DEFERRED = "live-deferred-workers"
 BLOCKED = "Live mode refused. Review the readiness checks."
 RETRY = "Run cipool readiness --configured on the controller, then retry."
@@ -183,6 +186,7 @@ def report(cfg, query, *, run=readiness._run, clock=time.time, bindings=None):
         checks.append(readiness.result("egress_config", "controller", "fail", "controller configuration",
                                        "Set [readiness] egress_targets to approved listening fixtures. " + RETRY))
     profiles = []
+    probed = []  # workers whose own evidence is in this report
     index = {(check["check"], check["scope"]): i for i, check in enumerate(checks)}
 
     def merge(evidence):
@@ -217,6 +221,7 @@ def report(cfg, query, *, run=readiness._run, clock=time.time, bindings=None):
                 if bindings is not None:
                     bindings[worker] = binding
             profiles.append(evidence.get("profile", PROFILE))
+            probed.append(worker)
         except Exception:
             # Probe transport, parsing and configuration failures must never permit live or prevent dry startup.
             checks.append(unavailable())
@@ -225,18 +230,19 @@ def report(cfg, query, *, run=readiness._run, clock=time.time, bindings=None):
             merge(readiness.repository_checks(cfg, other, state[0][other], clock=clock))
         except Exception:
             checks.append(unavailable())
-    return outcome(repos, workers, checks, profiles, checked=admitted)
+    return outcome(repos, workers, checks, profiles, checked=admitted, probed=probed)
 
 
 def unavailable():
     return readiness.result("readiness", "controller", "unknown", "controller readiness", UNAVAILABLE)
 
 
-def outcome(repos, workers, checks, profiles=(), checked=()):
-    """checked: the listed repositories whose GitHub checks are in this report."""
+def outcome(repos, workers, checks, profiles=(), checked=(), probed=()):
+    """checked: the listed repositories whose GitHub checks are in this report. probed: the listed workers whose own
+    probes are in it."""
     profile = " + ".join(dict.fromkeys(profiles)) or PROFILE
     return {"profile": profile, "repository": " ".join(repos) if repos else None, "repositories": list(repos or ()),
-            "checked_repositories": list(checked),
+            "checked_repositories": list(checked), "probed_workers": list(probed),
             "worker": " ".join(workers) if workers else None, "workers": list(workers or ()),
             "ready": readiness.passed(checks), "checks": checks}
 
@@ -332,13 +338,15 @@ def can_resume(cfg, db, machine):
         return False
 
 
-def save(db, live, intent, checked=(), bindings=None, policies=None, workers=None):
+def save(db, live, intent, checked=(), bindings=None, policies=None, workers=None, verified=None):
     """workers: the listed workers checked for this live session. Parking or dry mode leaves the last session's list,
     so a restart can tell which workers that approval verified."""
     names = json.dumps(sorted({repo.casefold() for repo in checked}))
     values = [("apply", str(int(live))), (INTENT, intent), (CHECKED, names)]
     if workers is not None:
         values.append((CHECKED_WORKERS, json.dumps(sorted(set(workers)))))
+    if verified is not None:
+        values.append((VERIFIED_WORKERS, json.dumps(sorted(set(verified)))))
     values.append((WORKER_POLICIES, json.dumps(policies or {})))
     if bindings is not None:
         values.append((DOCKER, json.dumps(bindings)))
@@ -404,8 +412,13 @@ def enable(engine, provided, *, saved=None, expected=UNSET):
                     and not engine.draining.is_set() and not unchecked
                     and before == stamp(cfg, db.q) and readiness.passed(scope_checks(cfg, repos, workers, current))):
                 policies = {name: worker_policy(current[1][name]) for name in workers}
-                checked = [w for w in enabled_workers(workers, current[1]) if w not in deferred]
-                save(db, True, approved, decision["checked_repositories"], bindings, policies, checked)
+                # Only workers probed in this decision, not ones enabled while it ran; deferred ones wait for recheck.
+                checked = [w for w in decision.get("probed_workers", ()) if w not in deferred]
+                # A fresh approval starts over. A restored one keeps what its approval verified; an approval saved
+                # before this was recorded checked every listed worker.
+                earlier = set() if saved is None else verified_workers(db)
+                verified = set(checked) | (set(workers) if earlier is None else earlier)
+                save(db, True, approved, decision["checked_repositories"], bindings, policies, checked, verified)
                 clear_pending(db)
                 db.resolve_alert(PARKED, "controller")
                 db.resolve_alert(REFUSED, "controller")
@@ -425,10 +438,7 @@ def defer_busy_workers(db, decision, workers, machines):
     a fresh probe passes (recheck). Any failure, or an unknown outside these workers, still blocks.
 
     Returns (decision, deferred worker names)."""
-    try:
-        before = json.loads(db.get(CHECKED_WORKERS) or "null")
-    except ValueError:
-        before = None
+    before = verified_workers(db)
     candidates = {
         w for w in workers
         if (machines.get(w) or {}).get("kind") == kubernetes.KIND and (machines.get(w) or {}).get("enabled") == 1
@@ -466,6 +476,19 @@ def checked_workers(db):
     return None if names is None else set(names)
 
 
+def verified_workers(db):
+    """Workers verified under the saved approval, or None for an approval saved before this was recorded (it checked
+    every listed worker). Falls back to the placeable list saved by the first version of this feature."""
+    for key in (VERIFIED_WORKERS, CHECKED_WORKERS):
+        try:
+            names = json.loads(db.get(key) or "null")
+        except ValueError:
+            return set()
+        if names is not None:
+            return set(names)
+    return None
+
+
 def placeable(db, worker):
     names = checked_workers(db)
     return names is None or worker in names
@@ -496,8 +519,10 @@ def recheck(engine):
             evidence = readiness.report(cfg, repo, worker, stored[repo], machines[worker], probe_worker=True,
                                         probe_github=False, egress_targets=targets, run=engine.run,
                                         clock=engine.now, capture_binding=True)
-            own = [check for check in evidence["checks"] if check["scope"] == worker]
-            if not any(check["required"] for check in own) or not readiness.passed(own):
+            # Keep every check except the repository's GitHub checks, which this probe skips on purpose (they do not
+            # change with the worker). Controller-scope evidence such as Tailscale still counts.
+            own = [check for check in evidence["checks"] if check["scope"] != repo]
+            if not any(check["required"] and check["scope"] == worker for check in own) or not readiness.passed(own):
                 continue
             if machines[worker].get("kind") != kubernetes.KIND and evidence.get("docker_binding") != approved.get(worker):
                 continue  # a different daemon needs drain and a new approval
@@ -508,6 +533,7 @@ def recheck(engine):
         with db.operation("mode"):
             if db.is_live() and checked_workers(db) == names:
                 db.put(CHECKED_WORKERS, json.dumps(sorted(names | set(joined))))
+                db.put(VERIFIED_WORKERS, json.dumps(sorted((verified_workers(db) or set()) | set(joined))))
             else:
                 return []
         left = [w for w in pending if w not in joined]
