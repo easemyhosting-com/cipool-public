@@ -570,6 +570,11 @@ survive without Prometheus. With the metrics listener on, `cipool_loop_duration_
 `cipool_controller_db_bytes` add to the standard `process_resident_memory_bytes` and `process_cpu_seconds_total`.
 None of these carry account, repository or job data.
 
+Export is optional and off by default: nothing leaves the controller until you set `CIPOOL_METRICS_PORT` (a
+Prometheus listener on `CIPOOL_METRICS_BIND`, loopback by default) or `OTEL_EXPORTER_OTLP_ENDPOINT` (OTLP request traces). To send the figures to your
+observability stack, have the Prometheus or Grafana Agent/Alloy that already scrapes your other services scrape that
+port, and keep the endpoint and any credentials in your deployment configuration, not in this repository.
+
 ```text
 controller (published 12s ago): rss 81.2 MiB, peak 96.0 MiB, cpu 2.4% since start, threads 11, db 12.6 MiB
 loop      cycles  last s  p50 s  p95 s  max s  last cpu s  p95 cpu s
