@@ -249,8 +249,8 @@ With `[placement] enabled = true`, a Docker or Podman worker takes a job only wh
 one more runner plus the reserve: free CPU of at least `cpus_per_runner + reserve_cpus` and available memory of at
 least `memory_mib_per_runner + reserve_memory_mib`. Kubernetes workers are not sampled and use slots. A host that
 also runs a controller, desktop tools or other services can be online and healthy yet never take a job. Queued jobs
-then wait with "No compatible worker has enough CPU and memory" (`cipool` CLI: "machine"), and the Workers page shows
-its available memory.
+then show "No compatible worker has enough CPU and memory" on the dashboard's Queue page, and the Workers page shows
+the worker's available memory.
 Free memory on the host, or lower the reserve only if the host has none to spare elsewhere. Lowering
 `memory_mib_per_runner` also lowers every runner's memory cap, which large builds may not fit. Without placement, a
 busy host can run out of memory: the kernel then kills jobs, and GitHub reports the runner as having lost communication.
