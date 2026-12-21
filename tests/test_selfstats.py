@@ -60,6 +60,16 @@ class ProcessStatsTests(unittest.TestCase):
                                        cpu=lambda: 16.0)
         self.assertEqual((data["cpu_seconds"], data["cpu_percent_since_start"]), (16.0, 10.0))
 
+    def test_a_wall_clock_change_does_not_skew_the_figures(self):
+        """Elapsed time comes from the monotonic clock the engine recorded, not the wall clock."""
+        e, _db, _gh, _sh = make_engine()
+        e.started_cpu = time.process_time()
+        with mock.patch("time.time", return_value=0.0):  # the wall clock jumps back to 1970
+            data = selfstats.snapshot(e)
+        self.assertLess(data["cpu_percent_since_start"], 1000)
+        self.assertGreaterEqual(data["uptime_s"], 0)
+        self.assertEqual(selfstats.process_stats.__defaults__[1], time.monotonic)
+
     def test_memory_store_has_no_file_size(self):
         self.assertIsNone(selfstats.process_stats(":memory:", started_at=0)["db_mib"])
 
