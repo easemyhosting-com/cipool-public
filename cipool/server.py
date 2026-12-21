@@ -208,12 +208,18 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=No
         outcome.update({"disabled": True, "recovery": "manual", "reason": result, "message": message})
         return None
 
-    if kind == "machine" and cfg is not None and changes and changes != {"enabled": 0}:
+    # A discovered tailnet device without a configured worker tag is listed but not configurable; it can still be
+    # disabled. The final UPDATE re-checks the stored tags, so a refresh that removes the tag meanwhile also refuses.
+    tag_guard = ""
+    worker_tags = (cfg.get("tailscale_worker_tags") or []) if cfg is not None else []
+    if kind == "machine" and worker_tags and changes and changes != {"enabled": 0}:
         from .machines import worker_tagged
-        tags = cfg.get("tailscale_worker_tags") or []
-        if not worker_tagged(row, tags):
-            return (f"Tag {identity} with {' or '.join(tags)} in Tailscale, then refresh inventory before "
+        untagged = (f"Tag {identity} with {' or '.join(worker_tags)} in Tailscale, then refresh inventory before "
                     "configuring it. Only tagged peers are CIPool workers.")
+        if not worker_tagged(row, worker_tags):
+            return untagged
+        tag_guard = (" AND (kind NOT IN ('ssh','local') OR COALESCE(node_id,'')='' OR EXISTS ("
+                     "SELECT 1 FROM json_each(machines.tags) WHERE value IN (" + ",".join("?" * len(worker_tags)) + ")))")
 
     # Scope cannot expand while the transition's approval is in effect. Drains, disables and restores still work.
     expands_scope = kind in ("repo", "machine") and changes.get("enabled") and not row["enabled"]
@@ -226,6 +232,8 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=No
             def resume(c):
                 current = c.execute("SELECT * FROM machines WHERE name=?", (identity,)).fetchone()
                 if not current or not live.can_resume(cfg, db, current):
+                    return False
+                if worker_tags and not worker_tagged(dict(current), worker_tags):
                     return False
                 # The worker may have been offline during the pause. Require a fresh probe.
                 return c.execute("""UPDATE machines SET enabled=1, probe_checked_at=NULL, capacity_checked_at=NULL
@@ -292,18 +300,26 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=No
 
     if changes:
         assignments = ", ".join(f"{field}=?" for field in changes)
+        guard_args = tuple(worker_tags) if tag_guard else ()
         if kind == "machine" and "slots" in changes:
             updated = db.x(
                 f"UPDATE {table} SET {assignments} WHERE {key}=? AND ? >= "
-                "(SELECT COUNT(*) FROM runners WHERE machine=? AND state!='gone')",
-                (*changes.values(), identity, changes["slots"], identity),
+                f"(SELECT COUNT(*) FROM runners WHERE machine=? AND state!='gone'){tag_guard}",
+                (*changes.values(), identity, changes["slots"], identity, *guard_args),
             )
             if not updated:
+                current = db.one("SELECT * FROM machines WHERE name=?", (identity,))
+                if tag_guard and current and not worker_tagged(current, worker_tags):
+                    return untagged
                 return "slots cannot be lower than the number of active runners"
         elif kind == "repo" and "github_id" in d:
             # The write is bound to the GitHub ID the operator reviewed, not only the name (checked above).
             db.x(f"UPDATE {table} SET {assignments} WHERE {key}=? AND github_id IS ?",
                  (*changes.values(), identity, d["github_id"]))
+        elif tag_guard:
+            if not db.x(f"UPDATE {table} SET {assignments} WHERE {key}=?{tag_guard}",
+                        (*changes.values(), identity, *guard_args)):
+                return untagged
         else:
             db.x(f"UPDATE {table} SET {assignments} WHERE {key}=?", (*changes.values(), identity))
     return None

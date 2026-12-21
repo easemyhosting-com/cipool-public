@@ -732,7 +732,7 @@ variable to check the hosted fallback on a fresh run.
   SSH rule for the `cipool` login (see [Docker Compose deployment](DOCKER.md#workers-that-run-tailscale-ssh)).
 - `tailscale_worker_tags` (default empty) lists Tailscale tags that make a discovered node a worker. When it is set,
   a node without one of the tags is shown as **Not a worker** and cannot be enabled, configured, checked, routed to or
-  given runners; it can still be disabled. Discovery refreshes tags, so tag the node and refresh the inventory
+  given new runners; it can still be disabled. As with a drain, a runner already waiting on it may still take one job. Discovery refreshes tags, so tag the node and refresh the inventory
   ([tag machines as CIPool workers](guides/tailscale.md#tag-machines-as-cipool-workers)). SSH-registered,
   `[ssh_hosts]` and Kubernetes workers are not affected.
 - The Linux worker bootstrap enables lingering for `cipool` (`loginctl enable-linger`, as root) and skips it on
