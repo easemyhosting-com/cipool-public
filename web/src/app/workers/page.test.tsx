@@ -1,6 +1,6 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { fakeController, stateFixture, type Post, type Route } from "@/test/controller";
 
 vi.mock("@/components/WorkerBootstrap", () => ({ WorkerBootstrap: () => null }));
@@ -60,6 +60,28 @@ describe("Workers page", () => {
     expect(within(device).getByRole("list", { name: "Runners on spare" })).toHaveTextContent("runner-1 · alice/api · idle");
     expect(within(device).getByText(/a runner already waiting can still take one job/)).toBeInTheDocument();
     expect(within(device).queryByRole("button")).not.toBeInTheDocument();
+  });
+
+  it("scrolls to and focuses a linked worker, tagged or not, once the inventory loads", async () => {
+    const data = stateFixture();
+    data.worker_tags = ["tag:cipool-worker"];
+    data.machines = data.machines.map((m) => (m.name === "spare"
+      ? { ...m, tagged: false, tags: [], runners: [{ name: "runner-1", repo: "alice/api", state: "idle" }] }
+      : { ...m, tagged: true })) as typeof data.machines;
+    routes["/api/v1/state"] = { body: data };
+    const scroll = vi.fn();
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scroll;
+    onTestFinished(() => { Element.prototype.scrollIntoView = original; });
+    for (const name of ["spare", data.machines.find((m) => m.name !== "spare")!.name]) {
+      window.history.replaceState(null, "", `#worker-${name}`);
+      const { unmount } = render(<WorkersPage />);
+      const device = await row(name);
+      await waitFor(() => expect(device).toHaveFocus());
+      unmount();
+    }
+    expect(scroll).toHaveBeenCalledTimes(2);
+    window.history.replaceState(null, "", "#");
   });
 
   it("keeps every device configurable when no worker tag is configured", async () => {

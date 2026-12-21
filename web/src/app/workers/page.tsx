@@ -40,10 +40,22 @@ function Runners({ m }: { m: Machine }) {
   );
 }
 
+/** Scroll to and focus a worker row named in the URL fragment, even when the inventory poll renders it later. */
+function useLinkedFocus(id: string) {
+  return useCallback((row: HTMLLIElement | null) => {
+    if (row && window.location.hash === `#${encodeURIComponent(id)}`) {
+      row.scrollIntoView({ block: "start" });
+      row.focus({ preventScroll: true });
+    }
+  }, [id]);
+}
+
 /** A discovered tailnet device without a worker tag: listed for visibility, never configurable. */
 function UntaggedRow({ m, tags }: { m: Machine; tags: string[] }) {
+  const id = `worker-${m.name}`;
+  const focusLinkedWorker = useLinkedFocus(id);
   return (
-    <li id={`worker-${m.name}`} className="flex flex-col gap-1.5 border-t border-line py-3">
+    <li id={id} ref={focusLinkedWorker} tabIndex={-1} className="flex scroll-mt-5 flex-col gap-1.5 border-t border-line py-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <h2 className="text-[15px] font-semibold text-slate">{m.name}</h2>
         <StatusPill tone="neutral">Not a worker</StatusPill>
@@ -115,13 +127,7 @@ function Settings({ m, action }: { m: Machine; action: Action }) {
 
 function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action: Action }) {
   const id = `worker-${m.name}`;
-  const focusLinkedWorker = useCallback((row: HTMLLIElement | null) => {
-    // A worker loaded by the inventory poll can appear after fragment navigation.
-    if (row && window.location.hash === `#${encodeURIComponent(id)}`) {
-      row.scrollIntoView({ block: "start" });
-      row.focus({ preventScroll: true });
-    }
-  }, [id]);
+  const focusLinkedWorker = useLinkedFocus(id);
   const status = machineState(m, state, state.placement_enabled);
   const notes = healthNotes(m, state.now);
   const allowedTo = allowList(m.allowed);
