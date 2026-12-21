@@ -1,0 +1,30 @@
+name: CIPool daily cache
+description: Reuse compatible dependency downloads or Next.js compiler data on ephemeral Linux workers.
+inputs:
+  profile:
+    description: auto detects one root dependency lockfile. Select npm, pnpm, pip, go or next explicitly for other jobs.
+    default: auto
+    required: false
+outputs:
+  cache-hit:
+    description: True on a hit, empty on a miss or bypass.
+    value: ${{ steps.cache.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Select the daily repository cache
+      id: policy
+      shell: bash
+      env:
+        PROFILE: ${{ inputs.profile }}
+        PRIVATE_REPO: ${{ github.event.repository.private }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        RUNNER_KIND: ${{ runner.environment }}
+      run: bash "$GITHUB_ACTION_PATH/policy.sh"
+    - name: Restore now and save after a successful job
+      id: cache
+      if: steps.policy.outputs.key != ''
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.policy.outputs.path }}
+        key: ${{ steps.policy.outputs.key }}

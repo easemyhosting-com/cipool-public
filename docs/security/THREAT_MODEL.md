@@ -5,6 +5,15 @@ line references point at the code as it was then and may have moved. The triage 
 the owner's decisions on the questions for maintainers, are tracked in the
 [roadmap](../ROADMAP.md#security-review-follow-ups-greptile-threat-model-2026-12-01).
 
+## Optional job caches
+
+Treat restored packages and compiler output as inputs from other workflows with cache write access.
+GitHub scopes caches by repository and ref. A default-branch cache may be readable from fork PRs.
+Never cache credentials, sensitive build inputs or private packages unsafe for those readers. Restrict
+writers, verify dependency integrity and keep privileged publishing separate. The action's event filter
+only controls its own steps. Other workflows can use the same cache service. Daily rotation limits reuse
+and does not erase data. No worker volume or controller credential is shared for caching.
+
 ## Optional Demo Lab intake
 
 The trusted operator controls the destination and repository mappings. A compromised config can divert
