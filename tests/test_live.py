@@ -635,20 +635,75 @@ class RestartResilienceTests(unittest.TestCase):
             self.assertEqual(live.recheck(self.e), [self.KUBE])
 
     def test_a_recheck_discards_evidence_after_an_identity_or_approval_change(self):
+        for change in ("UPDATE machines SET ssh_user='other' WHERE name='kube'",
+                       "UPDATE settings SET value='approved:other' WHERE key='live_intent'"):
+            with self.subTest(change=change):
+                self.setUp()  # a fresh approved fixture for each case
+                self.approve()
+                self.busy(self.KUBE)
+                self.status[self.KUBE] = "unknown"
+                self.restart()
+                self.status.pop(self.KUBE)
+                probed = []
+
+                def probe_then_change(cfg, repo, worker, *args, **kwargs):
+                    probed.append(worker)
+                    self.db.x(change)  # lands after the evidence is gathered, before it is committed
+                    return self.probe(cfg, repo, worker)
+
+                with patch.object(readiness, "report", side_effect=probe_then_change):
+                    self.assertEqual(live.recheck(self.e), [])
+                self.assertEqual(probed, [self.KUBE])
+                self.assertFalse(live.placeable(self.db, self.KUBE))
+
+    def test_a_first_approval_may_list_a_disabled_docker_worker_without_a_daemon(self):
+        self.db.x("UPDATE machines SET enabled=0 WHERE name='spare'")
+        with patch.object(readiness, "report", side_effect=self.probe) as report:
+            self.assertTrue(live.enable(self.e, self.phrase)["ready"])
+        self.assertNotIn("spare", [call.args[2] for call in report.call_args_list])
+        self.assertTrue(self.db.is_live())
+        self.assertNotIn("spare", live.docker_bindings(self.db))
+        # Enabled later: still live, never placeable without a new approval, and launch refuses it.
+        self.db.x("UPDATE machines SET enabled=1 WHERE name='spare'")
+        self.assertTrue(self.db.is_live())
+        with patch.object(readiness, "report", side_effect=self.probe):
+            self.assertEqual(live.recheck(self.e), [])
+        self.assertNotIn("spare", self.placeable())
+        with self.assertRaises(ValueError):
+            live.worker_binding(self.db, "spare", launching=True)
+
+    def test_a_draining_service_starts_no_recheck_probe(self):
         self.approve()
         self.busy(self.KUBE)
         self.status[self.KUBE] = "unknown"
         self.restart()
         self.status.pop(self.KUBE)
-        for change in ("UPDATE machines SET ssh_user='other' WHERE name='kube'",
-                       "UPDATE settings SET value='approved:other' WHERE key='live_intent'"):
-            with self.subTest(change=change):
-                def probe_then_change(cfg, repo, worker, *args, **kwargs):
-                    self.db.x(change)  # lands after the evidence is gathered, before it is committed
-                    return self.probe(cfg, repo, worker)
-                with patch.object(readiness, "report", side_effect=probe_then_change):
-                    self.assertEqual(live.recheck(self.e), [])
-                self.assertFalse(live.placeable(self.db, self.KUBE))
+        self.e.draining.set()
+        with patch.object(readiness, "report", side_effect=self.probe) as report:
+            self.assertEqual(live.recheck(self.e), [])
+        report.assert_not_called()
+        self.assertFalse(live.placeable(self.db, self.KUBE))
+
+    def test_a_dispatch_rechecks_placement_at_its_launch_gate(self):
+        self.approve()
+        github_id = self.db.one("SELECT github_id FROM repos WHERE full_name=?", (REPO,))["github_id"]
+
+        class Reached(Exception):
+            pass
+
+        def spawn():
+            (machine,) = [m for m in self.e._free_machines() if m["name"] == self.KUBE]
+            return machine
+
+        machine = spawn()
+        with patch.object(self.e.gh, "jit_config", side_effect=Reached):
+            with self.assertRaises(Reached, msg="control: a placeable worker reaches the JIT request"):
+                self.e._spawn(machine, "alice", REPO, github_id=github_id)
+            self.db.x("DELETE FROM runners")
+            machine = spawn()
+            self.db.put(live.CHECKED_WORKERS, json.dumps([WORKER]))  # an approval committed meanwhile held kube back
+            self.assertFalse(self.e._spawn(machine, "alice", REPO, github_id=github_id))
+        self.assertIsNone(self.db.one("SELECT 1 FROM runners WHERE machine=?", (self.KUBE,)))
 
     def test_a_docker_worker_enabled_during_readiness_keeps_its_approved_daemon(self):
         self.approve()
