@@ -419,7 +419,9 @@ def worker_tagged(machine, worker_tags):
     configured, are not restricted by tags."""
     if not worker_tags or not tailnet_peer(machine):
         return True
-    return bool(set(machine_tags(machine)) & set(worker_tags))
+    # Tailscale tag names are case-insensitive. Configured tags are ASCII; fold only ASCII letters, as SQLite's lower()
+    # does in the server's write guard, so both checks agree.
+    return bool({t.lower() for t in machine_tags(machine) if t.isascii()} & {t.lower() for t in worker_tags})
 
 
 def worker_os(os_name):

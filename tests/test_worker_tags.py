@@ -52,6 +52,10 @@ class TagDiscovery(unittest.TestCase):
             with self.subTest(other=other):
                 self.assertTrue(worker_tagged(other | {"tags": "[]"}, [TAG]))
         self.assertFalse(worker_tagged(peer | {"tags": "not json"}, [TAG]))
+        # Tailscale tag names are case-insensitive; a non-ASCII lookalike is never folded onto an ASCII tag.
+        self.assertTrue(worker_tagged(peer | {"tags": json.dumps(["tag:CIPool-Worker"])}, [TAG]))
+        self.assertTrue(worker_tagged(peer | {"tags": json.dumps([TAG])}, ["tag:CIPOOL-WORKER"]))
+        self.assertFalse(worker_tagged(peer | {"tags": json.dumps(["tag:cipool-wor\u212aer"])}, ["tag:cipool-worker"]))
 
     def test_configuration_is_validated(self):
         self.assertEqual(validate_worker_tags([]), [])
@@ -78,6 +82,10 @@ class TagAdmission(unittest.TestCase):
                 err = apply_change(self.db, "machine", {"name": "plain", **change}, cfg=self.e.cfg)
                 self.assertIn(TAG, err or "")
         self.assertIsNone(apply_change(self.db, "machine", {"name": "tagged", "slots": 2}, cfg=self.e.cfg))
+        self.db.x("UPDATE machines SET tags=? WHERE name='tagged'", (json.dumps(["tag:CIPool-Worker"]),))
+        self.assertIsNone(apply_change(self.db, "machine", {"name": "tagged", "slots": 3}, cfg=self.e.cfg),
+                          "a tag that differs only in case still passes the write guard")
+        self.assertIsNone(apply_change(self.db, "machine", {"name": "tagged", "allowed": "alice"}, cfg=self.e.cfg))
         self.db.x("UPDATE machines SET enabled=1 WHERE name='plain'")  # enabled before the tag rule was configured
         self.assertIsNone(apply_change(self.db, "machine", {"name": "plain", "enabled": False}, cfg=self.e.cfg))
         self.assertEqual(self.db.one("SELECT enabled FROM machines WHERE name='plain'")["enabled"], 0)
