@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import ANY, MagicMock, Mock, patch
 
 from cipool import demo_lab as demo
 from cipool.db import DB
@@ -31,7 +31,6 @@ class DemoLab(unittest.TestCase):
             "producer_key_file": str(keyfile),
             "repositories": [self.mapping],
         }
-        self.config = demo.configuration(self.section)
         self.now = 1735689600
         self.e = SimpleNamespace(
             db=DB(self.path), gh=Mock(), now=lambda: self.now, cfg={"demo_lab": self.section}
@@ -46,7 +45,7 @@ class DemoLab(unittest.TestCase):
             "base": {"repo": {"full_name": "acme/example"}, "ref": "release/v1"},
         }
         self.e.gh.request.return_value = 200, [self.pr]
-        self.connection = self.enterContext(patch.object(demo.http.client, "HTTPSConnection"))
+        self.connection = self.enterContext(patch.object(demo, "_DeadlineConnection"))
         self.client = self.connection.return_value
         self.ack(201)
         self.logs = self.enterContext(self.assertLogs(demo.LOG, level="INFO"))
@@ -73,9 +72,11 @@ class DemoLab(unittest.TestCase):
     def test_real_list_shape_signed_bytes_and_duplicate_delivery(self):
         self.cycle()
         self.cycle()
-        self.e.gh.require_private_repo.assert_called_with("Acme", "Acme/Example")
+        self.e.gh.require_private_repo.assert_called_with("Acme", "Acme/Example", deadline=ANY)
         self.assertIn("/pulls?state=closed&base=release%2Fv1", self.e.gh.request.call_args.args[2])
-        self.connection.assert_called_once_with("intake.example.org", None, timeout=10)
+        self.connection.assert_called_once_with(
+            "intake.example.org", port=None, deadline=ANY, before_send=None, cap=10
+        )
         self.client.request.assert_called_once()
         method, path, body, headers = self.client.request.call_args.args
         self.assertEqual((method, path), ("POST", "/v1/merges"))
@@ -120,6 +121,20 @@ class DemoLab(unittest.TestCase):
         self.assertEqual(self.row()["published_at"], self.now)
         self.assertIn("publish_success_deduped", str(self.logs.output))
         self.assertNotIn("sensitive", str(self.logs.output))
+
+    def test_proxy_rate_limit_and_incomplete_response_retry(self):
+        self.ack(429)
+        self.cycle()
+        self.assertEqual(self.row()["last_status"], 429)
+        self.now += 61
+        self.ack(201)
+        self.client.getresponse.return_value.__enter__.return_value.length = 1000
+        self.cycle()
+        self.assertEqual(self.row()["error"], "network")
+        self.now += 121
+        self.ack(200)
+        self.cycle()
+        self.assertEqual(self.row()["published_at"], self.now)
 
     def test_retry_limit(self):
         self.ack(503)

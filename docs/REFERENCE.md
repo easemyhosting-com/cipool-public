@@ -774,7 +774,8 @@ duplicate flag must match. Inspect `demo_merges` locally in the private SQLite d
 branch, merge time, attempts, last status, error, next attempt and publication time. Keep this history
 private. A null next attempt with no publication time indicates terminal failure.
 
-Network failures and 5xx responses get up to eight attempts with jittered exponential delay capped at
+Each intake request has a ten-second deadline. Network failures, 429 and 5xx responses get up to
+eight attempts with jittered exponential delay capped at
 one hour. A restart can repeat an interrupted send safely. Investigate `demo_poll_failed` for repository
 access or pagination issues. For `publish_terminal_failure`, check the mapping and payload (400),
 key and clock (401), conflict (409), size (413), or intake acknowledgment. Terminal rows do not

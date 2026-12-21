@@ -6,10 +6,11 @@ import json
 import logging
 import random
 import re
+import time
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
-from .github import ts
+from .github import NotSent, _DeadlineConnection, ts
 
 LOG = logging.getLogger(__name__)
 LOG.setLevel(logging.INFO)
@@ -101,7 +102,7 @@ def poll(engine, targets, project, stopped):
     start = int(db.get(activation))
     cursor = "demo-through:" + scope
     cutoff = max(start, int(db.get(cursor, start)) - 600)
-    engine.gh.require_private_repo(owner, repo)
+    engine.gh.require_private_repo(owner, repo, deadline=time.monotonic() + 30)
     # GitHub's list endpoint supplies merged_at (null for unmerged closes), not the detail-only merged flag.
     for page in range(1, 101):
         if stopped():
@@ -116,7 +117,9 @@ def poll(engine, targets, project, stopped):
                 "page": page,
             }
         )
-        status, rows = engine.gh.request(owner, "GET", f"/repos/{repo}/pulls?{query}", backoff="ledger")
+        status, rows = engine.gh.request(
+            owner, "GET", f"/repos/{repo}/pulls?{query}", backoff="ledger", deadline=time.monotonic() + 30
+        )
         if status != 200 or not isinstance(rows, list):
             raise ValueError("Incomplete PR page")
         for pr in rows:
@@ -141,7 +144,9 @@ def post(url, key, row, now):
         "X-Demo-Timestamp": stamp,
         "X-Demo-Signature": "sha256=" + hmac.digest(key, signed, "sha256").hex(),
     }
-    client = http.client.HTTPSConnection(url.hostname, url.port, timeout=10)
+    client = _DeadlineConnection(
+        url.hostname, port=url.port, deadline=time.monotonic() + 10, before_send=None, cap=10
+    )
     try:
         client.request("POST", PATH, body, headers)
         with client.getresponse() as response:
@@ -194,13 +199,13 @@ def deliver(engine, targets, url, key, stopped):
                 )
                 try:
                     status, error = post(url, key, row, engine.now())
-                except (OSError, http.client.HTTPException):
+                except (OSError, NotSent, http.client.HTTPException):
                     status, error = None, "network"
             now = engine.now()
             due = None
             if not error:
                 event = "publish_success_new" if status == 201 else "publish_success_deduped"
-            elif (status is None or 500 <= status < 600) and attempt < MAX_ATTEMPTS:
+            elif (status in (None, 429) or 500 <= status < 600) and attempt < MAX_ATTEMPTS:
                 event = "publish_retryable_failure"
                 due = now + min(3600, 60 * 2 ** (attempt - 1)) * random.uniform(0.5, 1)
             else:
