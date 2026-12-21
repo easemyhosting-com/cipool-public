@@ -7,7 +7,7 @@ from cipool import machines
 from cipool.db import DB
 from cipool.machines import sync_machines, validate_worker_tags, worker_tagged
 from cipool.server import apply_change
-from test_cipool import NOW, add_repo, make_engine
+from test_cipool import NOW, add_machine, add_repo, make_engine, queue_job
 from cipool.engine import Engine
 
 TAG = "tag:cipool-worker"
@@ -137,6 +137,46 @@ class TagAdmission(unittest.TestCase):
                 VALUES('plain','ssh','plain.example.test','id','linux',0,'[]')""")
         self.assertIsNone(apply_change(db, "machine", {"name": "plain", "slots": 1}, cfg=e.cfg))
         self.assertTrue(e.snapshot()["machines"][0]["tagged"])
+
+
+class TagRemovedDuringDispatch(unittest.TestCase):
+    """A refresh can remove the worker tag while a dispatch is under way. Each later gate reads the current row."""
+
+    def setUp(self):
+        self.e, self.db, self.g, self.sh = tagged_engine([TAG])
+        add_repo(self.db, "alice/hi")
+        add_machine(self.db, "box", slots=2)
+        self.db.x("UPDATE machines SET kind='ssh', node_id='id-box', tags=? WHERE name='box'", (json.dumps([TAG]),))
+        queue_job(self.g, "alice/hi", 1)
+        self.e.collect()
+
+    def untag(self):
+        self.db.x("UPDATE machines SET tags='[]' WHERE name='box'")
+
+    def test_a_tagged_worker_is_given_a_runner(self):
+        self.e.dispatch(apply=True)
+        self.assertEqual(self.g.jit_n, 1)
+
+    def test_a_tag_removed_before_the_reservation_blocks_the_runner(self):
+        real = self.e._spawn
+        def untag_then_spawn(m, *args, **kwargs):
+            self.untag()
+            return real(m, *args, **kwargs)
+        self.e._spawn = untag_then_spawn
+        self.e.dispatch(apply=True)
+        self.assertEqual(self.g.jit_n, 0)
+        self.assertEqual(self.db.q("SELECT * FROM runners"), [])
+
+    def test_a_tag_removed_during_registration_stops_the_launch(self):
+        real = self.e.gh.jit_config
+        def untag_during_mint(*args, **kwargs):
+            result = real(*args, **kwargs)
+            self.untag()
+            return result
+        self.e.gh.jit_config = untag_during_mint
+        self.e.dispatch(apply=True)
+        self.assertEqual(self.g.jit_n, 1)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
 
 
 if __name__ == "__main__":
