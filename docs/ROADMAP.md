@@ -72,10 +72,18 @@ ledger fix), #50 (runner 2.339.0).
 | Two repositories competing for slots; fair slot sharing | Simulated only |
 | Automatic return to live after a restart with a busy runner (#47) | Simulated only |
 | `cipool compare` savings against GitHub's own billing | Not checked |
-| Docker workers in live mode | Digest pull verified on a disposable local rootless daemon. Full deployment verification remains open |
+| Docker workers in live mode | **Real**, 2026-12-21. A rootless Docker worker passed strict SSH, pinned image and network isolation checks, completed a CI job and removed its container. Broader release drills remain open. |
 
 Measured on those workers: pool jobs ran 3.4-10.5x longer than the same jobs on hosted runners (1 to 1.5 CPU per pod,
 single-threaded test settings). The operator accepts slower jobs for the hosted minutes saved.
+
+### Worker onboarding follow-up (2026-12-21)
+
+A worker passed SSH and Docker checks from the controller after a dashboard report that port 22 did
+not answer. Its saved static SSH entry was missing from the active configuration. Reproduce the
+dashboard path and distinguish stale inventory from connection, login and runtime failures. Let
+operators select a visible Tailscale peer, verify its identity and retry setup without duplicate
+registration. Keep admission explicit. End-to-end dashboard recovery remains unverified.
 
 ## Phase 0 · Prepare a safe dry run and fix confirmed failures
 
