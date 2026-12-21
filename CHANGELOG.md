@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- A restart no longer leaves the controller in dry run when a listed worker is disabled, or when a Kubernetes worker is still running one of its own jobs. A disabled listed worker is skipped like a disabled listed repository. For an unchanged saved approval, a busy Kubernetes worker whose only blockers are `unknown` is held out of placement (`live-deferred-workers` alert) while live mode returns for the rest. While live, the service re-probes any enabled listed worker that is not yet placeable and adds it back once its own checks pass.
+
 ### Added
 
 - Opt-in `actions/cache` composite action for trusted private push jobs on self-hosted Linux runners, with npm, pnpm, pip, Go and Next.js (Turbopack) profiles. Each snapshot is reused for at most two UTC dates (48 hours). Restoring yesterday's snapshot never re-saves it, and only a job that misses both dates saves a new one.

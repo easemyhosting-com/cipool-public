@@ -554,13 +554,20 @@ class MultiWorkerScope(unittest.TestCase):
         self.assertFalse(decision["ready"])
         self.assertFalse(self.db.is_live())
 
-    def test_disabled_listed_worker_fails_admission(self):
+    def test_disabled_listed_worker_is_skipped_not_failed(self):
+        """Like a disabled listed repository: it starts no runner and does not block the others."""
         self.db.x("UPDATE machines SET enabled=0 WHERE name='box2'")
         state = live.inventory(self.db.q, ("alice/api",), ("box", "box2"))
-        rows = {(c["check"], c["scope"]): c["status"] for c in live.scope_checks(self.cfg, ("alice/api",),
-                                                                                 ("box", "box2"), state)}
-        self.assertEqual(rows[("worker_admission", "box")], "pass")
-        self.assertEqual(rows[("worker_admission", "box2")], "fail")
+        checks = live.scope_checks(self.cfg, ("alice/api",), ("box", "box2"), state)
+        rows = {(c["check"], c["scope"]): (c["status"], c["required"]) for c in checks}
+        self.assertEqual(rows[("worker_admission", "box")], ("pass", True))
+        self.assertEqual(rows[("worker_admission", "box2")], ("not_applicable", False))
+        self.assertEqual(rows[("enabled_workers", "controller")], ("pass", True))
+        self.assertTrue(readiness.passed(checks))
+        self.db.x("UPDATE machines SET enabled=0 WHERE name='box'")
+        state = live.inventory(self.db.q, ("alice/api",), ("box", "box2"))
+        checks = live.scope_checks(self.cfg, ("alice/api",), ("box", "box2"), state)
+        self.assertFalse(readiness.passed(checks), "at least one listed worker must be enabled")
 
     def test_stamp_covers_each_workers_backend(self):
         before = live.stamp(self.cfg, self.db.q)

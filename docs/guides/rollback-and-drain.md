@@ -64,7 +64,9 @@ live work: no runner starts and no variable writes. A GitHub or Docker operation
 
 Dry run does not reap or unblock runners. Drain every worker and wait until no tracked runners remain before
 switching a live controller to dry run, restarting it, or upgrading it. On restart, a saved live mode is parked in
-dry run and returns only when the scoped readiness report passes. If runners were still tracked, the
+dry run and returns only when the scoped readiness report passes. A disabled listed worker is skipped, and a
+Kubernetes worker busy with its own runner is held out of placement until its probe passes, so neither keeps the
+controller dry. If runners were still tracked, the
 `live-parked-runners` alert opens. Clean up by hand: on the worker, list containers as shown in
 [Drain a worker](#drain-a-worker) and run `docker rm -f NAME` for each, then remove the matching self-hosted
 runners under the repository's **Settings** > **Actions** > **Runners** in GitHub. The runner rows stay in

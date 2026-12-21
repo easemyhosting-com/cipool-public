@@ -132,24 +132,30 @@ class BusyKubernetesRestartRehearsal(unittest.TestCase):
         self.assertEqual(db.get(live.INTENT), approved)
         self.assertEqual(db.one("SELECT state FROM runners WHERE name=?", (runner,))["state"], "busy")
         verdict = live.startup(restarted)
-        self.assertEqual({row["check"]: row["status"] for row in live.blocking(verdict)},
-                         {"k8s_admission": "unknown", "image_pull": "unknown", "egress": "unknown"})
-        self.assertFalse(db.is_live())
-        self.assertEqual(live.pending_approval(db), approved)
+        # The busy runner holds the one-pod quota, so only this worker's probe could not run. Live mode returns at
+        # once for the saved approval; the worker is held out of placement until a fresh probe passes.
+        self.assertTrue(verdict["ready"], live.blocking(verdict))
+        self.assertEqual({row["check"]: row["status"] for row in verdict["checks"] if row["scope"] == WORKER
+                          and row["status"] != "pass"},
+                         {"k8s_admission": "unknown", "image_pull": "unknown", "egress": "unknown",
+                          "worker_deferred": "not_applicable"})
+        self.assertTrue(db.is_live())
+        self.assertEqual(db.get(live.INTENT), approved)
+        self.assertIsNone(live.pending_approval(db))
+        self.assertFalse(live.placeable(db, WORKER))
         self.assertEqual({row["kind"] for row in db.q("SELECT kind FROM alerts WHERE resolved_at IS NULL")},
-                         {live.REFUSED, live.PARKED})
+                         {live.DEFERRED})
 
         queue_job(github, REPO, 2)
-        calls_before_retry = len(github.calls)
         service = Service(restarted)
         self.addCleanup(service.stop)
-        waits, dry_ticks = [], []
+        waits, live_ticks = [], []
 
-        def wait_for_retry(seconds):
+        def wait_for_recheck(seconds):
             nonlocal now
             waits.append(seconds)
             if len(waits) > 2:
-                return True  # Bound the rehearsal even if live never returns.
+                return True  # Bound the rehearsal even if the worker never rejoins.
             now += seconds
             if len(waits) == 2:
                 run["status"] = "completed"
@@ -158,36 +164,39 @@ class BusyKubernetesRestartRehearsal(unittest.TestCase):
                 registration.update(status="offline", busy=False)
                 namespace.pods[runner]["status"]["phase"] = "Succeeded"
             restarted.tick()
-            dry_ticks.append((
+            live_ticks.append((
                 db.is_live(),
+                live.placeable(db, WORKER),
                 db.one("SELECT state FROM runners WHERE name=?", (runner,))["state"],
                 list(namespace.started),
-                list(namespace.deleted),
             ))
             return False
 
-        # Start the real retry thread. Drive controller ticks and the retry clock without wall-clock delays.
-        with (patch.object(service.stop_ev, "wait", side_effect=wait_for_retry),
+        # Start the real recheck thread. Drive controller ticks and its clock without wall-clock delays.
+        with (patch.object(service.stop_ev, "wait", side_effect=wait_for_recheck),
               patch.object(service, "_loop"), patch.object(service, "_watch")):
             service.start()
-            retry = next(thread for thread in service.threads if thread.name == "live-retry")
-            retry.join(5)
-            self.assertFalse(retry.is_alive(), "live retry did not finish")
+            self.assertNotIn("live-retry", [thread.name for thread in service.threads])
+            recheck = next(thread for thread in service.threads if thread.name == "live-recheck")
+            recheck.join(5)
+            self.assertFalse(recheck.is_alive(), "live recheck did not finish")
 
-        self.assertEqual(waits, [cfg["live_retry_s"]] * 2)
-        self.assertEqual(dry_ticks, [(False, "busy", [runner], []), (False, "stopping", [runner], [])])
-        self.assertEqual({method for method, _ in github.calls[calls_before_retry:]}, {"GET"})
+        self.assertEqual(waits, [cfg["live_retry_s"]] * 3)
+        # Live throughout, and no runner starts on the held-back worker while the job waits.
+        self.assertEqual([tick[:2] for tick in live_ticks], [(True, False), (True, False)])
+        self.assertEqual([tick[3] for tick in live_ticks], [[runner], [runner]])
         self.assertEqual(namespace.probe_results, ["ran", "quota", "quota", "ran"])
         self.assertTrue(db.is_live())
+        self.assertTrue(live.placeable(db, WORKER), "the worker rejoined after its own probe passed")
         self.assertEqual(db.get(live.INTENT), approved)
-        self.assertIsNone(live.pending_approval(db))
         self.assertEqual(db.q("SELECT kind FROM alerts WHERE resolved_at IS NULL"), [])
         self.assertEqual(db.one("SELECT status, conclusion FROM jobs WHERE id=1"),
                          {"status": "completed", "conclusion": "success"})
-        self.assertIn(runner, namespace.pods, "a terminal pod frees this quota before it is deleted")
-
-        restarted.tick()
+        # Live mode reaped the finished runner during the wait: its pod and registration are gone.
         self.assertEqual(db.one("SELECT state FROM runners WHERE name=?", (runner,))["state"], "gone")
+        self.assertNotIn(runner, namespace.pods)
+
+        restarted.tick()  # the worker rejoined, so the waiting job now gets a runner
         self.assertEqual(namespace.deleted, [runner])
         self.assertEqual(github.deleted, [f"/repos/{REPO}/actions/runners/{registration['id']}"])
         self.assertEqual(len(namespace.started), 2)

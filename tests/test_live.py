@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -418,6 +419,192 @@ esac
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 validate_live_retry(bad)
         validate_live_retry(300)
+
+
+class RestartResilienceTests(unittest.TestCase):
+    """A restart must restore live mode for the approved scope without an operator when only a disabled listed worker
+    or CIPool's own busy Kubernetes runner prevents a worker's checks, and must never place work on a worker that was
+    not freshly probed."""
+
+    KUBE = "kube"
+
+    def setUp(self):
+        self.e, self.db, _, _ = make_engine(live=False)
+        self.addCleanup(self.db._mem.close)
+        self.cfg = self.e.cfg
+        self.workers = [WORKER, "spare", self.KUBE]
+        self.cfg["readiness"] = {"repository": REPO, "workers": self.workers, "egress_targets": TARGET_ARGS}
+        add_repo(self.db, REPO)
+        add_machine(self.db, WORKER)
+        add_machine(self.db, "spare")
+        add_machine(self.db, self.KUBE, kind="kubernetes")
+        self.db.live_guard = lambda: live.active(self.cfg, self.db)
+        self.phrase = f"GO LIVE {REPO} {' '.join(self.workers)}"
+        self.status = {}  # worker -> status of its probe rows; default pass
+
+    def probe(self, cfg, repo, worker, *args, **kwargs):
+        status = self.status.get(worker, "pass")
+        row = readiness.result("image_pull", worker, status, "simulation", "Synthetic probe.")
+        evidence = {"checks": [row]}
+        if worker != self.KUBE:
+            evidence["docker_binding"] = BINDING
+        return evidence
+
+    def approve(self):
+        with patch.object(readiness, "report", side_effect=self.probe):
+            self.assertTrue(live.enable(self.e, self.phrase)["ready"])
+        self.assertTrue(self.db.is_live())
+
+    def restart(self, **kwargs):
+        with patch.object(readiness, "report", side_effect=self.probe) as report:
+            decision = live.startup(self.e, **kwargs)
+        return decision, [call.args[2] for call in report.call_args_list]
+
+    def busy(self, worker):
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES(?,?,?,'busy',1)",
+                  (f"cipool-{worker}-1", worker, REPO))
+
+    def placeable(self):
+        return {w for w in self.workers if live.placeable(self.db, w)}
+
+    def test_a_disabled_listed_worker_neither_blocks_a_restart_nor_receives_work(self):
+        self.approve()
+        self.db.x("UPDATE machines SET enabled=0 WHERE name='spare'")
+        decision, probed = self.restart()
+        self.assertTrue(decision["ready"])
+        self.assertTrue(self.db.is_live())
+        self.assertNotIn("spare", probed, "a disabled worker is not probed")
+        spare = [c for c in decision["checks"] if c["check"] == "worker_admission" and c["scope"] == "spare"]
+        self.assertEqual([(c["status"], c["required"]) for c in spare], [("not_applicable", False)])
+        self.assertEqual(live.docker_bindings(self.db)["spare"], BINDING, "its approved daemon is kept")
+        self.assertEqual(self.placeable(), {WORKER, self.KUBE})
+
+        # Re-enabled while live: no work until a fresh probe of the approved identity passes.
+        self.db.x("UPDATE machines SET enabled=1 WHERE name='spare'")
+        self.assertTrue(self.db.is_live())
+        self.assertNotIn("spare", self.placeable())
+        self.status["spare"] = "unknown"
+        with patch.object(readiness, "report", side_effect=self.probe):
+            self.assertEqual(live.recheck(self.e), [])
+        self.assertNotIn("spare", self.placeable())
+        self.status.pop("spare")
+        with patch.object(readiness, "report", side_effect=self.probe):
+            self.assertEqual(live.recheck(self.e), ["spare"])
+        self.assertEqual(self.placeable(), set(self.workers))
+
+    def test_a_recheck_refuses_a_different_docker_daemon(self):
+        self.approve()
+        self.db.x("UPDATE machines SET enabled=0 WHERE name='spare'")
+        self.restart()
+        self.db.x("UPDATE machines SET enabled=1 WHERE name='spare'")
+        other = lambda *a, **k: {"checks": [readiness.result("image_pull", "spare", "pass", "s", "r")],
+                                 "docker_binding": ["unix:///other.sock", "x"]}
+        with patch.object(readiness, "report", side_effect=other):
+            self.assertEqual(live.recheck(self.e), [])
+        self.assertNotIn("spare", self.placeable())
+
+    def test_every_listed_worker_disabled_still_blocks(self):
+        self.approve()
+        self.db.x("UPDATE machines SET enabled=0")
+        decision, probed = self.restart()
+        self.assertFalse(decision["ready"])
+        self.assertEqual(rows(decision)["enabled_workers"], "fail")
+        self.assertEqual(probed, [])
+        self.assertFalse(self.db.is_live())
+
+    def test_a_busy_kubernetes_worker_is_deferred_and_rejoins_after_its_probe(self):
+        self.approve()
+        self.busy(self.KUBE)
+        self.status[self.KUBE] = "unknown"  # its runner holds the pod quota, so the probe pod cannot run
+        decision, _ = self.restart()
+        self.assertTrue(decision["ready"])
+        self.assertTrue(self.db.is_live(), "live mode returns without an operator")
+        self.assertEqual(self.placeable(), {WORKER, "spare"})
+        self.assertIn(self.KUBE, self.db.one("SELECT detail FROM alerts WHERE kind=? AND resolved_at IS NULL",
+                                             (live.DEFERRED,))["detail"])
+        self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind=? AND resolved_at IS NULL", (live.REFUSED,)))
+
+        with patch.object(readiness, "report", side_effect=self.probe):
+            self.assertEqual(live.recheck(self.e), [], "still busy")
+        self.status.pop(self.KUBE)
+        with patch.object(readiness, "report", side_effect=self.probe):
+            self.assertEqual(live.recheck(self.e), [self.KUBE])
+        self.assertEqual(self.placeable(), set(self.workers))
+        self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind=? AND resolved_at IS NULL", (live.DEFERRED,)))
+
+    def test_every_kubernetes_worker_busy_restores_live_with_none_placeable(self):
+        self.cfg["readiness"]["workers"] = self.workers = [self.KUBE]
+        self.db.x("UPDATE machines SET enabled=0 WHERE name IN (?, 'spare')", (WORKER,))
+        self.phrase = f"GO LIVE {REPO} {self.KUBE}"
+        self.approve()
+        self.busy(self.KUBE)
+        self.status[self.KUBE] = "unknown"
+        self.assertTrue(self.restart()[0]["ready"])
+        self.assertTrue(self.db.is_live())
+        self.assertEqual(self.placeable(), set())
+
+    def test_deferral_never_hides_failures_or_unverified_cases(self):
+        cases = {
+            "failed probe on the busy worker": dict(busy=self.KUBE, status={self.KUBE: "fail"}),
+            "unknown without a tracked runner": dict(busy=None, status={self.KUBE: "unknown"}),
+            "busy Docker worker": dict(busy=WORKER, status={WORKER: "unknown"}),
+            "unknown on another worker too": dict(busy=self.KUBE, status={self.KUBE: "unknown", "spare": "unknown"}),
+        }
+        for name, case in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                self.approve()
+                if case["busy"]:
+                    self.busy(case["busy"])
+                self.status = dict(case["status"])
+                self.assertFalse(self.restart()[0]["ready"])
+                self.assertFalse(self.db.is_live())
+
+    def test_an_operator_confirmation_is_not_deferred(self):
+        self.approve()
+        live.dry(self.db)
+        self.busy(self.KUBE)
+        self.status[self.KUBE] = "unknown"
+        decision, _ = self.restart(requested=True, provided=self.phrase)
+        self.assertFalse(decision["ready"], "a fresh approval needs every enabled worker's evidence")
+        self.assertFalse(self.db.is_live())
+
+    def test_dispatch_skips_workers_held_out_of_placement(self):
+        self.approve()
+        self.busy(self.KUBE)
+        self.status[self.KUBE] = "unknown"
+        self.restart()
+        names = {m["name"] for m in self.e._free_machines()}
+        self.assertNotIn(self.KUBE, names)
+        self.assertLessEqual({WORKER, "spare"}, names)
+
+    def test_an_approval_saved_before_worker_tracking_places_every_enabled_worker(self):
+        self.approve()
+        self.db.x("DELETE FROM settings WHERE key=?", (live.CHECKED_WORKERS,))
+        self.assertEqual(self.placeable(), set(self.workers))
+        self.assertEqual(live.recheck(self.e), [])
+
+    def test_service_rechecks_in_the_background(self):
+        from cipool.engine import Service
+        self.approve()
+        self.busy(self.KUBE)
+        self.status[self.KUBE] = "unknown"
+        self.restart()
+        self.status.pop(self.KUBE)
+        self.cfg["live_retry_s"] = 0.01
+        service = Service(self.e, stop_grace_s=1)
+        # The synthetic Kubernetes worker is not in [kubernetes_workers]; keep start() from disabling it.
+        with patch.object(readiness, "report", side_effect=self.probe), \
+                patch("cipool.kubernetes.sync_workers"), \
+                patch.object(service, "_loop"), patch.object(service, "_watch"):
+            service.start()
+            self.assertIn("live-recheck", [t.name for t in service.threads])
+            for _ in range(500):
+                if self.KUBE in self.placeable():
+                    break
+                time.sleep(0.01)
+            service.stop()
+        self.assertIn(self.KUBE, self.placeable())
 
 
 class LostDaemonTests(unittest.TestCase):

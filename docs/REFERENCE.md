@@ -334,10 +334,20 @@ so the probe pod cannot start, or GitHub is briefly unreachable), the service re
 `live_retry_s` seconds (default 300, 60 to 86400) with the same full readiness check, and returns to live mode once
 it passes. A restart before then resumes the retry. It stops retrying, and the alert then says what to do, when a
 check fails outright or the scope or runner configuration no longer matches the approval; any mode the operator
-chooses also ends it. `cipool serve --live` asks for fresh approval and is not retried. Dry run does not reap tracked runners; if runners remain, startup
+chooses also ends it. `cipool serve --live` asks for fresh approval and is not retried.
+
+Two restart cases no longer park the controller. A listed worker that is disabled is treated like a disabled listed
+repository: it is reported `not_applicable`, is not probed and starts no runner, and the approval stays valid for the
+other workers (at least one listed worker must be enabled). For an unchanged saved approval, a Kubernetes worker whose
+own tracked runner still holds its pod quota, and whose only blocking checks are therefore `unknown`, is deferred:
+live mode returns at once for the rest of the scope, a `live-deferred-workers` alert names the worker, and it gets no
+new runner. While live, the service re-probes every `live_retry_s` seconds any enabled listed worker that is not yet
+placeable, whether deferred at a restart or enabled after the approval. A worker joins placement only when its own
+checks pass, and for a Docker worker only when it reports the approved daemon. A failed check, an unknown check on
+another worker or at controller level, a Docker worker, or a fresh operator approval is never deferred. Dry run does not reap tracked runners; if runners remain, startup
 also opens a `live-parked-runners` alert ([manual cleanup](guides/rollback-and-drain.md#switch-back-to-dry-run)),
-and both alerts close when live mode returns. Restart or upgrade a live controller when no runner pod or container
-exists, so the startup check can run at once.
+and both alerts close when live mode returns. Restarting while a Kubernetes runner pod is busy
+defers only that worker. Restart or upgrade with no Docker container running, so the Docker checks can run at once.
 `cipool serve --dry`, `cipool mode dry` and `{"live":false}` each discard saved approval without readiness checks.
 The CLI emergency dry command can run with the database alone if controller configuration cannot load.
 See [rollback](guides/rollback-and-drain.md#roll-back-a-repository) for restoring existing GitHub variables.
