@@ -186,6 +186,9 @@ class Engine:
         self.loop_health = {}
         # Set when the service starts stopping: no new GitHub, container or dashboard change starts after it.
         self.draining = threading.Event()
+        # Set once this process has checked its workers (the first reconcile_machines pass). Before that, every
+        # worker's health reading comes from a previous process, so routing on it would treat a restart as an outage.
+        self.workers_checked = threading.Event()
         # Held while drain is checked and the launch gate is opened, and while drain begins (begin_drain), so a drain
         # that begins before a gate opens keeps it shut. Invitation sends enter this lock only for the final decision.
         self._gate_lock = threading.Lock()
@@ -1682,6 +1685,7 @@ class Engine:
                     self._sync_inventory()
             self.collect()
             self.reconcile_machines()
+            self.workers_checked.set()  # later steps of this tick may fail; worker health is current regardless
             # Persist the window of every client exit seen so far before unblock or reap can act on an expired one.
             self._absorb_launch_exits()
             self.health_pass()
@@ -2067,17 +2071,13 @@ class Service:
         self.stop_grace_s = (engine.cfg.get("stop_grace_s", DEFAULTS["stop_grace_s"])
                              if stop_grace_s is None else stop_grace_s)
         self.cycle_started = {}  # loop name -> start time of the cycle in progress
-        # Set after the first tick probes workers. Until then every worker's health reading predates this process, so
-        # the router would mistake a restart for a pool outage and route repositories to hosted runners.
-        self.ticked = threading.Event()
+        self.route_held = False  # routing was held once at startup while workers were being checked
 
     def _loop(self, name, fn, every):
         while not self.stop_ev.is_set():
             self.cycle_started[name] = self.e.now()
             try:
                 fn()
-                if name == "tick":
-                    self.ticked.set()
                 self.e.db.resolve_alert("service-error", name)
                 self.e.loop_health[name] = {"ok": True, "checked_at": self.e.now()}
             except Exception:
@@ -2104,13 +2104,27 @@ class Service:
         return not self.stop_ev.is_set() and self.e.db.is_live()
 
     def _route(self):
-        # Route only on current worker health: wait for the first tick after startup, and hold existing routing for
-        # this cycle if it has not finished in time.
-        if not self.ticked.wait(max(30, self.e.cfg["loop_interval_s"] * 2)):
-            print("cipool: router waiting for the first worker check; existing routing held", file=sys.stderr,
-                  flush=True)
+        # Route only on current worker health. After a restart, wait for this process to check its workers, within
+        # the watchdog limit. If that has not happened, hold existing routing for this one cycle; the next cycle routes
+        # on whatever health is recorded, so a worker check that keeps failing cannot hold routing indefinitely.
+        wait = min(max(30, self.e.cfg["loop_interval_s"] * 2), self.hang_limit_s / 2)
+        checked = self._await_workers_checked(wait)
+        if self.stop_ev.is_set():
+            return
+        if not checked and not self.route_held:
+            self.route_held = True
+            print("cipool: router waiting for the first worker check; existing routing held for this cycle",
+                  file=sys.stderr, flush=True)
             return
         self.e.router.run(apply=self.e.db.is_live(), can_apply=self._may_write)
+
+    def _await_workers_checked(self, timeout):
+        """Wait for this process's first worker check, returning early (False) once stop() is called."""
+        deadline = time.monotonic() + timeout
+        while not self.e.workers_checked.wait(min(0.05, max(0.0, deadline - time.monotonic()))):
+            if self.stop_ev.is_set() or time.monotonic() >= deadline:
+                return False
+        return True
 
     def _watch(self):
         while not self.stop_ev.wait(self.watch_every_s):

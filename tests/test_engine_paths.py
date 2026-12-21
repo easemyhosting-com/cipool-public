@@ -2491,7 +2491,7 @@ class SnapshotHealthService(unittest.TestCase):
         e.cfg.update(discovery_interval_s=3600, loop_interval_s=3600, router_interval_s=3600)
         ran = {name: threading.Event() for name in ("discover", "tick", "router")}
         e.discover = lambda: ran["discover"].set()
-        e.tick = lambda: ran["tick"].set()
+        e.tick = lambda: (e.workers_checked.set(), ran["tick"].set())  # as Engine.tick does after its worker check
         e.router.run = lambda apply, can_apply: (self.assertFalse(apply), ran["router"].set())
         svc = Service(e)
         svc.start()
@@ -2511,7 +2511,7 @@ class SnapshotHealthService(unittest.TestCase):
         g.usage["alice"] = {"usageItems": [{"product": "Actions", "sku": "Actions Linux", "unitType": "Minutes",
                                             "quantity": 1900, "repositoryName": "app"}]}
         svc = Service(e)
-        svc.ticked.set()  # workers were checked since startup
+        e.workers_checked.set()  # workers were checked since startup
         read = e.gh.get_variable
 
         def stop_during_read(login, repo):
@@ -2522,7 +2522,6 @@ class SnapshotHealthService(unittest.TestCase):
         self.assertEqual([c for c in g.calls if c[0] in ("PATCH", "POST") and "variables" in c[1]], [])
         self.assertNotIn("alice/app", g.vars)
         running = Service(e)
-        running.ticked.set()
         with mock.patch.object(e.gh, "get_variable", side_effect=read):
             running._route()  # a running service still writes
         self.assertIn("alice/app", g.vars)
@@ -2537,25 +2536,50 @@ class SnapshotHealthService(unittest.TestCase):
         g.usage["alice"] = {"usageItems": [{"product": "Actions", "sku": "Actions Linux", "unitType": "Minutes",
                                             "quantity": 1900, "repositoryName": "app"}]}
         svc = Service(e)
-        with mock.patch.object(svc.ticked, "wait", return_value=False) as wait, \
+        with mock.patch.object(svc, "_await_workers_checked", return_value=False) as wait, \
                 mock.patch.object(e.router, "run") as run:
             svc._route()
-        wait.assert_called_once()
+        self.assertLessEqual(wait.call_args.args[0], svc.hang_limit_s / 2, "the wait stays under the watchdog")
         run.assert_not_called()
         self.assertNotIn("alice/app", g.vars, "existing routing held")
 
-        def tick():  # the first tick probes the worker
-            db.x("UPDATE machines SET probe_checked_at=?", (e.now(),))
+        def check_worker():  # a successful probe, as reconcile_machines records it
+            db.x("UPDATE machines SET online=1, probe_checked_at=?", (e.now(),))
 
-        # One pass of the real tick loop.
-        with mock.patch.object(svc.stop_ev, "wait", return_value=True), \
-                mock.patch.object(svc.stop_ev, "is_set", side_effect=[False, True]):
-            svc._loop("tick", tick, 15)
-        self.assertTrue(svc.ticked.is_set())
-        svc._route()
+        # The first tick checks the worker; a failure later in that tick must not keep routing held.
+        with mock.patch.object(e, "reconcile_machines", side_effect=check_worker), \
+                mock.patch.object(e, "health_pass", side_effect=RuntimeError("a later step keeps failing")):
+            with self.assertRaises(RuntimeError):
+                e.tick()
+        self.assertTrue(e.workers_checked.is_set())
+        fresh = Service(e)  # no one-cycle hold left to spend: routing proceeds because workers were checked
+        with mock.patch.object(fresh, "_await_workers_checked", wraps=fresh._await_workers_checked) as wait:
+            fresh._route()
+        wait.assert_called_once()
         self.assertIn("alice/app", g.vars)
         self.assertNotIn("no pool machine online", " ".join(
             r["reason"] for r in db.q("SELECT reason FROM decisions WHERE repo='alice/app'")))
+
+    def test_router_holds_at_most_one_cycle_when_workers_are_never_checked(self):
+        e, db, g, _ = make_engine(live=True)
+        add_repo(db, "alice/app")
+        svc = Service(e)
+        with mock.patch.object(svc, "_await_workers_checked", return_value=False), \
+                mock.patch.object(e.router, "run") as run:
+            svc._route()
+            run.assert_not_called()
+            svc._route()
+            run.assert_called_once()
+
+    def test_router_startup_wait_ends_when_the_service_stops(self):
+        e, db, *_ = make_engine(live=False)
+        svc = Service(e)
+        threading.Timer(0.2, svc.stop_ev.set).start()
+        started = time.monotonic()
+        with mock.patch.object(e.router, "run") as run:
+            svc._route()
+        self.assertLess(time.monotonic() - started, 5)
+        run.assert_not_called()
 
 
 class ServiceDrain(unittest.TestCase):
