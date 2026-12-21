@@ -818,6 +818,16 @@ class RouterPaths(unittest.TestCase):
         self.r.run(apply=True, owner_filter="alice")
         self.assertEqual(self.g.vars["alice/a1"], HOSTED)
 
+    def test_placement_does_not_require_a_capacity_reading_from_kubernetes_workers(self):
+        """Kubernetes workers are never sampled; with placement on they still count as online (slots apply)."""
+        self.r.cfg["placement"]["enabled"] = True
+        self.db.x("UPDATE machines SET capacity_checked_at=NULL")
+        self.assertFalse(self.r.pool_online())
+        self.db.x("UPDATE machines SET kind='kubernetes'")
+        self.r.in_inventory = lambda machine: True  # the synthetic worker is not in [kubernetes_workers]
+        self.assertTrue(self.r.pool_online())
+        self.assertTrue(self.r.pool_online("alice/a1"))
+
     def test_worker_reserved_for_other_repo_does_not_make_this_repo_eligible(self):
         self.db.x("UPDATE machines SET allowed='bob/b1' WHERE name='m1'")
         self.assertTrue(self.r.pool_online())

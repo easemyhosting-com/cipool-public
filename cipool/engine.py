@@ -2067,12 +2067,17 @@ class Service:
         self.stop_grace_s = (engine.cfg.get("stop_grace_s", DEFAULTS["stop_grace_s"])
                              if stop_grace_s is None else stop_grace_s)
         self.cycle_started = {}  # loop name -> start time of the cycle in progress
+        # Set after the first tick probes workers. Until then every worker's health reading predates this process, so
+        # the router would mistake a restart for a pool outage and route repositories to hosted runners.
+        self.ticked = threading.Event()
 
     def _loop(self, name, fn, every):
         while not self.stop_ev.is_set():
             self.cycle_started[name] = self.e.now()
             try:
                 fn()
+                if name == "tick":
+                    self.ticked.set()
                 self.e.db.resolve_alert("service-error", name)
                 self.e.loop_health[name] = {"ok": True, "checked_at": self.e.now()}
             except Exception:
@@ -2099,6 +2104,12 @@ class Service:
         return not self.stop_ev.is_set() and self.e.db.is_live()
 
     def _route(self):
+        # Route only on current worker health: wait for the first tick after startup, and hold existing routing for
+        # this cycle if it has not finished in time.
+        if not self.ticked.wait(max(30, self.e.cfg["loop_interval_s"] * 2)):
+            print("cipool: router waiting for the first worker check; existing routing held", file=sys.stderr,
+                  flush=True)
+            return
         self.e.router.run(apply=self.e.db.is_live(), can_apply=self._may_write)
 
     def _watch(self):

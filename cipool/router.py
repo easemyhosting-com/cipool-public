@@ -2,7 +2,8 @@
 import copy, datetime, itertools, json, math, os, threading, time, uuid
 from dataclasses import dataclass
 from .github import GHError, RateLimited, WriteRefused
-from .machines import machine_allows, machine_labels
+from .machines import machine_allows, machine_labels, measures_headroom
+from . import kubernetes  # noqa: F401  registers the Kubernetes backend that measures_headroom reads
 from . import telemetry, usage as usage_ledger
 
 HOSTED = '"ubuntu-latest"'
@@ -382,9 +383,11 @@ class Router:
         machines = [m for m in machines if self.in_inventory(m) and labels <= set(machine_labels(m))
                     and (repo is None or machine_allows(m, repo))]
         if self.cfg.get("placement", {}).get("enabled"):
+            # Only workers whose headroom can be sampled need a fresh sample. Kubernetes workers never get one
+            # (the cluster scheduler places pods), and placement relies on their slots, as dispatch does.
             minimum = self.now() - max(30, self.cfg.get("loop_interval_s", 15) * 3)
-            machines = [m for m in machines if m["capacity_checked_at"] is not None
-                        and m["capacity_checked_at"] >= minimum]
+            machines = [m for m in machines if not measures_headroom(m) or (
+                m["capacity_checked_at"] is not None and m["capacity_checked_at"] >= minimum)]
         return bool(machines)
 
     def pool_enabled(self, repo):

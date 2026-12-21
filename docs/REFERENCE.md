@@ -361,7 +361,11 @@ See [rollback](guides/rollback-and-drain.md#roll-back-a-repository) for restorin
    Above the reserve (plus hysteresis when already on the pool) the variable is `"ubuntu-latest"`; otherwise
    `["self-hosted","fleet"]`. It writes only when the value changes. Unreadable usage pauses variable writes and alerts after 3 failures.
    No pool machine online but minutes left: hosted. Nothing left and nothing online follows `pool_without_worker`
-   (see [Routing settings](#routing-settings)): by default the pool anyway, with an alert.
+   (see [Routing settings](#routing-settings)): by default the pool anyway, with an alert. After a restart the router
+   waits for the first tick to check workers (at most two loop intervals, at least 30 s) and otherwise skips that cycle,
+   holding existing routing, so a restart is not mistaken for a pool outage. With `[placement]` enabled, only workers
+   whose headroom is sampled (Docker) need a fresh CPU and memory reading to count as online; Kubernetes workers count on
+   their probe and slots.
    **Usage ledger:** each cycle also records finished jobs in accessible private repos (installation token, Actions read),
    rounds each job up to whole minutes, and prices it. The dashboard labels this private-repository job history separately
    from account usage. Exact account billing excludes known public repositories when GitHub attributes an item to one; billing
