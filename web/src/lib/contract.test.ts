@@ -21,6 +21,14 @@ describe("controller payload contract", () => {
     ]);
   });
 
+  it("accepts state without controller figures and normalizes partial ones", () => {
+    const { controller: _controller, ...older } = state as Record<string, unknown>;
+    expect(FleetStateSchema.parse(older).controller).toBeNull();
+    expect(FleetStateSchema.parse({ ...state, controller: null }).controller).toBeNull();
+    const parsed = FleetStateSchema.parse({ ...state, controller: { rss_mib: 80, loops: { tick: { cycles: 3, p95_s: 0.4 } } } });
+    expect(parsed.controller).toMatchObject({ rss_mib: 80, peak_rss_mib: null, loops: { tick: { cycles: 3, p95_s: 0.4, max_s: null } } });
+  });
+
   it("parses /api/v1/state and normalizes SQLite flags to numbers", () => {
     const parsed = FleetStateSchema.parse(state);
     expect(parsed.machines.length).toBeGreaterThan(0);

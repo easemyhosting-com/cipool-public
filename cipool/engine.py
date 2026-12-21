@@ -26,7 +26,7 @@ class _LaunchFailureQueued(Exception):
 
 from .preview import RoutingPreview
 from .usage import settings as usage_settings, validate_settings as validate_usage_settings
-from . import bootstrap, capacity, demo_lab, health, kubernetes, recommend, usage
+from . import bootstrap, capacity, demo_lab, health, kubernetes, recommend, selfstats, telemetry, usage
 
 try:
     import tomllib
@@ -184,6 +184,8 @@ class Engine:
         self.connection_checks = {}
         self.errors = {}
         self.loop_health = {}
+        self.loop_stats = selfstats.LoopStats()  # wall and CPU time per service loop cycle
+        self.started_at = time.time()
         # Set when the service starts stopping: no new GitHub, container or dashboard change starts after it.
         self.draining = threading.Event()
         # Set once this process has checked its workers (the first reconcile_machines pass). Before that, every
@@ -1924,6 +1926,7 @@ class Engine:
                 owner[field] = summary.get(field)
         return {
             "now": now, "live": self.db.is_live(), "version": "0.0.1", "health": self.health(),
+            "controller": selfstats.read(self.db, now),
             "live_blocker": self.live_blocker,
             "owners": owners,
             "pool_saved_usd": round(fleet_saved_minutes * fleet_rate, 2) if fleet_rate is not None else None,
@@ -2072,10 +2075,14 @@ class Service:
                              if stop_grace_s is None else stop_grace_s)
         self.cycle_started = {}  # loop name -> start time of the cycle in progress
         self.route_held = False  # routing was held once at startup while workers were being checked
+        # The first watchdog pass publishes controller stats; the first hourly log line follows an hour later.
+        self._stats_published = float("-inf")
+        self._stats_logged = time.monotonic()
 
     def _loop(self, name, fn, every):
         while not self.stop_ev.is_set():
             self.cycle_started[name] = self.e.now()
+            wall, cpu = time.perf_counter(), time.thread_time()  # each loop runs in its own thread
             try:
                 fn()
                 self.e.db.resolve_alert("service-error", name)
@@ -2091,7 +2098,29 @@ class Service:
                     _log_failure(f"cipool: could not record the {name} cycle failure")
             finally:
                 self.cycle_started.pop(name, None)
+                self._record_cycle(name, time.perf_counter() - wall, time.thread_time() - cpu)
             self.stop_ev.wait(every)
+
+    def _record_cycle(self, name, wall_s, cpu_s):
+        try:
+            self.e.loop_stats.record(name, wall_s, cpu_s)
+            telemetry.LOOP_DURATION.labels(loop=name).observe(wall_s)
+            telemetry.LOOP_CPU.labels(loop=name).observe(cpu_s)
+        except Exception:  # measurement must never end a loop
+            _log_failure(f"cipool: could not record the {name} cycle time")
+
+    def _publish_stats(self, now_mono):
+        """About once a minute, publish the controller's own figures; log them once an hour."""
+        if now_mono - self._stats_published < selfstats.PUBLISH_EVERY_S:
+            return
+        self._stats_published = now_mono
+        try:
+            data = selfstats.publish(self.e)
+            if now_mono - self._stats_logged >= selfstats.LOG_EVERY_S:
+                self._stats_logged = now_mono
+                print(selfstats.summary_line(data), file=sys.stderr, flush=True)
+        except Exception:
+            _log_failure("cipool: could not publish controller stats")
 
     def hung_loops(self, now):
         """Names and running times of cycles that have run longer than hang_limit_s."""
@@ -2128,6 +2157,7 @@ class Service:
 
     def _watch(self):
         while not self.stop_ev.wait(self.watch_every_s):
+            self._publish_stats(time.monotonic())
             hung = self.hung_loops(self.e.now())
             if hung:
                 detail = ", ".join(f"{name} cycle running {int(age)}s" for name, age in hung)

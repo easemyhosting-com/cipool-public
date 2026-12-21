@@ -18,7 +18,7 @@ flowchart LR
   subgraph controller [Controller: one process, one SQLite replica]
     dash[Dashboard + JSON API<br/>loopback only]
     gate[Live admission<br/>scope, fresh checks and saved approval]
-    loops[Service loops<br/>discover 300 s · tick 15 s · router 600 s<br/>live recheck 300 s]
+    loops[Service loops<br/>discover 300 s · tick 15 s · router 600 s<br/>live recheck 300 s · own CPU and memory 60 s]
     publisher[Optional Demo Lab publisher]
     db[(SQLite state)]
   end

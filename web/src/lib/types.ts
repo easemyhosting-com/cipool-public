@@ -272,6 +272,19 @@ export const TimingSchema = z.object({
 });
 export const HealthSettingSchema = z.object({ value: z.union([z.number(), z.string()]), source: z.string() });
 export const LoopSchema = z.object({ ok: z.boolean().optional(), checked_at: time, stale: z.boolean().default(true) });
+const figure = z.number().nullish().transform((v) => v ?? null);
+/** One service loop's recent cycle times, as the controller measured them. */
+export const LoopStatsSchema = z.object({
+  cycles: z.number().int().default(0),
+  last_s: figure, p50_s: figure, p95_s: figure, max_s: figure, last_cpu_s: figure, p95_cpu_s: figure,
+});
+/** The controller's own CPU and memory use. Absent on controllers older than this field or before the first publish. */
+export const ControllerStatsSchema = z.object({
+  age_s: figure,
+  rss_mib: figure, peak_rss_mib: figure, cpu_seconds: figure, cpu_percent_since_start: figure,
+  threads: figure, db_mib: figure, uptime_s: figure,
+  loops: z.record(z.string(), LoopStatsSchema).default({}),
+});
 export const SignInSchema = z.object({
   signed_in: z.boolean().default(false),
   expires_in_s: time,
@@ -323,6 +336,7 @@ export const FleetStateSchema = z.object({
   health_settings: z.record(z.string(), HealthSettingSchema).default({}),
   routing_settings: z.record(z.string(), HealthSettingSchema).default({}),
   health: z.object({ ok: z.boolean().default(false), loops: z.record(z.string(), LoopSchema).default({}) }).default({ ok: false, loops: {} }),
+  controller: ControllerStatsSchema.nullish().transform((v) => v ?? null),
   placement_enabled: z.boolean().default(false),
   usage_ledger_enabled: z.boolean().default(false),
   main_account: text,
@@ -447,6 +461,8 @@ export const ComparisonSchema = z.object({
   }),
 });
 
+export type LoopStats = z.infer<typeof LoopStatsSchema>;
+export type ControllerStats = z.infer<typeof ControllerStatsSchema>;
 export type ConnectorStatus = z.infer<typeof ConnectorStatusSchema>;
 export type ConnectorGroup = z.infer<typeof ConnectorGroupSchema>;
 export type ConnectorAction = z.infer<typeof ConnectorActionSchema>;

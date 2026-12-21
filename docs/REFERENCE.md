@@ -555,6 +555,28 @@ after a sync that finishes inside the window, or when the account is no longer r
 `cipool_router_slow_sync_accounts`, `cipool_router_write_window_seconds` and `cipool_router_deferred_writes` let
 you graph and alert on it; for example, alert when `cipool_router_slow_sync_accounts > 0` for longer than an hour.
 These metrics carry no account or repository labels. The alert and metrics are covered by simulated tests only.
+
+### Controller resource use
+
+Measure the controller before optimising it. Each service loop cycle (`discover`, `tick`, `router`) records its
+wall-clock time and the CPU time its thread used. The background live recheck and retry threads are not measured.
+About once a minute the service stores a summary in its database: current and peak resident memory, CPU time and
+CPU percent since start, thread count, database file size, and per loop the cycle count, the last, median, 95th
+percentile and maximum wall time, and the last and 95th percentile CPU time over the latest 50 cycles. `cipool status`
+(also a separate process) prints it under **controller**, with its age. The dashboard shows it under **Activity →
+Controller loops**. Once an hour the service also logs it as one `cipool stats:` line on stderr, so the figures
+survive without Prometheus. With the metrics listener on, `cipool_loop_duration_seconds{loop}` and
+`cipool_loop_cpu_seconds{loop}` (histograms), `cipool_controller_peak_rss_bytes`, `cipool_controller_threads` and
+`cipool_controller_db_bytes` add to the standard `process_resident_memory_bytes` and `process_cpu_seconds_total`.
+None of these carry account, repository or job data.
+
+```text
+controller (published 12s ago): rss 81.2 MiB, peak 96.0 MiB, cpu 2.4% since start, threads 11, db 12.6 MiB
+loop      cycles  last s  p50 s  p95 s  max s  last cpu s  p95 cpu s
+discover  3       1.2     1.1    1.4    1.4    0.3         0.35
+router    1       31.0    31.0   31.0   31.0   2.0         2.0
+tick      40      0.31    0.28   0.9    2.1    0.12        0.4
+```
 Exact billing decisions are applied before the collector starts. Savings collection continues for accessible
 private repositories when routing is disabled. With `self_hosted_counts_against_quota` enabled, both billing and the
 estimate count self-hosted minutes toward the allowance. The `apply_sku_multipliers` setting controls whether the

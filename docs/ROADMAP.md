@@ -231,7 +231,13 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 9. **Recover jobs lost to a killed runner.** When a job's runner is OOM-killed, GitHub reports "lost communication"
    and the job fails. Consider one opt-in, bounded automatic rerun for runner-lost failures only, and give the runner
    listener a lower OOM priority than job processes so failures surface as exit 137.
-10. **Contributor tooling.** The `uv` pilot is complete. The [Ruff and Pyright pilot](#contributor-tooling-and-release-operations) checks `cipool/bootstrap.py`, `cipool/capacity.py` and `cipool/preview.py`. Expand coverage one module at a time.
+10. **Measure before optimising the controller.** `cipool status` and the dashboard now report the controller's
+   resident memory, CPU and per-loop cycle times ([controller resource use](REFERENCE.md#controller-resource-use)).
+   Collect a week of figures from the deployed controller under real queues. Decide from them whether a loop needs
+   work: for example, splitting `engine.py` (about 2,200 lines) or `router.py` (about 1,400 lines) by concern, caching
+   repeated reads, or moving a measured hot path out of Python. File size alone is not the reason to change. Keep
+   each change measured against the same figures.
+11. **Contributor tooling.** The `uv` pilot is complete. The [Ruff and Pyright pilot](#contributor-tooling-and-release-operations) checks `cipool/bootstrap.py`, `cipool/capacity.py` and `cipool/preview.py`. Expand coverage one module at a time.
 
 ### Queue reporting during offboarding
 
