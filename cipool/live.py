@@ -29,6 +29,8 @@ UNAVAILABLE = "Readiness could not be evaluated. Check controller state and prob
 
 MAX_WORKERS = 8
 MAX_REPOSITORIES = 16
+# A worker's connection identity, bound into the approval stamp.
+IDENTITY = ("kind", "host", "ssh_user", "container_runtime", "node_id", "backend")
 # Worst wins when the same (check, scope) is reported for several workers. Unknown statuses count as failures.
 SEVERITY = {"not_applicable": 0, "configured": 0, "pass": 0, "unknown": 2, "fail": 3}
 
@@ -279,20 +281,19 @@ def stamp(cfg, query, bindings=None):
     if others or other_workers or cfg.get("auto_enable_private"):
         return None
     identities = [[(stored.get(repo) or {}).get(key) for key in ("github_id", "owner")] for repo in repos]
-    identity = (
+    bound = (
         cfg["readiness"], cfg["runner"], cfg["fleet_labels"],
         [cfg.get("ssh_hosts", {}).get(worker) for worker in workers],
         # One repository keeps the earlier shape, so an existing single-repository approval stays valid.
         identities[0] if len(repos) == 1 else identities,
-        [[(machines.get(worker) or {}).get(key) for key in ("kind", "host", "ssh_user", "container_runtime", "node_id",
-                                                             "backend")] for worker in workers],
+        [identity(machines.get(worker) or {}) for worker in workers],
     )
     docker_workers = {w for w in workers if machines[w].get("kind") != kubernetes.KIND}
     if bindings is not None and docker_workers:
         if set(bindings) != docker_workers:
             return None
-        identity += (bindings,)
-    digest = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+        bound += (bindings,)
+    digest = sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()
     return f"approved:{digest}"
 
 
@@ -379,9 +380,11 @@ def enable(engine, provided, *, saved=None, expected=UNSET):
         previous = docker_bindings(db)
         repos, workers = scope(cfg)
         machines = inventory(db.q, repos, workers)[1]
+        probed = set(decision.get("probed_workers", ()))
         for worker in workers:
-            # A disabled listed Docker worker is not probed: keep its approved daemon so the approval still matches.
-            if disabled_worker(machines, worker) and worker in previous:
+            # A worker this report skipped (disabled when it started) keeps its approved daemon so the approval still
+            # matches; it is not placeable until a recheck probes it.
+            if worker not in probed and worker in previous and worker not in bindings:
                 bindings[worker] = previous[worker]
         deferred = []
         if saved is not None and saved == stamp(cfg, db.q, previous):
@@ -476,6 +479,11 @@ def checked_workers(db):
     return None if names is None else set(names)
 
 
+def identity(machine):
+    """The connection identity stamp() binds for a worker."""
+    return [machine.get(key) for key in IDENTITY]
+
+
 def verified_workers(db):
     """Workers verified under the saved approval, or None for an approval saved before this was recorded (it checked
     every listed worker). Falls back to the placeable list saved by the first version of this feature."""
@@ -504,6 +512,7 @@ def recheck(engine):
     names = checked_workers(db)
     if names is None:
         return []
+    intent = db.get(INTENT)
     repos, workers = scope(cfg)
     stored, machines, _, _ = inventory(db.q, repos, workers)
     pending = [w for w in enabled_workers(workers, machines) if w not in names]
@@ -531,11 +540,18 @@ def recheck(engine):
         joined.append(worker)
     if joined:
         with db.operation("mode"):
-            if db.is_live() and checked_workers(db) == names:
-                db.put(CHECKED_WORKERS, json.dumps(sorted(names | set(joined))))
-                db.put(VERIFIED_WORKERS, json.dumps(sorted((verified_workers(db) or set()) | set(joined))))
-            else:
+            # The evidence belongs to this approval and to the workers as probed: a mode change, a new approval or an
+            # identity change since then (for example another SSH login) discards it, and the next pass probes again.
+            now = inventory(db.q, repos, workers)[1]
+            if not (db.is_live() and db.get(INTENT) == intent and checked_workers(db) == names and all(
+                    identity(now.get(w) or {}) == identity(machines[w]) and (now.get(w) or {}).get("enabled") == 1
+                    for w in joined)):
                 return []
+            verified = (verified_workers(db) or set()) | set(joined)
+            db.atomic([("INSERT INTO settings(key,value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value", pair)
+                       for pair in ((CHECKED_WORKERS, json.dumps(sorted(names | set(joined)))),
+                                    (VERIFIED_WORKERS, json.dumps(sorted(verified))))])
         left = [w for w in pending if w not in joined]
         deferred_alert(db, left)
     return joined
