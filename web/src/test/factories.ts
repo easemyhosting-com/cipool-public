@@ -20,7 +20,7 @@ export const machine = (over: Partial<Machine> = {}): Machine => ({
 
 export const job = (over: Partial<Job> = {}): Job => ({
   id: 1, repo: "acme/api", job_name: "test", workflow: "CI", status: "queued", created_at: 0, is_fork: 0,
-  priority: 5, prioritized: 0, pool: true, can_prioritize: true, html_url: "", runner_name: "", started_at: null, ...over,
+  priority: 5, prioritized: 0, pool: true, can_prioritize: true, html_url: "", runner_name: "", started_at: null, head_branch: "", pr_number: null, ...over,
 });
 
 export const repo = (over: Partial<Repo> = {}): Repo => ({

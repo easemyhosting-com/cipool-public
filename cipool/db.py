@@ -53,7 +53,8 @@ CREATE INDEX IF NOT EXISTS machine_heartbeats_machine ON machine_heartbeats(mach
 CREATE TABLE IF NOT EXISTS jobs(
   id INTEGER PRIMARY KEY, run_id INTEGER, repo TEXT, workflow TEXT, job_name TEXT, labels TEXT,
   status TEXT, conclusion TEXT, runner_name TEXT, is_fork INTEGER DEFAULT 0,
-  created_at REAL, started_at REAL, completed_at REAL, html_url TEXT, seen_at REAL, priority_until REAL);
+  created_at REAL, started_at REAL, completed_at REAL, html_url TEXT, seen_at REAL, priority_until REAL,
+  head_branch TEXT, pr_number INTEGER);
 CREATE TABLE IF NOT EXISTS runners(
   name TEXT PRIMARY KEY, machine TEXT, repo TEXT, runner_id INTEGER, state TEXT,
   spawned_at REAL, seen_at REAL, ended_at REAL, labels TEXT, job_started_at REAL, deadline_at REAL);
@@ -158,7 +159,8 @@ class DB:
                                  "docker_mode": "TEXT NOT NULL DEFAULT ''",
                                  "container_runtime": "TEXT NOT NULL DEFAULT ''",
                                  "backend": "TEXT NOT NULL DEFAULT ''"},
-                    "jobs": {"priority_until": "REAL"},
+                    # Where the job came from, for operators. NULL until the next poll of a queued or running run.
+                    "jobs": {"priority_until": "REAL", "head_branch": "TEXT", "pr_number": "INTEGER"},
                     "alerts": {"notification_pending": "INTEGER NOT NULL DEFAULT 0"},
                     "usage_calibration": {"repositories": "TEXT", "count_self_hosted": "INTEGER",
                                           "billing_preweighted": "INTEGER"},

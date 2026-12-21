@@ -494,14 +494,30 @@ class Engine:
                                                      WHERE state IN ('starting','idle','busy','stopping'))""")
         return admitted + [r for r in tracked if r["full_name"] not in names]
 
+    @staticmethod
+    def _run_pr(repo, run):
+        """The open PR in this repository that GitHub associates with the run, for display only.
+        GitHub lists same-repository PRs whose head is the run's branch; fork PRs are not listed."""
+        numbers = []
+        for pr in run.get("pull_requests") or []:
+            base = ((pr or {}).get("base") or {}).get("repo") or {}
+            url = base.get("url")
+            if isinstance(pr.get("number"), int) and isinstance(url, str) \
+                    and url.lower().endswith(f"/repos/{repo.lower()}"):
+                numbers.append(pr["number"])
+        return min(numbers) if numbers else None
+
     def _upsert_job(self, repo, run, j):
         head = (run.get("head_repository") or {}).get("full_name")
         trusted = run.get("event") in ("push", "workflow_dispatch") and isinstance(head, str) and head.lower() == repo.lower()
         fork = int(not trusted)
         self.db.x("""INSERT INTO jobs(id,run_id,repo,workflow,job_name,labels,status,conclusion,runner_name,is_fork,
-                       created_at,started_at,completed_at,html_url,seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                       created_at,started_at,completed_at,html_url,seen_at,head_branch,pr_number)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                      ON CONFLICT(id) DO UPDATE SET status=excluded.status, conclusion=excluded.conclusion,
                        labels=excluded.labels,
+                       head_branch=CASE WHEN ? THEN excluded.head_branch ELSE jobs.head_branch END,
+                       pr_number=CASE WHEN ? THEN excluded.pr_number ELSE jobs.pr_number END,
                        priority_until=CASE WHEN excluded.status='queued' THEN jobs.priority_until ELSE NULL END,
                        is_fork=CASE WHEN ? THEN excluded.is_fork ELSE jobs.is_fork END,
                        runner_name=excluded.runner_name, started_at=excluded.started_at,
@@ -509,7 +525,9 @@ class Engine:
                  (j["id"], run["id"], repo, run.get("name", ""), j.get("name", ""),
                   json.dumps([x.lower() for x in j.get("labels", [])]), j.get("status"), j.get("conclusion"),
                   j.get("runner_name"), fork, ts(j.get("created_at")), ts(j.get("started_at")),
-                  ts(j.get("completed_at")), j.get("html_url"), self.now(), "event" in run))
+                  ts(j.get("completed_at")), j.get("html_url"), self.now(),
+                  branch if isinstance(branch := run.get("head_branch"), str) else None,
+                  self._run_pr(repo, run), "event" in run, "event" in run, "event" in run))
         if j.get("runner_name") and j.get("status") == "completed":
             self.db.x("UPDATE runners SET job_started_at=NULL,deadline_at=NULL WHERE name=? AND repo=?",
                       (j["runner_name"], repo))
@@ -1842,7 +1860,7 @@ class Engine:
             m["silent"] = status.get("silent", False)
             m["stuck_runners"] = [x for x in report["stuck_runners"] if x["machine"] == m["name"]]
         jobs = self.db.q("""SELECT j.id, j.repo, j.job_name, j.workflow, j.status, j.labels, j.created_at, j.started_at, j.html_url,
-                                   j.runner_name, j.is_fork, r.priority, j.priority_until,
+                                   j.runner_name, j.is_fork, j.head_branch, j.pr_number, r.priority, j.priority_until,
                                    COALESCE(j.priority_until>?,0) AS prioritized
                             FROM jobs j LEFT JOIN repos r ON r.full_name=j.repo
                             WHERE j.status IN ('queued','in_progress')

@@ -88,14 +88,23 @@ def cmd_queue(e, a):
     s = e.snapshot()
     now = time.time()
     _table([{"id": j["id"], "pri": "boosted" if j["prioritized"] else j["priority"],
-             "repo": j["repo"], "job": j["job_name"], "state": j["status"],
-             "age": _dur(now - j["created_at"]) if j["created_at"] else "", "runner": j["runner_name"] or ""}
-            for j in s["queue"]], ["id", "pri", "repo", "job", "state", "age", "runner"])
+             "repo": j["repo"], "pr": _job_source(j), "job": j["job_name"], "state": j["status"],
+             "age": _dur(now - j["created_at"]) if j["created_at"] else "", "runner": j["runner_name"] or "",
+             "link": j.get("html_url") or ""}
+            for j in s["queue"]], ["id", "pri", "repo", "pr", "job", "state", "age", "runner", "link"])
 
     if s.get("unmonitored_queue"):
         print("\nUnmonitored jobs (last known state only, check GitHub):")
-        _table([{"id": j["id"], "repo": j["repo"], "job": j["job_name"], "last state": j["status"]}
-                for j in s["unmonitored_queue"]], ["id", "repo", "job", "last state"])
+        _table([{"id": j["id"], "repo": j["repo"], "pr": _job_source(j), "job": j["job_name"],
+                 "last state": j["status"], "link": j.get("html_url") or ""}
+                for j in s["unmonitored_queue"]], ["id", "repo", "pr", "job", "last state", "link"])
+
+
+def _job_source(j):
+    """PR number when GitHub linked one, otherwise the branch."""
+    if j.get("pr_number"):
+        return f"#{j['pr_number']}"
+    return j.get("head_branch") or ""
 
 
 def cmd_prioritize(e, a):

@@ -108,7 +108,15 @@ export function hostedJobs(state: FleetState): Job[] {
 
 export function matchesJob(job: Job, query: string): boolean {
   const q = query.trim().toLowerCase();
-  return !q || `${job.repo} ${job.workflow} ${job.job_name}`.toLowerCase().includes(q);
+  const pr = job.pr_number ? `#${job.pr_number} pr ${job.pr_number}` : "";
+  return !q || `${job.repo} ${job.workflow} ${job.job_name} ${job.head_branch} ${pr}`.toLowerCase().includes(q);
+}
+
+const REPO = /^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/;
+
+/** The job's pull request page, when GitHub linked the run to a PR in the same repository. */
+export function pullRequestUrl(job: Pick<Job, "repo" | "pr_number">): string | null {
+  return job.pr_number && REPO.test(job.repo) ? `https://github.com/${job.repo}/pull/${job.pr_number}` : null;
 }
 
 /** GitHub job links only; anything else renders as text. */

@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- The Queue page and `cipool queue` show each job's pull request number (linked) or branch, and a direct link to the job's logs. Search matches `#123` and branch names. Rows recorded before this release fill in at the next poll of a queued or running run; finished history stays blank.
 - `kubernetes-namespace` readiness profile for `[kubernetes_workers]`: least-privilege access through a SelfSubjectRulesReview, Pod Security admission through server-side dry runs, and an image pull and egress probe from one short pod built from the runner spec. Live mode can now admit Kubernetes namespace workers.
 - `egress_gate` for `[kubernetes_workers]`: an init container holds each runner until the gate endpoint is denied from inside the pod, closing a startup window found on K3s; the controller refuses a launch while that endpoint does not listen. The Kubernetes readiness profile requires the gate, counts a pod-side denial only for fixtures the controller sees listening, and its rules review no longer needs CRD access.
 - `[readiness] workers = [...]` admits several workers in one live scope. Every listed worker must pass; the confirmation phrase lists them. `worker = "NAME"` still works.

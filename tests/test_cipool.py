@@ -502,6 +502,33 @@ class Dispatcher(unittest.TestCase):
         self.assertIsNone(self.db.one("SELECT 1 FROM jobs WHERE id=1"))
         self.assertIsNone(self.db.one("SELECT 1 FROM alerts WHERE kind='poll-failed'"))
 
+    def test_collection_records_the_branch_and_same_repository_pr(self):
+        queue_job(self.g, "alice/hi", 1)
+        run = self.g.runs_["alice/hi"][0]
+        run["head_branch"] = "feature/x"
+        run["pull_requests"] = [
+            {"number": 9, "base": {"repo": {"url": "https://api.github.com/repos/other/repo"}}},
+            {"number": 12, "base": {"repo": {"url": "https://api.github.com/repos/Alice/Hi"}}},
+            {"number": "7", "base": {"repo": {"url": "https://api.github.com/repos/alice/hi"}}},
+        ]
+        self.e.collect()
+        job, = self.e.snapshot()["queue"]
+        self.assertEqual((job["head_branch"], job["pr_number"]), ("feature/x", 12))
+        # The run finishes: the refetch carries no run details, so the recorded source stays.
+        self.g.runs_["alice/hi"] = []
+        self.g.jobs_[1][0]["status"] = "completed"
+        self.e.collect()
+        row = self.db.one("SELECT head_branch, pr_number FROM jobs WHERE id=1")
+        self.assertEqual((row["head_branch"], row["pr_number"]), ("feature/x", 12))
+
+    def test_collection_leaves_the_pr_empty_without_a_same_repository_link(self):
+        queue_job(self.g, "alice/hi", 1)
+        self.g.runs_["alice/hi"][0]["pull_requests"] = [{"number": 3, "base": {"repo": {}}}]
+        self.e.collect()
+        job, = self.e.snapshot()["queue"]
+        self.assertIsNone(job["pr_number"])
+        self.assertIsNone(job["head_branch"])
+
     def test_other_errors_refetching_a_finished_run_still_fail_the_poll(self):
         queue_job(self.g, "alice/hi", 1)
         self.e.collect()
