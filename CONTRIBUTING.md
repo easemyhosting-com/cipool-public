@@ -119,7 +119,7 @@ When a change affects security, also update the [threat model](docs/security/THR
 - Add tests for behavior changes. Use synthetic fixtures only.
 - Expect review from maintainers. Security-sensitive changes may take longer.
 - Before merge, fix every valid finding from an independent review and from CI. Merge with rebase or fast-forward to keep each commit's author.
-- Write tests that fail without the change. Say so in the Verification section.
+- For behaviour changes, write tests that fail without the change and say so in the Verification section. For documentation-only changes, say which checks apply instead.
 
 ## Conduct
 

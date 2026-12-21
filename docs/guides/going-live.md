@@ -18,10 +18,12 @@ Full readiness checks registry access by pulling the pinned digest on the verifi
 Success and registry failure were checked on a disposable local rootless daemon. Verify the selected worker and its registry before a canary. Kubernetes
 namespace workers get pull evidence from the readiness probe pod.
 Docker approval also records the Unix socket and daemon ID. If the service selects a different daemon on
-restart, it stays dry. Other restarts keep the saved approval. A listed worker that is disabled is skipped. A
-Kubernetes worker whose own runner is still busy is held out of placement and rejoins when its check passes. Live
-mode returns for the rest without a new confirmation. Routing is not changed until the restarted controller has
-checked its workers. Drain before replacing a daemon. Repeat readiness and obtain fresh owner approval after
+restart, it stays dry. Other restarts recheck the saved approval. A listed worker that is disabled is skipped and
+stays out of placement until it is enabled and passes its own check. A Kubernetes worker whose own runner is still
+busy, and whose only blocking checks are therefore unknown, is held out of placement and rejoins when its check
+passes. Live mode then returns for the rest without a new confirmation. Any failed check, or an unknown check
+elsewhere, keeps the controller dry as before. After a restart the router waits for the first worker check and holds
+existing routing for at most one cycle. The next cycle routes on recorded worker health even if no check has finished. Drain before replacing a daemon. Repeat readiness and obtain fresh owner approval after
 replacement or when upgrading from an approval without a Docker identity. These checks have simulated coverage.
 Use the checklist to prepare the canary in dry run.
 

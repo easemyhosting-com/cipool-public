@@ -12,9 +12,10 @@ Trusted private workflows can opt into [dependency and build caches reused for u
 across disposable Linux runners. Each repository keeps its own GitHub Actions cache.
 
 The dashboard's Queue page and `cipool queue` show each job's pull request number (or branch), its wait reason and a
-direct link to its logs. A controller restart or upgrade returns to live mode by itself when the approved scope is
-unchanged and leaves repository routing as it was. A disabled worker, or one still finishing a job, waits for its own
-check before taking new work ([live mode and startup](docs/REFERENCE.md#live-mode-and-startup)).
+direct link to its logs. A live controller that restarts or upgrades with an unchanged approval and passing checks
+returns to live mode by itself and does not treat the restart as a pool outage. A disabled listed worker no longer
+blocks that: it stays out of placement until it is enabled and passes its own check. A Kubernetes worker still
+running its own job is held back until its check passes ([live mode and startup](docs/REFERENCE.md#live-mode-and-startup)).
 
 **Start in dry run.** Connect GitHub, authorize usage reads, check a worker, review the workflow, and preview routing
 from the dashboard. Dry run reads GitHub and saves local settings. GitHub routing writes and runner starts

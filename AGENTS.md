@@ -26,7 +26,7 @@ Keep PII, secrets, real account handles, deployment identifiers, inventory, and 
 - Merge with rebase or fast-forward so commits keep the contributor identity they were made with. A squash merge records the merging account as author.
 - The privacy hooks reject email addresses in commit messages, including `Co-authored-by` trailers.
 - A controller image is published only by running `controller-image.yml` manually on `main`. Deployments pin its index digest after verifying the attestation.
-- Every rollout restarts the controller. Afterwards, confirm that it returned to live mode by itself, raised no unexpected alerts and made no routing change caused by the restart.
+- Every rollout restarts the controller. Afterwards, confirm it is in the mode it was in before: a live controller with an unchanged approval and passing checks returns to live mode by itself, and a dry one stays dry. Investigate any failed readiness check or `live-refused` alert, and confirm the restart caused no routing change.
 
 ## Before opening or updating a PR
 
