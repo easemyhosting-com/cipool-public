@@ -185,7 +185,7 @@ class Engine:
         self.errors = {}
         self.loop_health = {}
         self.loop_stats = selfstats.LoopStats()  # wall and CPU time per service loop cycle
-        self.started_at = time.time()
+        self.started_at = time.monotonic()  # for elapsed time only; a clock correction cannot move it
         self.started_cpu = time.process_time()
         # Set when the service starts stopping: no new GitHub, container or dashboard change starts after it.
         self.draining = threading.Event()

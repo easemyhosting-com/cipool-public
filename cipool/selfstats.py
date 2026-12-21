@@ -73,10 +73,10 @@ def peak_rss_bytes():
     return peak if sys.platform == "darwin" else peak * 1024  # bytes on macOS, KiB on Linux
 
 
-def process_stats(db_path, started_at, started_cpu=0.0, now=time.time, cpu=time.process_time):
+def process_stats(db_path, started_at, started_cpu=0.0, now=time.monotonic, cpu=time.process_time):
     """Process figures. cpu_seconds is the process total; the percentage covers only the time since `started_at`
-    (wall-clock epoch seconds), using the process CPU time recorded then (`started_cpu`), so imports and setup before
-    the engine started do not inflate it."""
+    (a `time.monotonic()` reading, so a wall-clock correction cannot skew it), using the process CPU time recorded then
+    (`started_cpu`), so imports and setup before the engine started do not inflate it."""
     cpu_s = cpu()
     uptime = max(now() - started_at, 1e-9)
     try:
