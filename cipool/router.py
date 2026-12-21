@@ -382,6 +382,9 @@ class Router:
         labels = {str(label).lower() for label in self.cfg.get("fleet_labels", FLEET_DEFAULT)}
         machines = [m for m in machines if self.in_inventory(m) and labels <= set(machine_labels(m))
                     and (repo is None or machine_allows(m, repo))]
+        if self.db.is_live():
+            from . import live  # dispatch places nothing on a worker held out of this live session; neither do we
+            machines = [m for m in machines if live.placeable(self.db, m["name"])]
         if self.cfg.get("placement", {}).get("enabled"):
             # Only workers whose headroom can be sampled need a fresh sample. Kubernetes workers never get one
             # (the cluster scheduler places pods), and placement relies on their slots, as dispatch does.
