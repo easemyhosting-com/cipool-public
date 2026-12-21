@@ -238,6 +238,10 @@ Keep the watchdog, worker-agent rewrite, signer integrations, VM execution, cont
 
 ## Security and reliability findings
 
+**Daily cache policy.** GitHub can expose default-branch caches to fork PRs. Keep sensitive inputs
+out of cached data and use verified dependencies. The action skips pull-request events, and other
+workflows retain their own cache access. Verify access boundaries with disposable repositories.
+
 **Worker resume (2026-12-21).** Review found the live identity check alone did not cover placement changes during a pause. Resume now checks saved placement settings as well. Simulated tests cover identity changes, missing evidence, slot and label changes, and late job assignment. Verify live drain and resume during contention on approved fixtures.
 
 Demo Lab delivery requires an explicit mapping, a dedicated key and a private HTTPS destination.
