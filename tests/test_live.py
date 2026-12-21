@@ -634,6 +634,37 @@ class RestartResilienceTests(unittest.TestCase):
         with patch.object(readiness, "report", side_effect=github_skipped_only):
             self.assertEqual(live.recheck(self.e), [self.KUBE])
 
+    def test_a_recheck_discards_evidence_after_an_identity_or_approval_change(self):
+        self.approve()
+        self.busy(self.KUBE)
+        self.status[self.KUBE] = "unknown"
+        self.restart()
+        self.status.pop(self.KUBE)
+        for change in ("UPDATE machines SET ssh_user='other' WHERE name='kube'",
+                       "UPDATE settings SET value='approved:other' WHERE key='live_intent'"):
+            with self.subTest(change=change):
+                def probe_then_change(cfg, repo, worker, *args, **kwargs):
+                    self.db.x(change)  # lands after the evidence is gathered, before it is committed
+                    return self.probe(cfg, repo, worker)
+                with patch.object(readiness, "report", side_effect=probe_then_change):
+                    self.assertEqual(live.recheck(self.e), [])
+                self.assertFalse(live.placeable(self.db, self.KUBE))
+
+    def test_a_docker_worker_enabled_during_readiness_keeps_its_approved_daemon(self):
+        self.approve()
+        self.db.x("UPDATE machines SET enabled=0 WHERE name='spare'")
+
+        def probe_then_enable(cfg, repo, worker, *args, **kwargs):
+            if worker == WORKER:
+                self.db.x("UPDATE machines SET enabled=1 WHERE name='spare'")
+            return self.probe(cfg, repo, worker)
+
+        with patch.object(readiness, "report", side_effect=probe_then_enable):
+            self.assertTrue(live.startup(self.e)["ready"])
+        self.assertTrue(self.db.is_live())
+        self.assertEqual(live.docker_bindings(self.db)["spare"], BINDING)
+        self.assertNotIn("spare", self.placeable())
+
     def test_service_rechecks_in_the_background(self):
         from cipool.engine import Service
         self.approve()
@@ -648,12 +679,14 @@ class RestartResilienceTests(unittest.TestCase):
                 patch("cipool.kubernetes.sync_workers"), \
                 patch.object(service, "_loop"), patch.object(service, "_watch"):
             service.start()
-            self.assertIn("live-recheck", [t.name for t in service.threads])
-            for _ in range(500):
-                if self.KUBE in self.placeable():
-                    break
-                time.sleep(0.01)
-            service.stop()
+            try:
+                self.assertIn("live-recheck", [t.name for t in service.threads])
+                for _ in range(500):
+                    if self.KUBE in self.placeable():
+                        break
+                    time.sleep(0.01)
+            finally:
+                service.stop()
         self.assertIn(self.KUBE, self.placeable())
 
 
