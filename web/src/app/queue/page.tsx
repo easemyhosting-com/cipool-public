@@ -58,7 +58,7 @@ export default function QueuePage() {
     <div className={PAGE}>
       <PageHeader
         title="Queue"
-        description="Pool jobs in dispatch order: prioritized first, then repository priority, then oldest."
+        description="Prioritize requests the next compatible slot for a repository without interrupting running jobs. GitHub chooses the matching job."
         actions={
           <label className="flex w-full flex-col gap-1 sm:w-64">
             <span className="sr-only">Search jobs</span>
@@ -79,7 +79,12 @@ export default function QueuePage() {
               <ol>
                 {waiting.slice(0, limit).map((j) => (
                   <li key={j.id} className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-line py-3">
-                    <span className="w-24 shrink-0 font-mono text-xs">{j.prioritized ? "Prioritized" : `Priority ${j.priority ?? "?"}`}</span>
+                    <span className="w-24 shrink-0 font-mono text-xs">
+                      {j.prioritized ? "Prioritized" : `Priority ${j.priority ?? "?"}`}
+                      {j.prioritized && j.priority_until != null && j.priority_until > now ? (
+                        <span className="block text-slate">{Math.ceil((j.priority_until - now) / 60)} min left</span>
+                      ) : null}
+                    </span>
                     <span className="min-w-0 flex-1 basis-48"><JobTitle job={j} /></span>
                     <span className="min-w-0 flex-1 basis-48 text-xs text-slate">
                       {planFresh ? waitReason(j, data.plan) : "Waiting for a fresh dispatch plan"}

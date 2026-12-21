@@ -128,6 +128,19 @@ class Dispatch(unittest.TestCase):
         states = {r["name"]: r["state"] for r in self.db.q("SELECT name, state FROM runners")}
         self.assertEqual(states, {"cipool-box-idle": "gone", "cipool-box-busy": "busy"})
 
+    def test_drain_retires_idle_capacity_and_keeps_late_github_assignment(self):
+        add_machine(self.db, "box")
+        queue_job(self.g, "bob/site", 1)
+        self.e.collect()
+        for rid, state in enumerate(("idle", "starting"), 1):
+            self.db.x("INSERT INTO runners(name,machine,repo,runner_id,state,spawned_at,seen_at,labels) "
+                      "VALUES(?,?,?,?,?,?,?,?)", (f"cipool-{rid}", "box", "bob/site", rid, state, NOW - 10, NOW, "[]"))
+        self.g.runners_["bob/site"] = [{"id": 2, "name": "cipool-2", "busy": True}]
+        self.assertIsNone(apply_change(self.db, "machine", {"name": "box", "enabled": False}))
+        self.e.reap(apply=True)
+        self.assertEqual([r["state"] for r in self.db.q("SELECT state FROM runners ORDER BY name")], ["gone", "busy"])
+        self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "wait")
+
     def test_revoked_starting_runner_is_reaped(self):
         add_machine(self.db, "box", slots=2)
         self.db.x("INSERT INTO runners(name,machine,repo,runner_id,state,spawned_at,labels) "

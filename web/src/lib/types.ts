@@ -217,6 +217,7 @@ export const JobSchema = z.object({
   is_fork: flag,
   priority: z.number().nullable(),
   prioritized: flag,
+  priority_until: z.number().nullish(),
   pool: z.boolean(),
   can_prioritize: z.boolean(),
   html_url: text,

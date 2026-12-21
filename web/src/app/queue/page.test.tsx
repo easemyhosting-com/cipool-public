@@ -55,10 +55,11 @@ describe("Queue page", () => {
     expect(await screen.findByText(/Prioritized runner provisioning for up to one hour\. Dry run/)).toBeInTheDocument();
 
     const data = stateFixture();
-    data.queue = data.queue.map((j) => (j.id === 1001 ? { ...j, prioritized: 1 } : j));
-    routes["/api/v1/state"] = { body: data };
+    const queue = data.queue.map((j) => (j.id === 1001 ? { ...j, prioritized: 1, priority_until: data.now + 61 } : j));
+    routes["/api/v1/state"] = { body: { ...data, queue } };
     render(<QueuePage />);
     const undo = await screen.findAllByRole("button", { name: "Undo priority for alice/web Browser suite (job 1001)" });
+    expect(await screen.findByText("2 min left")).toBeVisible();
     await userEvent.click(undo[0]!);
     await waitFor(() => expect(posts[1]).toMatchObject({ body: { id: 1001, prioritized: false } }));
   });

@@ -262,8 +262,10 @@ Guides: [Linux worker](guides/linux-worker.md), [macOS worker](guides/macos-work
    `cip machine NAME --allow OWNER,OWNER/REPO`. Empty runs every enabled repository. Jobs from other
    repositories wait for another worker.
 
-To use a Kubernetes namespace as a worker instead (one pod per job; tested on a throwaway local cluster, never
-with a real job), follow the [Kubernetes namespace guide](guides/kubernetes-namespace-worker.md).
+To use a Kubernetes namespace as a worker instead (one ephemeral pod per job), follow the [Kubernetes namespace guide](guides/kubernetes-namespace-worker.md).
+
+After going live, use **Workers → Drain** to pause launches and **Resume** to rejoin the same approved pool.
+[Drain and verify cleanup](guides/rollback-and-drain.md#drain-a-worker) before disconnecting a host.
 
 ## 9. Review in dry run
 

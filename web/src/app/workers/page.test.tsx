@@ -47,6 +47,7 @@ describe("Workers page", () => {
 
   it("lists every worker with state, slots, platform, Docker mode, backend and allow-list", async () => {
     render(<WorkersPage />);
+    expect(screen.getByText(/Drain pauses new launches/)).toBeVisible();
     const laptop = await row("laptop");
     expect(within(laptop).getByText("Offline")).toBeInTheDocument();
     expect(within(laptop).getByText("Only alice")).toBeInTheDocument();

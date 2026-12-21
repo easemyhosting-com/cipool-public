@@ -20,7 +20,7 @@ a worker offline without breaking running jobs.
 
 ## Drain a worker
 
-Select **Drain worker** on **Workers**, or run:
+Select **Drain** on **Workers**, or run:
 
 ```sh
 cipool machine NAME --disable
@@ -30,6 +30,12 @@ This pauses new runner launches on that worker, preserves its slot settings, and
 can still assign a job to a runner that was already registered and waiting. Keep the host online until the
 dashboard shows no tracked runners and the worker has no running cipool containers. If the worker is unreachable,
 confirm container state on the host before shutdown. The row shows Draining until no tracked runners remain.
+
+In live mode the next cleanup pass checks for unassigned runners and retires them when safe. Choose **Resume**
+or run `cipool machine NAME --enable` to return an unchanged worker to its current approved scope. Dispatch
+waits for a fresh worker probe. Add new machines with **Workers → Add worker** and review them in dry run
+before expanding the live scope. Before restarting the controller, resume approved workers or update the scope
+and repeat readiness. Startup requires every listed worker to be enabled.
 
 On the worker, run `docker` as its `cipool` login, which reaches the same daemon the controller uses:
 

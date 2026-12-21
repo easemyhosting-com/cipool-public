@@ -209,7 +209,7 @@ export default function WorkersPage() {
     <div className={PAGE}>
       <PageHeader
         title="Workers"
-        description="Machines and clusters in the pool: how each runs jobs, its slots and health. Slots are shared by every account and repository."
+        description="Drain pauses new launches while running jobs finish. Resume returns an approved worker to the pool after its next successful probe. New workers need readiness approval."
         actions={
           <>
             <Button disabled={action.pending !== null}

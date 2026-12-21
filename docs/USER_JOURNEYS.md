@@ -157,7 +157,7 @@ Routing returns to hosted at rollover, and the ledger restarts.
 **Epics:** F15
 
 ### J-13 · A busy pool or an urgent repository (Operator)
-The queue shows each job's wait reason. Raise a repository's priority or give it a temporary boost, and see when the boost expires. Fair placement stops one account starving the others.
+The queue shows each job's wait reason. Raise a repository's priority or boost an eligible job for one hour. The queue shows the remaining boost time. At equal priority the dispatcher favors repositories with fewer tracked runners. GitHub chooses among matching jobs.
 **Today:** *Simulated.* Equal-priority repositories share slots in the offline rehearsal. Validate real contention separately. [Stale queue records](ROADMAP.md#read-only-deployment-check-2026-12-19) can inflate displayed demand.
 **Complete when:** two approved accounts share the pool under contention, as the roadmap's Phase 2 requires.
 **Epics:** F18

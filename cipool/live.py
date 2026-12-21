@@ -11,6 +11,7 @@ from .machines import NAME_RE, machine_allows
 PROFILE = "rootless-linux-docker"
 INTENT = "live_intent"
 DOCKER = "live_docker_bindings"
+WORKER_POLICIES = "live_worker_policies"
 # The listed repositories whose GitHub checks passed for the saved approval (casefolded JSON list).
 CHECKED = "live_checked_repositories"
 BLOCKED = "Live mode refused. Review the readiness checks."
@@ -288,9 +289,26 @@ def approved_repositories(db, repos):
 PARKED = "live-parked-runners"
 
 
-def save(db, live, intent, checked=(), bindings=None):
+def worker_policy(machine):
+    """Placement settings outside the connection identity covered by stamp()."""
+    return {key: machine[key] for key in ("slots", "class", "allowed", "extra_labels", "arch")}
+
+
+def can_resume(cfg, db, machine):
+    """Only the approved worker with the placement policy checked for this live session."""
+    try:
+        if not active(cfg, db) or machine["name"] not in scope(cfg)[1]:
+            return False
+        policies = json.loads(db.get(WORKER_POLICIES, "{}"))
+        return isinstance(policies, dict) and policies.get(machine["name"]) == worker_policy(machine)
+    except (TypeError, ValueError, KeyError):
+        return False
+
+
+def save(db, live, intent, checked=(), bindings=None, policies=None):
     names = json.dumps(sorted({repo.casefold() for repo in checked}))
     values = [("apply", str(int(live))), (INTENT, intent), (CHECKED, names)]
+    values.append((WORKER_POLICIES, json.dumps(policies or {})))
     if bindings is not None:
         values.append((DOCKER, json.dumps(bindings)))
     db.atomic([("INSERT INTO settings(key,value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -345,7 +363,8 @@ def enable(engine, provided, *, saved=None, expected=UNSET):
             if (approved is not None and before is not None and db.get(INTENT) == expected
                     and not engine.draining.is_set() and not unchecked
                     and before == stamp(cfg, db.q) and readiness.passed(scope_checks(cfg, repos, workers, current))):
-                save(db, True, approved, decision["checked_repositories"], bindings)
+                policies = {name: worker_policy(current[1][name]) for name in workers}
+                save(db, True, approved, decision["checked_repositories"], bindings, policies)
                 clear_pending(db)
                 db.resolve_alert(PARKED, "controller")
                 db.resolve_alert(REFUSED, "controller")

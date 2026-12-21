@@ -164,6 +164,35 @@ esac
             self.assertIsNone(apply_change(self.db, "repo", {"full_name": REPO, "enabled": False}))
         self.assertTrue(self.db.is_live())
 
+    def test_resume_only_the_approved_worker_with_unchanged_identity(self):
+        self.assertTrue(self.decide()["ready"])
+        def change(name=WORKER, enabled=True, **extra):
+            with self.db.operation("mode"):
+                return apply_change(self.db, "machine", {"name": name, "enabled": enabled, **extra}, cfg=self.cfg)
+        self.assertIsNone(change(enabled=False))
+        add_machine(self.db, "unlisted", enabled=0)
+        self.db.x("UPDATE machines SET ever_enabled=1")
+        self.assertIsNotNone(change("unlisted"))
+        self.assertIsNotNone(change(slots=3))
+        for field, value in (("allowed", "alice"), ("slots", 4), ("class", "opportunistic"),
+                             ("extra_labels", "custom"), ("ssh_user", "other")):
+            with self.subTest(field=field):
+                old = self.db.one("SELECT * FROM machines WHERE name=?", (WORKER,))[field]
+                self.db.x(f"UPDATE machines SET {field}=? WHERE name=?", (value, WORKER))
+                self.assertIsNotNone(change())
+                self.db.x(f"UPDATE machines SET {field}=? WHERE name=?", (old, WORKER))
+        policies = self.db.get(live.WORKER_POLICIES)
+        self.db.x("DELETE FROM settings WHERE key=?", (live.WORKER_POLICIES,))
+        self.assertIsNotNone(change())
+        self.db.put(live.WORKER_POLICIES, policies)
+        self.assertIsNone(change())
+        self.assertTrue(self.db.is_live())
+        self.assertIsNone(self.db.one("SELECT probe_checked_at FROM machines WHERE name=?", (WORKER,))["probe_checked_at"])
+        self.assertIsNone(change(enabled=False))
+        self.db.x("UPDATE machines SET host='changed.example.invalid' WHERE name=?", (WORKER,))
+        self.assertIsNotNone(change())
+        self.assertFalse(self.db.q("SELECT * FROM machines WHERE enabled=1"))
+
     def test_missing_or_invalid_fixtures_block_without_an_egress_attempt(self):
         for fixtures in (None, [], ["bad"], [True]):
             self.cfg["readiness"]["egress_targets"] = fixtures

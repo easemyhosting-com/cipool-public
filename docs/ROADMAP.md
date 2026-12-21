@@ -163,7 +163,7 @@ For the usage checks, align the account, accessible private repositories and col
 
 ## Phase 2 · Dependable everyday operation
 
-**Built, simulated only: several repositories under one live scope and fair slot sharing.** `[readiness] repositories` lists every pooled repository; dispatch interleaves repositories of the same priority. Still to verify on real services: two repositories queuing at once against two one-slot workers, with each getting a runner and neither waiting for the other's whole burst.
+**Several repositories under one live scope.** A deployed controller passed readiness for two repositories and two workers. Real jobs from one repository ran sequentially under a one-slot cap and cleanup released the slot. Priority at slot release, live worker resume and equal-priority contention have simulated coverage only. `[readiness] repositories` lists every pooled repository; dispatch interleaves repositories of the same priority. Still to verify on real services: two repositories queuing at once against two one-slot workers, with each getting a runner and neither waiting for the other's whole burst.
 
 Promote work when the canary or later operator evidence exposes demand. Prove two authorized repositories or accounts under contention before expanding. Validate dollar and SKU billing against actual data, management of offline capacity, backup and restore, and one outside operator’s installation before broader claims. Add targeted workflow change checks, disk admission, runner inventory, credential rotation and per-job routing in that order when they address a measured issue. Keep the controller independently operable. Name three follow-ups now: reliable alert delivery (FIX-11), exhausted-allowance policy (RTE-08), and forecast (USE-01) after current-SKU billing and coverage are trustworthy. Treat early exhaustion as operator-reported demand. Verify its frequency and cost in the billing samples.
 
@@ -230,6 +230,8 @@ Keep the watchdog, worker-agent rewrite, signer integrations, VM execution, cach
 <a id="security-review-follow-ups-greptile-threat-model-2026-12-01"></a>
 
 ## Security and reliability findings
+
+**Worker resume (2026-12-21).** Review found the live identity check alone did not cover placement changes during a pause. Resume now checks saved placement settings as well. Simulated tests cover identity changes, missing evidence, slot and label changes, and late job assignment. Verify live drain and resume during contention on approved fixtures.
 
 Demo Lab delivery requires an explicit mapping, a dedicated key and a private HTTPS destination.
 Review the destination and key mount before enabling it. Keep mappings disabled on restored copies.

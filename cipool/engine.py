@@ -1030,7 +1030,7 @@ class Engine:
         if not apply:
             return
         queued_repos = {j["repo"] for j in self.demand()}
-        rows = self.db.q("""SELECT r.*, m.allowed FROM runners r LEFT JOIN machines m ON m.name=r.machine
+        rows = self.db.q("""SELECT r.*, m.allowed, m.enabled AS worker_enabled FROM runners r LEFT JOIN machines m ON m.name=r.machine
                             WHERE r.state IN ('starting','idle','busy','stopping')""")
         for r in rows:
             if can_apply is not None and not can_apply():
@@ -1039,10 +1039,10 @@ class Engine:
             expired = r["deadline_at"] is not None and self.now() >= r["deadline_at"]
             never_seen = not r["seen_at"] and age > self.cfg["spawn_grace_s"] * 2
             idle_out = r["state"] == "idle" and age > self.cfg["idle_timeout_s"] and r["repo"] not in queued_repos
-            # A worker's allow-list changed after this runner was placed: stop it before it takes a job.
-            # A runner GitHub reports busy is kept below and finishes its job.
-            revoked = (r["state"] in ("starting", "idle") and r["allowed"] is not None
-                       and not machine_allows(r, r["repo"]))
+            # Drain unassigned runners even with queued demand. Cleanup rechecks GitHub
+            # and preserves a runner that picked up a job since reconciliation.
+            revoked = (r["state"] in ("starting", "idle") and
+                       (r["worker_enabled"] == 0 or (r["allowed"] is not None and not machine_allows(r, r["repo"]))))
             if r["state"] != "stopping" and not (expired or never_seen or idle_out or revoked):
                 continue
             m = self.db.one("SELECT * FROM machines WHERE name=?", (r["machine"],))
@@ -1858,6 +1858,14 @@ class Engine:
             (queue if in_scope else unmonitored).append(job)
             job["pool"] = fleet <= set(json.loads(job["labels"] or "[]"))
             job["can_prioritize"] = in_scope and job["id"] in demand
+        # Preserve the dispatcher's fair-share ordering within each priority tier.
+        # A boost or undo takes effect in the display even before the next dispatch.
+        if self.plan_checked_at is not None and now - self.plan_checked_at <= max(30, self.cfg["loop_interval_s"] * 3):
+            rank = {item["job_id"]: i for i, item in enumerate(self.last_plan)}
+            eligible = sorted((j for j in queue if j["can_prioritize"]),
+                              key=lambda j: (-j["prioritized"], -j["priority"], rank.get(j["id"], len(rank))))
+            ordered = iter(eligible)
+            queue = [next(ordered) if j["can_prioritize"] else j for j in queue]
         done = self.db.q("""SELECT repo, job_name, conclusion, created_at, started_at, completed_at, runner_name, html_url
                             FROM jobs WHERE status='completed' ORDER BY completed_at DESC LIMIT 15""")
         owners = self.db.q("""SELECT login,enabled,allowance_minutes,reserve_minutes,hysteresis_minutes,token_ok,token_note,

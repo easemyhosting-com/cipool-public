@@ -12,6 +12,7 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 from cipool import egress, kubernetes as k8s, live, readiness
+from cipool.server import apply_change
 from test_cipool import add_machine, add_repo, make_engine
 from test_readiness import TARGET_ARGS
 
@@ -525,6 +526,19 @@ class MultiWorkerScope(unittest.TestCase):
         self.assertTrue(live.active(self.cfg, self.db))
         add_machine(self.db, "box3")
         self.assertFalse(live.active(self.cfg, self.db), "a third enabled worker invalidates the approval")
+
+    def test_live_drain_and_resume_leave_other_cluster_available(self):
+        passing = {"profile": "kubernetes-namespace",
+                   "checks": [readiness.result("image_pull", "x", "pass", "s", "s")]}
+        with patch.object(readiness, "report", return_value=passing):
+            self.assertTrue(live.enable(self.e, live.confirmation(self.cfg))["ready"])
+        with self.db.operation("mode"):
+            for enabled in (False, True):
+                self.assertIsNone(apply_change(self.db, "machine", {"name": "box", "enabled": enabled}, cfg=self.cfg))
+                self.assertTrue(self.db.is_live())
+                self.assertEqual([m["name"] for m in self.e._free_machines()], ["box2"])
+        self.db.x("UPDATE machines SET probe_checked_at=? WHERE name='box'", (self.e.now(),))
+        self.assertEqual({m["name"] for m in self.e._free_machines()}, {"box", "box2"})
 
     def test_a_later_failure_of_a_shared_check_is_kept(self):
         """Repository access passes for the first worker's report and fails for the second: live must not open."""

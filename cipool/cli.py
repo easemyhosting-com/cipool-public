@@ -141,7 +141,7 @@ def cmd_decisions(e, a):
 def _change(e, kind, data):
     outcome = {}
     with e.db.operation("mode"):
-        err = apply_change(e.db, kind, data, outcome=outcome)
+        err = apply_change(e.db, kind, data, outcome=outcome, cfg=e.cfg)
     if err:
         sys.exit("error: " + err)
     if outcome.get("disabled"):

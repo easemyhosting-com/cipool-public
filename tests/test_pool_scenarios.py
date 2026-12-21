@@ -98,6 +98,38 @@ class TwoWorkersOneSlotEach(unittest.TestCase):
         queue_job(self.g, "bob/site", 200, created=NOW - 10)
         self.assertEqual([repo for repo, _ in self.spawned(self.dispatch())], ["bob/site"])
 
+    def test_boost_wins_next_released_slot_without_displacing_busy_jobs(self):
+        self.burst("alice/app", 100, 2, NOW - 600)
+        self.dispatch()
+        self.db.x("UPDATE runners SET state='busy'")
+        for jid in (100, 101):
+            self.g.jobs_[jid][0]["status"] = "in_progress"
+        queue_job(self.g, "bob/site", 200, created=NOW - 300)
+        queue_job(self.g, "alice/app", 102, created=NOW - 10)
+        plan = self.dispatch()
+        self.assertEqual(self.spawned(plan), [])
+        self.assertEqual(plan[0]["job_id"], 200)
+        self.assertIsNone(self.e.prioritize(102, True))
+        self.assertEqual(self.spawned(self.dispatch()), [])
+        self.assertEqual(self.db.one("SELECT count(*) n FROM runners WHERE state='busy'")["n"], 2)
+        self.db.x("UPDATE runners SET state='stopping' WHERE machine='worker-a'")
+        self.g.jobs_[100][0]["status"] = "completed"
+        self.assertEqual(self.spawned(self.dispatch()), [], "cleanup still owns the slot")
+        self.db.x("UPDATE runners SET state='gone' WHERE machine='worker-a'")
+        self.assertEqual(self.spawned(self.dispatch()), [("alice/app", "worker-a")])
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE machine='worker-b'")["state"], "busy")
+
+    def test_queue_shows_fair_dispatch_then_immediate_priority(self):
+        self.burst("alice/app", 100, 3, NOW - 600)
+        queue_job(self.g, "bob/site", 200, created=NOW - 10)
+        self.e.collect()
+        plan = self.e.dispatch()
+        self.assertEqual([j["id"] for j in self.e.snapshot()["queue"]], [p["job_id"] for p in plan])
+        self.assertIsNone(self.e.prioritize(102, True))
+        self.assertEqual(self.e.snapshot()["queue"][0]["id"], 102)
+        self.assertIsNone(self.e.prioritize(102, False))
+        self.assertEqual(self.e.snapshot()["queue"][0]["id"], 100)
+
     def test_a_disabled_repository_gets_no_runner(self):
         self.db.x("UPDATE repos SET enabled=0 WHERE full_name='alice/app'")
         self.burst("alice/app", 100, 3, NOW - 600)

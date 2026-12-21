@@ -113,7 +113,7 @@ def _restore_hosted(db, identity, owner, github_id):
         return _atomic(db, work)
 
 
-def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None):
+def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=None):
     """Validate a whole change before committing it.
 
     Returns None when saved, or an error message. A disable-and-restore that disabled the repository but could not
@@ -212,6 +212,20 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None):
     expands_scope = kind in ("repo", "machine") and changes.get("enabled") and not row["enabled"]
     changes_login = kind == "machine" and "ssh_user" in changes and changes["ssh_user"] != row["ssh_user"]
     if (expands_scope or changes_login) and db.get("apply") == "1" and db.get(live.INTENT, "").startswith("approved:"):
+        # Every listed worker had to be enabled and checked at approval. A plain resume may
+        # restore that worker only while its connection and the entire saved scope still match.
+        if (kind == "machine" and changes == {"enabled": 1} and cfg is not None
+                and row["ever_enabled"] and row["slots"] > 0):
+            def resume(c):
+                current = c.execute("SELECT * FROM machines WHERE name=?", (identity,)).fetchone()
+                if not current or not live.can_resume(cfg, db, current):
+                    return False
+                # The worker may have been offline during the pause. Require a fresh probe.
+                return c.execute("""UPDATE machines SET enabled=1, probe_checked_at=NULL, capacity_checked_at=NULL
+                                    WHERE name=? AND enabled=0 AND slots>0 AND ever_enabled=1""",
+                                 (identity,)).rowcount
+            if _atomic(db, resume):
+                return None
         return "Switch to dry run before changing the approved live scope."
 
     if kind == "repo" and (changes.get("enabled") or changes.get("workflow_verified")):
@@ -623,7 +637,7 @@ def make_handler(engine, web_root=WEB_DIST):
             try:
                 with engine.db.operation("mode"):
                     err = apply_change(engine.db, kind, d, dashboard_connection=engine.machine_connection,
-                                       outcome=outcome)
+                                       outcome=outcome, cfg=engine.cfg)
             except (ValueError, TypeError):
                 err = "invalid value"
             # A committed disable whose automatic recovery was not queued is saved; `recovery: "manual"` and the

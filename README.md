@@ -162,7 +162,8 @@ Building a wheel before the dashboard export exists produces a CLI/API-only pack
 - Routing per account: hosted minutes first, then the pool before the allowance runs out, with a reserve and
   hysteresis. Usage comes from GitHub's billing API or from an estimate built from job history.
 - One priority queue shared across accounts, repositories and workers, with repository priority, per-repository
-  caps and a one-hour priority boost per job.
+  caps and a one-hour boost for provisioning a queued job’s runner. GitHub assigns matching jobs.
+- Drain a worker without interrupting busy jobs and resume it within the same live approval.
 - Workers over SSH or on the controller host with [Docker, Colima, Docker Desktop, or Podman](docs/DOCKER.md#choose-a-worker-runtime), and opt-in Kubernetes namespace workers. The Docker bootstrap creates a dedicated `cipool` login, and Get started lets you select a discovered Tailscale peer.
 - One-job, non-root runner containers that receive their just-in-time config on stdin. Opt-in rootless Docker,
   read-only root filesystem and egress network.

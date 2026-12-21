@@ -576,7 +576,10 @@ and timings.
 
 Use **Prioritize** or `cipool prioritize JOB_ID` to move a queued request up for up to one hour. Use
 **Undo priority** or `cipool prioritize JOB_ID --undo` to restore normal ordering. GitHub assigns matching
-jobs to the runners that cipool provisions.
+jobs to the runners that cipool provisions. A boost gives the repository first consideration for the next
+compatible slot after cleanup, subject to repository caps and other boosts. Running jobs keep their slots.
+The queue uses the latest fresh dispatch order within each priority tier. A boost cannot select one of several
+jobs with identical labels in a repository. Hosted jobs and pull request events cannot be boosted.
 
 The default admission budget is 1 CPU and 1 GiB per runner, with 0.25 CPU and 512 MiB kept available on
 the host. Adjust the `[placement]` settings for your workflows. Enabled placement applies the same CPU
