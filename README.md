@@ -25,6 +25,9 @@ private key in that operator's protected configuration; do not share App credent
 See the [product direction in the roadmap](docs/ROADMAP.md#product-direction-decision-recorded-2026-12-04) for the
 future open-core and SaaS evaluation.
 
+An optional [Demo Lab publisher](docs/REFERENCE.md#demo-lab-merge-publisher) sends signed merge facts
+for explicitly mapped private repositories. It is disabled by default and independent of runner live mode.
+
 Current limits:
 
 - **Dry run is the verified path.** In dry run CIPool reads usage, checks workers and shows what it would do, but

@@ -16,6 +16,7 @@ flowchart LR
     dash[Dashboard + JSON API<br/>loopback only]
     gate[Live admission<br/>scope, fresh checks and saved approval]
     loops[Service loops<br/>discover 300 s · tick 15 s · router 600 s]
+    publisher[Optional Demo Lab publisher]
     db[(SQLite state)]
   end
   subgraph gh [GitHub]
@@ -44,6 +45,9 @@ flowchart LR
   end
   owner -- "SSH tunnel, or tailnet HTTPS + Google sign-in" --> dash
   workstation -- "Existing SSH or Kubernetes exec access" --> readiness
+  publisher -. "Read closed PRs for mapped private repositories" .-> api
+  publisher <-->|"Scan cursors and merge outbox"| db
+  publisher -. "HTTPS with HMAC, project, repo and merge SHA" .-> intake[Private Demo Lab intake]
   dash --> loops
   dash -- "Typed scope confirmation" --> gate
   readiness --> gate

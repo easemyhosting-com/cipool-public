@@ -5,6 +5,9 @@ The detailed reference for each part is linked from its step. Each part also has
 [guide](guides/index.md) with its own verification note. Everything below stays in **dry run**: cipool reads
 from GitHub and checks workers, but it starts no runners and writes no variables until you choose live mode.
 
+Leave [Demo Lab mappings](REFERENCE.md#demo-lab-merge-publisher) disabled during setup. Enabling one
+authorizes a real outbound request independently of runner mode.
+
 You need:
 - A Docker host for the controller (Linux, or a Mac with colima or Docker Desktop for testing).
 - A Tailscale tailnet, if your workers are only reachable over it.

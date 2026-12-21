@@ -5,6 +5,15 @@ line references point at the code as it was then and may have moved. The triage 
 the owner's decisions on the questions for maintainers, are tracked in the
 [roadmap](../ROADMAP.md#security-review-follow-ups-greptile-threat-model-2026-12-01).
 
+## Optional Demo Lab intake
+
+The trusted operator controls the destination and repository mappings. A compromised config can divert
+private merge metadata. Protect the config and the independent HMAC key, and restrict controller egress.
+The publisher opens no listening port, follows no redirects and never forwards GitHub credentials or PR
+content. A captured signed request may be replayed during the timestamp window. Intake deduplication by
+project and merge SHA is required. Protect controller logs, outbox history and backups as private metadata.
+A restored copy with enabled mappings can send requests even in runner dry mode.
+
 Follow-up status
 ----------------
 

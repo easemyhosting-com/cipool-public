@@ -732,3 +732,50 @@ Run `cipool fleethub` to preview the number of fresh readings. Configure the sco
 `FLEETHUB_OBSERVATION_KEY` in the environment for this command, then run `cipool fleethub --apply`.
 FleetHub displays these as external observations. Publishing is independent of cipool routing mode. You can
 schedule the command separately if you want ongoing reports. See `deploy/config.example.toml`.
+
+## Demo Lab merge publisher
+
+This optional integration runs in `cipool serve`. It needs no webhook, worker, workflow edit or CI result.
+First confirm that Demo Lab maps the project to the same repository and has a reviewed synthetic recipe
+and worker path. Grant the existing repository credential **Pull requests: read** on the selected private
+repository. For a GitHub App, add that permission and approve the installation change. The default App
+manifest does not request it.
+
+Mount an independent producer secret (at least 32 random bytes) read-only for the controller. Both sides
+must use the exact file bytes, including any newline. Keep the file outside Git and out of worker mounts.
+Add the following to the private controller config, substituting the approved values.
+
+```toml
+[demo_lab]
+origin = "https://intake.example.org"
+producer_key_file = "/run/secrets/demo-producer"
+
+[[demo_lab.repositories]]
+project = "demo-app"
+repo = "Acme/Example"
+base = "main"
+enabled = false
+```
+
+Use one entry per project, canonical repository casing and an exact branch name. The origin permits
+HTTPS only, without credentials, path, query or fragment. **Enabling a mapping authorizes external
+delivery even in runner dry mode.** Leave it disabled for a restore drill. Restart after changing mappings
+or rotating the key. A missing or invalid key stops the publisher. Keep clocks within 300 seconds.
+
+A scan starts at the first enabled poll. Every minute after the previous cycle, CIPool checks closed PRs
+ordered by update time, with a ten-minute overlap. It checks the private repository, base, draft state,
+merge time and full merge commit SHA. A missing or invalid SHA raises a local alert. A failed page leaves
+the cursor unchanged. Scans exceeding 10,000 updated closed PRs need operator investigation. Removing or
+disabling a mapping suspends retries. Restoring the same mapping resumes it, including merges during the gap.
+
+Only `project`, `repo` and `merge_sha` go to `POST /v1/merges`. Check controller logs for
+`publish_success_new` (201) or `publish_success_deduped` (200). The project, lowercase event SHA and
+duplicate flag must match. Inspect `demo_merges` locally in the private SQLite database for PR number,
+branch, merge time, attempts, last status, error, next attempt and publication time. Keep this history
+private. A null next attempt with no publication time indicates terminal failure.
+
+Network failures and 5xx responses get up to eight attempts with jittered exponential delay capped at
+one hour. A restart can repeat an interrupted send safely. Investigate `demo_poll_failed` for repository
+access or pagination issues. For `publish_terminal_failure`, check the mapping and payload (400),
+key and clock (401), conflict (409), size (413), or intake acknowledgment. Terminal rows do not
+automatically retry after a configuration change. Verify the intake event before arranging a manual replay.

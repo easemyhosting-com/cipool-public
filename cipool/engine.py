@@ -26,7 +26,7 @@ class _LaunchFailureQueued(Exception):
 
 from .preview import RoutingPreview
 from .usage import settings as usage_settings, validate_settings as validate_usage_settings
-from . import bootstrap, capacity, health, kubernetes, recommend, usage
+from . import bootstrap, capacity, demo_lab, health, kubernetes, recommend, usage
 
 try:
     import tomllib
@@ -2085,6 +2085,10 @@ class Service:
                                 ("router", self._route, c["router_interval_s"])):
             t = threading.Thread(target=self._loop, args=(name, fn, every), daemon=True, name=name)
             t.start(); self.threads.append(t)
+        if "demo_lab" in c:
+            t = threading.Thread(target=demo_lab.serve, args=(self.e, self.stop_ev), daemon=True, name="demo-lab")
+            t.start()
+            self.threads.append(t)
         t = threading.Thread(target=self._watch, daemon=True, name="watchdog")
         t.start(); self.threads.append(t)
         if getattr(self.e, "live_retry", None):

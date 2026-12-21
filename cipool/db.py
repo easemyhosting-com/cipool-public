@@ -4,6 +4,12 @@ from contextlib import contextmanager
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS demo_merges(
+  project TEXT NOT NULL, repo TEXT NOT NULL, merge_sha TEXT NOT NULL, pr INTEGER NOT NULL,
+  base TEXT NOT NULL, merged_at TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at REAL, last_status INTEGER, error TEXT, published_at REAL,
+  PRIMARY KEY(project, merge_sha));
+CREATE INDEX IF NOT EXISTS demo_due ON demo_merges(next_attempt_at) WHERE next_attempt_at IS NOT NULL;
 CREATE TABLE IF NOT EXISTS owners(
   login TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, allowance_minutes INTEGER DEFAULT 2000,
   allowance_pending INTEGER NOT NULL DEFAULT 0,

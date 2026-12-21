@@ -15,6 +15,12 @@ The longer journeys also describe future automation.
 - **Installation and recovery:** J-27–J-28, J-33, J-38. Have another operator reproduce setup and restore privately.
 - **Reproducible release:** J-32, J-38–J-39. Verify the release digest and the documented installation path.
 
+## Optional Demo Lab delivery
+
+After [configuring a mapping](REFERENCE.md#demo-lab-merge-publisher), merge a test PR into the watched
+branch. Match the full merge SHA to a successful outbox row and one intake event. Repeat delivery against a
+disposable intake and verify the duplicate acknowledges the same event. This path still needs a live drill.
+
 ## The problem
 
 GitHub charges eligible CI compute against the account’s included allowance. An operator may prefer to use that allowance first, then supply approved capacity for trusted private workflows. Track budget, future routing and already queued jobs separately.

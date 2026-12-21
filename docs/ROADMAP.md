@@ -4,6 +4,12 @@ Public source baseline `bbde15c`, checked 2026-12-15. Use [FEATURES.md](FEATURES
 
 **Commit IDs.** On 2026-12-15 `main`'s history was rewritten to remove personal addresses from commit metadata; file contents are unchanged. IDs cited here that were on `main` have been updated to the rewritten commits. IDs from review rounds on feature branches (for example `11e1a59`, `752216c`, `29b4be0`) were never on `main`; they no longer resolve and are kept only as labels for those rounds.
 
+## Optional Demo Lab integration
+
+The [publisher](REFERENCE.md#demo-lab-merge-publisher) has synthetic polling, retry, restart and
+acknowledgment tests. Verify one approved private merge and duplicate replay against a deployed intake.
+Recording and worker assignment stay in Demo Lab. This work does not clear any release gate.
+
 ## v1.0 acceptance
 
 The [release checklist](RELEASING.md) defines five proposed gates for the owner-operated release.
@@ -224,6 +230,9 @@ Keep the watchdog, worker-agent rewrite, signer integrations, VM execution, cach
 <a id="security-review-follow-ups-greptile-threat-model-2026-12-01"></a>
 
 ## Security and reliability findings
+
+Demo Lab delivery requires an explicit mapping, a dedicated key and a private HTTPS destination.
+Review the destination and key mount before enabling it. Keep mappings disabled on restored copies.
 
 | Claim | Verdict and planning effect |
 | --- | --- |
