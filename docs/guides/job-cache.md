@@ -1,4 +1,4 @@
-# Daily job caches
+# Job caches
 
 Use the CIPool cache action in trusted private CI jobs that repeat an install or a Next.js build.
 The action runs inside the job. GitHub Actions stores the archive for the calling repository.
@@ -49,19 +49,23 @@ Bot actors, Dependabot branches, tags and pull-request events skip the action. R
 who can push. Avoid privileged release jobs and builds that embed secrets or sensitive data.
 GitHub can let a fork PR read base-branch caches even if this action skips that PR.
 
-A key includes repository ID, OS, architecture, tool versions, profile, input checksums and UTC date
-at restore time. The first successful writer seeds an immutable snapshot. Concurrent cold jobs may
-all miss. Run a normal default-branch build early in the day so other branches can restore it under
+A key includes repository ID, OS, architecture, tool versions, profile, input checksums and the UTC date
+the job started. A job restores today's entry, or the identical key from yesterday. Only a job that
+found neither saves a new snapshot, after it succeeds. The first successful writer wins. Concurrent cold
+jobs may all miss. Run a normal default-branch build early so other branches can restore it under
 [GitHub cache access rules](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching).
 Sibling branches cannot read each other's caches. Each repository and account warms independently.
 
-At UTC midnight new lookups stop using yesterday's entries. GitHub controls physical retention, quotas,
+A snapshot is reused on the UTC date it was saved and the next one, so for at most 48 hours. Restoring
+yesterday's snapshot does not save it again, so its contents cannot be carried forward. The first job
+after the window saves a fresh one. The `matched-key` output shows which key restored, and `cache-hit`
+is true only for today's key. GitHub controls physical retention, quotas,
 eviction and any storage charges. Review usage in **Actions → Caches** and remove obsolete
 `cipool-v1-` entries there. Removing the step stops reuse. No automated deletion runs.
 
 ## Check a rollout
 
-Run two compatible trusted builds on fresh workers on the same UTC day. Check the cache action's
-post-job save on the first and restore on the second. Compare total job time including transfers.
+Run two compatible trusted builds on fresh workers within the reuse window. Check the cache action's
+post-job save on the first and restore on the second. A third build two UTC dates later should miss and save. Compare total job time including transfers.
 Verify a changed lockfile misses, and keep the profile only if it saves time. No build or test is
 skipped on a hit. The first cold Next.js build can still print a missing-cache warning.

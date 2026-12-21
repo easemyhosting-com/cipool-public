@@ -8,7 +8,7 @@ it can reserve hosted minutes by starting a fresh runner per job on Docker, Podm
 
 See the [v1.0 release checklist](docs/RELEASING.md) for supported targets and outstanding verification.
 
-Trusted private workflows can opt into [daily dependency and build caches](docs/guides/job-cache.md)
+Trusted private workflows can opt into [dependency and build caches reused for up to 48 hours](docs/guides/job-cache.md)
 across disposable Linux runners. Each repository keeps its own GitHub Actions cache.
 
 **Start in dry run.** Connect GitHub, authorize usage reads, check a worker, review the workflow, and preview routing

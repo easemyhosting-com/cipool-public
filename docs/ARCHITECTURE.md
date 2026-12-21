@@ -65,8 +65,8 @@ flowchart LR
   loops -- "App installation token (org Administration: read): org billing" --> api
   loops -- "tailscale status: peer discovery" --> ts
   loops -- "SSH as cipool, run/ps/rm on approved Docker socket" --> login
-  runner <-->|"Optional daily cache via job runtime"| cache
-  pod <-->|"Optional daily cache via job runtime"| cache
+  runner <-->|"Optional 48-hour cache via job runtime"| cache
+  pod <-->|"Optional 48-hour cache via job runtime"| cache
   login --> runner
   gate -. "Local or strict SSH worker connection" .-> login
   login -. "Opt-in egress check" .-> probe

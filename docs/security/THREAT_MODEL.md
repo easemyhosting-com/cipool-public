@@ -11,8 +11,8 @@ Treat restored packages and compiler output as inputs from other workflows with 
 GitHub scopes caches by repository and ref. A default-branch cache may be readable from fork PRs.
 Never cache credentials, sensitive build inputs or private packages unsafe for those readers. Restrict
 writers, verify dependency integrity and keep privileged publishing separate. The action's event filter
-only controls its own steps. Other workflows can use the same cache service. Daily rotation limits reuse
-and does not erase data. No worker volume or controller credential is shared for caching.
+only controls its own steps. Other workflows can use the same cache service. A snapshot is restored for at most two UTC dates (48 hours) and is never re-saved from a restore, so
+its contents cannot be carried forward. This limits reuse and does not erase data. No worker volume or controller credential is shared for caching.
 
 ## Optional Demo Lab intake
 

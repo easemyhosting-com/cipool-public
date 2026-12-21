@@ -14,11 +14,17 @@ class CachePolicy(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        for tool in ("npm", "pnpm", "node", "python", "go", "date"):
+        for tool in ("npm", "pnpm", "node", "python", "go"):
             binary = self.root / tool
-            value = "${DAY:-2026-12-20}" if tool == "date" else "${VERSION:-1}"
-            binary.write_text(f'#!/bin/sh\necho "{value}"\n')
+            binary.write_text('#!/bin/sh\necho "${VERSION:-1}"\n')
             binary.chmod(0o755)
+        # Today is DAY; date arithmetic (-d) runs the real GNU date on the given expression.
+        clock = self.root / "date"
+        clock.write_text(
+            '#!/bin/sh\ncase " $* " in *" -d "*) exec /usr/bin/date "$@" ;; esac\n'
+            'echo "${DAY:-2026-12-20}"\n'
+        )
+        clock.chmod(0o755)
         self.touch("package.json", "package-lock.json")
 
     def touch(self, *files):
@@ -95,6 +101,21 @@ class CachePolicy(unittest.TestCase):
             self.assertNotEqual(self.policy(**{name: value})["key"], first["key"])
         (self.root / "package-lock.json").write_text("updated")
         self.assertNotEqual(self.policy()["key"], first["key"])
+
+    def test_reuse_window(self):
+        today = self.policy()
+        self.assertTrue(today["key"].startswith("cipool-v1-42-Linux-ARM64-npm-2026-12-20-"))
+        self.assertEqual(today["restore"], today["key"].replace("-2026-12-20-", "-2026-12-19-"))
+        # Tomorrow's job may restore today's snapshot, and the day after may not.
+        self.assertEqual(self.policy(DAY="2026-12-21")["restore"], today["key"])
+        later = self.policy(DAY="2026-12-22")
+        self.assertNotIn(today["key"], (later["key"], later["restore"]))
+        for day, previous in (("2027-01-01", "2026-12-31"), ("2028-03-01", "2028-02-29")):
+            result = self.policy(DAY=day)
+            self.assertEqual(result["restore"], result["key"].replace(f"-{day}-", f"-{previous}-"))
+        # The restore key is a full key: same length as the primary key, so it cannot prefix-match others.
+        self.assertEqual(len(today["restore"]), len(today["key"]))
+        self.assertEqual(self.policy(DAY="not-a-date"), {})
 
     def test_build(self):
         first = self.policy(PROFILE="next")
