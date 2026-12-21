@@ -73,8 +73,10 @@ def peak_rss_bytes():
     return peak if sys.platform == "darwin" else peak * 1024  # bytes on macOS, KiB on Linux
 
 
-def process_stats(db_path, started_at, now=time.time, cpu=time.process_time):
-    """Process figures since `started_at` (wall-clock epoch seconds)."""
+def process_stats(db_path, started_at, started_cpu=0.0, now=time.time, cpu=time.process_time):
+    """Process figures. cpu_seconds is the process total; the percentage covers only the time since `started_at`
+    (wall-clock epoch seconds), using the process CPU time recorded then (`started_cpu`), so imports and setup before
+    the engine started do not inflate it."""
     cpu_s = cpu()
     uptime = max(now() - started_at, 1e-9)
     try:
@@ -85,13 +87,13 @@ def process_stats(db_path, started_at, now=time.time, cpu=time.process_time):
     mib = 1024 * 1024
     return {"pid": os.getpid(), "uptime_s": round(uptime), "rss_mib": None if rss is None else round(rss / mib, 1),
             "peak_rss_mib": round(peak_rss_bytes() / mib, 1), "cpu_seconds": round(cpu_s, 2),
-            "cpu_percent_since_start": round(100 * cpu_s / uptime, 2), "threads": threading.active_count(),
+            "cpu_percent_since_start": round(100 * max(cpu_s - started_cpu, 0.0) / uptime, 2), "threads": threading.active_count(),
             "db_mib": None if db_bytes is None else round(db_bytes / mib, 1)}
 
 
 def snapshot(engine):
     """Process figures plus per-loop times, as published."""
-    return {**process_stats(engine.db.path, engine.started_at), "loops": engine.loop_stats.summary(),
+    return {**process_stats(engine.db.path, engine.started_at, engine.started_cpu), "loops": engine.loop_stats.summary(),
             "written_at": engine.now()}
 
 

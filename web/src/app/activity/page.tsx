@@ -28,7 +28,8 @@ function cycleTimes(loop: LoopStats) {
 function controllerNote(state: FleetState) {
   const c = state.controller;
   if (!c) return "Process figures appear once the service publishes them";
-  return `Process ${mib(c.rss_mib)} (peak ${mib(c.peak_rss_mib)}) · CPU ${c.cpu_percent_since_start ?? "–"}% since start · ${c.threads ?? "–"} threads · database ${mib(c.db_mib)}`;
+  const when = c.age_s === null ? "age unknown" : `published ${age(c.age_s)} ago`;
+  return `${when}: process ${mib(c.rss_mib)} (peak ${mib(c.peak_rss_mib)}) · CPU ${c.cpu_percent_since_start ?? "–"}% since start · ${c.threads ?? "–"} threads · database ${mib(c.db_mib)}`;
 }
 
 function Section({ id, title, note, children }: { id: string; title: string; note?: string; children: React.ReactNode }) {
