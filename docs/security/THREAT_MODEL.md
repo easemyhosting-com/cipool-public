@@ -181,7 +181,10 @@ reach those endpoints. Residual risks: the probe runs on one node, so on a multi
 each node); the probe briefly uses the namespace's pod quota; a NetworkPolicy that is not enforced by the
 CNI shows up only as a reachable fixture, so fixtures must listen; labels are tags, not proof, as for runner pods.
 Multi-worker approval binds every listed worker's kind, host and backend settings into the saved approval stamp, so
-changing any of them, or enabling an unlisted worker, parks live mode.
+changing any of them, or enabling an unlisted worker, parks live mode. A listed worker that is disabled, or that a
+restart defers while its own Kubernetes runner holds the pod quota, stays bound by that stamp but receives no runner.
+It joins placement only after a fresh probe of the approved identity passes. Deferral never covers a failed check, a
+Docker worker or a fresh approval, so it adds no path around the live gate.
 
 Runner pods specify an active deadline, and the example admission policy caps it at five days. A shorter
 `runner.max_job_seconds` sets a tighter deadline on pods CIPool launches. Deployment verification on a

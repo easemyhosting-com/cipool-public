@@ -734,10 +734,14 @@ class Engine:
 
     # --- dispatcher ---------------------------------------------------------
     def _free_machines(self):
+        from . import live
         out = []
+        live_now = self.db.is_live()
         for m in self.db.q("""SELECT * FROM machines WHERE enabled=1 AND slots>0 AND online=1
                       AND backoff_until<=? AND probe_checked_at>=?""",
                       (self.now(), self.now() - max(30, self.cfg["loop_interval_s"] * 3))):
+            if live_now and not live.placeable(self.db, m["name"]):
+                continue  # held back at a restart or enabled after the approval: waits for its own probe (recheck)
             counts = self.db.one("""SELECT COUNT(*) active,
                         SUM(CASE WHEN state IN ('starting','idle') THEN 1 ELSE 0 END) pending
                         FROM runners WHERE machine=? AND state!='gone'""", (m["name"],))
@@ -2120,6 +2124,8 @@ class Service:
         if getattr(self.e, "live_retry", None):
             t = threading.Thread(target=self._live_retry, args=self.e.live_retry, daemon=True, name="live-retry")
             t.start(); self.threads.append(t)
+        t = threading.Thread(target=self._live_recheck, daemon=True, name="live-recheck")
+        t.start(); self.threads.append(t)
 
     def _live_retry(self, saved, parked):
         """Retry a saved live approval that startup refused only because checks could not be evaluated."""
@@ -2134,6 +2140,18 @@ class Service:
                 state = "restored" if self.e.db.is_live() else "not restored; see the live-refused alert"
                 print(f"cipool: saved live mode {state}", file=sys.stderr, flush=True)
                 return
+
+    def _live_recheck(self):
+        """While live, add back workers held out of placement once a fresh probe of their approved identity passes."""
+        from . import live
+        while not self.stop_ev.wait(self.e.cfg.get("live_retry_s", DEFAULTS["live_retry_s"])):
+            try:
+                joined = live.recheck(self.e)
+            except Exception as error:  # a recheck must never end the service; the next one tries again
+                print(f"cipool: live recheck failed: {type(error).__name__}", file=sys.stderr, flush=True)
+                continue
+            if joined:
+                print(f"cipool: workers rejoined live placement: {', '.join(joined)}", file=sys.stderr, flush=True)
 
     def stop(self):
         """Drain, then return the names of loops whose cycle was still running when the grace period ended.

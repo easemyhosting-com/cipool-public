@@ -405,7 +405,8 @@ Differences from the Docker path:
 - CPU and memory headroom are not sampled; the requests above let the scheduler place pods sensibly.
 - If the controller restarts mid-job, the kubectl attach ends but the pod keeps running, as a Docker container
   does when its client exits. Its pod still holds the namespace's pod quota, so the startup readiness probe reports
-  `unknown` and the controller starts dry; it retries the saved approval and returns to live mode after the pod ends
+  `unknown`. With an unchanged saved approval, the controller returns to live mode at once and holds only that worker
+  out of placement. It re-probes the worker and adds it back once the probe passes after the pod ends
   ([live mode and startup](REFERENCE.md#live-mode-and-startup)).
 - With `read_only_root`, a runner pod ends with status `Error` (exit code 2) after a successful job: on shutdown the
   listener deletes its `.runner` and `.credentials` links in the read-only runner directory, which fails. The job's

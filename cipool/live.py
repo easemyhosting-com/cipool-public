@@ -14,6 +14,10 @@ DOCKER = "live_docker_bindings"
 WORKER_POLICIES = "live_worker_policies"
 # The listed repositories whose GitHub checks passed for the saved approval (casefolded JSON list).
 CHECKED = "live_checked_repositories"
+# The listed workers whose probes passed in this live session (JSON list). Only they receive runners. A worker held
+# back at a restart, or enabled after the approval, joins once a fresh probe of the approved identity passes.
+CHECKED_WORKERS = "live_checked_workers"
+DEFERRED = "live-deferred-workers"
 BLOCKED = "Live mode refused. Review the readiness checks."
 RETRY = "Run cipool readiness --configured on the controller, then retry."
 UNSET = object()
@@ -83,6 +87,17 @@ def enabled_repositories(repos, stored):
     return [repo for repo in repos if (stored.get(repo) or {}).get("enabled") == 1]
 
 
+def enabled_workers(workers, machines):
+    """Listed workers that are admitted now. Like a listed repository, a listed worker may be disabled at any time:
+    CIPool starts no runner on it and does not probe it, and the approval stays valid for the others."""
+    return [worker for worker in workers if (machines.get(worker) or {}).get("enabled") == 1]
+
+
+def disabled_worker(machines, worker):
+    row = machines.get(worker) or {}
+    return bool(row) and row.get("enabled") == 0
+
+
 def scope_checks(cfg, repos, workers, state):
     stored, machines, other_repos, other_workers = state
     repo_fields = ("enabled", "private", "accessible", "workflow_verified", "owner_enabled")
@@ -106,6 +121,12 @@ def scope_checks(cfg, repos, workers, state):
     worker_rows = []
     for worker in workers:
         machine = machines.get(worker) or {}
+        if disabled_worker(machines, worker):
+            worker_rows.append(readiness.result(
+                "worker_admission", worker, "not_applicable", "controller inventory",
+                "Listed but disabled: CIPool starts no runner on it and does not probe it. Once enabled, it receives "
+                "runners only after a fresh probe passes.", required=False))
+            continue
         blocked = [repo for repo in (admitted or repos) if not machine_allows(machine, repo)]
         ready = machine.get("enabled") == 1 and (machine.get("slots") or 0) > 0 and not blocked
         worker_rows.append(readiness.result(
@@ -119,6 +140,10 @@ def scope_checks(cfg, repos, workers, state):
                          f"{len(admitted)} of {len(repos)} listed repositories are enabled." if admitted else
                          "Enable at least one listed repository."),
         *worker_rows,
+        readiness.result("enabled_workers", "controller", "pass" if enabled_workers(workers, machines) else "fail",
+                         "controller inventory",
+                         f"{len(enabled_workers(workers, machines))} of {len(workers)} listed workers are enabled."
+                         if enabled_workers(workers, machines) else "Enable at least one listed worker."),
         readiness.result("exclusive_scope", "controller", "pass" if exclusive else "fail",
                          "controller inventory",
                          "Only the listed repositories and workers may be admitted." if exclusive else
@@ -178,6 +203,8 @@ def report(cfg, query, *, run=readiness._run, clock=time.time, bindings=None):
                 checks[index[key]] = dict(worst, required=earlier["required"] or check["required"])
 
     for worker in workers:
+        if disabled_worker(state[1], worker):
+            continue  # starts no runner, so nothing to probe; scope_checks reports it
         try:
             evidence = readiness.report(cfg, repo, worker, state[0][repo], state[1].get(worker) or {},
                                         probe_worker=True, probe_github=True, egress_targets=targets, run=run,
@@ -305,9 +332,13 @@ def can_resume(cfg, db, machine):
         return False
 
 
-def save(db, live, intent, checked=(), bindings=None, policies=None):
+def save(db, live, intent, checked=(), bindings=None, policies=None, workers=None):
+    """workers: the listed workers checked for this live session. Parking or dry mode leaves the last session's list,
+    so a restart can tell which workers that approval verified."""
     names = json.dumps(sorted({repo.casefold() for repo in checked}))
     values = [("apply", str(int(live))), (INTENT, intent), (CHECKED, names)]
+    if workers is not None:
+        values.append((CHECKED_WORKERS, json.dumps(sorted(set(workers)))))
     values.append((WORKER_POLICIES, json.dumps(policies or {})))
     if bindings is not None:
         values.append((DOCKER, json.dumps(bindings)))
@@ -338,6 +369,15 @@ def enable(engine, provided, *, saved=None, expected=UNSET):
         bindings = {}
         decision = report(cfg, db.q, run=engine.run, clock=engine.now, bindings=bindings)
         previous = docker_bindings(db)
+        repos, workers = scope(cfg)
+        machines = inventory(db.q, repos, workers)[1]
+        for worker in workers:
+            # A disabled listed Docker worker is not probed: keep its approved daemon so the approval still matches.
+            if disabled_worker(machines, worker) and worker in previous:
+                bindings[worker] = previous[worker]
+        deferred = []
+        if saved is not None and saved == stamp(cfg, db.q, previous):
+            decision, deferred = defer_busy_workers(db, decision, workers, machines)
         if saved is not None and (saved != stamp(cfg, db.q, previous) or (decision["ready"] and previous != bindings)):
             decision = outcome(decision["repositories"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
                 readiness.result("live_intent", "controller", "fail", "saved operator confirmation",
@@ -364,16 +404,115 @@ def enable(engine, provided, *, saved=None, expected=UNSET):
                     and not engine.draining.is_set() and not unchecked
                     and before == stamp(cfg, db.q) and readiness.passed(scope_checks(cfg, repos, workers, current))):
                 policies = {name: worker_policy(current[1][name]) for name in workers}
-                save(db, True, approved, decision["checked_repositories"], bindings, policies)
+                checked = [w for w in enabled_workers(workers, current[1]) if w not in deferred]
+                save(db, True, approved, decision["checked_repositories"], bindings, policies, checked)
                 clear_pending(db)
                 db.resolve_alert(PARKED, "controller")
                 db.resolve_alert(REFUSED, "controller")
+                deferred_alert(db, deferred)
                 return decision
         return outcome(decision["repositories"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
             readiness.result("scope_changed", "controller", "unknown", "controller state",
                              "Mode or scope changed while readiness was checked. " + RETRY)])
     except (OSError, ValueError, TypeError, sqlite3.Error):
         return outcome(*scope(cfg), [unavailable()])
+
+
+def defer_busy_workers(db, decision, workers, machines):
+    """On a restart with an unchanged saved approval, a Kubernetes worker whose own tracked runner still holds the
+    namespace pod quota cannot run its probe pod. Only that worker's checks are unknown, and it cannot take another
+    runner until that one ends anyway. Restore live mode for the other workers and hold this one out of placement until
+    a fresh probe passes (recheck). Any failure, or an unknown outside these workers, still blocks.
+
+    Returns (decision, deferred worker names)."""
+    try:
+        before = json.loads(db.get(CHECKED_WORKERS) or "null")
+    except ValueError:
+        before = None
+    candidates = {
+        w for w in workers
+        if (machines.get(w) or {}).get("kind") == kubernetes.KIND and (machines.get(w) or {}).get("enabled") == 1
+        and (before is None or w in before)  # verified in the approved session (older approvals checked every worker)
+        and db.one("SELECT 1 FROM runners WHERE machine=? AND state!='gone'", (w,))}
+    rows = blocking(decision)
+    if not rows or any(row["status"] != "unknown" or row["scope"] not in candidates for row in rows):
+        return decision, []
+    deferred = sorted({row["scope"] for row in rows})
+    # Every worker may be busy: live mode still restores routing, and each worker rejoins after its probe passes.
+    checks = [dict(check, required=False) if check["scope"] in deferred and check["status"] == "unknown" else check
+              for check in decision["checks"]]
+    checks += [readiness.result("worker_deferred", w, "not_applicable", "tracked runner",
+                                "A CIPool runner still holds this worker's pod quota, so its probe could not run. It "
+                                "receives no new runner until a fresh probe passes.", required=False)
+               for w in deferred]
+    return dict(decision, checks=checks, ready=readiness.passed(checks)), deferred
+
+
+def deferred_alert(db, deferred):
+    db.resolve_alert(DEFERRED, "controller")
+    if deferred:
+        db.raise_alert(DEFERRED, "controller",
+                       f"Live mode restored without {', '.join(deferred)}: a CIPool runner held the pod quota during "
+                       "the restart checks. The controller re-probes and adds each worker back automatically.")
+
+
+def checked_workers(db):
+    """Workers that may receive runners in this live session, or None when every enabled listed worker may (an
+    approval saved before this list existed)."""
+    try:
+        names = json.loads(db.get(CHECKED_WORKERS) or "null")
+    except ValueError:
+        return set()
+    return None if names is None else set(names)
+
+
+def placeable(db, worker):
+    names = checked_workers(db)
+    return names is None or worker in names
+
+
+def recheck(engine):
+    """While live, probe enabled listed workers that are not yet placeable (held back at a restart, or enabled after
+    the approval). A worker joins only when its own checks pass for the approved identity; nothing else changes.
+    Returns the names that joined."""
+    db, cfg = engine.db, engine.cfg
+    if not db.is_live():
+        return []
+    names = checked_workers(db)
+    if names is None:
+        return []
+    repos, workers = scope(cfg)
+    stored, machines, _, _ = inventory(db.q, repos, workers)
+    pending = [w for w in enabled_workers(workers, machines) if w not in names]
+    if not pending:
+        deferred_alert(db, [])
+        return []
+    repo = (enabled_repositories(repos, stored) or list(repos[:1]))[0]
+    approved = docker_bindings(db)
+    targets = egress.targets_from_args(cfg["readiness"].get("egress_targets", []))
+    joined = []
+    for worker in pending:
+        try:
+            evidence = readiness.report(cfg, repo, worker, stored[repo], machines[worker], probe_worker=True,
+                                        probe_github=False, egress_targets=targets, run=engine.run,
+                                        clock=engine.now, capture_binding=True)
+            own = [check for check in evidence["checks"] if check["scope"] == worker]
+            if not any(check["required"] for check in own) or not readiness.passed(own):
+                continue
+            if machines[worker].get("kind") != kubernetes.KIND and evidence.get("docker_binding") != approved.get(worker):
+                continue  # a different daemon needs drain and a new approval
+        except Exception:
+            continue  # probe transport and parsing failures keep the worker out; the next pass retries
+        joined.append(worker)
+    if joined:
+        with db.operation("mode"):
+            if db.is_live() and checked_workers(db) == names:
+                db.put(CHECKED_WORKERS, json.dumps(sorted(names | set(joined))))
+            else:
+                return []
+        left = [w for w in pending if w not in joined]
+        deferred_alert(db, left)
+    return joined
 
 
 def startup(engine, *, requested=False, force_dry=False, provided=None):
