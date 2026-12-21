@@ -828,6 +828,16 @@ class RouterPaths(unittest.TestCase):
         self.assertTrue(self.r.pool_online())
         self.assertTrue(self.r.pool_online("alice/a1"))
 
+    def test_a_worker_held_out_of_live_placement_does_not_count_as_online(self):
+        from cipool import live
+        self.db.live_guard = None
+        self.db.put("apply", "1")
+        self.assertTrue(self.r.pool_online("alice/a1"))
+        self.db.put(live.CHECKED_WORKERS, "[]")  # deferred at a restart, or enabled after the approval
+        self.assertFalse(self.r.pool_online("alice/a1"))
+        self.db.put(live.CHECKED_WORKERS, '["m1"]')
+        self.assertTrue(self.r.pool_online("alice/a1"))
+
     def test_worker_reserved_for_other_repo_does_not_make_this_repo_eligible(self):
         self.db.x("UPDATE machines SET allowed='bob/b1' WHERE name='m1'")
         self.assertTrue(self.r.pool_online())
