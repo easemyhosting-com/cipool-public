@@ -1,5 +1,5 @@
-name: CIPool daily cache
-description: Reuse compatible dependency downloads or Next.js compiler data on ephemeral Linux workers.
+name: CIPool job cache
+description: Reuse compatible dependency downloads or Next.js compiler data on ephemeral Linux workers for up to 48 hours.
 inputs:
   profile:
     description: auto detects one root dependency lockfile. Select npm, pnpm, pip, go or next explicitly for other jobs.
@@ -7,12 +7,15 @@ inputs:
     required: false
 outputs:
   cache-hit:
-    description: True on a hit, empty on a miss or bypass.
+    description: True when today's entry was restored. False after a miss or a restore from yesterday. Empty on bypass.
     value: ${{ steps.cache.outputs.cache-hit }}
+  matched-key:
+    description: The restored key, today's or yesterday's, or empty on a miss or bypass.
+    value: ${{ steps.cache.outputs.cache-matched-key }}
 runs:
   using: composite
   steps:
-    - name: Select the daily repository cache
+    - name: Select the repository cache for today and yesterday
       id: policy
       shell: bash
       env:
@@ -21,9 +24,18 @@ runs:
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         RUNNER_KIND: ${{ runner.environment }}
       run: bash "$GITHUB_ACTION_PATH/policy.sh"
-    - name: Restore now and save after a successful job
+    # A snapshot is reused on the UTC date it was saved and the next one, then never again (48 hours at most).
+    # Restoring yesterday's entry does not save it again, so its contents cannot outlive that window.
+    - name: Restore today's or yesterday's compatible entry
       id: cache
       if: steps.policy.outputs.key != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.policy.outputs.path }}
+        key: ${{ steps.policy.outputs.key }}
+        restore-keys: ${{ steps.policy.outputs.restore }}
+    - name: Save a new entry after a successful job
+      if: steps.policy.outputs.key != '' && steps.cache.outputs.cache-matched-key == ''
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.policy.outputs.path }}

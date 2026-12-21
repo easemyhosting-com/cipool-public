@@ -4,9 +4,9 @@ Public source baseline `bbde15c`, checked 2026-12-15. Use [FEATURES.md](FEATURES
 
 **Commit IDs.** On 2026-12-15 `main`'s history was rewritten to remove personal addresses from commit metadata; file contents are unchanged. IDs cited here that were on `main` have been updated to the rewritten commits. IDs from review rounds on feature branches (for example `11e1a59`, `752216c`, `29b4be0`) were never on `main`; they no longer resolve and are kept only as labels for those rounds.
 
-## Daily job cache
+## Job cache
 
-The optional [cache action](guides/job-cache.md) has synthetic coverage for scope, daily rotation and
+The optional [cache action](guides/job-cache.md) has synthetic coverage for scope, the two-UTC-date (48-hour) reuse window and
 compatibility. A local Next.js fixture reused Turbopack data. Verify GitHub save and restore on separate
 workers, concurrent writers, storage usage and net job time before wider adoption. Physical expiry
 remains a GitHub setting. Controller-managed storage and deletion remain out of scope.
@@ -238,7 +238,7 @@ Keep the watchdog, worker-agent rewrite, signer integrations, VM execution, cont
 
 ## Security and reliability findings
 
-**Daily cache policy.** GitHub can expose default-branch caches to fork PRs. Keep sensitive inputs
+**Job cache policy.** GitHub can expose default-branch caches to fork PRs. Keep sensitive inputs
 out of cached data and use verified dependencies. The action skips pull-request events, and other
 workflows retain their own cache access. Verify access boundaries with disposable repositories.
 

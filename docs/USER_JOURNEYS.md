@@ -109,7 +109,7 @@ Apply the dedicated namespace, launcher Role, admission policy and egress. Verif
 ### J-07 · Make a repository routable (Operator, Repository maintainer)
 1. `cipool workflow lint` classifies simple `runs-on` lines as routed, hosted Linux or other. Planned advisory checks report deploy, OIDC, release and agent patterns. The maintainer verifies which workflows can match runner labels in GitHub.
 2. Review the suggested one-line diff and apply it in GitHub. Pull-request events stay hosted.
-   Optionally pin a [daily cache profile](guides/job-cache.md) and compare cold and warm jobs on fresh workers.
+   Optionally pin a [cache profile](guides/job-cache.md) and compare cold and warm jobs on fresh workers.
 3. Enable the repository with its priority and caps. A workflow change triggers a new trust decision (J-25).
 
 **Today:** *Partial.* Lint and patch cover routing lines only, so a deploy job can be routed if it is patched.

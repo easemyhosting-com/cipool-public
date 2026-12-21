@@ -269,7 +269,7 @@ After going live, use **Workers → Drain** to pause launches and **Resume** to 
 
 ## 9. Review in dry run
 
-For repeated installs or builds, review the [daily cache profiles](guides/job-cache.md) before
+For repeated installs or builds, review the [cache profiles](guides/job-cache.md) before
 approving the workflow. Enabling routing alone leaves caching unchanged.
 
 1. Review every workflow in a repository that asks for the pool labels. In **Repositories**, choose **Enable**

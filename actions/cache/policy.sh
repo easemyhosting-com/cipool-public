@@ -68,7 +68,15 @@ for file in "${files[@]}"; do
     [[ -f $file && ! -L $file ]] || skip "missing or symlinked $file"
 done
 digest=$( { printf '%s\n' "$version"; sha256sum "${files[@]}"; } | sha256sum | cut -d' ' -f1)
-# GitHub scopes access by repository and ref. No restore prefix may cross the UTC day.
-key="cipool-v1-$GITHUB_REPOSITORY_ID-$RUNNER_OS-$RUNNER_ARCH-$PROFILE-$(date -u +%F)-$digest"
+# GitHub scopes access by repository and ref. A job saves under today's UTC date and may restore the exact
+# compatible entry saved yesterday, so a snapshot is reused for at most two UTC dates (under 48 hours). The
+# restore key is a complete key: the fixed-length digest leaves no shorter prefix to match.
+today=$(date -u +%F)
+yesterday=$(date -u -d "$today -1 day" +%F) || skip "cannot compute the previous UTC date"
+[[ $today =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ && $yesterday =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] ||
+    skip "unexpected UTC date"
+scope="cipool-v1-$GITHUB_REPOSITORY_ID-$RUNNER_OS-$RUNNER_ARCH-$PROFILE"
+key="$scope-$today-$digest"
+restore="$scope-$yesterday-$digest"
 if (( ${#settings[@]} )); then printf '%s\n' "${settings[@]}" >> "$GITHUB_ENV"; fi
-printf 'key=%s\npath=%s\n' "$key" "$path" >> "$GITHUB_OUTPUT"
+printf 'key=%s\nrestore=%s\npath=%s\n' "$key" "$restore" "$path" >> "$GITHUB_OUTPUT"
