@@ -46,6 +46,22 @@ describe("Workers page", () => {
     expect(within(device).queryByText("Edit slots, class and allow-list")).not.toBeInTheDocument();
   });
 
+  it("keeps a device that lost its tag listed with its runners until they exit", async () => {
+    const data = stateFixture();
+    data.tailscale = { state: "connected", detail: "" } as typeof data.tailscale;
+    data.worker_tags = ["tag:cipool-worker"];
+    data.machines = data.machines.map((m) => (m.name === "spare"
+      ? { ...m, tagged: false, tags: [], enabled: 1, runners: [{ name: "runner-1", repo: "alice/api", state: "idle" }] }
+      : { ...m, tagged: true })) as typeof data.machines;
+    routes["/api/v1/state"] = { body: data };
+    render(<WorkersPage />);
+    const device = await row("spare");
+    expect(within(device).getByText("Not a worker")).toBeInTheDocument();
+    expect(within(device).getByRole("list", { name: "Runners on spare" })).toHaveTextContent("runner-1 · alice/api · idle");
+    expect(within(device).getByText(/a runner already waiting can still take one job/)).toBeInTheDocument();
+    expect(within(device).queryByRole("button")).not.toBeInTheDocument();
+  });
+
   it("keeps every device configurable when no worker tag is configured", async () => {
     const data = stateFixture();
     data.tailscale = { state: "connected", detail: "" } as typeof data.tailscale;

@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import { api } from "@/lib/api";
-import { platformLabel } from "@/lib/operations";
+import { platformLabel, TAG_GUIDE } from "@/lib/operations";
 import { age } from "@/lib/overview";
 import { usePoll } from "@/lib/usePoll";
 import { Button } from "./Button";
@@ -16,6 +16,8 @@ export function TailscalePeerPicker() {
   const [message, setMessage] = useState("");
   // Only peers carrying a configured worker tag can be configured; others are listed read-only on Workers.
   const peers = data?.machines.filter((machine) => machine.kind === "ssh" && machine.in_inventory && machine.tagged && !machine.enabled) ?? [];
+  const workerTags = data?.worker_tags ?? [];
+  const untagged = data?.machines.filter((machine) => machine.kind === "ssh" && machine.in_inventory && !machine.tagged && !machine.enabled).length ?? 0;
   const peer = peers.find((machine) => machine.name === selection);
 
   async function discover() {
@@ -53,7 +55,15 @@ export function TailscalePeerPicker() {
           </select>
         </label>
       ) : data && !error ? (
-        <p className="text-[13px] text-slate">No disabled Tailscale peers in inventory. Check the controller’s Tailscale connection in Integrations.</p>
+        untagged && workerTags.length ? (
+          <p className="text-[13px] text-slate">
+            No tagged peers to add. {untagged} {untagged === 1 ? "device lacks" : "devices lack"} a worker tag
+            ({workerTags.join(" or ")}). Tag a machine in Tailscale, then refresh the inventory.{" "}
+            <a className="font-medium underline underline-offset-2" href={TAG_GUIDE} target="_blank" rel="noreferrer">How to tag a worker</a>
+          </p>
+        ) : (
+          <p className="text-[13px] text-slate">No disabled Tailscale peers in inventory. Check the controller’s Tailscale connection in Integrations.</p>
+        )
       ) : null}
       {peer && data && !error ? (
         <div className="flex flex-col gap-2">
