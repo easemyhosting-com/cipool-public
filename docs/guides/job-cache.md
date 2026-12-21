@@ -17,6 +17,10 @@ Disable overlapping setup-action caches for the same tool. Keep lockfile checks 
 
 The default `auto` profile selects one dependency tool from the repository root. If several match,
 set `with: { profile: pnpm }` or another explicit profile. Missing inputs or tools skip caching.
+Next.js 16.3 and later enable Turbopack filesystem caching for builds by default. On earlier
+versions that support it, enable `experimental.turbopackFileSystemCacheForBuild: true` in the
+Next.js configuration. Confirm a cold build writes `.next/cache/turbopack` before opting in.
+
 For a Next.js Turbopack job, also add this after installing dependencies and before the build.
 
 ```yaml
