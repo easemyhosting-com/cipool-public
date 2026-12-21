@@ -235,9 +235,12 @@ export default function WorkersPage() {
   const workerTags = data?.worker_tags ?? [];
   const tailnetPeers = data?.machines.filter((m) => m.node_id !== "" && m.tagged) ?? [];
   const onlineTailnetPeers = tailnetPeers.filter((m) => m.online).length;
-  // An untagged device that still has runners stays listed, so an operator can follow its drain.
-  const untagged = data?.machines.filter((m) => !m.tagged && !m.runners.length) ?? [];
-  const shown = data ? data.machines.filter((m) => m.tagged || !registeredOnly || m.runners.length > 0) : [];
+  // An untagged device stays listed while it still has runners, so an operator can follow its drain, and when a link
+  // (#worker-NAME) points at it.
+  const linked = typeof window === "undefined" ? "" : window.location.hash;
+  const pinned = (m: Machine) => m.runners.length > 0 || linked === `#${encodeURIComponent(`worker-${m.name}`)}`;
+  const untagged = data?.machines.filter((m) => !m.tagged && !pinned(m)) ?? [];
+  const shown = data ? data.machines.filter((m) => m.tagged || !registeredOnly || pinned(m)) : [];
 
   async function connectTailscale() {
     setConnectingTailscale(true);

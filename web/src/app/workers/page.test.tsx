@@ -72,7 +72,10 @@ describe("Workers page", () => {
     const scroll = vi.fn();
     const original = Element.prototype.scrollIntoView;
     Element.prototype.scrollIntoView = scroll;
-    onTestFinished(() => { Element.prototype.scrollIntoView = original; });
+    onTestFinished(() => {
+      Element.prototype.scrollIntoView = original;
+      window.history.replaceState(null, "", "#");
+    });
     for (const name of ["spare", data.machines.find((m) => m.name !== "spare")!.name]) {
       window.history.replaceState(null, "", `#worker-${name}`);
       const { unmount } = render(<WorkersPage />);
@@ -80,8 +83,13 @@ describe("Workers page", () => {
       await waitFor(() => expect(device).toHaveFocus());
       unmount();
     }
-    expect(scroll).toHaveBeenCalledTimes(2);
-    window.history.replaceState(null, "", "#");
+    // A linked untagged device with no runners is shown even though the filter hides other untagged devices.
+    data.machines = data.machines.map((m) => (m.name === "spare" ? { ...m, runners: [] } : m)) as typeof data.machines;
+    routes["/api/v1/state"] = { body: data };
+    window.history.replaceState(null, "", "#worker-spare");
+    render(<WorkersPage />);
+    await waitFor(() => expect(screen.getByRole("heading", { level: 2, name: "spare" }).closest("li")).toHaveFocus());
+    expect(scroll).toHaveBeenCalledTimes(3);
   });
 
   it("keeps every device configurable when no worker tag is configured", async () => {
