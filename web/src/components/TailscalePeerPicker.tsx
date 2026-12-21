@@ -14,7 +14,8 @@ export function TailscalePeerPicker() {
   const [selection, setSelection] = useState("");
   const [requesting, setRequesting] = useState(false);
   const [message, setMessage] = useState("");
-  const peers = data?.machines.filter((machine) => machine.kind === "ssh" && machine.in_inventory && !machine.enabled) ?? [];
+  // Only peers carrying a configured worker tag can be configured; others are listed read-only on Workers.
+  const peers = data?.machines.filter((machine) => machine.kind === "ssh" && machine.in_inventory && machine.tagged && !machine.enabled) ?? [];
   const peer = peers.find((machine) => machine.name === selection);
 
   async function discover() {

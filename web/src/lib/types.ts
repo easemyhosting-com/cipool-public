@@ -176,6 +176,9 @@ export const MachineSchema = z.object({
   last_seen: time,
   probe_checked_at: time,
   in_inventory: z.boolean().default(true),
+  // Tailscale tags of a discovered peer. `tagged` is false only for a peer without a configured worker tag.
+  tags: z.array(z.string()).default([]),
+  tagged: z.boolean().default(true),
   ever_enabled: flag.default(0),
   connection: ConnectionPayloadSchema.nullish().transform((v) => v ?? null),
   runners: z.array(RunnerSchema).default([]),
@@ -318,6 +321,8 @@ export const FleetStateSchema = z.object({
   pool_saved_usd: z.number().nullish(),
   machines: z.array(MachineSchema),
   tailscale: TailscaleStateSchema,
+  // Tailscale tags that mark a discovered peer as a worker (`tailscale_worker_tags`). Empty lists every peer.
+  worker_tags: z.array(z.string()).default([]),
   queue: z.array(JobSchema),
   unmonitored_queue: z.array(JobSchema).default([]),
   plan: z.array(PlanRowSchema),

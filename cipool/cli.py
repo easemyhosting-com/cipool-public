@@ -152,12 +152,19 @@ def _machine_runtime(machine):
 
 
 def cmd_machines(e, a):
+    state = e.snapshot()
+    tags = state.get("worker_tags") or []
+    columns = ["name", "use", "slots", "online", "class", "host", "os", "runtime", "docker", "allowed", "busy", "waiting"]
+    if tags:
+        columns.insert(2, "worker")  # "no": a discovered peer without a worker tag, listed but not configurable
     _table([{"name": m["name"], "use": "yes" if m["enabled"] else "no", "slots": m["slots"],
              "online": "yes" if m["online"] else "no", "class": m["class"], "host": m["host"], "os": m["os"],
              "runtime": _machine_runtime(m), "busy": m["busy"], "waiting": m["waiting"],
-             "docker": m.get("docker_mode") or "unknown", "allowed": m.get("allowed") or "all"}
-            for m in e.snapshot()["machines"]],
-           ["name", "use", "slots", "online", "class", "host", "os", "runtime", "docker", "allowed", "busy", "waiting"])
+             "docker": m.get("docker_mode") or "unknown", "allowed": m.get("allowed") or "all",
+             "worker": "yes" if m.get("tagged", True) else "no"}
+            for m in state["machines"]], columns)
+    if tags and any(not m.get("tagged", True) for m in state["machines"]):
+        print(f"\nworker = no: tag the machine with {' or '.join(tags)} in Tailscale, then run `cipool discover`.")
 
 
 def cmd_repos(e, a):

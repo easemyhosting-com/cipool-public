@@ -208,6 +208,13 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=No
         outcome.update({"disabled": True, "recovery": "manual", "reason": result, "message": message})
         return None
 
+    if kind == "machine" and cfg is not None and changes and changes != {"enabled": 0}:
+        from .machines import worker_tagged
+        tags = cfg.get("tailscale_worker_tags") or []
+        if not worker_tagged(row, tags):
+            return (f"Tag {identity} with {' or '.join(tags)} in Tailscale, then refresh inventory before "
+                    "configuring it. Only tagged peers are CIPool workers.")
+
     # Scope cannot expand while the transition's approval is in effect. Drains, disables and restores still work.
     expands_scope = kind in ("repo", "machine") and changes.get("enabled") and not row["enabled"]
     changes_login = kind == "machine" and "ssh_user" in changes and changes["ssh_user"] != row["ssh_user"]

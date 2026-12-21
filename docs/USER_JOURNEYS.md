@@ -79,7 +79,7 @@ The controller is operated by one trusted owner and does not provide tenant isol
 **Epics:** F01, F12, F19
 
 ### J-03 · Add a Linux worker (Operator, Worker maintainer)
-1. Pick a tailnet peer, or an SSH host on any port or alias.
+1. Pick a tailnet peer, or an SSH host on any port or alias. With `tailscale_worker_tags` set, only peers carrying a worker tag can be picked; tag a device in Tailscale and refresh the inventory to add it ([steps](guides/tailscale.md#tag-machines-as-cipool-workers)).
 2. Prepare the dedicated login and verify the selected rootless runtime and network policy for this host. A managed bootstrap is a follow-up option.
 3. Confirm the host fingerprint through a trusted channel, then pin it.
 4. Run `cipool readiness --repo OWNER/REPO --worker WORKER --probe-worker`. Confirm the host key, fresh rootless runtime and disk results. Run the [egress probe](REFERENCE.md#worker-egress-probe) with approved fixtures before setting slots and scope and enabling the worker.

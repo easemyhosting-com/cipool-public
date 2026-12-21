@@ -342,9 +342,10 @@ def tailscale_status(run=_run, env=os.environ):
                     continue
                 address = candidate
                 break
+        tags = sorted({t for t in (n.get("Tags") or ()) if isinstance(t, str) and TAILSCALE_TAG_RE.fullmatch(t)})
         return {"name": re.sub(r"[^A-Za-z0-9_.-]", "-", host), "host": address,
                 "node_id": n.get("ID") or dns or host, "os": n.get("OS", ""),
-                "online": True if is_self else bool(n.get("Online")), "self": is_self}
+                "online": True if is_self else bool(n.get("Online")), "self": is_self, "tags": tags}
     if not isinstance(d, dict) or not d.get("Self"):
         return None, []
     me = norm(d["Self"], True)
@@ -388,6 +389,39 @@ def sync_ssh_hosts(db, hosts):
             db.x("UPDATE machines SET online=0,enabled=0 WHERE name=?", (name,))
 
 
+TAILSCALE_TAG_RE = re.compile(r"tag:[A-Za-z0-9-]{1,64}")
+
+
+def validate_worker_tags(value):
+    """[tailscale_worker_tags]: Tailscale tags that mark a discovered peer as a CIPool worker. Empty admits any peer."""
+    if not isinstance(value, list) or len(value) > 16 or any(
+            not isinstance(tag, str) or not TAILSCALE_TAG_RE.fullmatch(tag) for tag in value):
+        raise ValueError('tailscale_worker_tags must be a list of up to 16 Tailscale tags such as "tag:cipool-worker"')
+    return value
+
+
+def tailnet_peer(machine):
+    """A worker that Tailscale discovery created (rather than SSH registration, [ssh_hosts] or Kubernetes)."""
+    return machine.get("kind") in ("ssh", "local") and bool(machine.get("node_id"))
+
+
+def machine_tags(machine):
+    tags = machine.get("tags") or "[]"
+    try:
+        tags = json.loads(tags) if isinstance(tags, str) else tags
+    except ValueError:
+        return []
+    return [t for t in tags if isinstance(t, str)] if isinstance(tags, list) else []
+
+
+def worker_tagged(machine, worker_tags):
+    """Whether a discovered tailnet peer carries a configured worker tag. Other workers, and every worker when no tag is
+    configured, are not restricted by tags."""
+    if not worker_tags or not tailnet_peer(machine):
+        return True
+    return bool(set(machine_tags(machine)) & set(worker_tags))
+
+
 def worker_os(os_name):
     """Tailnet OSes that can host the Docker executor. Empty means Tailscale did not report one."""
     return (os_name or "").casefold() in ("linux", "macos", "")
@@ -417,13 +451,14 @@ def sync_machines(db, run=_run, self_worker=None, stale_after_s=0):
             continue
         seen.add(n["name"])
         kind = "local" if n["self"] else "ssh"
-        db.x("""INSERT INTO machines(name,kind,host,os,online,last_seen,node_id) VALUES(?,?,?,?,?,?,?)
+        db.x("""INSERT INTO machines(name,kind,host,os,online,last_seen,node_id,tags) VALUES(?,?,?,?,?,?,?,?)
                 ON CONFLICT(name) DO UPDATE SET
                   host=CASE WHEN machines.kind='manual' THEN machines.host ELSE excluded.host END,
-                  os=excluded.os, node_id=excluded.node_id,
+                  os=excluded.os, node_id=excluded.node_id, tags=excluded.tags,
                   kind=CASE WHEN machines.kind='manual' THEN 'manual' ELSE excluded.kind END,
                   online=excluded.online, last_seen=CASE WHEN excluded.online=1 THEN excluded.last_seen ELSE machines.last_seen END""",
-             (n["name"], kind, n["host"], n["os"], 1 if n["online"] else 0, now, n["node_id"]))
+             (n["name"], kind, n["host"], n["os"], 1 if n["online"] else 0, now, n["node_id"],
+              json.dumps(n.get("tags") or [])))
     for m in db.q("SELECT name FROM machines WHERE kind NOT IN ('manual','static-ssh','kubernetes') AND online=1"):
         if m["name"] not in seen:
             db.x("UPDATE machines SET online=0 WHERE name=? AND (last_seen IS NULL OR last_seen<=?)", (m["name"], now))

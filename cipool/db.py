@@ -158,7 +158,9 @@ class DB:
                                  "ever_enabled": "INTEGER NOT NULL DEFAULT 0",
                                  "docker_mode": "TEXT NOT NULL DEFAULT ''",
                                  "container_runtime": "TEXT NOT NULL DEFAULT ''",
-                                 "backend": "TEXT NOT NULL DEFAULT ''"},
+                                 "backend": "TEXT NOT NULL DEFAULT ''",
+                                 # Tailscale tags of a discovered peer (JSON list), refreshed by discovery.
+                                 "tags": "TEXT NOT NULL DEFAULT '[]'"},
                     # Where the job came from, for operators. NULL until the next poll of a queued or running run.
                     "jobs": {"priority_until": "REAL", "head_branch": "TEXT", "pr_number": "INTEGER"},
                     "alerts": {"notification_pending": "INTEGER NOT NULL DEFAULT 0"},
