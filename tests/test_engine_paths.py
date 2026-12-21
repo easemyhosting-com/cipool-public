@@ -2511,6 +2511,7 @@ class SnapshotHealthService(unittest.TestCase):
         g.usage["alice"] = {"usageItems": [{"product": "Actions", "sku": "Actions Linux", "unitType": "Minutes",
                                             "quantity": 1900, "repositoryName": "app"}]}
         svc = Service(e)
+        svc.ticked.set()  # workers were checked since startup
         read = e.gh.get_variable
 
         def stop_during_read(login, repo):
@@ -2520,9 +2521,41 @@ class SnapshotHealthService(unittest.TestCase):
             svc._route()
         self.assertEqual([c for c in g.calls if c[0] in ("PATCH", "POST") and "variables" in c[1]], [])
         self.assertNotIn("alice/app", g.vars)
+        running = Service(e)
+        running.ticked.set()
         with mock.patch.object(e.gh, "get_variable", side_effect=read):
-            Service(e)._route()  # a running service still writes
+            running._route()  # a running service still writes
         self.assertIn("alice/app", g.vars)
+
+    def test_router_holds_routing_until_the_first_tick_after_a_restart(self):
+        """After a restart every worker's last check predates the process. Routing on that would treat a restart as
+        a pool outage and switch repositories to hosted runners. Found on a deployed controller on 2026-12-21."""
+        e, db, g, _ = make_engine(live=True)
+        add_repo(db, "alice/app")
+        add_machine(db, "m1")
+        db.x("UPDATE machines SET probe_checked_at=?", (e.now() - 3600,))  # last checked by the previous process
+        g.usage["alice"] = {"usageItems": [{"product": "Actions", "sku": "Actions Linux", "unitType": "Minutes",
+                                            "quantity": 1900, "repositoryName": "app"}]}
+        svc = Service(e)
+        with mock.patch.object(svc.ticked, "wait", return_value=False) as wait, \
+                mock.patch.object(e.router, "run") as run:
+            svc._route()
+        wait.assert_called_once()
+        run.assert_not_called()
+        self.assertNotIn("alice/app", g.vars, "existing routing held")
+
+        def tick():  # the first tick probes the worker
+            db.x("UPDATE machines SET probe_checked_at=?", (e.now(),))
+
+        # One pass of the real tick loop.
+        with mock.patch.object(svc.stop_ev, "wait", return_value=True), \
+                mock.patch.object(svc.stop_ev, "is_set", side_effect=[False, True]):
+            svc._loop("tick", tick, 15)
+        self.assertTrue(svc.ticked.is_set())
+        svc._route()
+        self.assertIn("alice/app", g.vars)
+        self.assertNotIn("no pool machine online", " ".join(
+            r["reason"] for r in db.q("SELECT reason FROM decisions WHERE repo='alice/app'")))
 
 
 class ServiceDrain(unittest.TestCase):
