@@ -112,4 +112,5 @@ Host worker-ci
 | The check says the SSH login failed on a plain SSH worker | The host key is not in `known_hosts` (the controller uses strict host key checking), or **Key usable from** excludes the controller's address. Pin the key, or regenerate the script with the right range and run it again. |
 | "WARNING: loginctl enable-linger cipool failed." | Each controller login will start and stop the user manager. Check `loginctl` on the host. |
 | A queued job says "No compatible worker allows this repository" | Every free worker's allow-list excludes the repository. Add it under **Only run** or clear the list. |
+| A queued job says "No compatible worker has enough CPU and memory" | With placement on, the worker's free CPU or available memory is below one runner plus the reserve. See [size a Docker worker](../DOCKER.md#size-a-docker-worker-for-placement). |
 | The `docker` column reads `unknown` | The worker has not been probed since it was enabled. Wait for the next dispatch cycle. |

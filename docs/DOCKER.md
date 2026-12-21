@@ -243,6 +243,18 @@ check establishes CLI access. A limited local container smoke test establishes t
 The supplied Linux and macOS bootstrap scripts provision Docker. Controller Compose deployment uses Docker Compose.
 Docker-socket-dependent GitHub workflow jobs require separate setup and verification.
 
+### Size a Docker worker for placement
+
+With `[placement] enabled = true`, a Docker or Podman worker takes a job only when its latest sample has room for
+one more runner plus the reserve: free CPU of at least `cpus_per_runner + reserve_cpus` and available memory of at
+least `memory_mib_per_runner + reserve_memory_mib`. Kubernetes workers are not sampled and use slots. A host that
+also runs a controller, desktop tools or other services can be online and healthy yet never take a job. Queued jobs
+then wait with "No compatible worker has enough CPU and memory" (`cipool` CLI: "machine"), and the Workers page shows
+its available memory.
+Free memory on the host, or lower the reserve only if the host has none to spare elsewhere. Lowering
+`memory_mib_per_runner` also lowers every runner's memory cap, which large builds may not fit. Without placement, a
+busy host can run out of memory: the kernel then kills jobs, and GitHub reports the runner as having lost communication.
+
 ### Rootless Docker workers
 
 On a Linux host that runs other services, run the bootstrap with `sudo CIPOOL_ROOTLESS=1 sh cipool-worker.sh`.

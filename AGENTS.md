@@ -20,6 +20,14 @@ See [skills/](skills/) for the CIPool operations, project onboarding and Playwri
 
 Keep PII, secrets, real account handles, deployment identifiers, inventory, and database contents out of repository files, filenames, commits, author and committer metadata, and PR text. Use synthetic examples and keep private denylist patterns outside Git. Enable the repository hooks in every checkout with `git config --local core.hooksPath .githooks`. Always run `pre-commit` and `commit-msg` before committing and `pre-push` before pushing. Fix findings before proceeding.
 
+## Review, merge and release
+
+- Before merging, run an independent review of the branch against `main` (Fluffle or CodeRabbit). Fix each valid finding and review again until no valid findings remain. Verify or refute unverified findings in the PR text. Merge only with green CI.
+- Merge with rebase or fast-forward so commits keep the contributor identity they were made with. A squash merge records the merging account as author.
+- The privacy hooks reject email addresses in commit messages, including `Co-authored-by` trailers.
+- A controller image is published only by running `controller-image.yml` manually on `main`. Deployments pin its index digest after verifying the attestation.
+- Every rollout restarts the controller. Afterwards, confirm that it returned to live mode by itself, raised no unexpected alerts and made no routing change caused by the restart.
+
 ## Before opening or updating a PR
 
 Review [README.md](README.md), [user journeys](docs/USER_JOURNEYS.md), [onboarding](docs/ONBOARDING.md), [architecture](docs/ARCHITECTURE.md), and the [roadmap](docs/ROADMAP.md) against the proposed change. Update affected setup steps, commands, user journeys, onboarding, available features, and limitations in the same PR. Update the architecture diagrams whenever components, trust boundaries, deployment shapes, or external integrations change. When a security review is rerun, refresh the threat model and record new findings and decisions in the roadmap's security section. Check that each feature described as available works in the proposed version. Capture planned work in the roadmap and state what still needs real-world verification. Run the relevant tests and `python3 scripts/check_hygiene.py --mode repo` before opening the PR.

@@ -6,8 +6,9 @@ Public source baseline `bbde15c`, checked 2026-12-15. Use [FEATURES.md](FEATURES
 
 ## Job cache
 
-The optional [cache action](guides/job-cache.md) has synthetic coverage for scope, the two-UTC-date (48-hour) reuse window and
-compatibility. A local Next.js fixture reused Turbopack data. Verify GitHub save and restore on separate
+The optional [cache action](guides/job-cache.md) is on `main` (opt in by pinning a reviewed commit SHA). It has
+synthetic coverage for scope, the two-UTC-date (48-hour) reuse window and compatibility. No consumer workflow uses it
+yet. A local Next.js fixture reused Turbopack data. Verify GitHub save and restore on separate
 workers, concurrent writers, storage usage and net job time before wider adoption. Physical expiry
 remains a GitHub setting. Controller-managed storage and deletion remain out of scope.
 
@@ -129,7 +130,7 @@ The controller tests use SQLite with simulated GitHub, billing and worker respon
 | Delayed write and rollback | A delayed pool write overwrites an offline hosted restore after SQLite reopens. Confirmation stays blocked until a second restore. Rehearse with a bounded disposable GitHub fixture. |
 | Contention | Two repositories each get a slot before the older burst finishes. A pending pod deletion holds its slot. Repeat on two real workers. |
 | Active drain | A busy pod finishes and is removed. New work waits for the other worker. Repeat on Kubernetes. |
-| Busy restart | A quota refusal on a Kubernetes worker with its own busy runner defers only that worker, and live mode returns at once. The worker rejoins after its probe passes. Simulated, including the end-to-end restart rehearsal. Observe on a deployed controller. |
+| Busy restart | 2026-12-21, real: a release rollout restarted the deployed controller with one Kubernetes runner busy. It returned to live mode without operator action and made no routing change. That probe passed, so deferral was not exercised. A quota refusal on a Kubernetes worker with its own busy runner defers only that worker, and live mode returns at once. The worker rejoins after its probe passes. Simulated, including the end-to-end restart rehearsal. Observe on a deployed controller. |
 | Ledger backfill | An unknown job crossing the month boundary gains a hosted label on rescan despite a completed-attempt marker. Compare with real job metadata. |
 | Savings | Overview and comparison agree after backfill, retaining pool-time pricing for the unmatched job. Simulations check that Overview and the CLI round the fleet estimate once and that all accounts in a snapshot share one cutoff through month rollover. Verify a full month against billing and the deployed dashboard. |
 
@@ -212,6 +213,10 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    Overview and Recommendations estimates could not be checked.
 3. **Ledger estimate fallback.** Legacy completed-attempt markers and cached history could skip jobs with billable `unknown` rows. The collector revisits them and reclassifies only when runner metadata supports it. A recheck marker applies only to the same month, cache version and frozen windows, so an older collector rebuilding a window cannot suppress another check. Unresolved minutes still block estimates. Simulated coverage added. Verify against real job metadata; the current deployment is older than this fix and provides no usable real-service evidence.
 4. **Worker sizing guidance.** The [Kubernetes sizing guide](KUBERNETES.md#size-a-worker-from-observed-jobs) covers CPU and memory limits, kubelet reservations and keeping heavy jobs hosted. Pool jobs ran 3.4-10.5x slower on 2 vCPU nodes.
+   Docker workers are covered in [size a Docker worker](DOCKER.md#size-a-docker-worker-for-placement). On 2026-12-21 a
+   shared 2-CPU, 12 GiB Docker host ran out of memory under pool jobs without placement. With placement on, it has about
+   2.7 GiB available against 4 GiB needed (3 GiB runner plus 1 GiB reserve), so it stays online but takes no jobs.
+   Show the worker's headroom shortfall next to the wait reason, so this is visible without reading samples.
    Use the Recommendations page or CLI to compare measured job times across workers and spot runs approaching
    40 minutes. Before using history to influence placement, verify enough samples for the same job and worker
    configuration. Any time-based preference applies only among workers that meet the job's existing labels,
