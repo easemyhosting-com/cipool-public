@@ -904,13 +904,18 @@ class Engine:
                           AND r.private=1 AND r.archived=0 AND r.accessible=1 AND r.workflow_verified=1
                           AND o.enabled=1 AND o.token_ok=1""", (repo, owner, github_id)) is not None)
 
+        def worker_placeable():
+            # An approval committed while this dispatch ran may have held the worker back: check again at each gate.
+            from . import live
+            return not self.db.is_live() or live.placeable(self.db, m["name"])
+
         def can_start_reserved_runner():
             worker = self.db.one("""SELECT allowed FROM machines m WHERE name=? AND enabled=1 AND slots>=(
                 SELECT COUNT(*) FROM runners WHERE machine=m.name AND state!='gone'
             )""", (m["name"],))
-            return bool(worker and machine_allows(worker, repo) and repo_admitted())
+            return bool(worker and machine_allows(worker, repo) and repo_admitted() and worker_placeable())
 
-        if not repo_admitted():
+        if not repo_admitted() or not worker_placeable():
             return False
         current = self.db.one("SELECT allowed FROM machines WHERE name=?", (m["name"],))
         if not current or not machine_allows(current, repo):

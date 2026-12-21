@@ -290,7 +290,9 @@ def stamp(cfg, query, bindings=None):
     )
     docker_workers = {w for w in workers if machines[w].get("kind") != kubernetes.KIND}
     if bindings is not None and docker_workers:
-        if set(bindings) != docker_workers:
+        # Every bound daemon must belong to a listed Docker worker. A listed Docker worker without one (disabled when
+        # first approved) gets no runner: launch requires its approved daemon, and binding one needs a new approval.
+        if not set(bindings) <= docker_workers:
             return None
         bound += (bindings,)
     digest = sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()
@@ -524,6 +526,8 @@ def recheck(engine):
     targets = egress.targets_from_args(cfg["readiness"].get("egress_targets", []))
     joined = []
     for worker in pending:
+        if engine.draining.is_set():
+            return []  # a stopping service starts no new probe
         try:
             evidence = readiness.report(cfg, repo, worker, stored[repo], machines[worker], probe_worker=True,
                                         probe_github=False, egress_targets=targets, run=engine.run,
@@ -543,7 +547,7 @@ def recheck(engine):
             # The evidence belongs to this approval and to the workers as probed: a mode change, a new approval or an
             # identity change since then (for example another SSH login) discards it, and the next pass probes again.
             now = inventory(db.q, repos, workers)[1]
-            if not (db.is_live() and db.get(INTENT) == intent and checked_workers(db) == names and all(
+            if not (not engine.draining.is_set() and db.is_live() and db.get(INTENT) == intent and checked_workers(db) == names and all(
                     identity(now.get(w) or {}) == identity(machines[w]) and (now.get(w) or {}).get("enabled") == 1
                     for w in joined)):
                 return []
