@@ -4,24 +4,33 @@ import { Button } from "@/components/Button";
 import { FeedbackLine, INPUT, ModeNote, PAGE, useAction } from "@/components/Operations";
 import { Banner, PageHeader } from "@/components/PageHeader";
 import { api } from "@/lib/api";
-import { githubUrl, hostedJobs, matchesJob, runnerHosts, runningPoolJobs } from "@/lib/operations";
+import { githubUrl, hostedJobs, matchesJob, pullRequestUrl, runnerHosts, runningPoolJobs } from "@/lib/operations";
 import { age, queuedPoolJobs, waitReason } from "@/lib/overview";
 import type { Job } from "@/lib/types";
 import { usePoll } from "@/lib/usePoll";
 
 const PAGE_SIZE = 25;
 
+const LINK = "font-medium text-ink underline underline-offset-2";
+
 function JobTitle({ job }: { job: Job }) {
   const url = githubUrl(job.html_url);
+  const pr = pullRequestUrl(job);
   const name = job.job_name || "Unnamed job";
   return (
     <span className="flex min-w-0 flex-col">
-      {url ? (
-        <a href={url} target="_blank" rel="noopener noreferrer" className="truncate text-sm font-semibold underline-offset-2 hover:underline">
-          {name}<span className="sr-only"> (opens GitHub)</span>
-        </a>
-      ) : <span className="truncate text-sm font-semibold">{name}</span>}
+      <span className="truncate text-sm font-semibold">{name}</span>
       <span className="truncate text-xs text-slate">{job.repo}{job.workflow ? ` · ${job.workflow}` : ""}</span>
+      <span className="flex flex-wrap gap-x-3 text-xs text-slate">
+        {pr ? (
+          <a href={pr} target="_blank" rel="noopener noreferrer" className={LINK}
+            aria-label={`PR #${job.pr_number} (opens GitHub)`}>PR #{job.pr_number}</a>
+        ) : job.head_branch ? <span className="truncate font-mono">{job.head_branch}</span> : null}
+        {url ? (
+          <a href={url} target="_blank" rel="noopener noreferrer" className={LINK}
+            aria-label={`Job logs for ${name} (opens GitHub)`}>Job logs</a>
+        ) : null}
+      </span>
     </span>
   );
 }
@@ -62,7 +71,7 @@ export default function QueuePage() {
         actions={
           <label className="flex w-full flex-col gap-1 sm:w-64">
             <span className="sr-only">Search jobs</span>
-            <input type="search" value={query} placeholder="Search jobs" className={`${INPUT} font-sans`}
+            <input type="search" value={query} placeholder="Search jobs, PR or branch" className={`${INPUT} font-sans`}
               onChange={(e) => { setQuery(e.target.value); setLimit(PAGE_SIZE); }} />
           </label>
         }

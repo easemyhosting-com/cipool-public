@@ -223,6 +223,9 @@ export const JobSchema = z.object({
   html_url: text,
   runner_name: text,
   started_at: time,
+  // Absent on controllers older than this field, and null until the next poll of the job's run.
+  head_branch: z.string().nullish().transform((v) => v ?? ""),
+  pr_number: z.number().int().positive().nullish().transform((v) => v ?? null),
 });
 export const PlanRowSchema = z.object({
   job_id: z.number().int(),

@@ -3,7 +3,7 @@ import state from "@/test/fixtures/state.json";
 import { job, machine, repo } from "@/test/factories";
 import {
   allowList, asSentence, backendLabel, dockerModeLabel, githubUrl, healthNotes, hostedJobs, machineState, matchesJob, modeSuffix, workerBackend,
-  platformLabel, repoBlocker, route, runnerHosts, runningPoolJobs,
+  platformLabel, pullRequestUrl, repoBlocker, route, runnerHosts, runningPoolJobs,
 } from "./operations";
 import { FleetStateSchema } from "./types";
 
@@ -104,6 +104,21 @@ describe("queue", () => {
     expect(matchesJob(j, " SMOKE ")).toBe(true);
     expect(matchesJob(j, "deploy")).toBe(true);
     expect(matchesJob(j, "other")).toBe(false);
+  });
+
+  it("filters by PR number or branch", () => {
+    const j = job({ pr_number: 79, head_branch: "perf/vitest" });
+    expect(matchesJob(j, "#79")).toBe(true);
+    expect(matchesJob(j, "pr 79")).toBe(true);
+    expect(matchesJob(j, "perf/vit")).toBe(true);
+    expect(matchesJob(j, "#7")).toBe(true);
+    expect(matchesJob(job(), "#")).toBe(false);
+  });
+
+  it("links a PR only for a valid repository and number", () => {
+    expect(pullRequestUrl({ repo: "acme/api", pr_number: 12 })).toBe("https://github.com/acme/api/pull/12");
+    expect(pullRequestUrl({ repo: "acme/api", pr_number: null })).toBeNull();
+    expect(pullRequestUrl({ repo: "../evil", pr_number: 1 })).toBeNull();
   });
 
   it("links only to GitHub", () => {

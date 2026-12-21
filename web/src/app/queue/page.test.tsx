@@ -22,9 +22,26 @@ describe("Queue page", () => {
     expect(rows[0]).toHaveTextContent("alice/api · CI");
     expect(rows[0]).toHaveTextContent("Would start a runner on ci-host");
     expect(rows[0]).toHaveTextContent(/\d+m waiting/);
-    expect(within(rows[0]!).getByRole("link", { name: /Release/ })).toHaveAttribute("href", "https://github.com/alice/api/actions/runs/1000");
+    expect(within(rows[0]!).getByRole("link", { name: /Job logs for Release/ })).toHaveAttribute("href", "https://github.com/alice/api/actions/runs/1000");
     expect(rows[4]).toHaveTextContent("No free slot on a compatible worker");
     expect(screen.getByText(/Dry run\./)).toBeInTheDocument();
+  });
+
+  it("links each job to its pull request and job logs, or shows its branch", async () => {
+    const data = stateFixture();
+    const [first, second] = data.queue.filter((j) => j.pool && j.status === "queued");
+    routes["/api/v1/state"] = { body: { ...data, queue: [
+      { ...first, pr_number: 79, head_branch: "perf/vitest" },
+      { ...second, pr_number: null, head_branch: "main" },
+    ] } };
+    render(<QueuePage />);
+    const rows = within(await section("Waiting for the pool")).getAllByRole("listitem");
+    expect(within(rows[0]!).getByRole("link", { name: /PR #79/ })).toHaveAttribute("href", `https://github.com/${first!.repo}/pull/79`);
+    expect(within(rows[0]!).getByRole("link", { name: /Job logs/ })).toHaveAttribute("href", first!.html_url);
+    expect(within(rows[1]!).queryByRole("link", { name: /PR #/ })).toBeNull();
+    expect(rows[1]).toHaveTextContent("main");
+    await userEvent.type(screen.getByRole("searchbox"), "#79");
+    await waitFor(() => expect(within(screen.getAllByRole("list")[0]!).getAllByRole("listitem")).toHaveLength(1));
   });
 
   it("keeps unmonitored history separate from current work and priority controls", async () => {
@@ -87,6 +104,7 @@ describe("Queue page", () => {
     expect(within(waiting).getAllByRole("listitem")).toHaveLength(37);
     expect(screen.getByText("Hosted jobs (1)")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Lint/ })).not.toBeInTheDocument();
+    expect(screen.getByText("Lint")).toBeInTheDocument();
 
     await userEvent.type(screen.getByRole("searchbox", { name: "Search jobs" }), "shard 29");
     expect(within(waiting).getAllByRole("listitem")).toHaveLength(1);

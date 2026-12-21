@@ -195,11 +195,15 @@ class ReadCommandTests(CLITestCase):
     def test_queue_lists_jobs_with_age_and_boost(self):
         db = self.seed()
         db.x("UPDATE jobs SET priority_until=? WHERE id=101", (time.time() + 600,))
+        db.x("UPDATE jobs SET pr_number=41, head_branch='feature/x',"
+             " html_url='https://github.com/acct-one/app/actions/runs/1/job/101' WHERE id=101")
+        db.x("UPDATE jobs SET head_branch='feature/y' WHERE id=102")
         _, out, _ = self.run_cli("queue")
         lines = out.splitlines()
-        self.assertEqual(lines[0].split(), ["id", "pri", "repo", "job", "state", "age", "runner"])
-        self.assertRegex(lines[1], r"^101\s+boosted\s+acct-one/app\s+build\s+queued\s+3\ds\s*$")
-        self.assertRegex(lines[2], r"^102\s+7\s+acct-one/app\s+test\s+in_progress\s+r1\s*$")
+        self.assertEqual(lines[0].split(), ["id", "pri", "repo", "pr", "job", "state", "age", "runner", "link"])
+        self.assertRegex(lines[1], r"^101\s+boosted\s+acct-one/app\s+#41\s+build\s+queued\s+3\ds\s+"
+                                   r"https://github\.com/acct-one/app/actions/runs/1/job/101\s*$")
+        self.assertRegex(lines[2], r"^102\s+7\s+acct-one/app\s+feature/y\s+test\s+in_progress\s+r1\s*$")
 
     def test_unmonitored_jobs_are_separate_from_queue_counts(self):
         db = self.seed()
