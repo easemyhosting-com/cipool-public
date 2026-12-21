@@ -213,10 +213,10 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    Overview and Recommendations estimates could not be checked.
 3. **Ledger estimate fallback.** Legacy completed-attempt markers and cached history could skip jobs with billable `unknown` rows. The collector revisits them and reclassifies only when runner metadata supports it. A recheck marker applies only to the same month, cache version and frozen windows, so an older collector rebuilding a window cannot suppress another check. Unresolved minutes still block estimates. Simulated coverage added. Verify against real job metadata; the current deployment is older than this fix and provides no usable real-service evidence.
 4. **Worker sizing guidance.** The [Kubernetes sizing guide](KUBERNETES.md#size-a-worker-from-observed-jobs) covers CPU and memory limits, kubelet reservations and keeping heavy jobs hosted. Pool jobs ran 3.4-10.5x slower on 2 vCPU nodes.
-   Docker workers are covered in [size a Docker worker](DOCKER.md#size-a-docker-worker-for-placement). On 2026-12-21 a
-   shared 2-CPU, 12 GiB Docker host ran out of memory under pool jobs without placement. With placement on, it has about
-   2.7 GiB available against 4 GiB needed (3 GiB runner plus 1 GiB reserve), so it stays online but takes no jobs.
-   Show the worker's headroom shortfall next to the wait reason, so this is visible without reading samples.
+   Docker workers are covered in [size a Docker worker](DOCKER.md#size-a-docker-worker-for-placement). A deployed Docker
+   worker that shares its host with other services ran out of memory under pool jobs without placement. With placement on,
+   its available memory stays below one runner plus the reserve, so it is online but takes no jobs. Show the worker's
+   headroom shortfall next to the wait reason, so this is visible without reading samples.
    Use the Recommendations page or CLI to compare measured job times across workers and spot runs approaching
    40 minutes. Before using history to influence placement, verify enough samples for the same job and worker
    configuration. Any time-based preference applies only among workers that meet the job's existing labels,

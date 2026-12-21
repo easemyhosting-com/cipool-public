@@ -205,7 +205,7 @@ A laptop sleeps, a network drops, or Oracle reclaims an instance. The operator s
 
 ### J-20 · The controller is down (Operator)
 The watchdog exits on a stuck loop so the configured supervisor can restart the controller. If the controller stays down, follow the offline runbook to set routed repositories back to hosted by hand. An external watchdog comes later, only if downtime evidence warrants it. On return, compare routing by read-back and respect ownership and operator override.
-**Today:** *Partial.* The variable keeps its last value, and the steps are only in the rollback guide. When the controller restarts, it returns to live mode by itself for an unchanged approval. The router holds routing until this process has checked its workers, so a restart is not treated as a pool outage. On 2026-12-21 a deployed controller restarted during a release with one Kubernetes worker mid-job and came back live with no routing change (*real*). The deferral of a busy Kubernetes worker is *simulated* only.
+**Today:** *Partial.* The variable keeps its last value, and the steps are only in the rollback guide. When the controller restarts with an unchanged approval and its required checks pass, it returns to live mode by itself; a failed check keeps it dry with a `live-refused` alert. The router holds routing until this process has checked its workers, so a restart is not treated as a pool outage. On 2026-12-21 a deployed controller restarted during a release with one Kubernetes worker mid-job and came back live with no routing change (*real*). The deferral of a busy Kubernetes worker is *simulated* only.
 **Complete when:** the runbook restores hosted routing with the controller off, and the returning controller doesn't overwrite it.
 **Epics:** F13, F16
 
