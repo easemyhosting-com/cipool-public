@@ -45,6 +45,23 @@ DEFERRED_WRITES = Gauge(
     "cipool_router_deferred_writes",
     "Repositories whose CI_RUNNER write the write deadline deferred to a later cycle",
 )
+# The controller's own cost. Process RSS and CPU time come from prometheus_client's default process collector
+# (process_resident_memory_bytes, process_cpu_seconds_total); these add what it lacks.
+LOOP_DURATION = Histogram(
+    "cipool_loop_duration_seconds",
+    "Wall-clock time of one service loop cycle",
+    ("loop",),
+    buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600),
+)
+LOOP_CPU = Histogram(
+    "cipool_loop_cpu_seconds",
+    "CPU time the loop's thread used in one cycle",
+    ("loop",),
+    buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60),
+)
+CONTROLLER_PEAK_RSS = Gauge("cipool_controller_peak_rss_bytes", "Peak resident memory of the controller process")
+CONTROLLER_THREADS = Gauge("cipool_controller_threads", "Python threads in the controller process")
+CONTROLLER_DB_BYTES = Gauge("cipool_controller_db_bytes", "Size of the controller's SQLite file")
 _lock = threading.Lock()
 _configured = False
 _metrics_server = None

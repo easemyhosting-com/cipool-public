@@ -55,6 +55,32 @@ def cmd_status(e, a):
     print(f"open alerts: {len(open_alerts)}")
     for x in open_alerts:
         print(f"  ! {x['kind']}: {x['detail']}")
+    _print_controller(s.get("controller"))
+
+
+def _print_controller(c):
+    """The service's own CPU and memory use, as it last published them."""
+    if not c:
+        print("\ncontroller: no figures yet (the running service publishes them about once a minute)")
+        return
+    age = c.get("age_s")
+    when = f"{age}s ago" if age is not None else "unknown time"
+    print(f"\ncontroller (published {when}): rss {_mib(c.get('rss_mib'))}, peak {_mib(c.get('peak_rss_mib'))}, "
+          f"cpu {c.get('cpu_percent_since_start')}% since start, threads {c.get('threads')}, db {_mib(c.get('db_mib'))}")
+    loops = c.get("loops") or {}
+    if loops:
+        cols = {"cycles": "cycles", "last s": "last_s", "p50 s": "p50_s", "p95 s": "p95_s", "max s": "max_s",
+                "last cpu s": "last_cpu_s", "p95 cpu s": "p95_cpu_s"}
+        _table([{"loop": name, **{col: _num(loop.get(key)) for col, key in cols.items()}}
+                for name, loop in sorted(loops.items())], ["loop", *cols])
+
+
+def _mib(value):
+    return "?" if value is None else f"{value} MiB"
+
+
+def _num(value):
+    return "-" if value is None else value
 
 
 def cmd_tailscale(e, a):

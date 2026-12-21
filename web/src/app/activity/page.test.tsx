@@ -111,6 +111,24 @@ describe("Activity page", () => {
     expect(row).toHaveTextContent("4m / 10m");
   });
 
+  it("shows the controller's own memory, CPU and per-loop cycle times", async () => {
+    withState((d) => {
+      d.controller = { age_s: 20, rss_mib: 81.4, peak_rss_mib: 96.2, cpu_seconds: 120, cpu_percent_since_start: 2.4, threads: 11,
+        db_mib: 12.6, uptime_s: 5000,
+        loops: { tick: { cycles: 40, last_s: 0.3, p50_s: 0.28, p95_s: 0.91, max_s: 2.1, last_cpu_s: 0.12, p95_cpu_s: 0.4 } } };
+    });
+    render(<ActivityPage />);
+    const loops = await section("Controller loops");
+    expect(loops).toHaveTextContent("Process 81 MiB (peak 96 MiB) · CPU 2.4% since start · 11 threads · database 13 MiB");
+    expect(loops).toHaveTextContent("p95 0.91s · CPU 0.40s · max 2.10s");
+  });
+
+  it("says when the controller has not published its figures", async () => {
+    withState((d) => { d.controller = null; });
+    render(<ActivityPage />);
+    expect(await section("Controller loops")).toHaveTextContent("Process figures appear once the service publishes them");
+  });
+
   it("shows empty states, rejected writes and load errors", async () => {
     withState((d) => {
       d.decisions = [];

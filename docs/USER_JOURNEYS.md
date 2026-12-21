@@ -336,7 +336,7 @@ basis for the savings estimate shown on Overview.
 
 ### J-35 · Inspect health and traces (Operator)
 `/healthz`, Prometheus, OTLP, and shipped Grafana dashboards and alert rules, with no private data sent to outside telemetry.
-**Today:** *Simulated.* No dashboards are shipped.
+**Today:** *Simulated.* No dashboards are shipped. `cipool status`, **Activity → Controller loops** and an hourly log line show the controller's own memory, CPU and per-loop cycle times, with matching Prometheus metrics ([controller resource use](REFERENCE.md#controller-resource-use)). Covered by simulated tests; real figures are pending the next deployment.
 **Complete when:** the operator can identify a failed loop or stale signal using redacted local diagnostics.
 **Epics:** F15
 

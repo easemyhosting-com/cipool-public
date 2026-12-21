@@ -6,7 +6,7 @@ import { StatusPill } from "@/components/StatusPill";
 import { api } from "@/lib/api";
 import { githubUrl } from "@/lib/operations";
 import { age, ALERT_TITLES } from "@/lib/overview";
-import type { Alert, Decision, FinishedJob, FleetState } from "@/lib/types";
+import type { Alert, Decision, FinishedJob, FleetState, LoopStats } from "@/lib/types";
 import { usePoll } from "@/lib/usePoll";
 
 type Action = ReturnType<typeof useAction>;
@@ -15,6 +15,21 @@ const ago = (state: FleetState, ts: number | null) => (ts === null ? "never" : `
 const dur = (s: number | null) => (s === null ? "–" : age(s));
 const target = (t: string) => (t === "fleet" ? "pool" : "hosted");
 const LOOPS: Record<string, string> = { discover: "Inventory discovery", tick: "Dispatch tick", router: "Router" };
+
+const secs = (s: number | null) => (s === null ? "–" : s < 10 ? `${s.toFixed(2)}s` : `${Math.round(s)}s`);
+const mib = (m: number | null) => (m === null ? "–" : `${Math.round(m)} MiB`);
+
+/** p95 wall-clock and CPU time of a loop's recent cycles. */
+function cycleTimes(loop: LoopStats) {
+  return `p95 ${secs(loop.p95_s)} · CPU ${secs(loop.p95_cpu_s)} · max ${secs(loop.max_s)}`;
+}
+
+/** The controller process's own memory and CPU, as the service last published them. */
+function controllerNote(state: FleetState) {
+  const c = state.controller;
+  if (!c) return "Process figures appear once the service publishes them";
+  return `Process ${mib(c.rss_mib)} (peak ${mib(c.peak_rss_mib)}) · CPU ${c.cpu_percent_since_start ?? "–"}% since start · ${c.threads ?? "–"} threads · database ${mib(c.db_mib)}`;
+}
 
 function Section({ id, title, note, children }: { id: string; title: string; note?: string; children: React.ReactNode }) {
   return (
@@ -186,11 +201,12 @@ export default function ActivityPage() {
             <p className="text-xs text-slate">Heartbeat history is kept for {data.health_settings.heartbeat_retention_h?.value ?? "–"} hours. <code className="font-mono">cipool health</code> prints it.</p>
           </Section>
 
-          <Section id="loops" title="Controller loops">
+          <Section id="loops" title="Controller loops" note={controllerNote(data)}>
             <ul>
               {Object.entries(data.health.loops).map(([name, loop]) => (
                 <li key={name} className="flex flex-wrap items-center gap-x-3 border-t border-line py-2.5 text-[13px]">
                   <span className="flex-1">{LOOPS[name] ?? name}</span>
+                  {data.controller?.loops[name] ? <span className="tabular text-xs text-slate">{cycleTimes(data.controller.loops[name])}</span> : null}
                   <span className="text-xs text-slate">Last run {ago(data, loop.checked_at)}</span>
                   <StatusPill tone={loop.ok && !loop.stale ? "ok" : "warn"}>{loop.stale ? "Stale" : loop.ok ? "OK" : "Failed"}</StatusPill>
                 </li>

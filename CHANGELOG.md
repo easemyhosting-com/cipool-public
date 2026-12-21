@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- `cipool status`, **Activity → Controller loops** and an hourly `cipool stats:` log line show the controller's own memory (current and peak), CPU use, threads and database size, plus each service loop's cycle wall-clock and CPU times (last, median, p95, max). New metrics: `cipool_loop_duration_seconds{loop}`, `cipool_loop_cpu_seconds{loop}`, `cipool_controller_peak_rss_bytes`, `cipool_controller_threads` and `cipool_controller_db_bytes`.
 - Opt-in `actions/cache` composite action for trusted private push jobs on self-hosted Linux runners, with npm, pnpm, pip, Go and Next.js (Turbopack) profiles. Each snapshot is reused for at most two UTC dates (48 hours). Restoring yesterday's snapshot never re-saves it, and only a job that misses both dates saves a new one.
 - The Queue page and `cipool queue` show each job's pull request number (linked) or branch, and a direct link to the job's logs. Search matches `#123` and branch names. Rows recorded before this release fill in at the next poll of a queued or running run; finished history stays blank.
 - `kubernetes-namespace` readiness profile for `[kubernetes_workers]`: least-privilege access through a SelfSubjectRulesReview, Pod Security admission through server-side dry runs, and an image pull and egress probe from one short pod built from the runner spec. Live mode can now admit Kubernetes namespace workers.
