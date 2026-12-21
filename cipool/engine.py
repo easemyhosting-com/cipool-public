@@ -922,15 +922,17 @@ class Engine:
             return not self.db.is_live() or live.placeable(self.db, m["name"])
 
         def can_start_reserved_runner():
-            worker = self.db.one("""SELECT allowed FROM machines m WHERE name=? AND enabled=1 AND slots>=(
+            # The current row, not the dispatch snapshot: a refresh that removed the worker tag meanwhile also refuses.
+            worker = self.db.one("""SELECT * FROM machines m WHERE name=? AND enabled=1 AND slots>=(
                 SELECT COUNT(*) FROM runners WHERE machine=m.name AND state!='gone'
             )""", (m["name"],))
-            return bool(worker and machine_allows(worker, repo) and repo_admitted() and worker_placeable())
+            return bool(worker and worker_tagged(worker, self.worker_tags) and machine_allows(worker, repo)
+                        and repo_admitted() and worker_placeable())
 
         if not repo_admitted() or not worker_placeable():
             return False
-        current = self.db.one("SELECT allowed FROM machines WHERE name=?", (m["name"],))
-        if not current or not machine_allows(current, repo):
+        current = self.db.one("SELECT * FROM machines WHERE name=?", (m["name"],))
+        if not current or not worker_tagged(current, self.worker_tags) or not machine_allows(current, repo):
             return False
         name = re.sub(r"[^a-z0-9-]", "", f"cipool-{m['name'].lower()}")[:40] + "-" + secrets.token_hex(8)
         labels = machine_labels(m)
