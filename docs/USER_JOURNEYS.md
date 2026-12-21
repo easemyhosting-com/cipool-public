@@ -158,7 +158,7 @@ Routing returns to hosted at rollover, and the ledger restarts.
 **Epics:** F15
 
 ### J-13 · A busy pool or an urgent repository (Operator)
-The queue shows each job's wait reason. Raise a repository's priority or boost an eligible job for one hour. The queue shows the remaining boost time. At equal priority the dispatcher favors repositories with fewer tracked runners. GitHub chooses among matching jobs.
+The queue shows each job's wait reason, its pull request number or branch, and a link to its logs. Search matches `#123` and branch names. Raise a repository's priority or boost an eligible job for one hour. The queue shows the remaining boost time. At equal priority the dispatcher favors repositories with fewer tracked runners. GitHub chooses among matching jobs.
 **Today:** *Simulated.* Equal-priority repositories share slots in the offline rehearsal. Validate real contention separately. [Stale queue records](ROADMAP.md#read-only-deployment-check-2026-12-19) can inflate displayed demand.
 **Complete when:** two approved accounts share the pool under contention, as the roadmap's Phase 2 requires.
 **Epics:** F18
@@ -205,7 +205,7 @@ A laptop sleeps, a network drops, or Oracle reclaims an instance. The operator s
 
 ### J-20 · The controller is down (Operator)
 The watchdog exits on a stuck loop so the configured supervisor can restart the controller. If the controller stays down, follow the offline runbook to set routed repositories back to hosted by hand. An external watchdog comes later, only if downtime evidence warrants it. On return, compare routing by read-back and respect ownership and operator override.
-**Today:** *Partial.* The variable keeps its last value, and the steps are only in the rollback guide.
+**Today:** *Partial.* The variable keeps its last value, and the steps are only in the rollback guide. When the controller restarts, it returns to live mode by itself for an unchanged approval. The router holds routing until this process has checked its workers, so a restart is not treated as a pool outage. On 2026-12-21 a deployed controller restarted during a release with one Kubernetes worker mid-job and came back live with no routing change (*real*). The deferral of a busy Kubernetes worker is *simulated* only.
 **Complete when:** the runbook restores hosted routing with the controller off, and the returning controller doesn't overwrite it.
 **Epics:** F13, F16
 
@@ -319,7 +319,7 @@ CI opens a rebuild PR. The controller warns before the pinned runner falls behin
 
 ### J-33 · Upgrade or move the controller (Operator)
 Follow the [restore drill](RELEASING.md#restore-drill). Select dry mode on the restored copy before starting the service. Check retained admissions, reconcile outstanding work and require fresh approval.
-**Today:** *Partial.* One disposable Compose migration has been done. Local SQLite tests cover clearing saved live approval and a pending retry on restore. Clean-host rollback remains open.
+**Today:** *Partial.* One disposable Compose migration has been done. Local SQLite tests cover clearing saved live approval and a pending retry on restore. Clean-host rollback remains open. An in-place upgrade of a live Kubernetes deployment (new image digest, same data) returned to live mode without operator action on 2026-12-21.
 **Complete when:** a disposable restore keeps intended policy without replaying stale changes.
 **Epics:** F16, F03
 
