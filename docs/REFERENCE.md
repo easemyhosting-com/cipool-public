@@ -730,6 +730,11 @@ variable to check the hosted fallback on a fresh run.
   It needs `kubectl` on the controller host, reports no CPU or memory headroom, and its pods cannot run Docker.
 - Discovery offers only Linux and macOS tailnet nodes as workers. Workers that run Tailscale SSH need a tailnet
   SSH rule for the `cipool` login (see [Docker Compose deployment](DOCKER.md#workers-that-run-tailscale-ssh)).
+- `tailscale_worker_tags` (default empty) lists Tailscale tags that make a discovered node a worker. When it is set,
+  a node without one of the tags is shown as **Not a worker** and cannot be enabled, configured, checked, routed to or
+  given runners; it can still be disabled. Discovery refreshes tags, so tag the node and refresh the inventory
+  ([tag machines as CIPool workers](guides/tailscale.md#tag-machines-as-cipool-workers)). SSH-registered,
+  `[ssh_hosts]` and Kubernetes workers are not affected.
 - The Linux worker bootstrap enables lingering for `cipool` (`loginctl enable-linger`, as root) and skips it on
   hosts without `loginctl`.
 - Discovered tailnet nodes that were never enabled are removed once Tailscale has not listed them for

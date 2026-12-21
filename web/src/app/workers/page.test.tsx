@@ -24,6 +24,38 @@ function withMachine(name: string, over: Record<string, unknown>) {
 }
 
 describe("Workers page", () => {
+  it("lists only tagged workers by default and explains how to make a device a worker", async () => {
+    const data = stateFixture();
+    data.tailscale = { state: "connected", detail: "" } as typeof data.tailscale;
+    data.worker_tags = ["tag:cipool-worker"];
+    data.machines = data.machines.map((m) => (m.name === "spare" ? { ...m, tagged: false, tags: [] } : { ...m, tagged: true })) as typeof data.machines;
+    routes["/api/v1/state"] = { body: data };
+    render(<WorkersPage />);
+    expect(await screen.findByText(/can become workers/)).toHaveTextContent("tag:cipool-worker");
+    const filter = screen.getByRole("checkbox", { name: /Registered workers only/ });
+    expect(filter).toBeChecked();
+    expect(screen.getByText(/1 other tailnet device hidden/)).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { level: 2, name: "spare" })).not.toBeInTheDocument();
+
+    await userEvent.click(filter);
+    const device = await row("spare");
+    expect(within(device).getByText("Not a worker")).toBeInTheDocument();
+    expect(within(device).getByText(/add the tag in Tailscale/)).toBeInTheDocument();
+    expect(within(device).getByRole("link", { name: "How to tag a worker" })).toHaveAttribute("href", expect.stringContaining("tailscale.md#"));
+    expect(within(device).queryByRole("button")).not.toBeInTheDocument();
+    expect(within(device).queryByText("Edit slots, class and allow-list")).not.toBeInTheDocument();
+  });
+
+  it("keeps every device configurable when no worker tag is configured", async () => {
+    const data = stateFixture();
+    data.tailscale = { state: "connected", detail: "" } as typeof data.tailscale;
+    routes["/api/v1/state"] = { body: data };
+    render(<WorkersPage />);
+    expect(await screen.findByText(/Every Linux and macOS tailnet device is listed/)).toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: /Registered workers only/ })).not.toBeInTheDocument();
+    expect(screen.queryByText("Not a worker")).not.toBeInTheDocument();
+  });
+
   it("shows a Kubernetes worker's namespace and that headroom is not measured", async () => {
     withMachine("spare", {
       kind: "kubernetes", enabled: 1, slots: 2, capacity_checked_at: null, docker_mode: "", ssh_user: "",

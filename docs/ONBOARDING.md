@@ -100,6 +100,9 @@ Guide: [Tailscale setup](guides/tailscale.md).
    **connected**; anything but connected means discovery lists no peers, and you register workers by SSH address.
    For a nonstandard daemon socket, use `TS_SOCKET` or the higher-priority `CIPOOL_TAILSCALE_SOCKET`.
    A peer that was never enabled and that Tailscale no longer lists is removed after `stale_node_days` (default 7).
+   To limit workers to devices you have marked, tag them (for example `tag:cipool-worker`) and set
+   `tailscale_worker_tags` in `config.toml`. Other devices are then listed read-only as **Not a worker**. Tag a device
+   and refresh the inventory to make it configurable ([steps](guides/tailscale.md#tag-machines-as-cipool-workers)).
 5. **Workers that run Tailscale SSH** (`tailscale up --ssh`) ignore `authorized_keys` and check the tailnet policy.
    Add an SSH rule with `accept`, not `check`, which would need a browser:
    `{"action": "accept", "src": ["group:cipool-operators"], "dst": ["autogroup:self"], "users": ["cipool"]}`,

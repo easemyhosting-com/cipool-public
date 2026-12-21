@@ -186,6 +186,12 @@ restart defers while its own Kubernetes runner holds the pod quota, stays bound 
 It joins placement only after a fresh probe of the approved identity passes. Deferral never covers a failed check, a
 Docker worker or a fresh approval, so it adds no path around the live gate.
 
+With `tailscale_worker_tags` set, a discovered tailnet device must carry a configured worker tag before it can be
+enabled, configured, probed or given jobs. That makes tagging in the tailnet policy part of worker admission. Whoever
+can tag a device (its `tagOwners`, or tailnet admins) can nominate it, but the operator still has to enable it, and
+live mode still requires readiness and approval. Tags only narrow which devices are offered. They are not a trust
+boundary on their own.
+
 Runner pods specify an active deadline, and the example admission policy caps it at five days. A shorter
 `runner.max_job_seconds` sets a tighter deadline on pods CIPool launches. Deployment verification on a
 Kubernetes cluster is still open. The deadline limits lifetime while the kubelet can act on the pod.

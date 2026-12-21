@@ -13,7 +13,8 @@ from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
 from .machines import (Executor, LaunchRefused, NAME_RE, StopUnconfirmed, NO_BOUND_MESSAGE, executor_for, launch_pending, pending_launch_names,
                        launch_client_pids, launch_client_alive, process_start, terminate_launch, TERMINATE_BOUND_S, while_client_running, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
-                       tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run)
+                       tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run,
+                       machine_tags, validate_worker_tags, worker_tagged)
 from .router import Router, routing_settings, validate_routing_config, validate_routing_setting
 
 
@@ -47,6 +48,8 @@ DEFAULTS = {
     "ssh_hosts": {},
     "kubernetes_workers": {},
     "stale_node_days": 7,
+    # Tailscale tags that mark a discovered peer as a CIPool worker. Empty admits any Linux or macOS peer.
+    "tailscale_worker_tags": [],
     # Seconds a stopping controller waits for running cycles; keep the supervisor's stop timeout above it.
     "stop_grace_s": 20,
     "runner": {"image": "", "entrypoint": "", "uid": 1000, "gid": 1000, "memory": "", "cpus": ""},
@@ -164,6 +167,7 @@ class Engine:
         health.validate_config(self.cfg)
         validate_routing_config(self.cfg)
         validate_stale_node_days(self.cfg.get("stale_node_days", DEFAULTS["stale_node_days"]))
+        self.worker_tags = validate_worker_tags(self.cfg.get("tailscale_worker_tags", DEFAULTS["tailscale_worker_tags"]))
         validate_allowance(self.cfg.get("organization_allowance_minutes", DEFAULTS["organization_allowance_minutes"]))
         validate_router_interval(self.cfg.get("router_interval_s", DEFAULTS["router_interval_s"]))
         validate_stop_grace(self.cfg.get("stop_grace_s", DEFAULTS["stop_grace_s"]))
@@ -171,7 +175,7 @@ class Engine:
         self.live_retry = None  # (saved approval, parked intent) when startup refused it only for unknown checks
         self.run = run
         self.now = now or time.time
-        self.router = Router(db, self.gh, self.cfg, self.notify, self.now, in_inventory=self._machine_in_inventory)
+        self.router = Router(db, self.gh, self.cfg, self.notify, self.now, in_inventory=self.machine_admissible)
         self.last_plan = []
         self.plan_checked_at = None
         self.placement_budget = capacity.limits(self.cfg.get("placement", {}))
@@ -746,6 +750,8 @@ class Engine:
         for m in self.db.q("""SELECT * FROM machines WHERE enabled=1 AND slots>0 AND online=1
                       AND backoff_until<=? AND probe_checked_at>=?""",
                       (self.now(), self.now() - max(30, self.cfg["loop_interval_s"] * 3))):
+            if not worker_tagged(m, self.worker_tags):
+                continue  # a discovered peer without a worker tag is not a CIPool worker
             if live_now and not live.placeable(self.db, m["name"]):
                 continue  # held back at a restart or enabled after the approval: waits for its own probe (recheck)
             counts = self.db.one("""SELECT COUNT(*) active,
@@ -1789,7 +1795,7 @@ class Engine:
 
     def check_machine(self, name):
         machine = self.db.one("SELECT * FROM machines WHERE name=?", (name,))
-        if not machine or not self._machine_in_inventory(machine):
+        if not machine or not self.machine_admissible(machine):
             return None
         runtime = machine["container_runtime"]
         try:
@@ -1813,11 +1819,15 @@ class Engine:
 
     def machine_connection(self, machine):
         stored = self.connection_checks.get(machine["name"])
-        if stored and stored[:2] == (machine["host"], machine["ssh_user"]) and self._machine_in_inventory(machine):
+        if stored and stored[:2] == (machine["host"], machine["ssh_user"]) and self.machine_admissible(machine):
             result = stored[2]
             if result.get("container_runtime", "") == machine.get("container_runtime", ""):
                 return result
         return None
+
+    def machine_admissible(self, machine):
+        """In inventory and, for a discovered tailnet peer, carrying a configured worker tag."""
+        return self._machine_in_inventory(machine) and worker_tagged(machine, self.worker_tags)
 
     def _machine_in_inventory(self, machine):
         if machine["kind"] == kubernetes.KIND:
@@ -1865,6 +1875,8 @@ class Engine:
         report = self.health_report()
         for m in machines:
             m["in_inventory"] = self._machine_in_inventory(m)
+            m["tagged"] = worker_tagged(m, self.worker_tags)
+            m["tags"] = machine_tags(m)
             m["backend"] = backend_summary(m)  # replaces the stored config, which names kubeconfig paths
             m["connection"] = self.machine_connection(m)
             m["busy"] = self.db.one("SELECT COUNT(*) c FROM runners WHERE machine=? AND state='busy'", (m["name"],))["c"]
@@ -1958,6 +1970,7 @@ class Engine:
             "health_settings": self.health_settings(),
             "routing_settings": self.routing_settings(),
             "tailscale": self.tailscale(),
+            "worker_tags": list(self.worker_tags),
         }
 
 

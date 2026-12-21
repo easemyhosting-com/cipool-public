@@ -14,6 +14,10 @@ self_hosted_counts_against_quota = false
 apply_sku_multipliers = true     # set false if the usage API already multiplies Windows/macOS minutes
 ntfy_url = ""                    # e.g. https://ntfy.sh/your-secret-topic
 
+# Tailscale tags that mark a discovered device as a CIPool worker. Empty (the default) admits every Linux and macOS
+# tailnet device. See docs/guides/tailscale.md#tag-machines-as-cipool-workers.
+# tailscale_worker_tags = ["tag:cipool-worker"]
+
 [placement]
 enabled = true                   # false uses slot-only admission and optional runner caps
 cpus_per_runner = 1.0

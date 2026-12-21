@@ -139,6 +139,32 @@ If your policy does not already allow that traffic, add the grant that matches e
 Tailscale SSH skips `authorized_keys`, so the bootstrap's `restrict` and `from=` options do not apply on those
 workers.
 
+## Tag machines as CIPool workers
+
+Discovery lists every Linux and macOS device on the tailnet. To make clear which devices are CIPool workers, tag them
+and tell the controller which tag to require. Only devices carrying that tag can then be enabled, configured or given
+jobs. Other devices stay visible on **Workers** as read-only **Not a worker** rows, hidden by the **Registered workers
+only** filter. Workers added over SSH, listed in `[ssh_hosts]` or defined under `[kubernetes_workers]` are not
+affected.
+
+1. **Create the tag.** In the Tailscale admin console, open **Access controls** and add the tag under `tagOwners`, for
+   example `"tag:cipool-worker": ["group:cipool-operators"]`. Use a tag that marks CIPool workers only.
+2. **Tag each worker.** Open **Machines**, choose the device, select **Edit ACL tags** and add `tag:cipool-worker`.
+   Alternatively, on the device, run `tailscale up --advertise-tags=tag:cipool-worker` with every flag it already uses,
+   naming every tag it already carries. Tagging moves the device from its user to the tag, so update the SSH rule and
+   grant described in [workers that run Tailscale SSH](#workers-that-run-tailscale-ssh).
+3. **Require the tag.** In the controller's `config.toml`, set `tailscale_worker_tags = ["tag:cipool-worker"]` and
+   restart the controller. Several tags may be listed; any one of them makes a device a worker. An empty list (the
+   default) admits every Linux and macOS device, as before.
+4. **Refresh the inventory.** Select **Refresh inventory** on **Workers** or run `cipool discover`. Discovery reads
+   each device's tags again, so a newly tagged device becomes configurable without a restart. `cipool machines` shows a
+   `worker` column (`no` for an untagged device).
+5. **Enable it.** On **Workers**, set the worker login, select **Check connection**, then **Enable worker**. A
+   worker enabled before the tag was required, and still untagged, takes no new jobs until it is tagged; drain it with
+   `cipool machine NAME --disable` or tag it.
+
+Removing the tag from a device and refreshing the inventory stops new jobs on it. Its running jobs finish.
+
 ## Verify
 
 - `cip status` (or `cipool status`) reports `tailscale: connected`.

@@ -16,6 +16,35 @@ import { usePoll } from "@/lib/usePoll";
 type Action = ReturnType<typeof useAction>;
 
 const CLASS_LABEL = { always_on: "Always on", opportunistic: "Opportunistic · used last" } as const;
+const TAG_GUIDE = "https://github.com/easemyhosting-com/cipool-public/blob/main/docs/guides/tailscale.md#tag-machines-as-cipool-workers";
+
+function TagList({ tags }: { tags: string[] }) {
+  return <>{tags.map((t, i) => <span key={t}>{i ? " or " : ""}<code className="font-mono text-xs">{t}</code></span>)}</>;
+}
+
+/** A discovered tailnet device without a worker tag: listed for visibility, never configurable. */
+function UntaggedRow({ m, tags }: { m: Machine; tags: string[] }) {
+  return (
+    <li id={`worker-${m.name}`} className="flex flex-col gap-1.5 border-t border-line py-3">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <h2 className="text-[15px] font-semibold text-slate">{m.name}</h2>
+        <StatusPill tone="neutral">Not a worker</StatusPill>
+        <span className="text-xs text-slate">{platformLabel(m)} · {m.online ? "Online" : "Offline"}</span>
+      </div>
+      <p className="text-[13px] text-slate">
+        Tailscale lists this device without <TagList tags={tags} />. To use it as a worker, add the tag in Tailscale,
+        then select <span className="font-medium">Refresh inventory</span>.{" "}
+        <a className="font-medium underline underline-offset-2" href={TAG_GUIDE} target="_blank" rel="noreferrer">How to tag a worker</a>
+      </p>
+      {m.enabled ? (
+        <p className="text-[13px] text-warn">
+          <span className="font-semibold">Attention:</span> enabled before worker tags were required. It takes no new jobs; drain it with{" "}
+          <code className="font-mono">cipool machine {m.name} --disable</code> or tag it.
+        </p>
+      ) : null}
+    </li>
+  );
+}
 
 function Settings({ m, action }: { m: Machine; action: Action }) {
   const [slots, setSlots] = useState(String(m.slots));
@@ -187,8 +216,12 @@ export default function WorkersPage() {
   const [connectingTailscale, setConnectingTailscale] = useState(false);
   const [tailscaleResult, setTailscaleResult] = useState<Awaited<ReturnType<typeof api.connectTailscale>> | null>(null);
   const [tailscaleError, setTailscaleError] = useState<string | null>(null);
-  const tailnetPeers = data?.machines.filter((m) => m.node_id !== "") ?? [];
+  const [registeredOnly, setRegisteredOnly] = useState(true);
+  const workerTags = data?.worker_tags ?? [];
+  const tailnetPeers = data?.machines.filter((m) => m.node_id !== "" && m.tagged) ?? [];
   const onlineTailnetPeers = tailnetPeers.filter((m) => m.online).length;
+  const untagged = data?.machines.filter((m) => !m.tagged) ?? [];
+  const shown = data ? data.machines.filter((m) => m.tagged || !registeredOnly) : [];
 
   async function connectTailscale() {
     setConnectingTailscale(true);
@@ -236,7 +269,13 @@ export default function WorkersPage() {
           </div>
           {data.tailscale.state === "connected" ? (
             <p className="text-[13px] leading-5 text-slate">
-              Tailnet peers appear below. Newly discovered peers stay disabled until you check the connection and assign slots.
+              {workerTags.length ? (
+                <>Only tailnet devices tagged <TagList tags={workerTags} /> can become workers. Tag a machine in Tailscale, then refresh the inventory. </>
+              ) : (
+                <>Every Linux and macOS tailnet device is listed. Set <code className="font-mono text-xs">tailscale_worker_tags</code> in config.toml to list only tagged workers. </>
+              )}
+              Newly discovered workers stay disabled until you check the connection and assign slots.{" "}
+              <a className="font-medium underline underline-offset-2" href={TAG_GUIDE} target="_blank" rel="noreferrer">Tagging guide</a>
             </p>
           ) : (
             <p className="text-[13px] leading-5 text-slate">
@@ -287,10 +326,21 @@ export default function WorkersPage() {
           <WorkerSetup onDone={() => { setAdding(false); void refresh(); }} />
         </section>
       ) : null}
+      {data && workerTags.length && untagged.length ? (
+        <label className="flex w-fit items-center gap-2 text-[13px]">
+          <input type="checkbox" checked={registeredOnly} onChange={(e) => setRegisteredOnly(e.target.checked)} />
+          Registered workers only
+          <span className="text-slate">
+            ({untagged.length} other tailnet {untagged.length === 1 ? "device" : "devices"} {registeredOnly ? "hidden" : "shown"})
+          </span>
+        </label>
+      ) : null}
       {data ? (
-        data.machines.length ? (
+        shown.length ? (
           <ul aria-label="Workers">
-            {data.machines.map((m) => <WorkerRow key={m.name} m={m} state={data} action={action} />)}
+            {shown.map((m) => m.tagged
+              ? <WorkerRow key={m.name} m={m} state={data} action={action} />
+              : <UntaggedRow key={m.name} m={m} tags={workerTags} />)}
           </ul>
         ) : (
           <p className="border-t border-line py-4 text-[13px] text-slate">
