@@ -174,7 +174,7 @@ class BusyKubernetesRestartRehearsal(unittest.TestCase):
 
         # Start the real recheck thread. Drive controller ticks and its clock without wall-clock delays.
         with (patch.object(service.stop_ev, "wait", side_effect=wait_for_recheck),
-              patch.object(service, "_loop"), patch.object(service, "_watch")):
+              patch.object(service, "_loop"), patch.object(service, "_watch"), patch.object(service, "_stats")):
             service.start()
             self.assertNotIn("live-retry", [thread.name for thread in service.threads])
             recheck = next(thread for thread in service.threads if thread.name == "live-recheck")

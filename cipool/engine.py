@@ -186,6 +186,7 @@ class Engine:
         self.loop_health = {}
         self.loop_stats = selfstats.LoopStats()  # wall and CPU time per service loop cycle
         self.started_at = time.time()
+        self.started_cpu = time.process_time()
         # Set when the service starts stopping: no new GitHub, container or dashboard change starts after it.
         self.draining = threading.Event()
         # Set once this process has checked its workers (the first reconcile_machines pass). Before that, every
@@ -2075,7 +2076,7 @@ class Service:
                              if stop_grace_s is None else stop_grace_s)
         self.cycle_started = {}  # loop name -> start time of the cycle in progress
         self.route_held = False  # routing was held once at startup while workers were being checked
-        # The first watchdog pass publishes controller stats; the first hourly log line follows an hour later.
+        # Controller stats publish when the service starts; the first hourly log line follows an hour later.
         self._stats_published = float("-inf")
         self._stats_logged = time.monotonic()
 
@@ -2155,9 +2156,15 @@ class Service:
                 return False
         return True
 
-    def _watch(self):
+    def _stats(self):
+        """Publish the controller's own figures on a thread of their own: the write can wait on the database, and must
+        never delay the watchdog, which restarts the service when a cycle hangs."""
+        self._publish_stats(time.monotonic())
         while not self.stop_ev.wait(self.watch_every_s):
             self._publish_stats(time.monotonic())
+
+    def _watch(self):
+        while not self.stop_ev.wait(self.watch_every_s):
             hung = self.hung_loops(self.e.now())
             if hung:
                 detail = ", ".join(f"{name} cycle running {int(age)}s" for name, age in hung)
@@ -2180,6 +2187,8 @@ class Service:
             t.start()
             self.threads.append(t)
         t = threading.Thread(target=self._watch, daemon=True, name="watchdog")
+        t.start(); self.threads.append(t)
+        t = threading.Thread(target=self._stats, daemon=True, name="controller-stats")
         t.start(); self.threads.append(t)
         if getattr(self.e, "live_retry", None):
             t = threading.Thread(target=self._live_retry, args=self.e.live_retry, daemon=True, name="live-retry")

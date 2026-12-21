@@ -119,14 +119,20 @@ describe("Activity page", () => {
     });
     render(<ActivityPage />);
     const loops = await section("Controller loops");
-    expect(loops).toHaveTextContent("Process 81 MiB (peak 96 MiB) · CPU 2.4% since start · 11 threads · database 13 MiB");
+    expect(loops).toHaveTextContent("published 20s ago: process 81 MiB (peak 96 MiB) · CPU 2.4% since start · 11 threads · database 13 MiB");
     expect(loops).toHaveTextContent("p95 0.91s · CPU 0.40s · max 2.10s");
   });
 
-  it("says when the controller has not published its figures", async () => {
+  it("says when the controller has not published its figures, or how old they are", async () => {
     withState((d) => { d.controller = null; });
-    render(<ActivityPage />);
+    const { unmount } = render(<ActivityPage />);
     expect(await section("Controller loops")).toHaveTextContent("Process figures appear once the service publishes them");
+    unmount();
+    withState((d) => {
+      d.controller = { age_s: null, rss_mib: 50, peak_rss_mib: 60, cpu_seconds: 1, cpu_percent_since_start: 1, threads: 5, db_mib: 1, uptime_s: 100, loops: {} };
+    });
+    render(<ActivityPage />);
+    expect(await section("Controller loops")).toHaveTextContent("age unknown: process 50 MiB");
   });
 
   it("shows empty states, rejected writes and load errors", async () => {

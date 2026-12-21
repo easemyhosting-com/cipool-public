@@ -4,6 +4,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -52,6 +53,12 @@ class ProcessStatsTests(unittest.TestCase):
         if os.path.exists("/proc/self/statm"):
             self.assertGreater(data["rss_mib"], 1)
             self.assertLessEqual(data["rss_mib"], data["peak_rss_mib"] + 1)
+
+    def test_cpu_percent_covers_only_the_time_since_the_engine_started(self):
+        # 10 s of CPU before the engine started (imports, setup), then 6 s over the next 60 s: 10 %, not 26.7 %.
+        data = selfstats.process_stats(":memory:", started_at=100.0, started_cpu=10.0, now=lambda: 160.0,
+                                       cpu=lambda: 16.0)
+        self.assertEqual((data["cpu_seconds"], data["cpu_percent_since_start"]), (16.0, 10.0))
 
     def test_memory_store_has_no_file_size(self):
         self.assertIsNone(selfstats.process_stats(":memory:", started_at=0)["db_mib"])
@@ -133,6 +140,35 @@ class ServiceMeasurementTests(unittest.TestCase):
         self.assertIsNotNone(first)
         self.assertIn("cipool stats: rss", err.getvalue())
         self.assertEqual(err.getvalue().count("cipool stats"), 1)
+
+    def test_the_watchdog_never_waits_on_a_stats_write(self):
+        """Publishing writes to the database, which a hung cycle may hold. It runs on its own thread, so the watchdog
+        still restarts the service."""
+        exited, release = [], threading.Event()
+        self.addCleanup(release.set)
+        svc = Service(self.e, hang_limit_s=1, watch_every_s=0.01, exit=exited.append)
+        svc.cycle_started["tick"] = self.e.now() - 10  # a hung cycle that holds the database
+        with mock.patch.object(selfstats, "publish", side_effect=lambda engine: release.wait(5)):
+            watchdog = threading.Thread(target=svc._watch, daemon=True)
+            watchdog.start()
+            watchdog.join(1)
+        self.assertEqual(exited, [3], "the watchdog waited on a blocked stats write")
+
+    def test_service_starts_a_stats_thread_that_publishes_at_once(self):
+        published = []
+        with mock.patch.object(self.svc, "_loop"), mock.patch.object(self.svc, "_watch"), \
+                mock.patch.object(selfstats, "publish", side_effect=lambda e: published.append(1) or {}), \
+                mock.patch("cipool.kubernetes.sync_workers"):
+            self.svc.start()
+            try:
+                self.assertIn("controller-stats", [t.name for t in self.svc.threads])
+                for _ in range(200):
+                    if published:
+                        break
+                    time.sleep(0.01)
+            finally:
+                self.svc.stop()
+        self.assertTrue(published)
 
     def test_a_publish_failure_never_stops_the_watchdog(self):
         with mock.patch.object(selfstats, "publish", side_effect=OSError("disk full")), \
