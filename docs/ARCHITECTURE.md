@@ -5,6 +5,9 @@ components, trust boundaries, deployment shapes or external integrations (see `A
 security analysis of this design is in [security/THREAT_MODEL.md](security/THREAT_MODEL.md). Planned changes are
 marked *planned* and tracked in the [roadmap](ROADMAP.md).
 
+The [optional cache action](guides/job-cache.md) runs in the consumer job. GitHub controls archive
+access and retention. No cache survives on a shared worker mount or passes through the controller.
+
 ## System context
 
 ```mermaid
@@ -22,6 +25,7 @@ flowchart LR
   subgraph gh [GitHub]
     app[cipool GitHub App<br/>one App, installed per account]
     api[REST API: runs, jobs,<br/>billing, variables, invitations]
+    cache[Optional repository Actions cache]
     actions[Actions job assignment]
   end
   subgraph tailnet [Tailnet, optional]
@@ -61,6 +65,8 @@ flowchart LR
   loops -- "App installation token (org Administration: read): org billing" --> api
   loops -- "tailscale status: peer discovery" --> ts
   loops -- "SSH as cipool, run/ps/rm on approved Docker socket" --> login
+  runner <-->|"Optional daily cache via job runtime"| cache
+  pod <-->|"Optional daily cache via job runtime"| cache
   login --> runner
   gate -. "Local or strict SSH worker connection" .-> login
   login -. "Opt-in egress check" .-> probe

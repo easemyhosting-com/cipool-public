@@ -4,6 +4,13 @@ Public source baseline `bbde15c`, checked 2026-12-15. Use [FEATURES.md](FEATURES
 
 **Commit IDs.** On 2026-12-15 `main`'s history was rewritten to remove personal addresses from commit metadata; file contents are unchanged. IDs cited here that were on `main` have been updated to the rewritten commits. IDs from review rounds on feature branches (for example `11e1a59`, `752216c`, `29b4be0`) were never on `main`; they no longer resolve and are kept only as labels for those rounds.
 
+## Daily job cache
+
+The optional [cache action](guides/job-cache.md) has synthetic coverage for scope, daily rotation and
+compatibility. A local Next.js fixture reused Turbopack data. Verify GitHub save and restore on separate
+workers, concurrent writers, storage usage and net job time before wider adoption. Physical expiry
+remains a GitHub setting. Controller-managed storage and deletion remain out of scope.
+
 ## Optional Demo Lab integration
 
 The [publisher](REFERENCE.md#demo-lab-merge-publisher) has synthetic polling, retry, restart and
@@ -225,7 +232,7 @@ This change preserves the stored records and leaves dispatch decisions unchanged
 
 ## Conditional work
 
-Keep the watchdog, worker-agent rewrite, signer integrations, VM execution, caches, cross-project control, HA, hosted tenancy and commercialization in the catalog. Each investment needs a concrete limitation and an acceptance path. Tailscale currency belongs in maintenance unless a published advisory or the chosen worker profile makes it urgent. An external watchdog needs real outage evidence, scoped write authority and clear ownership of the routing variable. Fork/public untrusted jobs, automatic deployment replay and public webhook ingress remain outside the approved plan.
+Keep the watchdog, worker-agent rewrite, signer integrations, VM execution, controller-managed cache storage, cross-project control, HA, hosted tenancy and commercialization in the catalog. Each investment needs a concrete limitation and an acceptance path. Tailscale currency belongs in maintenance unless a published advisory or the chosen worker profile makes it urgent. An external watchdog needs real outage evidence, scoped write authority and clear ownership of the routing variable. Fork/public untrusted jobs, automatic deployment replay and public webhook ingress remain outside the approved plan.
 
 <a id="security-review-follow-ups-greptile-threat-model-2026-12-01"></a>
 
