@@ -18,6 +18,9 @@ from .machines import (Executor, LaunchRefused, NAME_RE, StopUnconfirmed, NO_BOU
 from .router import Router, routing_settings, validate_routing_config, validate_routing_setting
 
 
+REMOVE_WAIT_S = 10  # how long removing a worker waits for a running tick
+
+
 class _AdmissionWithdrawn(Exception):
     """Admission (or the service itself) stopped while a launch client was being recorded, before its gate opened."""
 
@@ -2066,6 +2069,18 @@ class Engine:
 
     def remove_worker(self, name):
         """Forget a disabled worker with no runners. Raises ValueError with the reason when it must stay."""
+        # The dispatch lock keeps out a tick that has probed this worker and may still record a runner found on it.
+        deadline = time.monotonic() + REMOVE_WAIT_S
+        while True:
+            with self.db.operation("dispatch", blocking=False) as acquired:
+                if acquired:
+                    with self.db.operation("mode"):
+                        return self._remove_worker(name)
+            if time.monotonic() >= deadline:
+                raise ValueError("A worker check is still running. Try again in a moment.")
+            time.sleep(0.1)
+
+    def _remove_worker(self, name):
         machine = self.db.one("SELECT * FROM machines WHERE name=?", (name,))
         if not machine:
             raise ValueError("unknown machine")
@@ -2077,13 +2092,19 @@ class Engine:
         workers = listed.get("workers")
         if name in [listed.get("worker"), *(workers if isinstance(workers, list) else [])]:
             raise ValueError(f"Remove {name} from [readiness] in config.toml first; it is part of the live scope.")
-        # One statement: a concurrent enable or launch cannot land between the check and the delete.
-        if not self.db.x("""DELETE FROM machines WHERE name=? AND enabled=0
-                            AND NOT EXISTS (SELECT 1 FROM runners WHERE machine=? AND state!='gone')""", (name, name)):
+        # Checked in the delete itself, so a concurrent enable or launch cannot land in between. The cleanup commits with
+        # it and does nothing when the worker stays.
+        gone = "NOT EXISTS (SELECT 1 FROM machines WHERE name=?)"
+        kinds = ("machine-down", "spawn-failed", "worker-silent", "unidentified-containers", "unidentified-pods")
+        removed, *_ = self.db.atomic([
+            ("""DELETE FROM machines WHERE name=? AND enabled=0
+                AND NOT EXISTS (SELECT 1 FROM runners WHERE machine=? AND state!='gone')""", (name, name)),
+            (f"DELETE FROM machine_heartbeats WHERE machine=? AND {gone}", (name, name)),
+            (f"""UPDATE alerts SET resolved_at=? WHERE key=? AND resolved_at IS NULL
+                 AND kind IN ({",".join("?" * len(kinds))}) AND {gone}""", (self.now(), name, *kinds, name)),
+        ])
+        if not removed:
             raise ValueError("Disable the worker and wait for its runners to finish before removing it.")
-        self.db.x("DELETE FROM machine_heartbeats WHERE machine=?", (name,))
-        for kind in ("machine-down", "spawn-failed", "worker-silent", "unidentified-containers", "unidentified-pods"):
-            self.db.resolve_alert(kind, name)
         self.connection_checks.pop(name, None)
         return tailnet_peer(machine)
 
