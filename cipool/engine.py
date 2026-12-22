@@ -250,6 +250,7 @@ class Engine:
         except ValueError as error:
             self.live_blocker = str(error)
         self.connection_checks = {}
+        self.pod_waits = {}  # Kubernetes worker -> {pod name: why it is not running}, from its last good probe
         self.errors = {}
         self.loop_health = {}
         self.loop_stats = selfstats.LoopStats()  # wall and CPU time per service loop cycle
@@ -855,6 +856,7 @@ class Engine:
 
     def _record_probe(self, m, settings, static, previous_runtime, probe):
         failure = probe["failure"]
+        self.pod_waits[m["name"]] = {} if failure else getattr(probe["executor"], "wait_reasons", {})
         if failure:
             n = m["fail_count"] + 1
             self.db.x("UPDATE machines SET fail_count=?, detail=?, backoff_until=? WHERE name=?",
@@ -2106,6 +2108,7 @@ class Engine:
         if not removed:
             raise ValueError("Disable the worker and wait for its runners to finish before removing it.")
         self.connection_checks.pop(name, None)
+        self.pod_waits.pop(name, None)
         return tailnet_peer(machine)
 
     def worker_bootstrap(self, system, source=None):
@@ -2164,6 +2167,12 @@ class Engine:
             m["busy"] = self.db.one("SELECT COUNT(*) c FROM runners WHERE machine=? AND state='busy'", (m["name"],))["c"]
             m["waiting"] = self.db.one("SELECT COUNT(*) c FROM runners WHERE machine=? AND state IN ('starting','idle')", (m["name"],))["c"]
             m["runners"] = self.db.q("SELECT name, repo, state FROM runners WHERE machine=? AND state!='gone'", (m["name"],))
+            probed = m["probe_checked_at"]
+            waits = (self.pod_waits.get(m["name"], {}) if probed is not None
+                     and now - probed <= max(30, self.cfg["loop_interval_s"] * 3) else {})
+            for r in m["runners"]:
+                if r["state"] == "starting" and r["name"] in waits:
+                    r["wait_reason"] = waits[r["name"]]
             status = report["machines"].get(m["name"], {})
             m["heartbeat"] = status.get("heartbeat")
             m["failed_probes_1h"] = status.get("failed_probes_1h", 0)

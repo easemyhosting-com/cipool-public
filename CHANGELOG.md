@@ -25,6 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- The Workers page says why a Kubernetes runner pod is not running yet: the scheduler's reason, for example `1 Insufficient cpu`, or a container that cannot start, for example `ImagePullBackOff`. It comes from the pod list CIPool already reads, so it needs no extra access.
 - **Remove** on the Workers page and `cipool machine NAME --remove` forget a disabled worker that has no active runners and is no longer named in the configuration. Before, a worker could only be disabled.
 - `priority_class` for `[kubernetes_workers]` sets the `priorityClassName` of runner pods. With the opt-in component `deploy/kubernetes-worker/components/priority`, other workloads can evict runners on a full node, which fails the evicted job. The `k8s_admission` readiness check fails when the class does not exist. Unset by default; upgrading does not void a saved live approval.
 - `cipool status`, **Activity → Controller loops** and an hourly `cipool stats:` log line show the controller's own memory (current and peak), CPU use, threads and database size, plus each service loop's cycle wall-clock and CPU times (last, median, p95, max). New metrics: `cipool_loop_duration_seconds{loop}`, `cipool_loop_cpu_seconds{loop}`, `cipool_controller_peak_rss_bytes`, `cipool_controller_threads` and `cipool_controller_db_bytes`.

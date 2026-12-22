@@ -11,7 +11,7 @@ const clock = { now: 1000, freshness_s: 45 };
 
 describe("machineState", () => {
   it.each([
-    [{ enabled: 0, runners: [{ name: "r", repo: "a/b", state: "busy" }] }, "Draining", "warn"],
+    [{ enabled: 0, runners: [{ name: "r", repo: "a/b", state: "busy", wait_reason: "" }] }, "Draining", "warn"],
     [{ in_inventory: false }, "Removed from inventory", "neutral"],
     [{ enabled: 0 }, "Paused", "neutral"],
     [{ online: 0 }, "Offline", "warn"],
@@ -19,7 +19,7 @@ describe("machineState", () => {
     [{ slots: 0 }, "Zero slots", "neutral"],
     [{ probe_checked_at: null }, "Health not confirmed", "warn"],
     [{ capacity_checked_at: 100 }, "Capacity not confirmed", "warn"],
-    [{ runners: [{ name: "r", repo: "a/b", state: "busy" }] }, "In use", "ok"],
+    [{ runners: [{ name: "r", repo: "a/b", state: "busy", wait_reason: "" }] }, "In use", "ok"],
     [{}, "Ready", "ok"],
   ])("%o is %s", (over, label, tone) => {
     expect(machineState(machine(over), clock)).toEqual({ label, tone });

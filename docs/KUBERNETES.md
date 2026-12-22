@@ -403,7 +403,8 @@ Differences from the Docker path:
 - Docker runners use `--log-driver none`; pod logs are kept by the kubelet and readable with `pods/log` (not granted
   to the controller). The runner prints job progress, not the JIT config.
 - `cipool maintain` skips Kubernetes workers; the cluster pulls and garbage-collects images.
-- CPU and memory headroom are not sampled; the requests above let the scheduler place pods sensibly.
+- CPU and memory headroom are not sampled; the requests above let the scheduler place pods sensibly. When no node can
+  take a runner pod, or its container cannot start, the Workers page shows the reason from the pod's own status.
 - If the controller restarts mid-job, the kubectl attach ends but the pod keeps running, as a Docker container
   does when its client exits. Its pod still holds the namespace's pod quota, so the startup readiness probe reports
   `unknown`. With an unchanged saved approval, the controller returns to live mode at once and holds only that worker

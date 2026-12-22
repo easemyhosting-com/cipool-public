@@ -135,7 +135,7 @@ export const OwnerSchema = z.object({
   token_note: text,
   token_kind: text,
 });
-export const RunnerSchema = z.object({ name: z.string(), repo: text, state: z.string() });
+export const RunnerSchema = z.object({ name: z.string(), repo: text, state: z.string(), wait_reason: text });
 export const StuckRunnerSchema = z.object({
   name: z.string(),
   machine: z.string(),

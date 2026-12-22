@@ -30,6 +30,11 @@ function Runners({ m }: { m: Machine }) {
           {m.runners.map((r) => <li key={r.name} className="font-mono text-xs">{r.name} · {r.repo || "untracked"} · {r.state}</li>)}
         </ul>
       ) : null}
+      {m.runners.filter((r) => r.wait_reason).map((r) => (
+        <p key={r.name} className="rounded-lg bg-warn-wash px-3 py-2 text-[13px] text-warn">
+          <span className="font-semibold">Runner {r.name} is waiting:</span> {r.wait_reason}.
+        </p>
+      ))}
       {m.stuck_runners.map((r) => (
         <p key={r.name} className="rounded-lg bg-warn-wash px-3 py-2 text-[13px] text-warn">
           <span className="font-semibold">Stuck runner {r.name}:</span> {r.reason}. Unblock it from the controller with{" "}

@@ -281,6 +281,20 @@ describe("Workers page", () => {
     expect(within(ciHost).getByText("cipool unblock cipool-fixture-1")).toBeInTheDocument();
   });
 
+  it("says why a starting runner pod is not running yet", async () => {
+    withMachine("ci-host", {
+      runners: [
+        { name: "cipool-fixture-1", repo: "alice/api", state: "starting", wait_reason: "no node can take the pod: 0/1 nodes are available: 1 Insufficient cpu" },
+        { name: "cipool-fixture-2", repo: "alice/api", state: "starting", wait_reason: null },
+      ],
+    });
+    render(<WorkersPage />);
+    const ciHost = await row("ci-host");
+    expect(within(ciHost).getAllByText(/is waiting:/)).toHaveLength(1);
+    expect(within(ciHost).getByText("Runner cipool-fixture-1 is waiting:").parentElement)
+      .toHaveTextContent("no node can take the pod: 0/1 nodes are available: 1 Insufficient cpu.");
+  });
+
   it("explains workers that left the inventory and draining workers", async () => {
     withMachine("ci-host", { enabled: 0, in_inventory: false });
     render(<WorkersPage />);

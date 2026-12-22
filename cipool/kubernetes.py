@@ -59,6 +59,9 @@ WORKER_RESOURCES = {
 }
 # How many pod names an identity finding lists. The rest are counted.
 AUDIT_NAMES_SHOWN = 5
+WAIT_REASON_MAX = 300
+# Container waiting reasons every starting pod passes through.
+NORMAL_WAITS = ("ContainerCreating", "PodInitializing")
 
 
 def pod_identity_problem(pod, worker_label, peer_labels=()):
@@ -83,6 +86,37 @@ def pod_identity_problem(pod, worker_label, peer_labels=()):
     # Pods created before cipool.runner existed lack it. A present label that names another pod was not set by us.
     if "cipool.runner" in labels and labels["cipool.runner"] != name:
         return "cipool.runner label does not match the pod name"
+    return None
+
+
+def wait_reason(pod):
+    """Why a Pending pod is not running yet, from its own status, or None when nothing is wrong or known.
+
+    Either the scheduler's message for a pod it cannot place, or the reason a container cannot start.
+    """
+    status = pod.get("status") if isinstance(pod, dict) else None
+    if not isinstance(status, dict) or status.get("phase") != "Pending":
+        return None
+
+    def rows(key):
+        value = status.get(key)
+        return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+    for condition in rows("conditions"):
+        if (condition.get("type"), condition.get("status")) == ("PodScheduled", "False"):
+            message = condition.get("message")
+            message = message if isinstance(message, str) else ""
+            # The scheduler appends what eviction could not solve, which repeats the reason.
+            message = " ".join(message.split(" preemption:")[0].split())
+            message = "".join(ch for ch in message if ch.isprintable()).rstrip(".")
+            if len(message) > WAIT_REASON_MAX:
+                message = message[:WAIT_REASON_MAX - 1] + "…"
+            return f"no node can take the pod: {message}" if message else "no node can take the pod"
+    for container in rows("initContainerStatuses") + rows("containerStatuses"):
+        state = container.get("state")
+        waiting = state.get("waiting") if isinstance(state, dict) else None
+        reason = waiting.get("reason") if isinstance(waiting, dict) else None
+        if isinstance(reason, str) and re.fullmatch(r"[A-Za-z]{1,60}", reason) and reason not in NORMAL_WAITS:
+            return f"its container cannot start: {reason}"
     return None
 
 
@@ -339,6 +373,7 @@ class KubernetesBackend(WorkerBackend):
             raise ValueError("Kubernetes worker settings are missing")
         known = {k: stored.get(k) for k in KEYS if stored.get(k) not in (None, {}, "")}
         self.worker = {**validate_worker(machine["name"], known), "machine": machine["name"]}
+        self.wait_reasons = {}  # pod name -> wait_reason(), from the last list()
 
     def _kubectl(self, *args):
         w = self.worker
@@ -390,7 +425,7 @@ class KubernetesBackend(WorkerBackend):
             items = json.loads(r.stdout or "").get("items") or []
         except (ValueError, AttributeError):
             raise RuntimeError("Kubernetes list failed") from None
-        names = set()
+        names, waits = set(), {}
         for pod in items:
             meta = (pod or {}).get("metadata") or {}
             name = meta.get("name")
@@ -401,6 +436,10 @@ class KubernetesBackend(WorkerBackend):
             # A finished pod's runner is gone; leaving it out lets reap delete it and free the slot.
             if isinstance(name, str) and POD_NAME_RE.fullmatch(name) and phase not in ("Succeeded", "Failed"):
                 names.add(name)
+                reason = wait_reason(pod)
+                if reason:
+                    waits[name] = reason
+        self.wait_reasons = waits
         return names
 
     def unidentified_pods(self, peer_labels=()):
