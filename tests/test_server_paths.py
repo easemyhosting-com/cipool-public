@@ -1053,3 +1053,28 @@ class Serve(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DashboardServerErrorTests(unittest.TestCase):
+    """A client that disconnects mid-response is routine; every other handler error still reaches stderr."""
+
+    def setUp(self):
+        self.srv = server.DashboardServer(("127.0.0.1", 0), server.BaseHTTPRequestHandler)
+        self.addCleanup(self.srv.server_close)
+
+    def _report(self, error):
+        stderr = io.StringIO()
+        with patch.object(sys, "stderr", stderr):
+            try:
+                raise error
+            except Exception:
+                self.srv.handle_error(None, ("127.0.0.1", 50000))
+        return stderr.getvalue()
+
+    def test_client_disconnects_are_quiet(self):
+        for error in (BrokenPipeError(), ConnectionResetError(), ConnectionAbortedError()):
+            with self.subTest(error=type(error).__name__):
+                self.assertEqual(self._report(error), "")
+
+    def test_other_errors_still_print_a_traceback(self):
+        self.assertIn("RuntimeError: boom", self._report(RuntimeError("boom")))

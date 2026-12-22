@@ -1,5 +1,5 @@
 """Dashboard + JSON API. Binds to the Tailscale IP by default (never 0.0.0.0)."""
-import ipaddress, json, os, sqlite3, threading, time
+import ipaddress, json, os, sqlite3, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -674,6 +674,12 @@ class DashboardServer(ThreadingHTTPServer):
     # Static dashboard loads and Next route prefetching open bursts of connections.
     # Older Python defaults queue only five, causing resets during rapid reloads.
     request_queue_size = 128
+
+    def handle_error(self, request, client_address):
+        # A browser or proxy that closes the connection mid-response is routine, not a fault worth a traceback.
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def serve(engine, bind, port):
