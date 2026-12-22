@@ -328,7 +328,9 @@ class Ledger:
         """Apply the current rules to this month's unknown jobs from their stored labels, without asking GitHub."""
         fleet = self.cfg.get("fleet_labels") or []
         for row in self.db.q("""SELECT DISTINCT labels FROM usage_jobs WHERE owner=? AND kind='unknown'
-                                AND completed_at>=? AND labels IS NOT NULL AND labels!='[]'""", (owner, month)):
+                                AND completed_at>=?""", (owner, month)):
+            if not labels_settled(row["labels"]):
+                continue  # a cut label could match a rule the original does not
             kind = classify(json.loads(row["labels"]), None, fleet)
             if kind != "unknown":
                 self.db.x("""UPDATE usage_jobs SET kind=?, timing_runner=CASE WHEN timing_runner='unknown' THEN ?
