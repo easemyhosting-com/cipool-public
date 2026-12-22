@@ -7,7 +7,7 @@
 # Starts the image the way cipool/machines.py Executor.start does (same flags, JIT config on stdin), once as by
 # default and once with the [runner] read_only_root flags, then checks: the stub got the config via ACTIONS_RUNNER_INPUT_JITCONFIG,
 # no /proc/*/cmdline in the container and no host `ps` line holds it, `docker inspect` does not show it, the process
-# is non-root, and bad input fails closed before the listener starts. Simulated: no real runner or GitHub involved.
+# is non-root, and bad input or none in time fails closed before the listener starts. Simulated: no real runner or GitHub involved.
 set -eu
 image=${1:?usage: smoke.sh SMOKE_IMAGE}
 FAKE_JIT=Q0lQT09MLVNNT0tFLUZBS0UtSklULUNPTkZJRy1OT1QtQS1TRUNSRVQ=
@@ -95,6 +95,19 @@ printf ' %s\n' "$FAKE_JIT" > "$work/lead";       expect_reject "leading whitespa
 head -c 65537 /dev/zero | tr '\0' A > "$work/big"; printf '\n' >> "$work/big"
 expect_reject "input over 64 KiB" "$work/big"
 expect_reject "running as root" "$work/valid" 0:0
+
+# 3. A controller that never sends the config: stdin stays open and silent, and the runner must exit by itself.
+extra="--env CIPOOL_JIT_WAIT_S=3"
+mkfifo "$work/silent"
+sleep 60 > "$work/silent" &
+holder=$!
+started=$(date +%s)
+expect_reject "stdin that stays silent" "$work/silent"
+took=$(($(date +%s) - started))
+kill "$holder" 2>/dev/null || true
+if grep -q 'within 3 seconds' "$out" && [ "$took" -lt 30 ]; then pass "silent stdin: the runner exited by itself"; else
+    fail "silent stdin: the runner exited by itself (${took}s)"; fi
+extra=
 
 if [ "$failures" -ne 0 ]; then echo "$failures check(s) failed"; exit 1; fi
 echo "all runner image smoke checks passed"

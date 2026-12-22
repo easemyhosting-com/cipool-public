@@ -429,7 +429,8 @@ and writes the just-in-time config to its stdin as one line. `cipool-runner`:
 1. refuses to run as root;
 2. reads one line and fails closed (exit 64, with a message that never repeats the input) if it is missing, empty,
    longer than 64 KiB, or contains anything but base64 characters, so whitespace, a carriage return or a second
-   token is rejected;
+   token is rejected. It also exits when no complete line arrives within 180 seconds (`CIPOOL_JIT_WAIT_S`), for example
+   because the controller stopped after creating the container, so an unused runner does not keep the worker's slot;
 3. sets `ACTIONS_RUNNER_INPUT_JITCONFIG` in its own environment and replaces itself with
    `bin/Runner.Listener run`, with stdin closed.
 
@@ -524,7 +525,7 @@ sh runner/test/smoke.sh cipool-runner:smoke
 The `smoke` target swaps the runner listener for `runner/test/stub-listener.sh`. The smoke test starts it with the
 controller's flags, a fake config on stdin and no network, and checks that the config arrived in
 `ACTIONS_RUNNER_INPUT_JITCONFIG`, is in no process's arguments, is not in `docker inspect` or the host's `ps`, that
-the process is uid 1001, and that bad input fails closed. It runs the valid case twice: with the default flags and
+the process is uid 1001, that bad input fails closed, and that a runner whose stdin stays silent exits by itself. It runs the valid case twice: with the default flags and
 with the [`read_only_root`](#read-only-root-filesystem) flags, where it also checks that the root is read-only and the
 state files, `/tmp`, `_work`, `_diag` and `HOME` are writable. It needs no GitHub token.
 
@@ -546,7 +547,7 @@ and no language toolchains.
   fails. Use setup actions that download into the tool cache (`actions/setup-node`, `actions/setup-python`, ...).
 - There is no Docker socket, so `container:` jobs, `services:`, Docker container actions and `docker build` fail.
 - Workflows that need more tools need setup steps or a fuller image. A custom image must keep the same entrypoint
-  contract, and each one needs the owner's approval.
+  contract and include `timeout` from coreutils, and each one needs the owner's approval.
 
 ## Runner hardening
 
