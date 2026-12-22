@@ -879,6 +879,14 @@ class RouterFallback(unittest.TestCase):
         ledger.sync("alice")
         self.assertEqual(ledger.summary("alice")["pool_minutes"], 1)
 
+    def test_a_capped_label_is_not_matched_locally(self):
+        self.gh.all_jobs[1] = [job(401, START, 60, labels=["x" * 101], runner="custom-runner")]
+        ledger = self.e.router.ledger
+        ledger.cfg["fleet_labels"] = ["x" * 100]
+        for _ in range(2):
+            ledger.sync("alice")
+            self.assertEqual((ledger.summary("alice")["unknown_minutes"], ledger.summary("alice")["pool_minutes"]), (1, 0))
+
     def test_capped_labels_are_fetched_again(self):
         # The stored copy keeps 20 labels of 100 characters, so it may lack the one that identifies the runner.
         for labels, fleet in (([f"custom-{i:02d}" for i in range(21)], "custom-20"), (["x" * 101], "x" * 101)):
