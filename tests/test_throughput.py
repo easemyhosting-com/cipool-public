@@ -231,6 +231,37 @@ class Concurrency(unittest.TestCase):
         self.assertEqual([m["name"] for m in e._free_machines()], ["quick"])
 
 
+    def test_a_slow_repository_does_not_age_out_the_others_jobs(self):
+        e, db, gh, _ = make_engine()
+        self.addCleanup(db.close)
+        for number, repo in enumerate(("alice/slow", "alice/quick"), 1):
+            add_repo(db, repo)
+            queue_job(gh, repo, number)
+        clock, real = [NOW], e.gh.runs
+        e.now = lambda: clock[0]
+        slow_calls = []
+
+        def runs(owner, repo, status):
+            if repo == "alice/slow" and status == "queued":
+                slow_calls.append(repo)
+                limit = time.monotonic() + 10
+                while not db.one("SELECT 1 FROM repos WHERE full_name='alice/quick' AND jobs_checked_at IS NOT NULL"):
+                    self.assertLess(time.monotonic(), limit, "the quick repository was not polled")
+                    time.sleep(0.01)
+                clock[0] = NOW + 90
+            return real(owner, repo, status)
+        e.gh.runs = runs
+        e.collect()
+        self.assertEqual({j["repo"] for j in e.demand()}, {"alice/slow", "alice/quick"})
+        self.assertEqual(len(slow_calls), 1)
+
+    def test_an_exit_in_a_helper_reaches_the_caller(self):
+        def leave(n):
+            raise SystemExit(n)
+        with self.assertRaises(SystemExit):
+            run_parallel(leave, range(3))
+
+
 class EarlyTick(unittest.TestCase):
     def test_a_runner_exit_starts_the_next_tick_early(self):
         e, db, _, _ = make_engine(live=False)

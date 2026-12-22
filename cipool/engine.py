@@ -178,7 +178,7 @@ def run_parallel(fn, items, on_result=None, limit=PARALLEL_CALLS):
                 return
             try:
                 done.put((index, fn(items[index]), None))
-            except Exception as error:
+            except BaseException as error:  # the caller waits for one completion per item, so always send one
                 done.put((index, None, error))
 
     threads = []
@@ -616,10 +616,27 @@ class Engine:
 
     def collect(self):
         """Poll every repository, several at a time. Each poll writes only its own repository's rows."""
-        self._parallel(self._collect_repo, self._collection_repos())
+        def poll(only):
+            repos = [r for r in self._collection_repos() if only is None or r["full_name"] in only]
+            finished = {}
+            self._parallel(self._collect_repo, repos, lambda r, at: finished.update({r["full_name"]: at}))
+            return finished
+        self._keep_fresh(poll)
+
+    def _keep_fresh(self, run):
+        """Call run(None), which reads everything at once and returns when each good reading was taken.
+
+        It ends with its slowest call, and by then the earlier readings can be too old for dispatch to use. Those past a
+        third of that limit are read once more, so one slow repository or worker does not hold up the others."""
+        margin = max(30, self.cfg["loop_interval_s"] * 3) / 3
+        taken = run(None)
+        old = {name for name, at in taken.items() if at is not None and self.now() - at > margin}
+        if old:
+            run(old)
 
     def _collect_repo(self, r):
         repo, owner = r["full_name"], r["owner"]
+        """Returns when the poll finished, or None if it failed."""
         poll_started = self.now()
         self.db.x("UPDATE repos SET jobs_checked_at=NULL WHERE full_name=?", (repo,))
         try:
@@ -649,15 +666,18 @@ class Engine:
                         if j.get("status") == "completed":
                             self._upsert_job(repo, {"id": s["run_id"]}, j)
             self._sync_runners(r)
+            finished = self.now()
             self.db.x("UPDATE repos SET jobs_checked_at=?, jobs_poll_started_at=? WHERE full_name=?",
-                      (self.now(), poll_started, repo))
+                      (finished, poll_started, repo))
             self.db.resolve_alert("poll-failed", repo)
+            return finished
         except (GHError, KeyError, TypeError, ValueError) as e:
             status = e.status if isinstance(e, GHError) else 0
             self.errors[repo] = status
             if status != 429:
                 self.db.raise_alert("poll-failed", repo, f"{repo}: collection failed (status {status})",
                                     self.notify if self.db.is_live() else None)
+            return None
 
     def _sync_runners(self, r):
         mine = self.db.q("SELECT * FROM runners WHERE repo=? AND state IN ('starting','idle','busy')", (r["full_name"],))
@@ -685,17 +705,10 @@ class Engine:
         return executor
 
     def reconcile_machines(self):
-        """Probe workers at the same time and record each as it answers, so a slow one does not delay the others.
+        """Probe workers at the same time and record each as it answers, so a slow one does not delay the others."""
+        self._keep_fresh(self._reconcile_pass)
 
-        The pass still ends with its slowest probe. When that took long enough for the other readings to be nearly too
-        old for dispatch, the workers that answered quickly are probed once more."""
-        started = self.now()
-        margin = max(30, self.cfg["loop_interval_s"] * 3) / 3
-        quick = self._reconcile_pass()
-        if self.now() - started > margin:
-            self._reconcile_pass(only={name for name, answered in quick.items() if answered - started <= margin})
-
-    def _reconcile_pass(self, only=None):
+    def _reconcile_pass(self, only):
         """Probe and record the workers (those named in `only`, when given). Returns when each good probe answered."""
         # Health settings are read once per pass, so a change applies on the next pass without a restart.
         table = health.stored(self.db)
