@@ -1,4 +1,4 @@
-"""SIMULATED: a finished runner covers no queued job, and one slow repository or worker does not stall a tick."""
+"""SIMULATED: a finished runner covers no queued job, and one slow repository or worker does not age out the others."""
 
 import threading
 import time
@@ -120,7 +120,7 @@ class Concurrency(unittest.TestCase):
         run_parallel(call, ["slow", "quick"], record)
         self.assertEqual(order, ["quick", "slow"])
 
-    def test_a_probe_past_the_freshness_limit_does_not_stop_dispatch_to_other_workers(self):
+    def test_a_probe_past_the_freshness_limit_leaves_the_other_workers_usable(self):
         e, db, gh, _ = make_engine()
         self.addCleanup(db.close)
         add_repo(db, "alice/app")
