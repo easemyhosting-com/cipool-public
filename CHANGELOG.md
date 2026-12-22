@@ -17,7 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - The cache action keeps its benefit when a lockfile changes. The npm, pnpm and Go profiles fall back to a snapshot saved for another lockfile with the same tool versions, from the same 48-hour window, and the install downloads only what is missing. The pip and Next.js profiles still need an exact match. Restoring never saves the snapshot again. Keys now start with `cipool-v2-`, so the first job after updating the pinned action is cold.
-- Repositories are polled up to eight at a time, and a tick starts about five seconds after a runner exits instead of waiting for the next `loop_interval_s`. New database indexes keep finished jobs and runners from slowing each tick. They are created at the first start.
+- Repositories are polled at the same time, and so are the runs within one repository, with at most eight GitHub reads open together. A tick starts about five seconds after a runner exits instead of waiting for the next `loop_interval_s`. New database indexes keep finished jobs and runners from slowing each tick. They are created at the first start.
 
 ### Added
 

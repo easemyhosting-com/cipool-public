@@ -375,7 +375,7 @@ See [rollback](guides/rollback-and-drain.md#roll-back-a-repository) for restorin
    ledger saw at least half of the real usage, and the usage alert says so. Accounts whose owners won't do the read-only
    sign-in can use `usage_mode = estimate`: routing uses the ledger plus a safety margin (25% by default) and never calls the
    billing endpoint. The ledger also reports minutes that ran on the pool and the hosted cost they avoided.
-3. **Dispatcher** (every 15 s, and about 5 s after a runner exits): poll repositories and probe workers, up to eight at a time, then for each queued job asking for `fleet`, ordered by a temporary boost (`prioritize`), then repo priority,
+3. **Dispatcher** (every 15 s, and about 5 s after a runner exits): poll repositories and their runs (at most eight GitHub reads at a time) and probe workers (up to eight at a time), then for each queued job asking for `fleet`, ordered by a temporary boost (`prioritize`), then repo priority,
    then, within one priority, the repository with the fewest tracked runners at that point of the pass, oldest job first (so one
    repository's burst cannot hold every slot while another waits; `--max-slots` caps a repository outright), pick a compatible machine with a free
    slot and sufficient recent CPU/RAM headroom (always-on first), mint a just-in-time runner for that repo and start an ephemeral container there. Local machines use

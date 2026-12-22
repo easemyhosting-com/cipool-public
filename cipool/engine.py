@@ -65,7 +65,8 @@ LAUNCH_FAILURE_PENDING = "failure_pending"
 # Seconds a forced unblock's termination fence allows between reading the clock for the fence and the first signal: the
 # fence write and the drain checks after it. A termination that would start later is not begun.
 TERMINATE_FENCE_MARGIN_S = 30
-# Simultaneous repository polls or worker probes in one tick. GitHub asks clients to keep concurrency low.
+# Simultaneous GitHub reads of the repository polls, or worker probes, in one tick. GitHub asks clients to keep
+# concurrency low.
 PARALLEL_CALLS = 8
 # Seconds between a runner finishing and the early tick it causes: GitHub records the job's end in that time, and a
 # run of short jobs cannot make the controller poll GitHub faster than this.
@@ -271,6 +272,9 @@ class Engine:
         # Set when a runner's client exits cleanly (its job is over), so the next tick frees and refills the slot early.
         self.runner_exited = threading.Event()
         self.helper_cpu_s = 0.0  # CPU used by tick helper threads, which the tick thread's own clock does not see
+        self._helper_cpu_lock = threading.Lock()
+        # Repository polls run side by side and each reads its runs side by side; this bounds their GitHub calls together.
+        self._poll_calls = threading.BoundedSemaphore(PARALLEL_CALLS)
         # Events taken off launch_failures whose launch window is not yet persisted (a database error is retried on the
         # next drain), then those whose window is persisted, awaiting the rest of their handling.
         self._unpersisted_exits = []
@@ -627,8 +631,14 @@ class Engine:
 
     def _parallel(self, fn, items, on_result=None):
         def add_cpu(seconds):
-            self.helper_cpu_s += seconds
+            with self._helper_cpu_lock:  # a repository poll adds its own helpers' time from a helper thread
+                self.helper_cpu_s += seconds
         return run_parallel(fn, items, on_result, on_cpu=add_cpu)
+
+    def _poll_call(self, read, *args):
+        """One GitHub read of a poll. Holds a slot only for the call itself, so nested helpers cannot deadlock."""
+        with self._poll_calls:
+            return read(*args)
 
     def collect(self):
         """Poll every repository, several at a time. Each poll writes only its own repository's rows."""
@@ -673,31 +683,37 @@ class Engine:
         poll_started = self.now()
         self.db.x("UPDATE repos SET jobs_checked_at=NULL WHERE full_name=?", (repo,))
         try:
-            runs = []
+            # In this order, one after the other: a run that starts in between is then in at least one list. A run in
+            # both is read once, as the later list shows it.
+            live = {}
             for st in ("queued", "in_progress"):
-                runs += self.gh.runs(owner, repo, st)
-            live_ids = set()
-            for run in runs:
-                live_ids.add(run["id"])
-                for j in self.gh.run_jobs(owner, repo, run["id"]):
+                live.update((run["id"], run) for run in self._poll_call(self.gh.runs, owner, repo, st))
+
+            def save(run, jobs):
+                for j in jobs:
                     self._upsert_job(repo, run, j)
+            self._parallel(lambda run: self._poll_call(self.gh.run_jobs, owner, repo, run["id"]), live.values(), save)
             # runs that finished since last poll: refetch once to record final state
             stale = self.db.q("SELECT DISTINCT run_id FROM jobs WHERE repo=? AND status!='completed'", (repo,))
-            for s in stale:
-                if s["run_id"] not in live_ids:
-                    try:
-                        jobs = self.gh.run_jobs(owner, repo, s["run_id"])
-                    except GHError as e:
-                        if e.status not in (404, 410):
-                            raise
-                        # The run was deleted, or belonged to a repository since replaced under this name.
-                        # Its jobs can never finish here, so stop asking instead of failing every poll.
-                        self.db.x("DELETE FROM jobs WHERE repo=? AND run_id=? AND status!='completed'",
-                                  (repo, s["run_id"]))
-                        continue
-                    for j in jobs:
-                        if j.get("status") == "completed":
-                            self._upsert_job(repo, {"id": s["run_id"]}, j)
+
+            def last_state(run_id):
+                try:
+                    return self._poll_call(self.gh.run_jobs, owner, repo, run_id)
+                except GHError as e:
+                    if e.status not in (404, 410):
+                        raise
+                    return None
+
+            def save_last(run_id, jobs):
+                if jobs is None:
+                    # The run was deleted, or belonged to a repository since replaced under this name.
+                    # Its jobs can never finish here, so stop asking instead of failing every poll.
+                    self.db.x("DELETE FROM jobs WHERE repo=? AND run_id=? AND status!='completed'", (repo, run_id))
+                    return
+                for j in jobs:
+                    if j.get("status") == "completed":
+                        self._upsert_job(repo, {"id": run_id}, j)
+            self._parallel(last_state, [s["run_id"] for s in stale if s["run_id"] not in live], save_last)
             self._sync_runners(r)
             finished = self.now()
             self.db.x("UPDATE repos SET jobs_checked_at=?, jobs_poll_started_at=? WHERE full_name=?",
@@ -716,7 +732,7 @@ class Engine:
         mine = self.db.q("SELECT * FROM runners WHERE repo=? AND state IN ('starting','idle','busy')", (r["full_name"],))
         if not mine:
             return
-        listed = {x["name"]: x for x in self.gh.runners(r["owner"], r["full_name"])}
+        listed = {x["name"]: x for x in self._poll_call(self.gh.runners, r["owner"], r["full_name"])}
         for m in mine:
             g = listed.get(m["name"])
             if g:

@@ -91,8 +91,9 @@ flowchart LR
   Set dry mode independently of the probes. See [live mode and startup](REFERENCE.md#live-mode-and-startup).
   - *Discover:* accounts, private repositories, tailnet peers.
   - *Tick:* job collection, reconciliation, dispatch and reaping. Repository polls and worker probes run up to eight at
-    a time on helper threads; the tick thread records probe results and makes every launch and cleanup decision. A
-    runner that exits starts the next tick early.
+    a time on helper threads. A poll also reads its workflow runs side by side, with at most eight GitHub reads open
+    across all polls. The tick thread records probe results and makes every launch and cleanup decision. A runner that
+    exits starts the next tick early.
   - *Router:* billing reads and `CI_RUNNER` decisions. Each cycle also updates the usage ledger: one row per finished
     job in a tracked private repository (runner kind, billed minutes, and the workflow name, job name and runner
     labels). Those names come from repository files, so they are stored length-capped with control characters
