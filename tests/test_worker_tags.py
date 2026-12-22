@@ -106,6 +106,20 @@ class TagAdmission(unittest.TestCase):
                 self.assertEqual((row["slots"], row["allowed"] or ""), (1, ""))
                 self.db.x("UPDATE machines SET tags=? WHERE name='tagged'", (json.dumps([TAG]),))
 
+    def test_an_untagged_peer_gets_no_container_engine_or_health_override(self):
+        for write in (lambda: self.e.set_container_engine("plain", "podman"),
+                      lambda: self.e.set_health_setting("stuck_runner_s", 600, machine="plain")):
+            with self.subTest(write=write), self.assertRaisesRegex(ValueError, TAG):
+                write()
+        row = self.db.one("SELECT container_runtime, health_override FROM machines WHERE name='plain'")
+        self.assertNotEqual(row["container_runtime"], "podman")
+        self.assertEqual(row["health_override"] or "", "")
+        self.db.x("""UPDATE machines SET health_override='{"stuck_runner_s": 600}' WHERE name='plain'""")
+        self.e.set_health_setting("stuck_runner_s", None, machine="plain")  # removing an override stays allowed
+        self.assertEqual(self.db.one("SELECT health_override FROM machines WHERE name='plain'")["health_override"], "")
+        self.e.set_container_engine("tagged", "podman")
+        self.e.set_health_setting("stuck_runner_s", 600, machine="tagged")
+
     def test_an_untagged_peer_is_never_placed_routed_or_checked(self):
         self.db.x("UPDATE machines SET enabled=1")
         self.assertEqual({m["name"] for m in self.e._free_machines()}, {"tagged"})
