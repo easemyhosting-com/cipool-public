@@ -59,10 +59,14 @@ class CachePolicy(unittest.TestCase):
             check=True,
             capture_output=True,
         )
-        return dict(
-            line.split("=", 1)
-            for line in (out.read_text() + env.read_text()).splitlines()
-        )
+        values, lines = {}, iter((out.read_text() + env.read_text()).splitlines())
+        for line in lines:
+            if "<<" in line:
+                name, end = line.split("<<", 1)
+                values[name] = list(iter(lambda: next(lines), end))
+            else:
+                name, values[name] = line.split("=", 1)
+        return values
 
     def test_scope(self):
         for event in (
@@ -92,7 +96,7 @@ class CachePolicy(unittest.TestCase):
     def test_compatibility(self):
         first = self.policy()
         self.assertTrue(
-            first["key"].startswith("cipool-v1-42-Linux-ARM64-npm-2026-12-20-")
+            first["key"].startswith("cipool-v2-42-Linux-ARM64-npm-2026-12-20-")
         )
         self.assertEqual(first["path"], first["npm_config_cache"] + "/_cacache")
         for name, value in dict(
@@ -104,18 +108,45 @@ class CachePolicy(unittest.TestCase):
 
     def test_reuse_window(self):
         today = self.policy()
-        self.assertTrue(today["key"].startswith("cipool-v1-42-Linux-ARM64-npm-2026-12-20-"))
-        self.assertEqual(today["restore"], today["key"].replace("-2026-12-20-", "-2026-12-19-"))
+        self.assertTrue(today["key"].startswith("cipool-v2-42-Linux-ARM64-npm-2026-12-20-"))
+        self.assertEqual(today["restore"][0], today["key"].replace("-2026-12-20-", "-2026-12-19-"))
         # Tomorrow's job may restore today's snapshot, and the day after may not.
-        self.assertEqual(self.policy(DAY="2026-12-21")["restore"], today["key"])
+        self.assertEqual(self.policy(DAY="2026-12-21")["restore"][0], today["key"])
         later = self.policy(DAY="2026-12-22")
-        self.assertNotIn(today["key"], (later["key"], later["restore"]))
+        for prefix in (later["key"], *later["restore"]):
+            self.assertFalse(today["key"].startswith(prefix), prefix)
         for day, previous in (("2027-01-01", "2026-12-31"), ("2028-03-01", "2028-02-29")):
             result = self.policy(DAY=day)
-            self.assertEqual(result["restore"], result["key"].replace(f"-{day}-", f"-{previous}-"))
-        # The restore key is a full key: same length as the primary key, so it cannot prefix-match others.
-        self.assertEqual(len(today["restore"]), len(today["key"]))
+            self.assertEqual(result["restore"][0], result["key"].replace(f"-{day}-", f"-{previous}-"))
         self.assertEqual(self.policy(DAY="not-a-date"), {})
+
+    def test_a_changed_lockfile_reuses_downloads_from_the_same_toolchain_only(self):
+        def restores(saved, job):
+            return any(saved["key"].startswith(prefix) for prefix in (job["key"], *job["restore"]))
+
+        saved = self.policy()
+        (self.root / "package-lock.json").write_text("updated")
+        self.assertTrue(restores(saved, self.policy()))
+        self.assertTrue(restores(saved, self.policy(DAY="2026-12-21")))
+        self.assertFalse(restores(saved, self.policy(DAY="2026-12-22")))
+        for name, value in dict(VERSION="2", RUNNER_ARCH="X64", GITHUB_REPOSITORY_ID="4").items():
+            self.assertFalse(restores(saved, self.policy(**{name: value})), name)
+        self.touch("pnpm-lock.yaml")
+        self.assertFalse(restores(saved, self.policy(PROFILE="pnpm")))
+
+    def test_built_wheels_and_compiler_data_need_an_exact_match(self):
+        for profile, lock in (("next", "package-lock.json"), ("pip", "requirements.txt")):
+            with self.subTest(profile=profile):
+                self.touch(lock)
+                saved = self.policy(PROFILE=profile)
+                self.assertEqual(saved["restore"], [saved["key"].replace("-2026-12-20-", "-2026-12-19-")])
+                (self.root / lock).write_text("updated")
+                changed = self.policy(PROFILE=profile)
+                self.assertFalse(any(saved["key"].startswith(k) for k in (changed["key"], *changed["restore"])))
+
+    def test_a_restored_snapshot_is_never_saved_again(self):
+        action = (POLICY.parent / "action.yml").read_text()
+        self.assertIn("steps.cache.outputs.cache-matched-key == ''", action.split("Save a new entry")[1])
 
     def test_build(self):
         first = self.policy(PROFILE="next")

@@ -7,7 +7,8 @@ Public source baseline `bbde15c`, checked 2026-12-15. Use [FEATURES.md](FEATURES
 ## Job cache
 
 The optional [cache action](guides/job-cache.md) is on `main` (opt in by pinning a reviewed commit SHA). It has
-synthetic coverage for scope, the two-UTC-date (48-hour) reuse window and compatibility. No consumer workflow uses it
+synthetic coverage for scope, the two-UTC-date (48-hour) reuse window, compatibility and the fallback after a
+lockfile change. No consumer workflow uses it
 yet. A local Next.js fixture reused Turbopack data. Verify GitHub save and restore on separate
 workers, concurrent writers, storage usage and net job time before wider adoption. Physical expiry
 remains a GitHub setting. Controller-managed storage and deletion remain out of scope.

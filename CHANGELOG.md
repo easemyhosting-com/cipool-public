@@ -13,6 +13,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - With `[placement]` enabled, the router no longer treats Kubernetes workers as offline for lack of a CPU and memory sample, which they never get. Only sampled (Docker) workers need a fresh reading.
 - A restart no longer leaves the controller in dry run when a listed worker is disabled, or when a Kubernetes worker is still running one of its own jobs. A disabled listed worker is skipped like a disabled listed repository. For an unchanged saved approval, a busy Kubernetes worker whose only blockers are `unknown` is held out of placement (`live-deferred-workers` alert) while live mode returns for the rest. While live, the service re-probes any enabled listed worker that is not yet placeable and adds it back once its own checks pass.
 
+### Changed
+
+- The cache action keeps its benefit when a lockfile changes. The npm, pnpm and Go profiles fall back to a snapshot saved for another lockfile with the same tool versions, from the same 48-hour window, and the install downloads only what is missing. The pip and Next.js profiles still need an exact match. Restoring never saves the snapshot again. Keys now start with `cipool-v2-`, so the first job after updating the pinned action is cold.
+
 ### Added
 
 - `cipool status`, **Activity → Controller loops** and an hourly `cipool stats:` log line show the controller's own memory (current and peak), CPU use, threads and database size, plus each service loop's cycle wall-clock and CPU times (last, median, p95, max). New metrics: `cipool_loop_duration_seconds{loop}`, `cipool_loop_cpu_seconds{loop}`, `cipool_controller_peak_rss_bytes`, `cipool_controller_threads` and `cipool_controller_db_bytes`.
