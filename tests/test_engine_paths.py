@@ -2145,6 +2145,36 @@ class Collection(unittest.TestCase):
         self.assertEqual(db.one("SELECT status, conclusion FROM jobs WHERE id=7"), {"status": "completed", "conclusion": "success"})
         self.assertIsNone(db.one("SELECT 1 FROM jobs WHERE id=8"))
 
+    def test_a_malformed_job_entry_fails_only_its_repositorys_poll(self):
+        e, db, g, _ = make_engine()
+        add_repo(db, "alice/app")
+        add_repo(db, "bob/lib")
+        queue_job(g, "alice/app", 7)
+        queue_job(g, "bob/lib", 8)
+        g.jobs_[7] = ["not a job"]
+        e.collect()
+        self.assertEqual(e.errors, {"alice/app": 0})
+        self.assertIsNotNone(db.one("SELECT 1 FROM jobs WHERE id=8"))
+
+    def test_a_finished_job_still_reported_in_progress_leaves_the_queue(self):
+        """GitHub kept `in_progress` on jobs with a conclusion and an end time after their run completed."""
+        for source in ("run listing", "single job"):
+            with self.subTest(source=source):
+                e, db, g, _ = make_engine()
+                add_repo(db, "alice/app")
+                queue_job(g, "alice/app", 7)
+                e.collect()
+                ended = dict(g.jobs_[7][0], status="in_progress", conclusion="success", completed_at="2026-12-01T00:01:00Z")
+                g.runs_["alice/app"] = []
+                g.jobs_[7] = [ended] if source == "run listing" else []
+                g.replaced_jobs[7] = ended
+                e.now = lambda: NOW + 15
+                e.collect()
+                if source == "single job":
+                    e.settle_replaced_jobs()
+                self.assertEqual(db.one("SELECT status, conclusion FROM jobs WHERE id=7"),
+                                 {"status": "completed", "conclusion": "success"})
+
     def test_poll_failure_alerts_except_rate_limit(self):
         e, db, g, _ = make_engine(live=False)
         add_repo(db, "alice/app")

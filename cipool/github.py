@@ -249,6 +249,15 @@ REQUEST_TIMEOUT_SECONDS = 30
 GATED_SEND_SECONDS = 5  # longest a write's request transmission may hold its send gate
 
 
+def job_finished(job):
+    """GitHub can leave `status` at in_progress on a job that ended; a running job has no conclusion or end time."""
+    return job.get("status") == "completed" or bool(job.get("conclusion") and job.get("completed_at"))
+
+
+def _with_final_status(job):
+    return {**job, "status": "completed"} if isinstance(job, dict) and job_finished(job) else job
+
+
 def write_budget_seconds():
     return REQUEST_TIMEOUT_SECONDS + GATED_SEND_SECONDS
 
@@ -940,14 +949,15 @@ class GH:
         return self.paged(owner, f"/repos/{repo}/actions/runs?status={status}", "workflow_runs", use_etag=True)
 
     def run_jobs(self, owner, repo, run_id):
-        return self.paged(owner, f"/repos/{repo}/actions/runs/{run_id}/jobs", "jobs", use_etag=True)
+        jobs = self.paged(owner, f"/repos/{repo}/actions/runs/{run_id}/jobs", "jobs", use_etag=True)
+        return [_with_final_status(job) for job in jobs]
 
     def job(self, owner, repo, job_id):
         """One job by ID. Unlike `run_jobs`, this still finds a job of an earlier attempt after a re-run."""
         _, data = self.request(owner, "GET", f"/repos/{repo}/actions/jobs/{job_id}")
         if not isinstance(data, dict) or data.get("id") != job_id:
             raise GHError(0, "unexpected GitHub job response")
-        return data
+        return _with_final_status(data)
 
     def runners(self, owner, repo):
         return self.paged(owner, f"/repos/{repo}/actions/runners", key="runners")
