@@ -634,25 +634,28 @@ class Engine:
         self._keep_fresh(poll)
 
     def _keep_fresh(self, run):
-        """Call run(None, None), which reads everything at once and returns {name: (started, finished)} of good readings.
+        """Call run(None, None), which reads everything at once and returns {name: (seconds it took, when it was read)}.
 
         It ends with its slowest call, and by then the earlier readings can be too old for dispatch to use. Those past a
         third of that limit are read once more, so one slow repository or worker does not hold up the others. The second
-        round must not age out the readings it leaves alone: it takes only calls that were quick the first time, and
-        starts none after start_by."""
+        round must not age out the usable readings it leaves alone: it repeats only calls that took under half the time
+        those have left, and starts none after the other half. A repeated call that is suddenly slow can still cost
+        them this one tick."""
         limit = max(30, self.cfg["loop_interval_s"] * 3)
-        room = limit / 3
         read, now = run(None, None), self.now()
-        for started, finished in read.values():
-            if finished - started > room / 2 and now - finished < limit:
-                room = min(room, limit - (now - finished))
-        old = {name for name, (started, finished) in read.items()
-               if now - finished > limit / 3 and finished - started <= room / 2}
-        if old:
-            run(old, now + room / 2)
+        ages = {name: (took, now - at) for name, (took, at) in read.items()}
+        room, again = limit / 3, None
+        while True:
+            fits = {name for name, (took, age) in ages.items() if age > limit / 3 and took <= room / 2}
+            if fits == again:
+                break
+            again = fits  # leaving a call out makes its reading one to protect, so check the time left again
+            room = min([room] + [limit - age for name, (_, age) in ages.items() if name not in fits and age < limit])
+        if again:
+            run(again, now + room / 2)
 
     def _collect_repo(self, r):
-        """Returns when the poll started and finished, or None if it failed."""
+        """Returns (seconds the poll took, when it finished), or None if it failed."""
         repo, owner = r["full_name"], r["owner"]
         poll_started = self.now()
         self.db.x("UPDATE repos SET jobs_checked_at=NULL WHERE full_name=?", (repo,))
@@ -687,7 +690,7 @@ class Engine:
             self.db.x("UPDATE repos SET jobs_checked_at=?, jobs_poll_started_at=? WHERE full_name=?",
                       (finished, poll_started, repo))
             self.db.resolve_alert("poll-failed", repo)
-            return poll_started, finished
+            return finished - poll_started, finished
         except (GHError, KeyError, TypeError, ValueError) as e:
             status = e.status if isinstance(e, GHError) else 0
             self.errors[repo] = status
@@ -726,7 +729,8 @@ class Engine:
         self._keep_fresh(self._reconcile_pass)
 
     def _reconcile_pass(self, only, start_by):
-        """Probe and record the workers (those named in `only`, when given). Returns the times of each good probe."""
+        """Probe and record the workers (those named in `only`, when given). Returns {name: (seconds the
+        probe took, when it answered)} for the good ones."""
         # Health settings are read once per pass, so a change applies on the next pass without a restart.
         table = health.stored(self.db)
         due, answered = [], {}
@@ -744,15 +748,18 @@ class Engine:
 
         def probe_worker(item):
             started = self.now()
-            return None if start_by is not None and started > start_by else (started, self._probe_worker(item[0]))
+            if start_by is not None and started > start_by:
+                return None
+            probe = self._probe_worker(item[0])
+            return self.now() - started, probe
 
         def record(item, result):
             if result is None:
                 return
-            started, probe = result
+            took, probe = result
             self._record_probe(*item, probe)
             if not probe["failure"]:
-                answered[item[0]["name"]] = (started, probe["checked_at"])
+                answered[item[0]["name"]] = (took, probe["checked_at"])
         self._parallel(probe_worker, due, record)
         return answered
 

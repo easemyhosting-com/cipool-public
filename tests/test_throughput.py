@@ -263,7 +263,7 @@ class Concurrency(unittest.TestCase):
 
         def run(only, start_by):
             calls.append((only, start_by))
-            return {name: (NOW - age - took, NOW - age) for name, (took, age) in first.items()}
+            return {name: (took, NOW - age) for name, (took, age) in first.items()}
         e.now = lambda: NOW
         e._keep_fresh(run)
         self.assertEqual(calls[0], (None, None))
@@ -278,6 +278,30 @@ class Concurrency(unittest.TestCase):
         # "b" is usable for 5 more seconds, so only calls of up to 2.5 seconds may repeat.
         self.assertEqual(self.second_round({"a": (1, 60), "a2": (4, 60), "b": (30, 40), "c": (70, 0)}),
                          [({"a"}, NOW + 2.5)])
+
+        # Leaving "a" out makes its last second the limit, whatever order the readings are in.
+        self.assertEqual(self.second_round({"d": (2, 68), "a": (4, 44), "b": (30, 40), "c": (70, 0)}), [])
+
+    def test_a_slow_capacity_read_counts_as_a_slow_probe(self):
+        e, db, _, _ = make_engine()
+        self.addCleanup(db.close)
+        add_machine(db, "box", slots=1)
+        clock, real, seen = [NOW], e._worker_executor, []
+        e.now = lambda: clock[0]
+
+        def executor(*args, **kwargs):
+            ex = real(*args, **kwargs)
+            capacity = ex.capacity
+
+            def sample():
+                clock[0] += 20
+                return capacity()
+            ex.capacity = sample
+            return ex
+        e._worker_executor = executor
+        e._keep_fresh = lambda run: seen.append(run(None, None))
+        e.reconcile_machines()
+        self.assertEqual(seen, [{"box": (20, NOW)}])
 
     def test_nothing_starts_after_the_second_rounds_deadline(self):
         e, db, gh, _ = make_engine()
