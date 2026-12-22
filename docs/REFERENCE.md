@@ -375,11 +375,13 @@ See [rollback](guides/rollback-and-drain.md#roll-back-a-repository) for restorin
    ledger saw at least half of the real usage, and the usage alert says so. Accounts whose owners won't do the read-only
    sign-in can use `usage_mode = estimate`: routing uses the ledger plus a safety margin (25% by default) and never calls the
    billing endpoint. The ledger also reports minutes that ran on the pool and the hosted cost they avoided.
-3. **Dispatcher** (every 15 s): for each queued job asking for `fleet`, ordered by a temporary boost (`prioritize`), then repo priority,
+3. **Dispatcher** (every 15 s, and about 5 s after a runner exits): poll repositories and probe workers, up to eight at a time, then for each queued job asking for `fleet`, ordered by a temporary boost (`prioritize`), then repo priority,
    then, within one priority, the repository with the fewest tracked runners at that point of the pass, oldest job first (so one
    repository's burst cannot hold every slot while another waits; `--max-slots` caps a repository outright), pick a compatible machine with a free
    slot and sufficient recent CPU/RAM headroom (always-on first), mint a just-in-time runner for that repo and start an ephemeral container there. Local machines use
    Docker directly. Remote workers use SSH over the tailnet or an explicitly configured address. cipool passes the JIT payload through stdin and discards bootstrap output.
+   The slot is free again once GitHub records the job as finished, the launch client has ended and the runtime no longer lists the runner. Without a
+   finished job, the slot stays reserved for the launch window (`spawn_grace_s` × 2), because the runtime may still create the runner.
 4. **Safety**: private repos only (enforced), fork-PR jobs never dispatched, containers run non-root with `no-new-privileges`, no host mounts,
    no privileged mode, dashboard bound to loopback, writes check the request origin and header. Remote operators use authenticated SSH forwarding
    or the optional tailnet sign-in proxy. Workers can be limited to chosen accounts or repositories, and extra runner labels cannot claim
