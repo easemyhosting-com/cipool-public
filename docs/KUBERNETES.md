@@ -422,8 +422,9 @@ Differences from the Docker path:
 On a full node, a runner pod can hold the CPU that another workload needs to start, including the controller after
 a restart. To make runners yield, add the opt-in component `deploy/kubernetes-worker/components/priority` to your
 worker overlay and set `priority_class = "cipool-runner"` in the worker table. The component creates a PriorityClass
-with value `-1`, below the `0` that pods without a class get, and `preemptionPolicy: Never`, so a waiting runner
-never evicts another pod.
+with value `-1` and `preemptionPolicy: Never`, so a waiting runner never evicts another pod. Pods without a class get
+priority `0`, unless the cluster has a PriorityClass with `globalDefault: true`; then they get its value. Check with
+`kubectl get priorityclass`, and if that value is `-1` or lower, use a runner class below it.
 
 - **An evicted runner's job fails.** Kubernetes may stop a running job to place a pod of higher priority. Leave the
   setting out if jobs matter more than the other workloads on the node.
