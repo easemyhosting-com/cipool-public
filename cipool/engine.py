@@ -157,35 +157,51 @@ def fair_order(jobs, active_by_repo):
                 del heads[repo]
 
 
-def run_parallel(fn, items, limit=PARALLEL_CALLS):
+def run_parallel(fn, items, on_result=None, limit=PARALLEL_CALLS):
     """Call fn on every item, at most `limit` at once. Returns (results in item order, CPU seconds helpers used).
 
-    Every item runs even if one raises; the first error is raised afterwards. Threads are daemons, so a call still
-    waiting on the network cannot hold up a controller that is stopping (ThreadPoolExecutor joins its threads at exit)."""
+    on_result(item, result) runs on the calling thread as soon as that item finishes. Every item runs even if one
+    raises; the first error is raised afterwards. Threads are daemons, so a call still waiting on the network cannot
+    hold up a controller that is stopping (ThreadPoolExecutor joins its threads at exit)."""
     items = list(items)
-    if len(items) < 2:
-        return [fn(item) for item in items], 0.0
     results, errors, cpu = [None] * len(items), [], []
-    todo = queue.SimpleQueue()
+    todo, done = queue.SimpleQueue(), queue.SimpleQueue()
     for index in range(len(items)):
         todo.put(index)
 
     def work():
-        try:
-            while True:
+        while True:
+            try:
                 index = todo.get_nowait()
-                try:
-                    results[index] = fn(items[index])
-                except Exception as error:
-                    errors.append(error)
-        except queue.Empty:
-            pass
-        finally:
-            cpu.append(time.thread_time())
+            except queue.Empty:
+                cpu.append(time.thread_time())
+                return
+            try:
+                done.put((index, fn(items[index]), None))
+            except Exception as error:
+                done.put((index, None, error))
 
-    threads = [threading.Thread(target=work, daemon=True, name="cipool-poll") for _ in range(min(limit, len(items)))]
-    for thread in threads:
-        thread.start()
+    threads = []
+    if len(items) > 1:
+        threads = [threading.Thread(target=work, daemon=True, name="cipool-poll")
+                   for _ in range(min(limit, len(items)))]
+        for thread in threads:
+            thread.start()
+    for index, item in enumerate(items):
+        if threads:
+            index, result, error = done.get()
+            item = items[index]
+        else:
+            result, error = fn(item), None
+        if error is not None:
+            errors.append(error)
+            continue
+        results[index] = result
+        if on_result is not None:
+            try:
+                on_result(item, result)
+            except Exception as failed:
+                errors.append(failed)
     for thread in threads:
         thread.join()
     if errors:
@@ -593,8 +609,8 @@ class Engine:
                             deadline_at=COALESCE(deadline_at,?) WHERE name=? AND repo=?""",
                           (started, deadline, j["runner_name"], repo))
 
-    def _parallel(self, fn, items):
-        results, cpu = run_parallel(fn, items)
+    def _parallel(self, fn, items, on_result=None):
+        results, cpu = run_parallel(fn, items, on_result)
         self.helper_cpu_s += cpu
         return results
 
@@ -669,22 +685,39 @@ class Engine:
         return executor
 
     def reconcile_machines(self):
-        """Probe workers at the same time, so one that is slow or down does not delay the others, then record each."""
+        """Probe workers at the same time and record each as it answers, so a slow one does not delay the others.
+
+        The pass still ends with its slowest probe. When that took long enough for the other readings to be nearly too
+        old for dispatch, the workers that answered quickly are probed once more."""
+        started = self.now()
+        margin = max(30, self.cfg["loop_interval_s"] * 3) / 3
+        quick = self._reconcile_pass()
+        if self.now() - started > margin:
+            self._reconcile_pass(only={name for name, answered in quick.items() if answered - started <= margin})
+
+    def _reconcile_pass(self, only=None):
+        """Probe and record the workers (those named in `only`, when given). Returns when each good probe answered."""
         # Health settings are read once per pass, so a change applies on the next pass without a restart.
         table = health.stored(self.db)
-        machines, due = [], []
+        due, answered = [], {}
         for m in self.db.q("""SELECT * FROM machines m WHERE enabled=1 OR EXISTS (
                 SELECT 1 FROM runners r WHERE r.machine=m.name AND r.state!='gone')"""):
+            if only is not None and m["name"] not in only:
+                continue
             settings = health.values(self.cfg, table, health.parse_override(m["health_override"]))
             static = m["kind"] in ("static-ssh", "manual", kubernetes.KIND)
             reachable = self._machine_in_inventory(m) if static else m["online"]
             if not reachable or m["backoff_until"] > self.now():
                 self._heartbeat(m["name"], settings, False, "offline" if not reachable else "backoff")
                 continue
-            machines.append((m, settings, static, m["container_runtime"]))
-            due.append(m)
-        for (m, settings, static, previous_runtime), probe in zip(machines, self._parallel(self._probe_worker, due)):
-            self._record_probe(m, settings, static, previous_runtime, probe)
+            due.append((m, settings, static, m["container_runtime"]))
+
+        def record(item, probe):
+            self._record_probe(*item, probe)
+            if not probe["failure"]:
+                answered[item[0]["name"]] = probe["checked_at"]
+        self._parallel(lambda item: self._probe_worker(item[0]), due, record)
+        return answered
 
     def _probe_worker(self, m):
         """Read one worker's runtime, runners and capacity. Returns the readings, or {"failure": reason}."""
@@ -898,7 +931,9 @@ class Engine:
         covered = {}
         for r in self.db.q("""SELECT r.*, m.allowed FROM runners r JOIN machines m ON m.name=r.machine
                 WHERE (r.state='starting' OR (r.state='idle' AND r.seen_at IS NOT NULL))
-                  AND m.enabled=1 AND m.online=1 AND m.backoff_until<=?""", (self.now(),)):
+                  AND m.enabled=1 AND m.online=1 AND m.backoff_until<=?
+                  AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.runner_name=r.name AND j.repo=r.repo
+                                  AND j.status='completed')""", (self.now(),)):
             if machine_allows(r, r["repo"]):
                 covered.setdefault(r["repo"], []).append(r)
         # A failed or ambiguous launch remains reserved across workers until reap confirms its state. A runner that
@@ -1145,7 +1180,10 @@ class Engine:
         if not apply:
             return
         queued_repos = {j["repo"] for j in self.demand()}
-        rows = self.db.q("""SELECT r.*, m.allowed, m.enabled AS worker_enabled FROM runners r LEFT JOIN machines m ON m.name=r.machine
+        rows = self.db.q("""SELECT r.*, m.allowed, m.enabled AS worker_enabled,
+                                   EXISTS(SELECT 1 FROM jobs j WHERE j.runner_name=r.name AND j.repo=r.repo
+                                          AND j.status='completed' AND j.started_at IS NOT NULL) AS finished
+                            FROM runners r LEFT JOIN machines m ON m.name=r.machine
                             WHERE r.state IN ('starting','idle','busy','stopping')""")
         for r in rows:
             if can_apply is not None and not can_apply():
@@ -1158,7 +1196,10 @@ class Engine:
             # and preserves a runner that picked up a job since reconciliation.
             revoked = (r["state"] in ("starting", "idle") and
                        (r["worker_enabled"] == 0 or (r["allowed"] is not None and not machine_allows(r, r["repo"]))))
-            if r["state"] != "stopping" and not (expired or never_seen or idle_out or revoked):
+            # A job can start and end between two polls, so its runner is never seen online. Once its client has ended
+            # too, the runner is over: do not wait for the never-seen limit.
+            finished = bool(r["finished"]) and not launch_pending(r["name"])
+            if r["state"] != "stopping" and not (expired or never_seen or idle_out or revoked or finished):
                 continue
             m = self.db.one("SELECT * FROM machines WHERE name=?", (r["machine"],))
             if not m or not m["online"]:
@@ -1170,7 +1211,7 @@ class Engine:
                 continue
             try:
                 cleaned = self._cleanup_runner(r, m, force=expired, can_apply=can_apply,
-                                               reconcile_runtime=r["state"] == "stopping")
+                                               reconcile_runtime=r["state"] == "stopping" or finished)
                 if cleaned:
                     # Confirmed removal clears the alert even when the job finished before access returned.
                     self.db.resolve_alert("job-deadline", r["name"])

@@ -60,6 +60,25 @@ class SlotReuse(unittest.TestCase):
         self.assertEqual(self.state(), "gone")
         self.assertEqual(self.db.one("SELECT COUNT(*) n FROM runners WHERE state='starting'")["n"], 1)
 
+    def test_a_job_that_ended_between_polls_frees_its_slot(self):
+        """No tick sees the runner online, and the runner is younger than every grace period."""
+        run, job = self.gh.runs_["alice/app"][0], self.gh.jobs_[1][0]
+        run["status"] = job["status"] = "completed"
+        job.update(runner_name=self.name, started_at=iso(NOW + 2), completed_at=iso(NOW + 8))
+        self.sh.containers.clear()
+        queue_job(self.gh, "alice/app", 2, created=NOW + 5)
+        self.at(15)
+        _mark_pending(self.name, 1)
+        try:
+            self.e.tick()
+            self.assertEqual(self.state(), "starting")
+            self.assertEqual([p["action"] for p in self.e.last_plan], ["wait"])  # it cannot take the next job either
+        finally:
+            _mark_pending(self.name, -1)
+        self.e.tick()
+        self.assertEqual(self.state(), "gone")
+        self.assertEqual([p["action"] for p in self.e.last_plan], ["spawn"])
+
     def test_the_slot_stays_reserved_until_github_records_the_end(self):
         self.run_job(finished=False)
         self.e.tick()
@@ -161,6 +180,55 @@ class Concurrency(unittest.TestCase):
         rows = {r["name"]: r for r in db.q("SELECT * FROM machines")}
         self.assertEqual([rows[n]["fail_count"] for n in "abc"], [0, 1, 0])
         self.assertEqual([rows[n]["probe_checked_at"] for n in "abc"], [NOW, 0, NOW])
+
+
+    def test_results_are_handled_as_they_arrive(self):
+        first_recorded, order = threading.Event(), []
+
+        def call(name):
+            if name == "slow":
+                self.assertTrue(first_recorded.wait(10), "the quick result waited for the slow call")
+            return name
+
+        def record(item, result):
+            order.append(result)
+            first_recorded.set()
+        run_parallel(call, ["slow", "quick"], record)
+        self.assertEqual(order, ["quick", "slow"])
+
+    def test_a_probe_past_the_freshness_limit_does_not_stop_dispatch_to_other_workers(self):
+        e, db, gh, _ = make_engine()
+        self.addCleanup(db.close)
+        add_repo(db, "alice/app")
+        add_machine(db, "quick", slots=1)
+        add_machine(db, "slow", slots=1)
+        queue_job(gh, "alice/app", 1)
+        clock, quick_done, real = [NOW], threading.Event(), e._worker_executor
+        e.now = lambda: clock[0]
+        probes = []
+
+        def executor(machine, *args, **kwargs):
+            ex = real(machine, *args, **kwargs)
+            ping, capacity = ex.ping, ex.capacity
+
+            def probe():
+                probes.append(machine["name"])
+                if machine["name"] == "slow":
+                    self.assertTrue(quick_done.wait(10))
+                    clock[0] = NOW + 90
+                    raise TimeoutError
+                return ping()
+
+            def sample():
+                quick_done.set()
+                return capacity()
+            ex.ping, ex.capacity = probe, sample
+            return ex
+        e._worker_executor = executor
+        e.collect()
+        e.reconcile_machines()
+        self.assertCountEqual(probes, ["quick", "slow", "quick"])
+        self.assertEqual([m["name"] for m in e._free_machines()], ["quick"])
 
 
 class EarlyTick(unittest.TestCase):
