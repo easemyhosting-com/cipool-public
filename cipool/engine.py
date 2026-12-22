@@ -351,8 +351,21 @@ class Engine:
         if clear_client:
             self.db.x("UPDATE runners SET launch_client_pid=NULL WHERE name=? AND machine=?", (runner, machine))
 
+    def _job_completed(self, name):
+        """True when GitHub reported a job that ran on runner `name` as completed.
+
+        That ends the launch: the runner was created, and a one-job runner takes no second job. It does not prove
+        that its container is gone or that its launch client has exited; callers still check both."""
+        return self.db.one("""SELECT 1 FROM runners r JOIN jobs j ON j.repo=r.repo AND j.runner_name=r.name
+                              WHERE r.name=? AND j.status='completed'""", (name,)) is not None
+
     def _launch_settling(self, name):
-        """Seconds left in the durable launch window, or 0. Readable from any process."""
+        """Seconds left in the durable launch window, or 0. Readable from any process.
+
+        The window guards against a create still in flight. A runner whose job has completed was already created, so
+        its window no longer holds the slot."""
+        if self._job_completed(name):
+            return 0
         row = self.db.one("SELECT launch_until FROM runners WHERE name=?", (name,))
         until = row["launch_until"] if row else None
         return max(0, until - self.now()) if until is not None else 0
@@ -683,8 +696,11 @@ class Engine:
                 elif known[name]["state"] == "gone":
                     self.db.x("UPDATE runners SET state='orphan' WHERE name=?", (name,))
             for name, r in known.items():
+                if name in present or r["state"] == "gone":
+                    continue
+                # A short job can finish before any poll sees its runner online, which leaves the row 'starting'.
                 grace = self.cfg["spawn_grace_s"] * 2 if r["state"] == "starting" else 20
-                if name in present or r["state"] == "gone" or self.now() - r["spawned_at"] <= grace:
+                if self.now() - r["spawned_at"] <= grace and not self._job_completed(name):
                     continue
                 next_state = "gone" if r["state"] == "orphan" else "stopping"
                 self.db.x("UPDATE runners SET state=? WHERE name=?", (next_state, name))
