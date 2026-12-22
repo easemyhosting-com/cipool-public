@@ -129,6 +129,12 @@ def clean_labels(labels):
     return json.dumps([label for label in out if label])
 
 
+def labels_settled(stored):
+    """True if the stored labels are certainly all the job had, so fetching it again cannot tell more."""
+    labels = json.loads(stored or "[]")
+    return 0 < len(labels) < MAX_LABELS and all(len(label) < MAX_LABEL for label in labels)
+
+
 def billable_minutes(started_at, completed_at):
     """GitHub bills each job in whole minutes, rounded up. Missing or negative durations bill nothing."""
     if started_at is None or completed_at is None or completed_at <= started_at:
@@ -374,10 +380,9 @@ class Ledger:
                 yield from self._scan_window(owner, repo, start, end)
                 continue
             frozen_through = frozen.windows.get(repo)
-            if repo not in frozen.unknown_rechecked and frozen_through is not None and self.db.one(
-                """SELECT 1 FROM usage_jobs WHERE owner=? AND repo=? AND completed_at>=?
-                   AND kind='unknown' AND minutes>0 AND COALESCE(labels,'[]')='[]' LIMIT 1""",
-                (owner, repo, month_start(end))
+            if repo not in frozen.unknown_rechecked and frozen_through is not None and self._unsettled(self.db.q(
+                """SELECT DISTINCT labels FROM usage_jobs WHERE owner=? AND repo=? AND completed_at>=?
+                   AND kind='unknown' AND minutes>0""", (owner, repo, month_start(end)))
             ):
                 # Older collectors could freeze a range containing jobs they had not classified.
                 frozen.windows.pop(repo)
@@ -432,12 +437,17 @@ class Ledger:
     def _jobs_need_backfill(self, owner, repo, run_id):
         """Fetch older records again within the current billing month and the usual request budget.
 
-        An unknown job with stored labels is not fetched: a finished job's labels do not change (see _reclassify).
+        An unknown job with settled labels is not fetched: a finished job's labels do not change (see _reclassify).
         """
-        return self.db.one("""SELECT 1 FROM usage_jobs WHERE owner=? AND repo=? AND run_id=? AND completed_at>=?
-                              AND (workflow IS NULL OR timing_runner IS NULL OR (kind='unknown' AND minutes>0
-                                AND COALESCE(labels,'[]')='[]'))
-                              LIMIT 1""", (owner, repo, run_id, month_start(self.now()))) is not None
+        rows = self.db.q("""SELECT DISTINCT workflow IS NULL OR timing_runner IS NULL AS missing, labels FROM usage_jobs
+                            WHERE owner=? AND repo=? AND run_id=? AND completed_at>=?
+                              AND (workflow IS NULL OR timing_runner IS NULL OR (kind='unknown' AND minutes>0))""",
+                         (owner, repo, run_id, month_start(self.now())))
+        return any(row["missing"] for row in rows) or self._unsettled(rows)
+
+    @staticmethod
+    def _unsettled(rows):
+        return any(not labels_settled(row["labels"]) for row in rows)
 
     @staticmethod
     def _pages(path, key, limit=None):
@@ -514,7 +524,8 @@ class Ledger:
                 stored = self.db.one("SELECT kind, minutes, completed_at, labels FROM usage_jobs WHERE job_id=?", (job["id"],))
                 this_month = stored["completed_at"] is None or stored["completed_at"] >= month_start(self.now())
                 unidentified |= (kind == "unknown" and stored["kind"] == "unknown" and stored["minutes"] > 0
-                                 and stored["labels"] == "[]" and this_month)
+                                 and this_month
+                                 and not (job.get("runner_name") and labels_settled(stored["labels"])))
                 if executed and not stored["minutes"] and this_month:
                     self._uncertain.add(owner)  # its duration is unknown, so this scan cannot vouch for the total
         complete = run["status"] == "completed" and not unidentified and not incomplete
