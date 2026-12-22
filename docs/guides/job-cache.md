@@ -70,5 +70,5 @@ eviction and any storage charges. Review usage in **Actions → Caches** and rem
 
 Run two compatible trusted builds on fresh workers within the reuse window. Check the cache action's
 post-job save on the first and restore on the second. A third build two UTC dates later should miss and save. Compare total job time including transfers.
-Verify a changed lockfile restores the older entry and still installs, and keep the profile only if it saves time. No build or test is
+After a lockfile change, verify that `npm`, `pnpm` and `go` restore the older entry, that `pip` and `next` miss, and that the job still succeeds. Keep the profile only if it saves time. No build or test is
 skipped on a hit. The first cold Next.js build can still print a missing-cache warning.
