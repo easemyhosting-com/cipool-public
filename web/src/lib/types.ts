@@ -179,6 +179,13 @@ export const MachineSchema = z.object({
   // Tailscale tags of a discovered peer. `tagged` is false only for a peer without a configured worker tag.
   tags: z.array(z.string()).default([]),
   tagged: z.boolean().default(true),
+  reserve_cpus: z.string().default(""),
+  reserve_memory: z.string().default(""),
+  // What placement sees after this worker's reserve, for a sampled worker with placement on; null otherwise.
+  fit: z.object({
+    cpu_free: z.number(), memory_free_mib: z.number(), cpu_needed: z.number(), memory_needed_mib: z.number(),
+    reserve_cpus: z.number(), reserve_memory_mib: z.number(), fits: z.boolean(),
+  }).nullish().transform((v) => v ?? null),
   ever_enabled: flag.default(0),
   connection: ConnectionPayloadSchema.nullish().transform((v) => v ?? null),
   runners: z.array(RunnerSchema).default([]),
@@ -343,6 +350,9 @@ export const FleetStateSchema = z.object({
   health: z.object({ ok: z.boolean().default(false), loops: z.record(z.string(), LoopSchema).default({}) }).default({ ok: false, loops: {} }),
   controller: ControllerStatsSchema.nullish().transform((v) => v ?? null),
   placement_enabled: z.boolean().default(false),
+  placement: z.object({
+    cpus_per_runner: z.number(), memory_mib_per_runner: z.number(), reserve_cpus: z.number(), reserve_memory_mib: z.number(),
+  }).nullish().transform((v) => v ?? null),
   usage_ledger_enabled: z.boolean().default(false),
   main_account: text,
   auth: AuthSchema.default({ configured: false, slug: "", owners: {}, billing_setup: {} }),

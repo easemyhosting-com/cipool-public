@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlsplit
 from .appauth import DashboardOnboarding
 from .machines import parse_allow_list, parse_extra_labels, valid_ssh_user
 from .router import FENCED, MANUAL_RESTORE, _atomic, record_manual_recovery
-from . import access, live, setup_status, telemetry
+from . import access, capacity, live, setup_status, telemetry
 from .github import GHError
 
 WEB_DIST = os.path.join(os.path.dirname(__file__), "web_dist")
@@ -138,6 +138,8 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=No
             "slots": (0, 32), "class": ("always_on", "opportunistic"),
             "ssh_user": valid_ssh_user, "extra_labels": _normalized(parse_extra_labels),
             "allowed": _normalized(parse_allow_list),
+            "reserve_cpus": _normalized(lambda v: [capacity.parse_reserve(v, "cpu")]),
+            "reserve_memory": _normalized(lambda v: [capacity.parse_reserve(v, "memory")]),
         }),
         "owner": ("owners", "login", {
             "allowance_minutes": (0, 1000000), "reserve_minutes": (0, 1000000),

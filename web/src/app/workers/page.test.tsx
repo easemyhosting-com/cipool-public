@@ -43,7 +43,7 @@ describe("Workers page", () => {
     expect(within(device).getByText(/add the tag in Tailscale/)).toBeInTheDocument();
     expect(within(device).getByRole("link", { name: "How to tag a worker" })).toHaveAttribute("href", expect.stringContaining("tailscale.md#"));
     expect(within(device).queryByRole("button")).not.toBeInTheDocument();
-    expect(within(device).queryByText("Edit slots, class and allow-list")).not.toBeInTheDocument();
+    expect(within(device).queryByText("Worker settings")).not.toBeInTheDocument();
   });
 
   it("keeps a device that lost its tag listed with its runners until they exit", async () => {
@@ -113,7 +113,7 @@ describe("Workers page", () => {
     expect(within(cluster).getByText("Not measured · the cluster schedules pods")).toBeInTheDocument();
     expect(within(cluster).getByText("One pod per job")).toBeInTheDocument();
     expect(within(cluster).getByText(/^Linux/)).toBeInTheDocument();
-    expect(within(cluster).queryByText("Edit slots, class and allow-list")).not.toBeInTheDocument();
+    expect(within(cluster).queryByText("Worker settings")).not.toBeInTheDocument();
     expect(within(cluster).getByText(/come from/)).toHaveTextContent("[kubernetes_workers.spare]");
   });
 
@@ -188,7 +188,7 @@ describe("Workers page", () => {
   it("saves only the settings that changed", async () => {
     render(<WorkersPage />);
     const builder = await row("builder");
-    await userEvent.click(within(builder).getByText("Edit slots, class and allow-list"));
+    await userEvent.click(within(builder).getByText("Worker settings"));
     const save = within(builder).getByRole("button", { name: "Save settings" });
     expect(save).toBeDisabled();
     const slots = within(builder).getByLabelText(/Total slots/);
@@ -205,6 +205,35 @@ describe("Workers page", () => {
     await userEvent.click(save);
     await waitFor(() => expect(posts).toHaveLength(1));
     expect(posts[0]!.body).toEqual({ name: "builder", slots: 3, class: "opportunistic", allowed: "alice, bob/worker", ssh_user: "ci" });
+  });
+
+  it("explains when a worker has no room for a runner", async () => {
+    withMachine("builder", {
+      enabled: 1,
+      fit: { cpu_free: 1.1, memory_free_mib: 1739, cpu_needed: 1, memory_needed_mib: 3072, reserve_cpus: 0.25, reserve_memory_mib: 1024, fits: false },
+    });
+    render(<WorkersPage />);
+    const builder = await row("builder");
+    expect(within(builder).getByText(/Not enough room for a runner/)).toHaveTextContent(
+      "1.7 GiB memory free after a 1.0 GiB reserve; a runner needs 3.0 GiB");
+    expect(within(builder).getByText(/Not enough room for a runner/)).not.toHaveTextContent("CPU free");
+  });
+
+  it("saves a per-worker reserve as a number or a percentage and refuses anything else", async () => {
+    render(<WorkersPage />);
+    const builder = await row("builder");
+    await userEvent.click(within(builder).getByText("Worker settings"));
+    const save = within(builder).getByRole("button", { name: "Save settings" });
+    const memory = within(builder).getByLabelText(/^Keep memory free/);
+    await userEvent.type(memory, "2 GiB");
+    expect(within(builder).getByRole("alert")).toHaveTextContent("percentage up to 90%");
+    expect(save).toBeDisabled();
+    await userEvent.clear(memory);
+    await userEvent.type(memory, "20%");
+    await userEvent.type(within(builder).getByLabelText(/^Keep CPU free/), "0.5");
+    await userEvent.click(save);
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]!.body).toEqual({ name: "builder", reserve_cpus: "0.5", reserve_memory: "20%" });
   });
 
   it("shows the controller's reason when a change is rejected", async () => {

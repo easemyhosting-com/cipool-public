@@ -14,7 +14,7 @@ export const machine = (over: Partial<Machine> = {}): Machine => ({
   name: "box", node_id: "", class: "always_on", enabled: 1, slots: 4, online: 1, busy: 1, waiting: 1, backoff_until: 0,
   cpu_cores: 8, cpu_load: 2.5, ram_available_mib: 6144, capacity_checked_at: 1000, kind: "manual", ssh_user: "cipool",
   os: "linux", arch: "x64", allowed: "", docker_mode: "rootless", container_runtime: "", detail: "", last_seen: 1000, probe_checked_at: 1000,
-  in_inventory: true, tags: [], tagged: true, ever_enabled: 1, connection: null, runners: [], heartbeat: null, failed_probes_1h: 0, silent: false, stuck_runners: [], health_override: "", backend: null,
+  in_inventory: true, tags: [], tagged: true, reserve_cpus: "", reserve_memory: "", fit: null, ever_enabled: 1, connection: null, runners: [], heartbeat: null, failed_probes_1h: 0, silent: false, stuck_runners: [], health_override: "", backend: null,
   ...over,
 });
 

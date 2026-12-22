@@ -213,6 +213,8 @@ def cmd_machine(e, a):
     if a.ssh_user is not None: d["ssh_user"] = a.ssh_user
     if a.labels is not None: d["extra_labels"] = a.labels
     if a.allow is not None: d["allowed"] = a.allow
+    if getattr(a, "reserve_cpus", None) is not None: d["reserve_cpus"] = a.reserve_cpus
+    if getattr(a, "reserve_memory", None) is not None: d["reserve_memory"] = a.reserve_memory
     if getattr(a, "container_engine", None):
         if len(d) != 1:
             sys.exit("Set the container engine separately from other worker changes.")
@@ -693,6 +695,10 @@ def main(argv=None):
     m.add_argument("--enable", action="store_true"); m.add_argument("--disable", action="store_true")
     m.add_argument("--slots", type=int); m.add_argument("--class", dest="cls", choices=["always_on", "opportunistic"])
     m.add_argument("--ssh-user"); m.add_argument("--labels", help="extra runner labels, comma separated")
+    m.add_argument("--reserve-cpus", metavar="CPUS|N%",
+                   help="CPU this worker keeps free for its host, e.g. 0.5 or 25%%; empty uses [placement]")
+    m.add_argument("--reserve-memory", metavar="MIB|N%",
+                   help="memory this worker keeps free for its host, e.g. 2048 or 20%%; empty uses [placement]")
     m.add_argument("--allow", metavar="LIST",
                    help="accounts (OWNER) or repositories (OWNER/REPO) this worker may run, comma separated; '' allows all")
     m.add_argument("--container-engine", choices=("docker", "podman"),

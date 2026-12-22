@@ -258,7 +258,7 @@ Guides: [Linux worker](guides/linux-worker.md), [macOS worker](guides/macos-work
    - Enable it when SSH reachability, login and container runtime access all pass.
    - For a discovered peer, open **Choose a Tailscale peer** in Get started or **Workers → Add worker**.
      Use **Refresh inventory** if needed. The list updates after the controller reports its inventory.
-     Choose a peer and select **Configure** to open its Workers row. Under **Edit slots, class and allow-list**,
+     Choose a peer and select **Configure** to open its Workers row. Under **Worker settings**,
      set the login and slots, then run **Check connection**. Enable the worker separately after every check passes.
      In the CLI, use `cip machine NAME --ssh-user cipool --slots 1` before the connection check.
 5. Optionally limit the worker to some accounts or repositories: **Machine settings → Only run**, or
