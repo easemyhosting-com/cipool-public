@@ -63,6 +63,22 @@ export function allowList(allowed: string): string[] {
 }
 
 /** Worker health from the snapshot's heartbeat data, newest problem first. */
+const gib = (mib: number) => `${(Math.max(0, mib) / 1024).toFixed(1)} GiB`;
+
+/** Why placement will not start a runner on this worker now, from its latest sample; null when it fits or isn't sampled. */
+export function fitShortfall(m: Machine): string | null {
+  const f = m.fit;
+  if (!f || f.fits) return null;
+  const short: string[] = [];
+  if (f.memory_free_mib < f.memory_needed_mib) {
+    short.push(`${gib(f.memory_free_mib)} memory free after a ${gib(f.reserve_memory_mib)} reserve; a runner needs ${gib(f.memory_needed_mib)}`);
+  }
+  if (f.cpu_free < f.cpu_needed) {
+    short.push(`${Math.max(0, f.cpu_free).toFixed(2)} CPU free after a ${f.reserve_cpus.toFixed(2)} CPU reserve; a runner needs ${f.cpu_needed}`);
+  }
+  return short.length ? `Not enough room for a runner: ${short.join(", and ")}.` : null;
+}
+
 export function healthNotes(m: Machine, now: number): string[] {
   const notes: string[] = [];
   if (m.silent && m.enabled) notes.push("No successful heartbeat recently");

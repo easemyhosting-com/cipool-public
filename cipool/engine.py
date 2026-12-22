@@ -1888,6 +1888,14 @@ class Engine:
         for m in machines:
             m["in_inventory"] = self._machine_in_inventory(m)
             m["tagged"] = worker_tagged(m, self.worker_tags)
+            # What placement sees on a sampled worker: free CPU and memory after its reserve against one runner.
+            fresh = (m["capacity_checked_at"] is not None
+                     and now - m["capacity_checked_at"] <= max(30, self.cfg["loop_interval_s"] * 3))
+            counts = self.db.one("""SELECT COUNT(*) active,
+                        COALESCE(SUM(CASE WHEN state IN ('starting','idle') THEN 1 ELSE 0 END), 0) pending
+                        FROM runners WHERE machine=? AND state!='gone'""", (m["name"],))
+            m["fit"] = (capacity.fit(m | dict(counts), self.placement_budget)
+                        if self.placement_budget and measures_headroom(m) and fresh else None)
             m["tags"] = machine_tags(m)
             m["backend"] = backend_summary(m)  # replaces the stored config, which names kubeconfig paths
             m["connection"] = self.machine_connection(m)
@@ -1971,7 +1979,10 @@ class Engine:
             "recent": done, "plan": self.last_plan,
             "plan_checked_at": self.plan_checked_at,
             "freshness_s": max(30, self.cfg["loop_interval_s"] * 3),
-            "placement_enabled": self.placement_budget is not None, "fleet_labels": list(fleet),
+            "placement_enabled": self.placement_budget is not None,
+            "placement": None if self.placement_budget is None else dict(zip(
+                ("cpus_per_runner", "memory_mib_per_runner", "reserve_cpus", "reserve_memory_mib"),
+                self.placement_budget)), "fleet_labels": list(fleet),
             "usage_ledger_enabled": bool(usage_settings(self.cfg)["enabled"]),
             "decisions": self.db.q("SELECT * FROM decisions ORDER BY id DESC LIMIT 30"),
             "alerts": self.db.q("SELECT * FROM alerts ORDER BY resolved_at IS NOT NULL, id DESC LIMIT 30"),

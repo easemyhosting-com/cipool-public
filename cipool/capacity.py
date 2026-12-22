@@ -99,8 +99,75 @@ def limits(config):
     return cpu, ram, reserve_cpu, reserve_ram
 
 
+MAX_RESERVE_PERCENT = 90
+
+
+def parse_reserve(value, unit):
+    """A worker's reserve override as stored text: "" (use [placement]), a fixed amount, or a percentage of the machine.
+
+    unit "cpu" takes decimal CPUs (0-64); "memory" takes whole MiB (0-1048576). A percentage is 0-90 with a % suffix.
+    Returns the normalized text. Raises ValueError otherwise."""
+    text = value.strip().replace(" ", "")
+    if not text:
+        return ""
+    if text.endswith("%"):
+        try:
+            percent = float(text[:-1])
+        except ValueError:
+            raise ValueError("use a number or a percentage such as 25%") from None
+        if not math.isfinite(percent) or not 0 <= percent <= MAX_RESERVE_PERCENT:
+            raise ValueError(f"a percentage must be 0-{MAX_RESERVE_PERCENT}%")
+        return f"{percent:g}%"
+    if unit == "cpu":
+        try:
+            cpus = float(text)
+        except ValueError:
+            raise ValueError("use CPUs such as 0.5, or a percentage such as 25%") from None
+        if not math.isfinite(cpus) or not 0 <= cpus <= 64:
+            raise ValueError("CPUs must be 0-64")
+        return f"{cpus:g}"
+    if not (text.isascii() and text.isdigit()) or not 0 <= int(text) <= 1048576:
+        raise ValueError("use whole MiB such as 2048, or a percentage such as 25%")
+    return str(int(text))
+
+
+def machine_reserve(machine, budget):
+    """(reserve CPUs, reserve MiB) for this worker: its override when set, else [placement]'s. A percentage applies to
+    the latest sample's total; with no sample it falls back to [placement]."""
+    reserve_cpu, reserve_ram = budget[2], budget[3]
+    for key, total, unit in (("reserve_cpus", machine.get("cpu_cores"), "cpu"),
+                             ("reserve_memory", machine.get("ram_total_mib"), "memory")):
+        try:
+            text = parse_reserve(machine.get(key) or "", unit)
+        except ValueError:
+            continue  # invalid stored text keeps the safe global reserve
+        if not text:
+            continue
+        if text.endswith("%"):
+            if not total:
+                continue
+            amount = float(text[:-1]) / 100 * total
+        else:
+            amount = float(text)
+        if unit == "cpu":
+            reserve_cpu = amount
+        else:
+            reserve_ram = int(amount)
+    return reserve_cpu, reserve_ram
+
+
+def fit(machine, budget):
+    """What placement sees on this worker: free CPU and memory after its reserve, against one runner's needs."""
+    cpu_free, ram_free = headroom(machine, budget)
+    reserve_cpu, reserve_ram = machine_reserve(machine, budget)
+    return {"cpu_free": round(cpu_free, 2), "memory_free_mib": int(ram_free), "cpu_needed": budget[0],
+            "memory_needed_mib": budget[1], "reserve_cpus": round(reserve_cpu, 2), "reserve_memory_mib": reserve_ram,
+            "fits": cpu_free >= budget[0] and ram_free >= budget[1]}
+
+
 def headroom(machine, budget):
-    cpu, ram, reserve_cpu, reserve_ram = budget
+    cpu, ram = budget[0], budget[1]
+    reserve_cpu, reserve_ram = machine_reserve(machine, budget)
     active, pending = machine["active"], machine["pending"]
     # Existing busy jobs contribute to the observed load. Reserve future demand
     # from starting and idle runners, and cap total fleet commitments.

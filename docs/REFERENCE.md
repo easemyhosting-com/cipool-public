@@ -99,7 +99,7 @@ Everything in the dashboard is also in the CLI:
 |---|---|
 | `serve [--bind IP] [--port N] [--live]` | Run router, dispatcher and dashboard on an IPv4 loopback address. |
 | `discover` | Refresh accounts, repos, tailnet machines |
-| `machine NAME --enable --slots N --class always_on\|opportunistic --ssh-user U --labels a,b --allow OWNER,OWNER/REPO` | Pool machines; `--allow` limits a worker to those accounts or repositories (`''` allows all) |
+| `machine NAME --enable --slots N --class always_on\|opportunistic --ssh-user U --labels a,b --allow OWNER,OWNER/REPO --reserve-cpus CPUS\|N% --reserve-memory MIB\|N%` | Pool machines; `--allow` limits a worker to those accounts or repositories (`''` allows all). `--reserve-cpus` and `--reserve-memory` set what this worker keeps free for its host when placement is on: a fixed amount (`0.5`, `2048`) or a percentage of the machine (`25%`, at most 90%); `''` uses `[placement]` |
 | `repo OWNER/REPO --enable --priority 0-9 --max-slots N --verify-workflow\|--revoke-workflow` | Repos in the pool (9 is served first) |
 | `owner NAME --allowance N --reserve N --hysteresis N` | Billing per account (dashboard API also accepts `usage_mode`: `auto` or `estimate`) |
 | `router [--apply] [--owner X] [--repo Y]` | Preview routing, or reconcile a full repo name with `--apply` while in live mode |

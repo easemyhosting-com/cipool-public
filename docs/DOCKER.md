@@ -251,8 +251,13 @@ least `memory_mib_per_runner + reserve_memory_mib`. Kubernetes workers are not s
 also runs a controller, desktop tools or other services can be online and healthy yet never take a job. Queued jobs
 then show "No compatible worker has enough CPU and memory" on the dashboard's Queue page, and the Workers page shows
 the worker's available memory.
-Free memory on the host, or lower the reserve only if the host has none to spare elsewhere. Lowering
-`memory_mib_per_runner` also lowers every runner's memory cap, which large builds may not fit. Without placement, a
+When an enabled worker has no room, its Workers row says so: for example "Not enough room for a runner: 1.7 GiB memory
+free after a 1.0 GiB reserve; a runner needs 3.0 GiB". Free memory on the host, or lower what this worker keeps free.
+Under **Worker settings**, **Keep CPU free** and **Keep memory free** take a fixed amount (`0.5` CPUs, `2048` MiB) or a
+percentage of the machine (`25%`, at most 90%). Empty uses the `[placement]` reserve. The CLI equivalent is
+`cipool machine NAME --reserve-cpus 0.5 --reserve-memory 20%`. A percentage applies to the latest sample's total. The
+reserve protects the host's other services, so lower it only as far as they can spare. Lowering
+`memory_mib_per_runner` instead lowers every runner's memory cap, which large builds may not fit. Without placement, a
 busy host can run out of memory: the kernel then kills jobs, and GitHub reports the runner as having lost communication.
 
 ### Rootless Docker workers

@@ -7,7 +7,7 @@ import { Fact, FeedbackLine, INPUT, isValidNumber, ModeNote, NumberField, PAGE, 
 import { Banner, PageHeader } from "@/components/PageHeader";
 import { StatusPill } from "@/components/StatusPill";
 import { api, type MachineChanges } from "@/lib/api";
-import { allowList, dockerModeLabel, healthNotes, machineState, platformLabel, TAG_GUIDE, workerBackend } from "@/lib/operations";
+import { allowList, dockerModeLabel, fitShortfall, healthNotes, machineState, platformLabel, TAG_GUIDE, workerBackend } from "@/lib/operations";
 import { age, headroom } from "@/lib/overview";
 import { plural, workerConnection } from "@/lib/status";
 import type { FleetState, Machine } from "@/lib/types";
@@ -77,17 +77,32 @@ function UntaggedRow({ m, tags }: { m: Machine; tags: string[] }) {
   );
 }
 
-function Settings({ m, action }: { m: Machine; action: Action }) {
+const RESERVE = { cpu: /^(\d+(\.\d+)?)%?$/, memory: /^(\d+%?|\d+(\.\d+)?%)$/ };
+
+function reserveValid(value: string, unit: "cpu" | "memory"): boolean {
+  const v = value.replace(/\s/g, "");
+  if (!v) return true;
+  if (!RESERVE[unit].test(v)) return false;
+  const n = Number.parseFloat(v);
+  return v.endsWith("%") ? n <= 90 : unit === "cpu" ? n <= 64 : n <= 1048576;
+}
+
+function Settings({ m, action, placement }: { m: Machine; action: Action; placement: FleetState["placement"] }) {
   const [slots, setSlots] = useState(String(m.slots));
   const [cls, setCls] = useState(m.class);
   const [allowed, setAllowed] = useState(m.allowed);
   const [login, setLogin] = useState(m.ssh_user);
+  const [reserveCpus, setReserveCpus] = useState(m.reserve_cpus);
+  const [reserveMemory, setReserveMemory] = useState(m.reserve_memory);
   const changes: MachineChanges = {};
   if (slots !== String(m.slots)) changes.slots = Number(slots);
   if (cls !== m.class) changes.class = cls;
   if (allowed.trim() !== m.allowed) changes.allowed = allowed.trim();
   if (m.kind !== "local" && login.trim() !== m.ssh_user) changes.ssh_user = login.trim();
-  const valid = isValidNumber(slots, 0, 32);
+  if (reserveCpus.trim() !== m.reserve_cpus) changes.reserve_cpus = reserveCpus.trim();
+  if (reserveMemory.trim() !== m.reserve_memory) changes.reserve_memory = reserveMemory.trim();
+  const reservesValid = reserveValid(reserveCpus, "cpu") && reserveValid(reserveMemory, "memory");
+  const valid = isValidNumber(slots, 0, 32) && reservesValid;
   const dirty = Object.keys(changes).length > 0;
 
   return (
@@ -110,6 +125,24 @@ function Settings({ m, action }: { m: Machine; action: Action }) {
           maxLength={4000} spellCheck={false} autoComplete="off" className={INPUT} />
         <span className="text-[11px] text-slate">Accounts or owner/repo, comma separated. Empty runs all.</span>
       </label>
+      <label className="flex flex-col gap-1">
+        <span className="text-xs font-medium">Keep CPU free</span>
+        <input value={reserveCpus} onChange={(e) => setReserveCpus(e.target.value)} maxLength={8} spellCheck={false} autoComplete="off"
+          placeholder={placement ? `${placement.reserve_cpus} (default)` : "default"} aria-invalid={!reserveValid(reserveCpus, "cpu")} className={INPUT} />
+        <span className="text-[11px] text-slate">CPUs (0.5) or % of this machine (25%). Empty uses the default.</span>
+      </label>
+      <label className="flex flex-col gap-1">
+        <span className="text-xs font-medium">Keep memory free</span>
+        <input value={reserveMemory} onChange={(e) => setReserveMemory(e.target.value)} maxLength={8} spellCheck={false} autoComplete="off"
+          placeholder={placement ? `${placement.reserve_memory_mib} MiB (default)` : "default"} aria-invalid={!reserveValid(reserveMemory, "memory")} className={INPUT} />
+        <span className="text-[11px] text-slate">MiB (2048) or % of this machine (20%). Empty uses the default.</span>
+      </label>
+      <p className="text-[11px] text-slate sm:col-span-1 sm:self-center">
+        {placement
+          ? `Each runner needs ${placement.cpus_per_runner} CPU and ${placement.memory_mib_per_runner} MiB on top of what you keep free.`
+          : "Applies when placement is enabled in config.toml."}
+      </p>
+      {!reservesValid ? <p role="alert" className="text-[13px] text-warn sm:col-span-3">Use a number or a percentage up to 90%.</p> : null}
       {m.kind !== "local" ? (
         <label className="flex flex-col gap-1 sm:col-span-2">
           <span className="text-xs font-medium">Worker login</span>
@@ -130,6 +163,7 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
   const focusLinkedWorker = useLinkedFocus(id);
   const status = machineState(m, state, state.placement_enabled);
   const notes = healthNotes(m, state.now);
+  const shortfall = m.enabled ? fitShortfall(m) : null;
   const allowedTo = allowList(m.allowed);
   const busy = action.pending !== null;
   const check = m.connection ? workerConnection(m.connection, m.kind, m.container_runtime) : null;
@@ -172,6 +206,12 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
         {m.ssh_user ? <Fact term="Login"><span className="font-mono">{m.ssh_user}</span></Fact> : null}
       </dl>
 
+      {shortfall ? (
+        <p className="rounded-lg bg-warn-wash px-3 py-2 text-[13px] text-warn">
+          <span className="font-semibold">{shortfall}</span> Jobs wait for other workers. Free resources on the host, or lower what this
+          worker keeps free under <span className="font-medium">Worker settings</span>.
+        </p>
+      ) : null}
       {notes.length ? (
         <ul className="flex flex-col gap-1 text-[13px] text-warn">
           {notes.map((n) => <li key={n}><span className="font-semibold">Attention:</span> {n}</li>)}
@@ -216,8 +256,8 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
         </p>
       ) : m.in_inventory ? (
         <details className="group">
-          <summary className="w-fit cursor-pointer rounded-md text-[13px] font-medium">Edit slots, class and allow-list</summary>
-          <Settings key={`${m.slots}|${m.class}|${m.allowed}|${m.ssh_user}`} m={m} action={action} />
+          <summary className="w-fit cursor-pointer rounded-md text-[13px] font-medium">Worker settings</summary>
+          <Settings key={`${m.slots}|${m.class}|${m.allowed}|${m.ssh_user}|${m.reserve_cpus}|${m.reserve_memory}`} m={m} action={action} placement={state.placement} />
         </details>
       ) : null}
     </li>

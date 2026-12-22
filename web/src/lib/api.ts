@@ -93,6 +93,10 @@ export interface MachineChanges {
   class?: "always_on" | "opportunistic";
   allowed?: string;
   ssh_user?: string;
+  /** "" uses [placement]; otherwise CPUs (e.g. "0.5") or a percentage of the machine ("25%"). */
+  reserve_cpus?: string;
+  /** "" uses [placement]; otherwise MiB (e.g. "2048") or a percentage of the machine ("20%"). */
+  reserve_memory?: string;
 }
 
 export interface RepoChanges {
