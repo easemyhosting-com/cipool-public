@@ -568,7 +568,7 @@ def make_handler(engine, web_root=WEB_DIST):
             if self.path == "/api/v1/collaborator-invitations":
                 return self._collaborator_invitation(d)
             routes = {"repo", "machine", "owner", "mode", "discover", "router", "alert-resolve", "priority",
-                      "check-machine", "add-worker", "github-app", "github-billing", "tailscale-connect",
+                      "check-machine", "remove-machine", "add-worker", "github-app", "github-billing", "tailscale-connect",
                       "repo-confirm-hosted", "routing-setting"}
             prefix, _, kind = self.path.rpartition("/")
             if self.path != "/api/v1/router-preview" and (prefix not in ("/api", "/api/v1") or kind not in routes):
@@ -639,6 +639,15 @@ def make_handler(engine, web_root=WEB_DIST):
                 if result is None:
                     return self._send(404, '{"error":"unknown machine"}')
                 return self._send(200, json.dumps({"connection": result}))
+            if kind == "remove-machine":
+                if set(d) != {"name"} or not isinstance(d["name"], str):
+                    return self._send(400, '{"error":"expected a worker name"}')
+                try:
+                    with engine.db.operation("mode"):
+                        engine.remove_worker(d["name"])
+                except ValueError as error:
+                    return self._send(409, json.dumps({"error": str(error)}))
+                return self._send(200, '{"ok":true}')
             if kind == "priority":
                 if type(d.get("id")) is not int or type(d.get("prioritized")) is not bool:
                     return self._send(400, '{"error":"expected a job id and priority state"}')

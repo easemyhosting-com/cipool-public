@@ -120,6 +120,8 @@ whose pods the cluster places), OS and architecture, `docker_mode` and `containe
 allow-list, runners, latest heartbeat, failed probes in the last hour and stuck runners; each repository's flags,
 `CI_RUNNER`, priority, `max_slots`, `expected_job_minutes` and `concurrent_jobs`; each account's `account_type`.
 `check-machine` returns `{"connection": {"status", "checked_at", "container_runtime"}}`. The runtime is empty until the check identifies it.
+`remove-machine` takes `{"name"}` and answers 409 with the reason when the worker is enabled, still has runners, or is
+named in the configuration.
 Routing confirmations in dry run say that the controller records the change without starting runners or
 writing routing variables. The separate, optional collaborator preview on Repositories explains that confirming
 the batch can write to GitHub even in dry run. If the final scope checks pass, GitHub may send a pending invitation

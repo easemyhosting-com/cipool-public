@@ -127,6 +127,12 @@ Everything in the dashboard is also in the CLI:
 Use `cipool machine NAME --container-engine docker|podman` to select the CLI on a disabled container worker after
 its active runners have left. See [worker runtime selection](DOCKER.md#choose-a-worker-runtime).
 
+Use `cipool machine NAME --remove` to forget a worker with its settings and heartbeats. The worker must be disabled with
+no active runners, and no longer named in `[ssh_hosts]`, `[kubernetes_workers]` or `[readiness]`; restart the controller
+after editing those sections. Finished runners stay in the history. A Tailscale device returns as a new, disabled worker
+while the tailnet still lists it. Nothing is changed on the worker itself. **Remove** on the
+Workers page does the same for a disabled worker.
+
 ### Collaborator invitations
 
 Set `main_account` in CIPool configuration. `cipool access list` shows eligible repository names.

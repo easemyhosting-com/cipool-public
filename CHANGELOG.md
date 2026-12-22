@@ -25,6 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- **Remove** on the Workers page and `cipool machine NAME --remove` forget a disabled worker that has no active runners and is no longer named in the configuration. Before, a worker could only be disabled.
 - `priority_class` for `[kubernetes_workers]` sets the `priorityClassName` of runner pods. With the opt-in component `deploy/kubernetes-worker/components/priority`, other workloads can evict runners on a full node, which fails the evicted job. The `k8s_admission` readiness check fails when the class does not exist. Unset by default; upgrading does not void a saved live approval.
 - `cipool status`, **Activity → Controller loops** and an hourly `cipool stats:` log line show the controller's own memory (current and peak), CPU use, threads and database size, plus each service loop's cycle wall-clock and CPU times (last, median, p95, max). New metrics: `cipool_loop_duration_seconds{loop}`, `cipool_loop_cpu_seconds{loop}`, `cipool_controller_peak_rss_bytes`, `cipool_controller_threads` and `cipool_controller_db_bytes`.
 - Per-worker placement reserve. **Worker settings** (formerly *Edit slots, class and allow-list*) and `cipool machine NAME --reserve-cpus/--reserve-memory` take a fixed amount or a percentage of the machine; empty keeps the `[placement]` reserve. An enabled worker without room for a runner shows why on its Workers row (free memory or CPU after its reserve, against what a runner needs). The state API adds `fit` per worker and `placement`.

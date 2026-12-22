@@ -14,7 +14,7 @@ from .appauth import make_tokens
 from .machines import (Executor, LaunchRefused, NAME_RE, StopUnconfirmed, NO_BOUND_MESSAGE, executor_for, launch_pending, pending_launch_names,
                        launch_client_pids, launch_client_alive, process_start, terminate_launch, TERMINATE_BOUND_S, while_client_running, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
                        tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run,
-                       machine_tags, validate_worker_tags, worker_tag_guard, worker_tagged)
+                       machine_tags, tailnet_peer, validate_worker_tags, worker_tag_guard, worker_tagged)
 from .router import Router, routing_settings, validate_routing_config, validate_routing_setting
 
 
@@ -2063,6 +2063,29 @@ class Engine:
         if machine["kind"] == kubernetes.KIND:
             return machine["name"] in self.kubernetes_workers
         return machine["kind"] != "static-ssh" or machine["name"] in self.ssh_hosts
+
+    def remove_worker(self, name):
+        """Forget a disabled worker with no runners. Raises ValueError with the reason when it must stay."""
+        machine = self.db.one("SELECT * FROM machines WHERE name=?", (name,))
+        if not machine:
+            raise ValueError("unknown machine")
+        section = {"static-ssh": "ssh_hosts", kubernetes.KIND: "kubernetes_workers"}.get(machine["kind"])
+        if section and self._machine_in_inventory(machine):
+            raise ValueError(f"Remove {name} from [{section}] in config.toml first, or it is registered again.")
+        listed = self.cfg.get("readiness")
+        listed = listed if isinstance(listed, dict) else {}
+        workers = listed.get("workers")
+        if name in [listed.get("worker"), *(workers if isinstance(workers, list) else [])]:
+            raise ValueError(f"Remove {name} from [readiness] in config.toml first; it is part of the live scope.")
+        # One statement: a concurrent enable or launch cannot land between the check and the delete.
+        if not self.db.x("""DELETE FROM machines WHERE name=? AND enabled=0
+                            AND NOT EXISTS (SELECT 1 FROM runners WHERE machine=? AND state!='gone')""", (name, name)):
+            raise ValueError("Disable the worker and wait for its runners to finish before removing it.")
+        self.db.x("DELETE FROM machine_heartbeats WHERE machine=?", (name,))
+        for kind in ("machine-down", "spawn-failed", "worker-silent", "unidentified-containers", "unidentified-pods"):
+            self.db.resolve_alert(kind, name)
+        self.connection_checks.pop(name, None)
+        return tailnet_peer(machine)
 
     def worker_bootstrap(self, system, source=None):
         """The script that prepares a worker's dedicated login. source=None picks the default key restriction."""
