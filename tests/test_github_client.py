@@ -1462,6 +1462,14 @@ class Helpers(unittest.TestCase):
         self.assertEqual(self.urls(), [("PATCH", "/repos/o/r/actions/variables/CI_RUNNER"),
                                        ("POST", "/repos/o/r/actions/variables")])
 
+    def test_job_by_id_must_be_the_job_asked_for(self):
+        gh = self.gh((200, {"id": 7, "status": "completed"}), (200, {"id": 8}), (200, []))
+        self.assertEqual(gh.job("o", "o/r", 7)["status"], "completed")
+        self.assertEqual(self.urls(), [("GET", "/repos/o/r/actions/jobs/7")])
+        for _ in range(2):
+            with self.assertRaises(GHError):
+                gh.job("o", "o/r", 7)
+
     def test_runs_and_jobs_use_etags(self):
         gh = self.gh((200, {"workflow_runs": [{"id": 1}]}, {"ETag": "r"}), (200, {"jobs": [{"id": 2}]}, {"ETag": "j"}))
         self.assertEqual(gh.runs("o", "o/r", "queued"), [{"id": 1}])
