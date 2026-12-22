@@ -61,7 +61,7 @@ Sibling branches cannot read each other's caches. Each repository and account wa
 A snapshot is reused on the UTC date it was saved and the next one, so for at most 48 hours. Restoring
 any snapshot does not save it again, so its contents cannot be carried forward. After a lockfile change, jobs
 keep downloading the changed packages until the window ends. The first job after the window saves a fresh one. The `matched-key` output shows which key restored, and `cache-hit`
-is true only for today's exact key. GitHub controls physical retention, quotas,
+is true only for today's exact key, false for any other restore and empty on a miss. GitHub controls physical retention, quotas,
 eviction and any storage charges. Review usage in **Actions → Caches** and remove obsolete
 `cipool-v1-` and `cipool-v2-` entries there. Removing the step stops reuse. No automated deletion runs.
 
