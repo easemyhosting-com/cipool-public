@@ -211,6 +211,15 @@ class KubernetesProfile(unittest.TestCase):
                 rows = k8s_rows(FakeKubectl(**kwargs))
                 self.assertEqual(rows["k8s_admission"]["status"], "unknown")
 
+    def test_missing_priority_class_fails_with_its_own_reason(self):
+        # Kubernetes resolves the class before other admission, so all three dry runs are refused with this text.
+        missing = res(1, err='Error from server (Forbidden): pods "x" is forbidden: no PriorityClass with name '
+                             'cipool-runner was found')
+        rows = k8s_rows(FakeKubectl(privileged=missing, token=missing, runner_pod=missing),
+                        row=machine(priority_class="cipool-runner"))
+        self.assertEqual(rows["k8s_admission"]["status"], "fail")
+        self.assertIn("priority_class", rows["k8s_admission"]["reason"])
+
     def test_grants_outside_the_runner_namespace_fail_access(self):
         for setup in ({"cluster": {"get secrets": "yes"}}, {"cluster": {"* *": "yes"}},
                       {"namespace_rules": {"kube-system": MINIMAL_RULES[2:] + [

@@ -378,6 +378,7 @@ A custom runner spec must meet every rule above, or its pods will be refused, in
    egress_gate = ["192.0.2.10:6443", "169.254.169.254:80"]  # optional (required for live): this worker's
                                                     # API server plus other prohibited endpoints; runners wait
                                                     # until every one is denied from inside the pod
+   priority_class = "cipool-runner"                 # optional: an existing PriorityClass for runner pods
    ```
 
    An invalid table stops the controller at start. The worker arrives disabled; enable it in the dashboard. The
@@ -415,6 +416,23 @@ Differences from the Docker path:
 - Size runner `limits.cpu` for the node: a runner pod that may use most of a small node's CPUs can starve the
   controller and the cluster's own components when they share that node. Give the controller a CPU request that
   reflects its share.
+
+### Runner priority
+
+On a full node, a runner pod can hold the CPU that another workload needs to start, including the controller after
+a restart. To make runners yield, add the opt-in component `deploy/kubernetes-worker/components/priority` to your
+worker overlay and set `priority_class = "cipool-runner"` in the worker table. The component creates a PriorityClass
+with value `-1`, below the `0` that pods without a class get, and `preemptionPolicy: Never`, so a waiting runner
+never evicts another pod.
+
+- **An evicted runner's job fails.** Kubernetes may stop a running job to place a pod of higher priority. Leave the
+  setting out if jobs matter more than the other workloads on the node.
+- You can name your own class. Give it a value below the workloads it should yield to. CIPool cannot read the value
+  with its pod-only credential; it refuses only `system-` names, which would put runners above everything else.
+- The class must exist first. Otherwise the API refuses every runner pod, and the readiness check `k8s_admission`
+  fails and says so.
+- Setting, changing or removing `priority_class` changes the worker's identity and voids a saved live approval, like
+  any other change to the table. Upgrading without setting it does not.
 
 ### Size a worker from observed jobs
 

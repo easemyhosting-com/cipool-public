@@ -98,3 +98,4 @@ cpus = ""                        # e.g. "2"
 # requests = { cpu = "1", memory = "2Gi" }
 # limits = { memory = "4Gi" }
 # scratch_medium = "memory"      # emptyDir backing under [runner] read_only_root: memory (default) or disk
+# priority_class = "cipool-runner"  # existing PriorityClass; a low one lets other pods evict runners (their jobs fail)

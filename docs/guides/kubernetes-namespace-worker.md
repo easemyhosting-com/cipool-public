@@ -64,7 +64,8 @@ need DNS and outbound HTTPS to GitHub. See [Kubernetes workers over Tailscale](t
    class = "opportunistic"                          # or always_on
    ```
 
-   Optional keys are `context`, `arch`, `requests`, `limits` and `scratch_medium`. An invalid table stops the
+   Optional keys are `context`, `arch`, `requests`, `limits`, `scratch_medium` and
+   `priority_class` ([runners that yield to other workloads](../KUBERNETES.md#runner-priority)). An invalid table stops the
    controller at start. Slots, class and arch come from this table, not the dashboard.
 
 4. **Check and enable.** The worker arrives switched off. On **Workers**, run **Check connection**; it reports
@@ -85,4 +86,5 @@ need DNS and outbound HTTPS to GitHub. See [Kubernetes workers over Tailscale](t
 | The controller refuses to start after a config change | `kubeconfig`, `in_cluster`, `context` or `namespace` changed while the worker has runners. Drain it and wait, or use a new worker name. |
 | Jobs cannot resolve `github.com` with the egress component | Your cluster DNS uses other labels or NodeLocal DNSCache. Change the DNS rule first. |
 | A pod is evicted mid-job | With `scratch_medium = "disk"`, a write past `sizeLimit` evicts the pod. Raise `tmpfs_size`. |
+| Another workload cannot start while runners fill the node | Runner pods have the same priority as other pods by default. Set `priority_class` ([runner priority](../KUBERNETES.md#runner-priority)). An evicted runner's job fails. |
 | A credential may have leaked | Use the **dedicated runner namespace recovery** in [KUBERNETES.md](../KUBERNETES.md#kubernetes-namespace-as-a-worker). This recovery deletes `cipool-runners` and restores the worker into a namespace with a new name, because a pod create already past admission could land in a namespace recreated under the old name, and it checks that no pods remain under the old name; use it only after confirming that namespace contains no controller, Tailscale component, or unrelated workloads. The controller and any shared `cipool` namespace identities have separate recovery steps. The previous request-timeout wait and repeated empty-pod listings are historical context, not a verified recovery gate. This recovery has not been verified on a cluster. |

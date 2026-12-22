@@ -1,0 +1,10 @@
+# Opt-in PriorityClass that makes runner pods yield to other workloads. See
+# docs/KUBERNETES.md#runner-priority. Not included by deploy/kubernetes-worker; add
+#   components:
+#     - components/priority
+# to your overlay, then set priority_class = "cipool-runner" on the worker. Applying it needs the right to create
+# cluster-wide PriorityClass objects.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - priorityclass.yaml
