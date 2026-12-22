@@ -69,6 +69,124 @@ class DetachedBackend:
         self.starts.append(name)
 
 
+class FinishedJobReleasesItsSlot(unittest.TestCase):
+    """SIMULATED: a one-job runner whose job GitHub reports completed has no launch left to wait for. Its slot is
+    released once its container is confirmed gone, not at the end of the launch window. Moving clock, whole ticks."""
+
+    def setUp(self):
+        self.e, self.db, self.g, self.sh = make_engine()
+        add_repo(self.db, "alice/app")
+        add_machine(self.db, "m1", slots=1)
+        self.e._sync_inventory = lambda: None  # tailnet discovery would mark the fixture worker offline
+        queue_job(self.g, "alice/app", 1)
+        self.tick(0)
+        self.name = self.runner()["name"]
+        self.assertIn(self.name, self.sh.containers)
+
+    def tick(self, seconds):
+        self.e.now = lambda: NOW + seconds
+        self.e.tick()
+
+    def runner(self):
+        return self.db.one("SELECT * FROM runners ORDER BY spawned_at, rowid LIMIT 1")
+
+    def online(self, busy=True):
+        self.g.runners_["alice/app"] = [{"id": 101, "name": self.name, "status": "online", "busy": busy}]
+
+    def job(self, status, runner=None, job_id=1):
+        stamp = lambda s: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW + s))
+        self.g.jobs_[job_id][0].update(status=status, runner_name=runner or self.name, started_at=stamp(5))
+        if status == "completed":
+            self.g.jobs_[job_id][0].update(conclusion="success", completed_at=stamp(31))
+        next(r for r in self.g.runs_["alice/app"] if r["id"] == job_id)["status"] = status
+
+    def finish(self, container_gone=True):
+        """The job completes; GitHub drops the one-job runner and its container exits."""
+        self.job("completed")
+        self.g.runners_["alice/app"] = []
+        if container_gone:
+            self.sh.containers.discard(self.name)
+
+    def test_slot_is_released_and_reused_in_the_tick_that_sees_the_job_completed(self):
+        self.online()
+        self.job("in_progress")
+        self.tick(15)
+        self.assertEqual(self.runner()["state"], "busy")
+        self.finish()
+        queue_job(self.g, "alice/app", 2)
+        self.tick(35)
+        self.assertEqual((self.runner()["state"], self.runner()["ended_at"]), ("gone", NOW + 35))
+        self.assertEqual(self.e.last_plan[0]["action"], "spawn", "the waiting job takes the freed slot")
+
+    def test_slot_is_released_when_the_runner_was_never_seen_online(self):
+        self.finish()
+        self.tick(35)
+        self.assertEqual((self.runner()["state"], self.runner()["ended_at"]), ("gone", NOW + 35))
+
+    def test_slot_is_held_while_the_container_exists(self):
+        for seen in (False, True):
+            with self.subTest(seen=seen):
+                self.setUp()
+                if seen:
+                    self.online()
+                    self.job("in_progress")
+                    self.tick(15)
+                self.finish(container_gone=False)
+                self.tick(35)
+                self.assertNotEqual(self.runner()["state"], "gone")
+                self.sh.containers.discard(self.name)
+                self.tick(50)
+                self.assertEqual(self.runner()["state"], "gone")
+
+    def test_slot_is_held_while_the_runtime_cannot_be_read(self):
+        self.finish()
+        with mock.patch("cipool.machines.LocalExecutor.list", side_effect=RuntimeError("unreadable")):
+            self.tick(35)
+        self.assertNotEqual(self.runner()["state"], "gone")
+
+    def test_slot_is_held_while_the_launch_client_is_attached(self):
+        from cipool import machines
+        self.finish()
+        with mock.patch.dict(machines._PENDING_LAUNCHES, {self.name: 1}):
+            self.tick(35)
+            self.assertNotEqual(self.runner()["state"], "gone")
+        self.tick(50)
+        self.assertEqual(self.runner()["state"], "gone")
+
+    def test_launch_window_still_holds_a_runner_without_a_completed_job(self):
+        """Absent container, but no proof that the launch is over: unassigned, still running, or another runner's job."""
+        def unassigned():
+            pass
+
+        def running():
+            self.job("in_progress")
+
+        def other_runner():
+            self.job("completed", runner="cipool-m1-other")
+        for case in (unassigned, running, other_runner):
+            for seen in (False, True):
+                with self.subTest(case=case.__name__, seen=seen):
+                    self.setUp()
+                    if seen:
+                        self.online(busy=False)
+                        self.tick(15)
+                        self.g.runners_["alice/app"] = []
+                    case()
+                    self.sh.containers.discard(self.name)
+                    self.tick(35)
+                    self.tick(230)
+                    self.assertNotEqual(self.runner()["state"], "gone")
+                    self.tick(260)
+                    self.assertEqual(self.runner()["state"], "gone")
+
+    def test_a_completed_job_of_the_same_runner_name_in_another_repository_does_not_count(self):
+        self.db.x("""INSERT INTO jobs(id,run_id,repo,status,runner_name,labels) VALUES(9,9,'bob/site','completed',?,'[]')""",
+                  (self.name,))
+        self.sh.containers.discard(self.name)
+        self.tick(35)
+        self.assertNotEqual(self.runner()["state"], "gone")
+
+
 class LaunchMarkers(unittest.TestCase):
     """SIMULATED: durable launch markers (F-E, F-F, F-I). Fake GitHub, fake shell, fixed clock."""
 

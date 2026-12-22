@@ -680,6 +680,40 @@ class EngineWiring(EngineCase):
         self.assertEqual({tuple(target) for target, _pending in deletes}, {("pod", POD)}, "every delete is by name")
         self.assertEqual([p["metadata"]["name"] for p in pods], [other])
 
+    def test_a_finished_short_job_frees_the_slot_once_its_pod_is_deleted(self):
+        """A Succeeded pod is left out of list(), but the slot stays reserved until its deletion is confirmed."""
+        from test_cipool import NOW
+        self.e.reconcile_machines()
+        self.e.collect()
+        self.e.dispatch(apply=True)
+        name = self.db.one("SELECT name FROM runners")["name"]
+        pods, delete_works = [pod(name, phase="Succeeded", **OURS)], []
+
+        def kubectl(cmd, input=None, timeout=60):
+            if "can-i" in cmd:
+                return res(0, "yes\n")
+            if "delete" in cmd:
+                if not delete_works:
+                    return res(1, err="connection refused")
+                pods[:] = [p for p in pods if p["metadata"]["name"] not in cmd]
+                return res(0)
+            if "get" in cmd and "name" in cmd:
+                return res(0, "".join("pod/" + p["metadata"]["name"] for p in pods))
+            if "get" in cmd:
+                return res(0, json.dumps({"items": pods}))
+            return res(0)
+        self.e.run = kubectl
+        self.gh_t.jobs_[1][0].update(status="completed", conclusion="success", runner_name=name)
+        self.gh_t.runs_["alice/app"][0]["status"] = "completed"
+        self.e.now = lambda: NOW + 35  # well inside the launch window
+        for works, state in ((False, "stopping"), (True, "gone")):
+            delete_works[:] = [True] if works else []
+            self.e.collect()
+            self.e.reconcile_machines()
+            self.e.reap(apply=True)
+            self.assertEqual(self.db.one("SELECT state FROM runners")["state"], state)
+        self.assertEqual(pods, [])
+
     def test_unreadable_pod_list_keeps_the_runner_reserved(self):
         self.e.reconcile_machines()
         self.e.collect()

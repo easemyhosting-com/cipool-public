@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- A runner that finished a short job no longer holds its worker slot until the launch window ends (`spawn_grace_s` × 2, 240 s by default). Once GitHub reports its job completed, the slot is released as soon as the launch client has exited and the runtime confirms the container or pod is gone. A runner with no completed job keeps the full window.
 - A restart no longer routes repositories to hosted runners. The router ran before the first tick had checked any worker, read every worker as offline, wrote the hosted value and raised `fleet-offline`. It now waits for the first worker check and otherwise holds existing routing for that cycle.
 - With `[placement]` enabled, the router no longer treats Kubernetes workers as offline for lack of a CPU and memory sample, which they never get. Only sampled (Docker) workers need a fresh reading.
 - A restart no longer leaves the controller in dry run when a listed worker is disabled, or when a Kubernetes worker is still running one of its own jobs. A disabled listed worker is skipped like a disabled listed repository. For an unchanged saved approval, a busy Kubernetes worker whose only blockers are `unknown` is held out of placement (`live-deferred-workers` alert) while live mode returns for the rest. While live, the service re-probes any enabled listed worker that is not yet placeable and adds it back once its own checks pass.
