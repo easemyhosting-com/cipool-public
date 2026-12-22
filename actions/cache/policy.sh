@@ -79,9 +79,10 @@ scope="cipool-v2-$GITHUB_REPOSITORY_ID-$RUNNER_OS-$RUNNER_ARCH-$PROFILE"
 key="$scope-$today-$toolchain-$digest"
 # Yesterday's exact entry comes first. Its full key leaves no shorter prefix to match.
 restore=("$scope-$yesterday-$toolchain-$digest")
-if [[ $PROFILE != next ]]; then
+if [[ $PROFILE == npm || $PROFILE == pnpm || $PROFILE == go ]]; then
     # Package stores are looked up by package version or content hash, so an entry saved for another lockfile still
-    # supplies the packages both share. Compiler data depends on the whole build: exact match only.
+    # supplies the packages both share. Exact match only for the others: pip also keeps wheels it built, which can
+    # depend on options in the requirements file, and compiler data depends on the whole build.
     restore+=("$scope-$today-$toolchain-" "$scope-$yesterday-$toolchain-")
 fi
 if (( ${#settings[@]} )); then printf '%s\n' "${settings[@]}" >> "$GITHUB_ENV"; fi

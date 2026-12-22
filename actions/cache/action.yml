@@ -25,7 +25,7 @@ runs:
         RUNNER_KIND: ${{ runner.environment }}
       run: bash "$GITHUB_ACTION_PATH/policy.sh"
     # A snapshot is reused on the UTC date it was saved and the next one, then never again (48 hours at most).
-    # Dependency profiles fall back to an entry from the same window saved for another lockfile. No restore is saved
+    # The npm, pnpm and go profiles fall back to an entry from the same window saved for another lockfile. No restore is saved
     # again, so contents cannot outlive that window.
     - name: Restore today's or yesterday's compatible entry
       id: cache

@@ -134,12 +134,15 @@ class CachePolicy(unittest.TestCase):
         self.touch("pnpm-lock.yaml")
         self.assertFalse(restores(saved, self.policy(PROFILE="pnpm")))
 
-    def test_compiler_data_needs_an_exact_match(self):
-        saved = self.policy(PROFILE="next")
-        self.assertEqual(saved["restore"], [saved["key"].replace("-2026-12-20-", "-2026-12-19-")])
-        (self.root / "package-lock.json").write_text("updated")
-        changed = self.policy(PROFILE="next")
-        self.assertFalse(any(saved["key"].startswith(k) for k in (changed["key"], *changed["restore"])))
+    def test_built_wheels_and_compiler_data_need_an_exact_match(self):
+        for profile, lock in (("next", "package-lock.json"), ("pip", "requirements.txt")):
+            with self.subTest(profile=profile):
+                self.touch(lock)
+                saved = self.policy(PROFILE=profile)
+                self.assertEqual(saved["restore"], [saved["key"].replace("-2026-12-20-", "-2026-12-19-")])
+                (self.root / lock).write_text("updated")
+                changed = self.policy(PROFILE=profile)
+                self.assertFalse(any(saved["key"].startswith(k) for k in (changed["key"], *changed["restore"])))
 
     def test_a_restored_snapshot_is_never_saved_again(self):
         action = (POLICY.parent / "action.yml").read_text()
