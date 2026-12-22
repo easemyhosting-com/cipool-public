@@ -187,6 +187,108 @@ class FinishedJobReleasesItsSlot(unittest.TestCase):
         self.assertNotEqual(self.runner()["state"], "gone")
 
 
+class UnblockAfterCompletedJob(unittest.TestCase):
+    """SIMULATED: `cipool unblock` ten seconds after a launch, so inside its 240-second window. A second engine on the
+    same database stands in for the CLI. Launch clients are real local `sleep` processes."""
+
+    def setUp(self):
+        self.e, self.db, self.g, self.sh = make_engine()
+        self.addCleanup(self.db.close)
+        add_repo(self.db, "alice/app")
+        add_machine(self.db, "m1", slots=1)
+        queue_job(self.g, "alice/app", 1)
+        self.e.collect()
+        with mock.patch("cipool.engine.executor_for", return_value=DetachedBackend()):
+            self.e.dispatch(apply=True)
+        self.name = self.db.one("SELECT name FROM runners")["name"]
+        self.sh.containers.add(self.name)
+        self.e.now = lambda: NOW + 10
+        self.cli = Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW + 10)
+        self.assertEqual(self.db.one("SELECT launch_until FROM runners")["launch_until"], NOW + 240)
+
+    def job(self, status, repo="alice/app"):
+        self.db.x("""INSERT OR REPLACE INTO jobs(id,run_id,repo,status,runner_name,labels)
+                     VALUES(1,1,?,?,?,'[]')""", (repo, status, self.name))
+
+    def state(self):
+        return self.db.one("SELECT state FROM runners")["state"]
+
+    def foreign_client(self):
+        """A running client recorded by another process: this one has no pending mark for it."""
+        from cipool.machines import process_start
+        process = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.db.x("UPDATE runners SET launch_client_pid=?, launch_client_start=?",
+                  (process.pid, process_start(process.pid)))
+        return process
+
+    def assert_untouched(self, cmds_before):
+        self.assertEqual(self.sh.cmds[cmds_before:], [])
+        self.assertEqual(self.g.deleted, [])
+        self.assertIn(self.name, self.sh.containers)
+        self.assertEqual(self.state(), "starting")
+
+    def test_a_completed_job_lets_unblock_proceed(self):
+        self.job("completed")
+        self.assertIsNone(self.cli.unblock(self.name, force=True))
+        self.assertNotIn(self.name, self.sh.containers)
+        self.assertEqual(self.state(), "gone")
+
+    def test_without_a_completed_job_unblock_waits_for_the_window(self):
+        for case in (None, ("in_progress", "alice/app"), ("completed", "bob/site")):
+            with self.subTest(case=case):
+                self.db.x("DELETE FROM jobs")
+                if case:
+                    self.job(*case)
+                before = len(self.sh.cmds)
+                self.assertIn("launch in progress", self.cli.unblock(self.name, force=True))
+                self.assert_untouched(before)
+
+    def test_a_completed_job_keeps_the_slot_until_the_container_is_gone(self):
+        self.job("completed")
+        with mock.patch("cipool.machines.LocalExecutor.list", return_value={self.name}):
+            self.assertIsNotNone(self.cli.unblock(self.name, force=True))
+        self.assertEqual(self.state(), "stopping")
+        self.assertIsNone(self.cli.unblock(self.name, force=True))
+        self.assertEqual(self.state(), "gone")
+
+    def test_another_processs_client_refuses_even_after_a_completed_job(self):
+        process = self.foreign_client()
+        for done in (False, True):
+            with self.subTest(done=done):
+                if done:
+                    self.job("completed")
+                before = len(self.sh.cmds)
+                message = self.cli.unblock(self.name, force=True)
+                self.assertIn("belongs to another process" if done else "launch in progress", message)
+                self.assertIsNone(process.poll())
+                self.assert_untouched(before)
+        process.kill()
+        process.wait()
+        # No exit was recorded, but the runner was created and has finished: there is no late create to wait for.
+        self.assertIsNone(self.cli.unblock(self.name, force=True))
+        self.assertEqual(self.state(), "gone")
+
+    def test_this_processs_client_is_left_alone_unless_the_job_completed_and_the_operator_forces_it(self):
+        from cipool import machines
+        end_client_on_cleanup(self, self.name)
+        machines.attached_launch(machines._run, ["sleep", "60"], "", name=self.name)
+        client = machines._LAUNCH_CLIENTS[self.name][0]
+        item = {"name": self.name, "machine": "m1", "reason": "test"}
+        before = len(self.sh.cmds)
+        self.assertIn("launch in progress", self.e.unblock(self.name, force=True))
+        self.job("completed")
+        self.assertIn("launch in progress", self.e._unblock(item, auto=True))
+        self.assertIsNone(client.poll())
+        self.assert_untouched(before)
+        self.assertIsNone(self.e.unblock(self.name, force=True))
+        self.assertIsNotNone(client.poll(), "the client was ended before the slot was released")
+        self.assertFalse(machines.launch_pending(self.name))
+        self.assertNotIn(self.name, self.sh.containers)
+        self.assertEqual(self.state(), "gone")
+
+
 class LaunchMarkers(unittest.TestCase):
     """SIMULATED: durable launch markers (F-E, F-F, F-I). Fake GitHub, fake shell, fixed clock."""
 

@@ -407,7 +407,10 @@ process's client has ended. The CLI's refusal names the client's process group. 
 
 The runtime may still create the runner after the client ends. If no controller has recorded the client's exit, the
 CLI opens one more launch window (`spawn_grace_s` × 2) from when it first sees the client gone and keeps the slot
-reserved until it ends; the refusal gives the remaining seconds. Run the unblock again after that window.
+reserved until it ends; the refusal gives the remaining seconds. Run the unblock again after that window. There is no
+window to wait for once GitHub has reported this runner's job completed and the controller has recorded it: the runner
+was created, so nothing can appear late. The launch client must still have ended, and the slot is released only once
+the runtime confirms the container or pod is gone.
 
 The drain is covered by simulated tests (real threads, fake GitHub and shell). It has not been exercised under a
 real supervisor.

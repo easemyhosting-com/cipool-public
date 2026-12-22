@@ -90,7 +90,8 @@ cipool machine WORKER --disable
 cipool retire-runner RUNNER --worker WORKER --confirm 'DAEMON DESTROYED WORKER RETIRE RUNNER'
 ```
 
-CIPool checks for outstanding launch clients and launch windows. For a repository runner it verifies the private
+CIPool checks for outstanding launch clients and launch windows. A runner whose job GitHub reported completed has no
+launch window left to wait for; every other check still applies. For a repository runner it verifies the private
 repository ID and registration absence, then checks GitHub for completion of locally unfinished jobs. Missing
 evidence keeps the reservation. An orphan with no repository or registration ID relies on the operator's
 destruction confirmation alone for external cleanup. The command marks the local reservation gone and records
