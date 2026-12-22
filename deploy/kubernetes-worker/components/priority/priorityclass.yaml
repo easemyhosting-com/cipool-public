@@ -1,4 +1,5 @@
-# Below 0, the priority of pods that set no class, so the scheduler may evict a runner to place any such pod.
+# Below 0, the priority of pods that set no class, so the scheduler may evict a runner to place any such pod. If the
+# cluster has a globalDefault PriorityClass, those pods get its value instead: keep this one below it.
 # An evicted runner's job fails. preemptionPolicy Never: a waiting runner never evicts another pod.
 apiVersion: scheduling.k8s.io/v1
 kind: PriorityClass
