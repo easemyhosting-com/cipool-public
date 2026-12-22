@@ -814,7 +814,7 @@ class RouterFallback(unittest.TestCase):
 
     def test_estimate_holds_at_unknown_runner_but_savings_still_collect(self):
         apply_change(self.db, "owner", {"login": "alice", "usage_mode": "estimate"})
-        custom = job(401, START, 60 * 10, labels=("gpu",), runner="custom-runner")
+        custom = job(401, START, 60 * 10, labels=(), runner="custom-runner")
         self.gh.all_jobs[1] = [custom, job(402, START, 60, labels=("self-hosted", "fleet"))]
         self.assertIsNone(self.e.router.run(apply=True)[0]["used"])
         self.assertEqual(self.gh.vars, {})
@@ -830,7 +830,7 @@ class RouterFallback(unittest.TestCase):
         self.db.x("UPDATE repos SET github_id=501 WHERE full_name='alice/api'")
         created = START - usage.HISTORY_LOOKBACK
         self.gh.runs["alice/api"] = [run(1, created=created)]
-        reported = dict(job(401, START, 60, labels=("custom",), runner="example-runner"), runner_id=17)
+        reported = dict(job(401, START, 60, labels=(), runner="example-runner"), runner_id=17)
         self.gh.all_jobs[1] = [reported]
         # Mimic a legacy collector that marked the attempt and creation window complete.
         self.db.x("INSERT INTO usage_runs VALUES(1,1,'alice/api')")
@@ -850,6 +850,23 @@ class RouterFallback(unittest.TestCase):
         self.gh.calls.clear()
         self.e.router.run()
         self.assertFalse(any("/jobs?" in path for _, path in self.gh.calls))
+
+    def test_unknown_runner_with_stored_labels_is_fetched_once(self):
+        self.gh.all_jobs[1] = [dict(job(401, START, 60 * 10, labels=("scale-set",), runner="custom-runner"), runner_id=17)]
+        ledger = self.e.router.ledger
+        self.assertIsNotNone(ledger.sync("alice"))
+        self.assertEqual(ledger.summary("alice")["unknown_minutes"], 10)
+        self.gh.calls.clear()
+        self.assertIsNotNone(ledger.sync("alice"))
+        self.assertFalse(any("/jobs?" in path for _, path in self.gh.calls), self.gh.calls)
+        self.assertEqual(ledger.summary("alice")["unknown_minutes"], 10, "still unknown, so estimates still hold")
+
+        # A later release or setting that recognizes the labels applies to the stored job without a fetch.
+        ledger.cfg["fleet_labels"] = ["scale-set"]
+        ledger.sync("alice")
+        self.assertFalse(any("/jobs?" in path for _, path in self.gh.calls), self.gh.calls)
+        self.assertEqual((ledger.summary("alice")["unknown_minutes"], ledger.summary("alice")["pool_minutes"]), (0, 10))
+        self.assertEqual(self.db.one("SELECT timing_runner FROM usage_jobs WHERE job_id=401")["timing_runner"], "self_hosted")
 
     def test_recent_unknown_job_does_not_discard_frozen_history(self):
         apply_change(self.db, "owner", {"login": "alice", "usage_mode": "estimate"})

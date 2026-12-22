@@ -136,24 +136,24 @@ def billable_minutes(started_at, completed_at):
     return int(math.ceil((completed_at - started_at) / 60))
 
 
+def runner_group(kind):
+    if kind in ROUTER_WEIGHT:
+        return "hosted"
+    return "self_hosted" if kind in ("pool", "self_hosted") else "unknown"
+
+
 def job_timing(job, kind, started, ended):
     """Only assigned jobs with execution timestamps contribute elapsed time."""
     runner_id = job.get("runner_id")
     assigned = runner_id > 0 if type(runner_id) is int else bool(job.get("runner_name"))
     if not assigned or started is None or ended is None or ended < started:
         return "", None, None
-    if kind in ROUTER_WEIGHT:
-        runner = "hosted"
-    elif kind in ("pool", "self_hosted"):
-        runner = "self_hosted"
-    else:
-        runner = "unknown"
     created = job.get("created_at")
     try:
         queued = ts(created) if isinstance(created, str) else None
     except (ValueError, OverflowError, OSError):
         queued = None
-    return runner, ended - started, started - queued if queued is not None and queued <= started else None
+    return runner_group(kind), ended - started, started - queued if queued is not None and queued <= started else None
 
 
 def month_key(now):
@@ -308,6 +308,7 @@ class Ledger:
 
     def _start_scan(self, owner, repos, scope, month, cutoff, rechecking=False):
         self._uncertain.discard(owner)
+        self._reclassify(owner, month)
         start = int(month) - HISTORY_LOOKBACK
         # Advance the stable boundary once per UTC day.
         freeze_through = cutoff // DAY * DAY - HISTORY_LOOKBACK - 1
@@ -316,6 +317,18 @@ class Ledger:
             frozen = self._load_frozen(owner, int(month), cutoff, start, freeze_through)
         pages = self._scan(scope, owner, start, cutoff, frozen, freeze_through)
         return Scan(month, repos, cutoff, rechecking, pages, next(pages, None), scope, frozen)
+
+    def _reclassify(self, owner, month):
+        """Apply the current rules to this month's unknown jobs from their stored labels, without asking GitHub."""
+        fleet = self.cfg.get("fleet_labels") or []
+        for row in self.db.q("""SELECT DISTINCT labels FROM usage_jobs WHERE owner=? AND kind='unknown'
+                                AND completed_at>=? AND labels IS NOT NULL AND labels!='[]'""", (owner, month)):
+            kind = classify(json.loads(row["labels"]), None, fleet)
+            if kind != "unknown":
+                self.db.x("""UPDATE usage_jobs SET kind=?, timing_runner=CASE WHEN timing_runner='unknown' THEN ?
+                               ELSE timing_runner END
+                             WHERE owner=? AND kind='unknown' AND completed_at>=? AND labels=?""",
+                          (kind, runner_group(kind), owner, month, row["labels"]))
 
     def _load_frozen(self, owner, month, cutoff, start, freeze_through):
         self.db.x("""INSERT INTO usage_frozen_history(owner,month) VALUES(?,?)
@@ -363,7 +376,8 @@ class Ledger:
             frozen_through = frozen.windows.get(repo)
             if repo not in frozen.unknown_rechecked and frozen_through is not None and self.db.one(
                 """SELECT 1 FROM usage_jobs WHERE owner=? AND repo=? AND completed_at>=?
-                   AND kind='unknown' AND minutes>0 LIMIT 1""", (owner, repo, month_start(end))
+                   AND kind='unknown' AND minutes>0 AND COALESCE(labels,'[]')='[]' LIMIT 1""",
+                (owner, repo, month_start(end))
             ):
                 # Older collectors could freeze a range containing jobs they had not classified.
                 frozen.windows.pop(repo)
@@ -416,9 +430,13 @@ class Ledger:
         return all_completed
 
     def _jobs_need_backfill(self, owner, repo, run_id):
-        """Fetch older records again within the current billing month and the usual request budget."""
+        """Fetch older records again within the current billing month and the usual request budget.
+
+        An unknown job with stored labels is not fetched: a finished job's labels do not change (see _reclassify).
+        """
         return self.db.one("""SELECT 1 FROM usage_jobs WHERE owner=? AND repo=? AND run_id=? AND completed_at>=?
-                              AND (workflow IS NULL OR timing_runner IS NULL OR (kind='unknown' AND minutes>0))
+                              AND (workflow IS NULL OR timing_runner IS NULL OR (kind='unknown' AND minutes>0
+                                AND COALESCE(labels,'[]')='[]'))
                               LIMIT 1""", (owner, repo, run_id, month_start(self.now()))) is not None
 
     @staticmethod
@@ -493,10 +511,10 @@ class Ledger:
                        kind, minutes, ended, clean_text(job.get("workflow_name")), clean_text(job.get("name")),
                        clean_labels(job.get("labels")), timing_runner, run_seconds, queue_seconds))
             if kind == "unknown" or executed:
-                stored = self.db.one("SELECT kind, minutes, completed_at FROM usage_jobs WHERE job_id=?", (job["id"],))
+                stored = self.db.one("SELECT kind, minutes, completed_at, labels FROM usage_jobs WHERE job_id=?", (job["id"],))
                 this_month = stored["completed_at"] is None or stored["completed_at"] >= month_start(self.now())
                 unidentified |= (kind == "unknown" and stored["kind"] == "unknown" and stored["minutes"] > 0
-                                 and this_month)
+                                 and stored["labels"] == "[]" and this_month)
                 if executed and not stored["minutes"] and this_month:
                     self._uncertain.add(owner)  # its duration is unknown, so this scan cannot vouch for the total
         complete = run["status"] == "completed" and not unidentified and not incomplete
