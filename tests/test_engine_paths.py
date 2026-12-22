@@ -2132,6 +2132,63 @@ class TokenFailureReasons(unittest.TestCase):
                          "verify the App installation and permissions")
 
 
+class RemoveWorker(unittest.TestCase):
+    def setUp(self):
+        self.e, self.db, _, _ = make_engine()
+        add_repo(self.db, "alice/app")
+        add_machine(self.db, "box", enabled=0)
+        self.db.x("INSERT INTO machine_heartbeats(machine, ts, ok) VALUES('box', 1, 1)")
+        self.db.raise_alert("machine-down", "box", "box: down")
+
+    def kept(self):
+        return tuple(self.db.one(sql)["n"] for sql in (
+            "SELECT COUNT(*) n FROM machines", "SELECT COUNT(*) n FROM machine_heartbeats",
+            "SELECT COUNT(*) n FROM alerts WHERE resolved_at IS NULL"))
+
+    def test_a_failed_cleanup_keeps_the_worker_for_a_retry(self):
+        self.db.x("""CREATE TRIGGER refuse BEFORE DELETE ON machine_heartbeats
+                     BEGIN SELECT RAISE(ABORT, 'disk error'); END""")
+        with self.assertRaises(sqlite3.Error):
+            self.e.remove_worker("box")
+        self.assertEqual(self.kept(), (1, 1, 1))
+        self.db.x("DROP TRIGGER refuse")
+        self.e.remove_worker("box")
+        self.assertEqual(self.kept(), (0, 0, 0))
+
+    def test_removal_waits_for_a_tick_and_sees_the_runner_it_records(self):
+        with mock.patch.object(engine, "REMOVE_WAIT_S", 0), self.db.operation("dispatch"):
+            with self.assertRaisesRegex(ValueError, "still running"):
+                self.e.remove_worker("box")
+        errors = []
+
+        def remove():
+            try:
+                self.e.remove_worker("box")
+            except ValueError as error:
+                errors.append(str(error))
+        with self.db.operation("dispatch"):
+            thread = threading.Thread(target=remove)
+            thread.start()
+            self.db.x("INSERT INTO runners(name, machine, state) VALUES('found', 'box', 'orphan')")
+        thread.join(5)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("wait for its runners", errors[0])
+        self.assertEqual(self.kept(), (1, 1, 1))
+
+    def test_a_worker_enabled_or_reserved_after_the_checks_is_kept(self):
+        real = self.db.atomic
+        changes = ("UPDATE machines SET enabled=1", "INSERT INTO runners(name,machine,state) VALUES('r','box','starting')")
+        for change in changes:
+            with self.subTest(change=change):
+                def atomic(statements):
+                    self.db.x(change)
+                    return real(statements)
+                with mock.patch.object(self.db, "atomic", atomic), self.assertRaises(ValueError):
+                    self.e.remove_worker("box")
+                self.assertEqual(self.kept(), (1, 1, 1))
+                self.db.x("UPDATE machines SET enabled=0")
+
+
 class Collection(unittest.TestCase):
     def test_stale_run_records_completed_state(self):
         e, db, g, _ = make_engine()

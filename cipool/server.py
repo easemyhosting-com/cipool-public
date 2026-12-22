@@ -643,8 +643,7 @@ def make_handler(engine, web_root=WEB_DIST):
                 if set(d) != {"name"} or not isinstance(d["name"], str):
                     return self._send(400, '{"error":"expected a worker name"}')
                 try:
-                    with engine.db.operation("mode"):
-                        engine.remove_worker(d["name"])
+                    engine.remove_worker(d["name"])
                 except ValueError as error:
                     return self._send(409, json.dumps({"error": str(error)}))
                 return self._send(200, '{"ok":true}')

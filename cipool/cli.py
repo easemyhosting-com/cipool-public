@@ -213,8 +213,7 @@ def cmd_machine(e, a):
         if any(getattr(a, k) is not None and getattr(a, k) is not False for k in MACHINE_CHANGES):
             sys.exit("Remove a worker separately from other worker changes.")
         try:
-            with e.db.operation("mode"):
-                discovered = e.remove_worker(a.name)
+            discovered = e.remove_worker(a.name)
         except ValueError as error:
             sys.exit(f"error: {error}")
         print("removed" + ("; while Tailscale still lists this device it returns as a new, disabled worker"
