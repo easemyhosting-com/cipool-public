@@ -13,6 +13,20 @@ test.describe("Workers (P3, P5)", () => {
     await expect(node.getByRole("button", { name: "Drain" })).toBeVisible();
   });
 
+  test("sets a worker's own memory reserve and explains when it has no room", async ({ page }) => {
+    await page.goto("/workers/");
+    const node = row(page, "build-node");
+    const reserve = async (value: string) => {
+      await unfold(node, "Worker settings");
+      await node.getByLabel(/^Keep memory free/).fill(value);
+      await node.getByRole("button", { name: "Save settings" }).click();
+    };
+    await reserve("90%");
+    await expect(node.getByText(/Not enough room for a runner: .* memory free after a .* reserve/)).toBeVisible();
+    await reserve("");
+    await expect(node.getByText(/Not enough room for a runner/)).toBeHidden();
+  });
+
   test("checks a connection and changes a worker's slots", async ({ page }) => {
     await page.goto("/workers/");
     const node = row(page, "build-node");
@@ -21,7 +35,7 @@ test.describe("Workers (P3, P5)", () => {
     await expect(node.getByText("Passed. Docker works on the controller host.")).toBeVisible();
 
     for (const slots of ["3", "2"]) {
-      await unfold(node, "Edit slots, class and allow-list");
+      await unfold(node, "Worker settings");
       await node.getByLabel("Total slots").fill(slots);
       await node.getByRole("button", { name: "Save settings" }).click();
       await reported(page, "Saved settings for build-node.");
