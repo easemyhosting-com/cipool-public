@@ -7,10 +7,10 @@ inputs:
     required: false
 outputs:
   cache-hit:
-    description: True when today's entry was restored. False after a miss or a restore from yesterday. Empty on bypass.
+    description: True when today's exact entry was restored. False after a miss or any other restore. Empty on bypass.
     value: ${{ steps.cache.outputs.cache-hit }}
   matched-key:
-    description: The restored key, today's or yesterday's, or empty on a miss or bypass.
+    description: The restored key, which can be yesterday's or another lockfile's, or empty on a miss or bypass.
     value: ${{ steps.cache.outputs.cache-matched-key }}
 runs:
   using: composite
@@ -25,7 +25,8 @@ runs:
         RUNNER_KIND: ${{ runner.environment }}
       run: bash "$GITHUB_ACTION_PATH/policy.sh"
     # A snapshot is reused on the UTC date it was saved and the next one, then never again (48 hours at most).
-    # Restoring yesterday's entry does not save it again, so its contents cannot outlive that window.
+    # Dependency profiles fall back to an entry from the same window saved for another lockfile. No restore is saved
+    # again, so contents cannot outlive that window.
     - name: Restore today's or yesterday's compatible entry
       id: cache
       if: steps.policy.outputs.key != ''
