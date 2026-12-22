@@ -87,8 +87,8 @@ Kubernetes workers rejoined after a fresh check. Whether a runner was busy at th
   runners CIPool does not recognize.
 - **Ledger blocked by one job.** The other two accounts had not finished a scan this month. In each, GitHub listed a job
   of a completed run as `in_progress` although it had a conclusion and an end time, and every scan restarted there.
-  Fixed with simulated tests; confirm after rollout that both accounts record a completed scan. The queue poller also
-  reads that field. No queue row was stuck this way, so it is unchanged.
+  Fixed with simulated tests; confirm after rollout that both accounts record a completed scan. The queue poller
+  read that field too and now applies the same rule (simulated tests only; no queue row was seen stuck this way).
 - **Shared node.** Most pods on the controller's node had restarted after failed probes, the sign-in proxy and the
   trace collector among them. That matches the proxy's one-second probe timeouts and the controller's trace export
   errors, and points to an overloaded node rather than to CIPool.

@@ -15,7 +15,7 @@ import datetime, itertools, json, math, re, unicodedata, urllib.parse
 from collections.abc import Generator
 from dataclasses import dataclass
 
-from .github import GHError, ts
+from .github import GHError, job_finished, ts
 
 # USD per minute for GitHub-hosted standard runners (published Actions rates; override under [usage.rates_usd]).
 DEFAULT_RATES = {"linux": 0.006, "linux_arm": 0.005, "linux_slim": 0.002, "windows": 0.010, "macos": 0.062}
@@ -160,11 +160,6 @@ def job_timing(job, kind, started, ended):
     except (ValueError, OverflowError, OSError):
         queued = None
     return runner_group(kind), ended - started, started - queued if queued is not None and queued <= started else None
-
-
-def job_finished(job):
-    """GitHub can leave `status` at in_progress on a job that ended; a running job has no conclusion or end time."""
-    return job["status"] == "completed" or bool(job.get("conclusion") and job.get("completed_at"))
 
 
 def month_key(now):
