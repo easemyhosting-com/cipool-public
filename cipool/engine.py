@@ -65,6 +65,11 @@ LAUNCH_FAILURE_PENDING = "failure_pending"
 # Seconds a forced unblock's termination fence allows between reading the clock for the fence and the first signal: the
 # fence write and the drain checks after it. A termination that would start later is not begun.
 TERMINATE_FENCE_MARGIN_S = 30
+# Simultaneous repository polls or worker probes in one tick. GitHub asks clients to keep concurrency low.
+PARALLEL_CALLS = 8
+# Seconds between a runner finishing and the early tick it causes: GitHub records the job's end in that time, and a
+# run of short jobs cannot make the controller poll GitHub faster than this.
+RUNNER_EXIT_TICK_DELAY_S = 5
 # The exit-code field of a client-exit event when attached_launch stopped and reaped the client itself after a launch
 # error it raised to dispatch. The event only dates the exit (and clears the client record); the error, queued by
 # dispatch with no exit code, is the launch's one failure report.
@@ -152,6 +157,42 @@ def fair_order(jobs, active_by_repo):
                 del heads[repo]
 
 
+def run_parallel(fn, items, limit=PARALLEL_CALLS):
+    """Call fn on every item, at most `limit` at once. Returns (results in item order, CPU seconds helpers used).
+
+    Every item runs even if one raises; the first error is raised afterwards. Threads are daemons, so a call still
+    waiting on the network cannot hold up a controller that is stopping (ThreadPoolExecutor joins its threads at exit)."""
+    items = list(items)
+    if len(items) < 2:
+        return [fn(item) for item in items], 0.0
+    results, errors, cpu = [None] * len(items), [], []
+    todo = queue.SimpleQueue()
+    for index in range(len(items)):
+        todo.put(index)
+
+    def work():
+        try:
+            while True:
+                index = todo.get_nowait()
+                try:
+                    results[index] = fn(items[index])
+                except Exception as error:
+                    errors.append(error)
+        except queue.Empty:
+            pass
+        finally:
+            cpu.append(time.thread_time())
+
+    threads = [threading.Thread(target=work, daemon=True, name="cipool-poll") for _ in range(min(limit, len(items)))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    if errors:
+        raise errors[0]
+    return results, sum(cpu)
+
+
 class Engine:
     def __init__(self, db, gh=None, cfg=None, run=_run, now=None):
         self.db = db
@@ -208,6 +249,9 @@ class Engine:
         self._active_invitation_applies = 0
         # Launch monitor threads report outcomes here; the controller tick owns all database changes.
         self.launch_failures = queue.SimpleQueue()
+        # Set when a runner's client exits cleanly (its job is over), so the next tick frees and refills the slot early.
+        self.runner_exited = threading.Event()
+        self.helper_cpu_s = 0.0  # CPU used by tick helper threads, which the tick thread's own clock does not see
         # Events taken off launch_failures whose launch window is not yet persisted (a database error is retried on the
         # next drain), then those whose window is persisted, awaiting the rest of their handling.
         self._unpersisted_exits = []
@@ -549,47 +593,55 @@ class Engine:
                             deadline_at=COALESCE(deadline_at,?) WHERE name=? AND repo=?""",
                           (started, deadline, j["runner_name"], repo))
 
+    def _parallel(self, fn, items):
+        results, cpu = run_parallel(fn, items)
+        self.helper_cpu_s += cpu
+        return results
+
     def collect(self):
-        for r in self._collection_repos():
-            repo, owner = r["full_name"], r["owner"]
-            poll_started = self.now()
-            self.db.x("UPDATE repos SET jobs_checked_at=NULL WHERE full_name=?", (repo,))
-            try:
-                runs = []
-                for st in ("queued", "in_progress"):
-                    runs += self.gh.runs(owner, repo, st)
-                live_ids = set()
-                for run in runs:
-                    live_ids.add(run["id"])
-                    for j in self.gh.run_jobs(owner, repo, run["id"]):
-                        self._upsert_job(repo, run, j)
-                # runs that finished since last poll: refetch once to record final state
-                stale = self.db.q("SELECT DISTINCT run_id FROM jobs WHERE repo=? AND status!='completed'", (repo,))
-                for s in stale:
-                    if s["run_id"] not in live_ids:
-                        try:
-                            jobs = self.gh.run_jobs(owner, repo, s["run_id"])
-                        except GHError as e:
-                            if e.status not in (404, 410):
-                                raise
-                            # The run was deleted, or belonged to a repository since replaced under this name.
-                            # Its jobs can never finish here, so stop asking instead of failing every poll.
-                            self.db.x("DELETE FROM jobs WHERE repo=? AND run_id=? AND status!='completed'",
-                                      (repo, s["run_id"]))
-                            continue
-                        for j in jobs:
-                            if j.get("status") == "completed":
-                                self._upsert_job(repo, {"id": s["run_id"]}, j)
-                self._sync_runners(r)
-                self.db.x("UPDATE repos SET jobs_checked_at=?, jobs_poll_started_at=? WHERE full_name=?",
-                          (self.now(), poll_started, repo))
-                self.db.resolve_alert("poll-failed", repo)
-            except (GHError, KeyError, TypeError, ValueError) as e:
-                status = e.status if isinstance(e, GHError) else 0
-                self.errors[repo] = status
-                if status != 429:
-                    self.db.raise_alert("poll-failed", repo, f"{repo}: collection failed (status {status})",
-                                        self.notify if self.db.is_live() else None)
+        """Poll every repository, several at a time. Each poll writes only its own repository's rows."""
+        self._parallel(self._collect_repo, self._collection_repos())
+
+    def _collect_repo(self, r):
+        repo, owner = r["full_name"], r["owner"]
+        poll_started = self.now()
+        self.db.x("UPDATE repos SET jobs_checked_at=NULL WHERE full_name=?", (repo,))
+        try:
+            runs = []
+            for st in ("queued", "in_progress"):
+                runs += self.gh.runs(owner, repo, st)
+            live_ids = set()
+            for run in runs:
+                live_ids.add(run["id"])
+                for j in self.gh.run_jobs(owner, repo, run["id"]):
+                    self._upsert_job(repo, run, j)
+            # runs that finished since last poll: refetch once to record final state
+            stale = self.db.q("SELECT DISTINCT run_id FROM jobs WHERE repo=? AND status!='completed'", (repo,))
+            for s in stale:
+                if s["run_id"] not in live_ids:
+                    try:
+                        jobs = self.gh.run_jobs(owner, repo, s["run_id"])
+                    except GHError as e:
+                        if e.status not in (404, 410):
+                            raise
+                        # The run was deleted, or belonged to a repository since replaced under this name.
+                        # Its jobs can never finish here, so stop asking instead of failing every poll.
+                        self.db.x("DELETE FROM jobs WHERE repo=? AND run_id=? AND status!='completed'",
+                                  (repo, s["run_id"]))
+                        continue
+                    for j in jobs:
+                        if j.get("status") == "completed":
+                            self._upsert_job(repo, {"id": s["run_id"]}, j)
+            self._sync_runners(r)
+            self.db.x("UPDATE repos SET jobs_checked_at=?, jobs_poll_started_at=? WHERE full_name=?",
+                      (self.now(), poll_started, repo))
+            self.db.resolve_alert("poll-failed", repo)
+        except (GHError, KeyError, TypeError, ValueError) as e:
+            status = e.status if isinstance(e, GHError) else 0
+            self.errors[repo] = status
+            if status != 429:
+                self.db.raise_alert("poll-failed", repo, f"{repo}: collection failed (status {status})",
+                                    self.notify if self.db.is_live() else None)
 
     def _sync_runners(self, r):
         mine = self.db.q("SELECT * FROM runners WHERE repo=? AND state IN ('starting','idle','busy')", (r["full_name"],))
@@ -617,8 +669,10 @@ class Engine:
         return executor
 
     def reconcile_machines(self):
+        """Probe workers at the same time, so one that is slow or down does not delay the others, then record each."""
         # Health settings are read once per pass, so a change applies on the next pass without a restart.
         table = health.stored(self.db)
+        machines, due = [], []
         for m in self.db.q("""SELECT * FROM machines m WHERE enabled=1 OR EXISTS (
                 SELECT 1 FROM runners r WHERE r.machine=m.name AND r.state!='gone')"""):
             settings = health.values(self.cfg, table, health.parse_override(m["health_override"]))
@@ -627,69 +681,97 @@ class Engine:
             if not reachable or m["backoff_until"] > self.now():
                 self._heartbeat(m["name"], settings, False, "offline" if not reachable else "backoff")
                 continue
-            previous_runtime = m["container_runtime"]
-            if m["kind"] != kubernetes.KIND and not previous_runtime and self.db.one(
-                "SELECT 1 FROM runners WHERE machine=? AND state!='gone'", (m["name"],)
-            ):
-                m["container_runtime"] = "docker"
-            failure = "Worker runtime or SSH probe failed"
-            try:
-                ex = self._worker_executor(m, self.cfg["runner"])
-                ok, detail = ex.ping()
-                if not ok:
-                    if isinstance(ex, Executor) and detail != "Container engine unavailable":
-                        failure = detail
-                    raise RuntimeError(failure)
-                present = ex.list()
-            except (RuntimeError, ValueError, TimeoutError, OSError):
-                n = m["fail_count"] + 1
-                self.db.x("UPDATE machines SET fail_count=?, detail=?, backoff_until=? WHERE name=?",
-                          (n, failure, self.now() + min(300, 15 * 2 ** min(n, 5)), m["name"]))
-                if static:
-                    self.db.x("UPDATE machines SET online=0 WHERE name=?", (m["name"],))
-                if n >= int(self.cfg["alert_after_failures"]):
-                    self.db.raise_alert("machine-down", m["name"], f"{m['name']}: {failure}", self.notify)
-                self._heartbeat(m["name"], settings, False, health.PROBE_FAILED)
-                continue
-            if isinstance(ex, Executor):
-                # Explicit engine changes take the same dispatch lock as reconciliation.
-                updated = self.db.x("UPDATE machines SET container_runtime=? WHERE name=? AND container_runtime=?",
-                                    (ex.runtime, m["name"], previous_runtime))
-                if not updated:
-                    continue
-            clean_detail = detail if re.fullmatch(r"[A-Za-z0-9_.+|-]{1,100}", detail) else "Docker ready"
-            self.db.x("""UPDATE machines SET fail_count=0,backoff_until=0,detail=?,probe_checked_at=?
-                         WHERE name=?""", (clean_detail, self.now(), m["name"]))
+            machines.append((m, settings, static, m["container_runtime"]))
+            due.append(m)
+        for (m, settings, static, previous_runtime), probe in zip(machines, self._parallel(self._probe_worker, due)):
+            self._record_probe(m, settings, static, previous_runtime, probe)
+
+    def _probe_worker(self, m):
+        """Read one worker's runtime, runners and capacity. Returns the readings, or {"failure": reason}."""
+        if m["kind"] != kubernetes.KIND and not m["container_runtime"] and self.db.one(
+            "SELECT 1 FROM runners WHERE machine=? AND state!='gone'", (m["name"],)
+        ):
+            m["container_runtime"] = "docker"
+        failure = "Worker runtime or SSH probe failed"
+        try:
+            ex = self._worker_executor(m, self.cfg["runner"])
+            ok, detail = ex.ping()
+            if not ok:
+                if isinstance(ex, Executor) and detail != "Container engine unavailable":
+                    failure = detail
+                return {"failure": failure}
+            present = ex.list()
+        except (RuntimeError, ValueError, TimeoutError, OSError):
+            return {"failure": failure}
+        checked_at = self.now()
+        try:
+            sample = ex.capacity()
+        except (RuntimeError, ValueError, TimeoutError, OSError):
+            sample = None
+        if m["kind"] == kubernetes.KIND:
+            self._audit_pod_identity(m, ex)
+        return {"failure": None, "executor": ex, "detail": detail, "present": present, "checked_at": checked_at,
+                "sample": sample, "sampled_at": self.now()}
+
+    def _record_probe(self, m, settings, static, previous_runtime, probe):
+        failure = probe["failure"]
+        if failure:
+            n = m["fail_count"] + 1
+            self.db.x("UPDATE machines SET fail_count=?, detail=?, backoff_until=? WHERE name=?",
+                      (n, failure, self.now() + min(300, 15 * 2 ** min(n, 5)), m["name"]))
             if static:
-                self.db.x("UPDATE machines SET online=1,last_seen=? WHERE name=?", (self.now(), m["name"]))
-            self.db.resolve_alert("machine-down", m["name"])
-            sample = self._sample_capacity(ex, m["name"])
-            self._heartbeat(m["name"], settings, True, clean_detail, sample)
-            fields = clean_detail.split("|")
-            if len(fields) >= 3:  # Older probes report two fields; leave the mode unknown for them.
-                mode = "rootless" if fields[2] == "rootless" else "rootful"
-                self.db.x("UPDATE machines SET docker_mode=? WHERE name=?", (mode, m["name"]))
-            if len(fields) >= 2:
-                arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(fields[1])
-                if arch and arch != m["arch"]:
-                    self.db.x("UPDATE machines SET arch=? WHERE name=?", (arch, m["name"]))
-            known = {r["name"]: r for r in self.db.q("SELECT * FROM runners WHERE machine=?", (m["name"],))}
-            if isinstance(ex, Executor):
-                present = self._audit_container_names(m["name"], present, known)
-            for name in present:
-                if name not in known:
-                    self.db.x("""INSERT OR IGNORE INTO runners(name,machine,state,spawned_at)
-                                 VALUES(?,?,'orphan',?)""", (name, m["name"], self.now()))
-                elif known[name]["state"] == "gone":
-                    self.db.x("UPDATE runners SET state='orphan' WHERE name=?", (name,))
-            for name, r in known.items():
-                grace = self.cfg["spawn_grace_s"] * 2 if r["state"] == "starting" else 20
-                if name in present or r["state"] == "gone" or self.now() - r["spawned_at"] <= grace:
-                    continue
-                next_state = "gone" if r["state"] == "orphan" else "stopping"
-                self.db.x("UPDATE runners SET state=? WHERE name=?", (next_state, name))
-            if m["kind"] == kubernetes.KIND:
-                self._audit_pod_identity(m, ex)
+                self.db.x("UPDATE machines SET online=0 WHERE name=?", (m["name"],))
+            if n >= int(self.cfg["alert_after_failures"]):
+                self.db.raise_alert("machine-down", m["name"], f"{m['name']}: {failure}", self.notify)
+            self._heartbeat(m["name"], settings, False, health.PROBE_FAILED)
+            return
+        ex, detail, present, sample = probe["executor"], probe["detail"], probe["present"], probe["sample"]
+        if isinstance(ex, Executor):
+            # Explicit engine changes take the same dispatch lock as reconciliation.
+            updated = self.db.x("UPDATE machines SET container_runtime=? WHERE name=? AND container_runtime=?",
+                                (ex.runtime, m["name"], previous_runtime))
+            if not updated:
+                return
+        clean_detail = detail if re.fullmatch(r"[A-Za-z0-9_.+|-]{1,100}", detail) else "Docker ready"
+        self.db.x("""UPDATE machines SET fail_count=0,backoff_until=0,detail=?,probe_checked_at=?
+                     WHERE name=?""", (clean_detail, probe["checked_at"], m["name"]))
+        if static:
+            self.db.x("UPDATE machines SET online=1,last_seen=? WHERE name=?", (probe["checked_at"], m["name"]))
+        self.db.resolve_alert("machine-down", m["name"])
+        if sample:
+            self.db.x("""UPDATE machines SET cpu_cores=?,cpu_load=?,ram_total_mib=?,ram_available_mib=?,
+                         capacity_checked_at=? WHERE name=?""", (*sample, probe["sampled_at"], m["name"]))
+        self._heartbeat(m["name"], settings, True, clean_detail, sample)
+        fields = clean_detail.split("|")
+        if len(fields) >= 3:  # Older probes report two fields; leave the mode unknown for them.
+            mode = "rootless" if fields[2] == "rootless" else "rootful"
+            self.db.x("UPDATE machines SET docker_mode=? WHERE name=?", (mode, m["name"]))
+        if len(fields) >= 2:
+            arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(fields[1])
+            if arch and arch != m["arch"]:
+                self.db.x("UPDATE machines SET arch=? WHERE name=?", (arch, m["name"]))
+        # Finished runners stay in the table as history: load the ones still tracked, and an old row only when the
+        # worker lists its name again.
+        known = {r["name"]: r for r in self.db.q("SELECT * FROM runners WHERE machine=? AND state!='gone'",
+                                                 (m["name"],))}
+        for name in present - known.keys():
+            old = self.db.one("SELECT * FROM runners WHERE name=? AND machine=?", (name, m["name"]))
+            if old:
+                known[name] = old
+        if isinstance(ex, Executor):
+            present = self._audit_container_names(m["name"], present, known)
+        for name in present:
+            if name not in known:
+                self.db.x("""INSERT OR IGNORE INTO runners(name,machine,state,spawned_at)
+                             VALUES(?,?,'orphan',?)""", (name, m["name"], self.now()))
+            elif known[name]["state"] == "gone":
+                self.db.x("UPDATE runners SET state='orphan' WHERE name=?", (name,))
+        for name, r in known.items():
+            grace = self.cfg["spawn_grace_s"] * 2 if r["state"] == "starting" else 20
+            if name in present or r["state"] == "gone" or self.now() - r["spawned_at"] <= grace:
+                continue
+            next_state = "gone" if r["state"] == "orphan" else "stopping"
+            self.db.x("UPDATE runners SET state=? WHERE name=?", (next_state, name))
 
     def _audit_container_names(self, worker, present, known):
         """Report unexpected cipool-labelled names without adopting them into the runner table."""
@@ -723,16 +805,6 @@ class Engine:
                                 self.notify)
         else:
             self.db.resolve_alert("unidentified-pods", name)
-
-    def _sample_capacity(self, executor, machine):
-        try:
-            sample = executor.capacity()
-        except (RuntimeError, ValueError, TimeoutError, OSError):
-            sample = None
-        if sample:
-            self.db.x("""UPDATE machines SET cpu_cores=?,cpu_load=?,ram_total_mib=?,ram_available_mib=?,
-                         capacity_checked_at=? WHERE name=?""", (*sample, self.now(), machine))
-        return sample
 
     def _heartbeat(self, machine, settings, ok, detail, sample=None):
         """Append this pass's probe result for one machine and drop rows past its retention."""
@@ -984,6 +1056,8 @@ class Engine:
                 # A clean exit (code 0), or a client attached_launch reaped after a launch error: either way only its
                 # time is recorded here.
                 self.launch_failures.put((name, m["name"], CLIENT_REAPED if reaped else 0, self.now(), refused))
+                if not reaped:
+                    self.runner_exited.set()
 
             # Each exit event carries the client's exit time, which anchors the controller's launch window. A failure
             # also says whether the launch's own preflight refused before starting anything; a clean exit (code 0) is
@@ -1426,7 +1500,10 @@ class Engine:
         # deleted: the final check below can keep the slot, but it cannot restore a deleted registration.
         # _client_elsewhere also persists every queued exit: a client that exited after the pending check queued its exit
         # before releasing its mark, so a failure arriving during this pass is not deregistered on the old window.
-        if not force and r["job_started_at"] is None and not r["seen_at"]:
+        # GitHub recorded a finished job on this runner, so its one launch did create it: nothing can appear late.
+        finished = not force and self.db.one("""SELECT 1 FROM jobs WHERE runner_name=? AND repo=? AND status='completed'
+                                                AND started_at IS NOT NULL""", (r["name"], repo)) is not None
+        if not force and not finished and r["job_started_at"] is None and not r["seen_at"]:
             if launch_pending(r["name"]) or self._client_elsewhere(r["name"]):
                 return False
             if self._launch_settling(r["name"]) and self._launch_outcome(r["name"]) != LAUNCH_FAILED:
@@ -1448,7 +1525,10 @@ class Engine:
         # A client started by another process (the controller, seen from the CLI) cannot be ended or reaped from here,
         # so the launch cannot be confirmed over: keep the slot reserved.
         # _client_elsewhere runs before the window is read, because it persists exits that extend the window.
-        if (launch_pending(r["name"]) or self._client_elsewhere(r["name"]) or self._launch_settling(r["name"])
+        # A runner whose job finished does not wait for the window, which would leave the slot idle for minutes after a
+        # short job; its client must still have ended and the runtime must still confirm it absent.
+        if (launch_pending(r["name"]) or self._client_elsewhere(r["name"])
+                or (not finished and self._launch_settling(r["name"]))
                 or r["name"] in executor.list()):
             return False
         self.db.x("UPDATE runners SET state='gone', ended_at=? WHERE name=?", (self.now(), r["name"]))
@@ -1473,7 +1553,8 @@ class Engine:
             "SELECT machine, COUNT(*) n FROM machine_heartbeats WHERE ok=0 AND detail=? AND ts>=? GROUP BY machine",
             (health.PROBE_FAILED, now - 3600))}
         completed = {row["runner_name"] for row in self.db.q(
-            "SELECT DISTINCT runner_name FROM jobs WHERE status='completed' AND runner_name IS NOT NULL")}
+            """SELECT DISTINCT j.runner_name FROM runners r JOIN jobs j ON j.runner_name=r.name
+               WHERE r.state!='gone' AND j.status='completed'""")}
         machines, stuck = {}, []
         for m in self.db.q("SELECT * FROM machines ORDER BY name"):
             effective = health.effective(self.cfg, table, health.parse_override(m["health_override"]))
@@ -2122,10 +2203,12 @@ class Service:
         self._stats_published = float("-inf")
         self._stats_logged = time.monotonic()
 
-    def _loop(self, name, fn, every):
+    def _loop(self, name, fn, every, early=None):
+        """Run fn every `every` seconds until stop(). `early`, an event, starts the next cycle sooner when set."""
         while not self.stop_ev.is_set():
             self.cycle_started[name] = self.e.now()
             wall, cpu = time.perf_counter(), time.thread_time()  # each loop runs in its own thread
+            helpers = self.e.helper_cpu_s
             try:
                 fn()
                 self.e.db.resolve_alert("service-error", name)
@@ -2141,8 +2224,14 @@ class Service:
                     _log_failure(f"cipool: could not record the {name} cycle failure")
             finally:
                 self.cycle_started.pop(name, None)
-                self._record_cycle(name, time.perf_counter() - wall, time.thread_time() - cpu)
-            self.stop_ev.wait(every)
+                self._record_cycle(name, time.perf_counter() - wall, time.thread_time() - cpu
+                                   + (self.e.helper_cpu_s - helpers if name == "tick" else 0.0))
+            if early is None:
+                self.stop_ev.wait(every)
+                continue
+            if early.wait(every):
+                self.stop_ev.wait(min(every, RUNNER_EXIT_TICK_DELAY_S))
+            early.clear()  # before the cycle reads anything: a runner that exits during it causes another one
 
     def _record_cycle(self, name, wall_s, cpu_s):
         try:
@@ -2222,7 +2311,8 @@ class Service:
         for name, fn, every in (("discover", self.e.discover, c["discovery_interval_s"]),
                                 ("tick", self.e.tick, c["loop_interval_s"]),
                                 ("router", self._route, c["router_interval_s"])):
-            t = threading.Thread(target=self._loop, args=(name, fn, every), daemon=True, name=name)
+            early = self.e.runner_exited if name == "tick" else None
+            t = threading.Thread(target=self._loop, args=(name, fn, every, early), daemon=True, name=name)
             t.start(); self.threads.append(t)
         if "demo_lab" in c:
             t = threading.Thread(target=demo_lab.serve, args=(self.e, self.stop_ev), daemon=True, name="demo-lab")
@@ -2273,6 +2363,7 @@ class Service:
         """
         deadline = time.monotonic() + max(0, self.stop_grace_s)
         self.stop_ev.set()
+        self.e.runner_exited.set()  # end the tick loop's wait
         self.e.begin_drain(deadline=deadline)
         preview = self.e.routing_preview.worker()
         threads = [*self.threads, preview] if preview and preview.ident is not None else self.threads

@@ -1,0 +1,201 @@
+"""SIMULATED: how quickly a finished job's slot is reused, and that one slow repository or worker does not stall a tick."""
+
+import threading
+import time
+import unittest
+
+from test_cipool import NOW, add_machine, add_repo, make_engine, queue_job
+
+from cipool.engine import Service, run_parallel
+from cipool.github import GHError
+from cipool.machines import _mark_pending
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+class SlotReuse(unittest.TestCase):
+    """A 45-second job on a one-slot worker, with a second job already waiting."""
+
+    def setUp(self):
+        self.e, self.db, self.gh, self.sh = make_engine()
+        self.addCleanup(self.db.close)
+        add_repo(self.db, "alice/app")
+        add_machine(self.db, "box", slots=1)
+        self.e._sync_inventory = lambda: None  # keep the fixture worker online without Tailscale
+        self.at(0)
+        queue_job(self.gh, "alice/app", 1)
+        self.e.tick()
+        self.runner = self.db.one("SELECT * FROM runners")
+        self.name = self.runner["name"]
+
+    def at(self, seconds):
+        self.e.now = lambda: NOW + seconds
+        self.db.x("UPDATE machines SET probe_checked_at=?", (NOW + seconds,))
+
+    def run_job(self, finished):
+        run, job = self.gh.runs_["alice/app"][0], self.gh.jobs_[1][0]
+        run["status"] = job["status"] = "in_progress"
+        job.update(runner_name=self.name, started_at=iso(NOW + 10))
+        self.gh.runners_["alice/app"] = [{"name": self.name, "id": self.runner["runner_id"], "status": "online",
+                                          "busy": True}]
+        self.at(15)
+        self.e.tick()
+        self.assertEqual(self.state(), "busy")
+        if finished:
+            run["status"] = job["status"] = "completed"
+            job.update(conclusion="success", completed_at=iso(NOW + 55))
+        self.gh.runners_["alice/app"] = []
+        self.sh.containers.clear()
+        queue_job(self.gh, "alice/app", 2, created=NOW + 20)
+        self.at(60)
+
+    def state(self):
+        return self.db.one("SELECT state FROM runners WHERE name=?", (self.name,))["state"]
+
+    def test_a_finished_jobs_slot_takes_the_next_job_in_the_same_tick(self):
+        self.run_job(finished=True)
+        self.e.tick()
+        self.assertEqual(self.state(), "gone")
+        self.assertEqual(self.db.one("SELECT COUNT(*) n FROM runners WHERE state='starting'")["n"], 1)
+
+    def test_the_slot_stays_reserved_until_github_records_the_end(self):
+        self.run_job(finished=False)
+        self.e.tick()
+        self.assertEqual(self.state(), "stopping")
+
+    def test_the_slot_stays_reserved_while_the_client_runs_or_the_container_is_listed(self):
+        self.run_job(finished=True)
+        _mark_pending(self.name, 1)
+        try:
+            self.e.tick()
+            self.assertEqual(self.state(), "stopping")
+        finally:
+            _mark_pending(self.name, -1)
+        real = self.e._worker_executor
+
+        def listed(*args, **kwargs):
+            executor = real(*args, **kwargs)
+            executor.list = lambda: {self.name}
+            executor.stop = lambda name: None
+            return executor
+        self.e._worker_executor = listed
+        self.e.tick()
+        self.assertEqual(self.state(), "stopping")
+
+    def test_another_repositorys_job_is_not_evidence(self):
+        self.run_job(finished=False)
+        self.db.x("""INSERT INTO jobs(id,run_id,repo,status,runner_name,started_at)
+                     VALUES(99,99,'bob/site','completed',?,?)""", (self.name, NOW))
+        self.e.tick()
+        self.assertEqual(self.state(), "stopping")
+
+
+class Concurrency(unittest.TestCase):
+    def test_results_keep_order_and_every_item_runs_when_one_fails(self):
+        results, _ = run_parallel(lambda n: n * 2, range(20), limit=4)
+        self.assertEqual(results, [n * 2 for n in range(20)])
+        done = []
+
+        def fail_first(n):
+            if n == 0:
+                raise RuntimeError("first")
+            done.append(n)
+        with self.assertRaisesRegex(RuntimeError, "first"):
+            run_parallel(fail_first, range(6), limit=2)
+        self.assertCountEqual(done, range(1, 6))
+
+    def test_calls_overlap_up_to_the_limit(self):
+        lock, active, peak = threading.Lock(), [0], [0]
+        together = threading.Barrier(3, timeout=10)
+
+        def call(_):
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            together.wait()
+            with lock:
+                active[0] -= 1
+        run_parallel(call, range(6), limit=3)
+        self.assertEqual(peak[0], 3)
+
+    def test_repositories_are_polled_together_and_one_failure_stays_its_own(self):
+        e, db, gh, _ = make_engine()
+        self.addCleanup(db.close)
+        for repo in ("alice/a", "alice/b", "bob/c"):
+            add_repo(db, repo)
+            queue_job(gh, repo, {"alice/a": 1, "alice/b": 2, "bob/c": 3}[repo])
+        together, real = threading.Barrier(3, timeout=10), e.gh.runs
+
+        def runs(owner, repo, status):
+            if status == "queued":
+                together.wait()  # breaks, failing the test, unless all three are polled at once
+            if repo == "alice/b":
+                raise GHError(500)
+            return real(owner, repo, status)
+        e.gh.runs = runs
+        e.collect()
+        self.assertEqual({r["repo"] for r in db.q("SELECT repo FROM jobs")}, {"alice/a", "bob/c"})
+        self.assertEqual([a["key"] for a in db.q("SELECT key FROM alerts WHERE resolved_at IS NULL")], ["alice/b"])
+
+    def test_workers_are_probed_together_and_one_failure_stays_its_own(self):
+        e, db, _, _ = make_engine()
+        self.addCleanup(db.close)
+        for name in ("a", "b", "c"):
+            add_machine(db, name)
+        db.x("UPDATE machines SET probe_checked_at=0")
+        together, real = threading.Barrier(3, timeout=10), e._worker_executor
+
+        def executor(machine, *args, **kwargs):
+            ex = real(machine, *args, **kwargs)
+            ping = ex.ping
+
+            def probe():
+                together.wait()
+                return (False, "Container engine unavailable") if machine["name"] == "b" else ping()
+            ex.ping = probe
+            return ex
+        e._worker_executor = executor
+        e.reconcile_machines()
+        rows = {r["name"]: r for r in db.q("SELECT * FROM machines")}
+        self.assertEqual([rows[n]["fail_count"] for n in "abc"], [0, 1, 0])
+        self.assertEqual([rows[n]["probe_checked_at"] for n in "abc"], [NOW, 0, NOW])
+
+
+class EarlyTick(unittest.TestCase):
+    def test_a_runner_exit_starts_the_next_tick_early(self):
+        e, db, _, _ = make_engine(live=False)
+        self.addCleanup(db.close)
+        svc, ticks = Service(e), []
+
+        def tick():
+            ticks.append(time.monotonic())
+            if len(ticks) == 1:
+                e.runner_exited.set()  # exits while the cycle runs
+            else:
+                svc.stop_ev.set()
+                e.runner_exited.set()
+        pauses, real = [], svc.stop_ev.wait
+        svc.stop_ev.wait = lambda s: pauses.append(s) or real(0)
+        thread = threading.Thread(target=svc._loop, args=("tick", tick, 600, e.runner_exited), daemon=True)
+        thread.start()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the loop waited for the full interval")
+        self.assertEqual(len(ticks), 2)
+        self.assertEqual(pauses[0], 5)  # GitHub gets time to record the job's end
+
+    def test_stop_ends_the_tick_loops_wait(self):
+        e, db, _, _ = make_engine(live=False)
+        self.addCleanup(db.close)
+        svc = Service(e, stop_grace_s=5)
+        ran = threading.Event()
+        thread = threading.Thread(target=svc._loop, args=("tick", ran.set, 600, e.runner_exited), daemon=True, name="tick")
+        svc.threads.append(thread)
+        thread.start()
+        self.assertTrue(ran.wait(5))
+        self.assertEqual(svc.stop(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
