@@ -543,7 +543,7 @@ After a scan spans cycles, the collector rechecks for newer runs and older rerun
 rechecks can take several cycles. For repositories with a known GitHub ID, the collector can reuse verified
 history more than 65 days old, measured at the start of each UTC day. It reuses a range after verifying its run
 list and ingesting every completed attempt. A finished job whose runner labels CIPool does not recognize is fetched
-once; its stored labels are checked again at each scan, so a changed `fleet_labels` applies without another request.
+once, unless its runner name or labels were missing, or the labels were longer than CIPool stores; the stored labels are checked again at each scan, so a changed `fleet_labels` applies without another request.
 Its minutes stay unknown until then, and an unknown minute in the current month still holds estimates. It relists younger history and any older range with unfinished work.
 The stored ranges reset when the account's repository scope changes or the UTC month rolls over.
 

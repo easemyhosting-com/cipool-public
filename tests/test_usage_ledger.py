@@ -868,6 +868,32 @@ class RouterFallback(unittest.TestCase):
         self.assertEqual((ledger.summary("alice")["unknown_minutes"], ledger.summary("alice")["pool_minutes"]), (0, 10))
         self.assertEqual(self.db.one("SELECT timing_runner FROM usage_jobs WHERE job_id=401")["timing_runner"], "self_hosted")
 
+    def test_unknown_job_without_a_runner_name_is_fetched_again(self):
+        # A pool runner can be recognized by its name alone, so labels settle nothing until the name is known.
+        reported = dict(job(401, START, 60, labels=("scale-set",)), runner_id=17)
+        self.gh.all_jobs[1] = [reported]
+        ledger = self.e.router.ledger
+        ledger.sync("alice")
+        self.assertEqual(ledger.summary("alice")["unknown_minutes"], 1)
+        reported["runner_name"] = "cipool-box-1"
+        ledger.sync("alice")
+        self.assertEqual(ledger.summary("alice")["pool_minutes"], 1)
+
+    def test_capped_labels_are_fetched_again(self):
+        # The stored copy keeps 20 labels of 100 characters, so it may lack the one that identifies the runner.
+        for labels, fleet in (([f"custom-{i:02d}" for i in range(21)], "custom-20"), (["x" * 101], "x" * 101)):
+            with self.subTest(fleet=fleet[:10]):
+                e, db, gh = engine()
+                add_repo(db, "alice/api")
+                gh.runs["alice/api"] = [run(1)]
+                gh.all_jobs[1] = [job(401, START, 60, labels=labels, runner="custom-runner")]
+                ledger = e.router.ledger
+                ledger.sync("alice")
+                self.assertEqual(ledger.summary("alice")["unknown_minutes"], 1)
+                ledger.cfg["fleet_labels"] = [fleet]
+                ledger.sync("alice")
+                self.assertEqual(ledger.summary("alice")["pool_minutes"], 1)
+
     def test_recent_unknown_job_does_not_discard_frozen_history(self):
         apply_change(self.db, "owner", {"login": "alice", "usage_mode": "estimate"})
         self.db.x("UPDATE repos SET github_id=501 WHERE full_name='alice/api'")
