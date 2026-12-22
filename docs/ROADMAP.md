@@ -1,6 +1,6 @@
 # CIPool roadmap
 
-Public source baseline `bbde15c`, checked 2026-12-15. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2026-12-15) and [Next work](#next-work-in-priority-order) first.
+Public source baseline `d00da87`, checked 2026-12-22. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2026-12-22) and [Next work](#next-work-in-priority-order) first.
 
 **Commit IDs.** On 2026-12-15 `main`'s history was rewritten to remove personal addresses from commit metadata; file contents are unchanged. IDs cited here that were on `main` have been updated to the rewritten commits. IDs from review rounds on feature branches (for example `11e1a59`, `752216c`, `29b4be0`) were never on `main`; they no longer resolve and are kept only as labels for those rounds.
 
@@ -53,12 +53,13 @@ This plan is for one trusted operator running CIPool on their own authorized pri
 
 Start and verify in dry run. Dry mode makes no routing writes or runner launches. Keep workers and repositories explicitly admitted, trusted private workflows only, hosted fallback and drain. Bind the dashboard to loopback and require authentication for remote access. Live use requires explicit owner approval and the verified digest-pinned non-root runner image with JIT on stdin. Keep the self-hosted controller independently operable and distinguish simulated, source-checked and real-service evidence. [Contributor instructions](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b/AGENTS.md)
 
-## Current state (2026-12-15)
+## Current state (2026-12-22)
 
-One operator runs CIPool **live** for one private repository on two Kubernetes namespace workers: single-node K3s
-clusters, arm64, 2 vCPU each, one slot each, `kubernetes-namespace` profile. Each queued pool job gets one JIT runner
+One operator runs CIPool **live** with four connected accounts, two of which each route one private repository. Three
+workers are enabled with one slot each: two Kubernetes namespace workers (single-node K3s clusters, arm64, 2 vCPU each,
+`kubernetes-namespace` profile) and one rootless Docker worker. Each queued pool job gets one JIT runner
 pod, deleted when the job ends. Routing is pool-first through the account reserve; GitHub-hosted runners are the
-fallback when no worker is online. Merged and deployed in this period: #41 (`pool_without_worker`), #43 (runner image
+fallback when no worker is online. Merged and deployed by 2026-12-15: #41 (`pool_without_worker`), #43 (runner image
 package), #44 (Kubernetes readiness profile, several workers), #45 (egress gate), #46 (several repositories, fair slot
 sharing, onboarding skill), #47 (live retry after a restart refused for unknown checks), #48 (`cipool compare`, usage
 ledger fix), #50 (runner 2.339.0).
@@ -75,8 +76,25 @@ ledger fix), #50 (runner 2.339.0).
 | `cipool compare` savings against GitHub's own billing | Not checked |
 | Docker workers in live mode | **Real**, 2026-12-21. A rootless Docker worker passed strict SSH, pinned image and network isolation checks, completed a CI job and removed its container. Jobs on that worker later exhausted host memory while placement headroom checks were off; it now takes a job only when it has headroom. Broader release drills remain open. |
 
-Measured on those workers: pool jobs ran 3.4-10.5x longer than the same jobs on hosted runners (1 to 1.5 CPU per pod,
-single-threaded test settings). The operator accepts slower jobs for the hosted minutes saved.
+### Deployed controller check (2026-12-22)
+
+Read-only, on a controller running `d00da87` for 110 minutes. It returned to live by itself after the rollout, and both
+Kubernetes workers rejoined after a fresh check. Whether a runner was busy at the restart was not recorded.
+
+- **Ledger time.** The first router cycle after the restart took 511 seconds. Over seven cycles the median was 349
+  seconds and the last took 296. The last `ledger-sync-slow` alert closed 44 minutes after the rollout and none had
+  opened in the 70 minutes since. Two accounts now finish their scans; their estimates still wait on minutes from
+  runners CIPool does not recognize.
+- **Ledger blocked by one job.** The other two accounts had not finished a scan this month. In each, GitHub listed a job
+  of a completed run as `in_progress` although it had a conclusion and an end time, and every scan restarted there.
+  Fixed with simulated tests; confirm after rollout that both accounts record a completed scan. The queue poller also
+  reads that field. No queue row was stuck this way, so it is unchanged.
+- **Shared node.** Most pods on the controller's node had restarted after failed probes, the sign-in proxy and the
+  trace collector among them. That matches the proxy's one-second probe timeouts and the controller's trace export
+  errors, and points to an overloaded node rather than to CIPool.
+
+Measured on the two Kubernetes workers up to 2026-12-15: pool jobs ran 3.4-10.5x longer than the same jobs on hosted
+runners (1 to 1.5 CPU per pod, single-threaded test settings). The operator accepts slower jobs for the hosted minutes saved.
 
 ### Worker onboarding follow-up (2026-12-21)
 
@@ -220,7 +238,7 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    used because there is no hosted match. The [deployment check](#read-only-deployment-check-2026-12-19) found a mismatch on an older Kubernetes build. On 2026-12-17 the reachable
    controller image predates `cipool compare`, and the dashboard has no local host port mapping; the deployed
    Overview and Recommendations estimates could not be checked.
-3. **Ledger estimate fallback.** Legacy completed-attempt markers and cached history could skip jobs with billable `unknown` rows. The collector revisits them and reclassifies only when runner metadata supports it. Jobs whose labels are already stored are reclassified locally instead of fetched again: on a deployed controller on 2026-12-22, repeated fetches of such runs took most of the shared request limit and kept scans from finishing. The fix has simulated tests only; confirm the scan time after rollout. A recheck marker applies only to the same month, cache version and frozen windows, so an older collector rebuilding a window cannot suppress another check. Unresolved minutes still block estimates. Simulated coverage added. Verify against real job metadata; the current deployment is older than this fix and provides no usable real-service evidence.
+3. **Ledger estimate fallback.** Legacy completed-attempt markers and cached history could skip jobs with billable `unknown` rows. The collector revisits them and reclassifies only when runner metadata supports it. Jobs whose labels are already stored are reclassified locally instead of fetched again: on a deployed controller on 2026-12-22, repeated fetches of such runs took most of the shared request limit and kept scans from finishing. After rollout two accounts finished their scans and the slow-scan alerts stopped; two others were blocked by a separate fault ([deployed check](#deployed-controller-check-2026-12-22)). A recheck marker applies only to the same month, cache version and frozen windows, so an older collector rebuilding a window cannot suppress another check. Unresolved minutes still block estimates. Simulated coverage added. Verify against real job metadata; the current deployment is older than this fix and provides no usable real-service evidence.
 4. **Worker sizing guidance.** The [Kubernetes sizing guide](KUBERNETES.md#size-a-worker-from-observed-jobs) covers CPU and memory limits, kubelet reservations and keeping heavy jobs hosted. Pool jobs ran 3.4-10.5x slower on 2 vCPU nodes.
    Docker workers are covered in [size a Docker worker](DOCKER.md#size-a-docker-worker-for-placement). A deployed Docker
    worker that shares its host with other services ran out of memory under pool jobs without placement. With placement on,
@@ -233,7 +251,7 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    access restrictions and capacity requirements.
 5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. Builds and fake-JIT smoke tests passed locally on amd64 and arm64. Publish after the pin lands, repin the deployment, rerun readiness and confirm the approved scope again. A `[runner]` change voids the saved approval by design.
 6. **Phase 1 real-service checks.** The [offline rehearsals](#offline-rehearsals-2026-12-18) cover the local fixture, delayed-write recovery after restart and active drain. Verify the remote fixture and rehearse recovery and Kubernetes drain under owner supervision.
-7. **Docker workers in live mode.** A rootless Docker worker ran a real job on 2026-12-21 ([current state](#current-state-2026-12-15)). The full readiness check pulls the exact digest on the verified rootless daemon. Still open for release gate 1: refusal of a replaced or wrong daemon and a context change on a real worker (simulated coverage only), and the [onboarding follow-up](#worker-onboarding-follow-up-2026-12-21).
+7. **Docker workers in live mode.** A rootless Docker worker ran a real job on 2026-12-21 ([current state](#current-state-2026-12-22)). The full readiness check pulls the exact digest on the verified rootless daemon. Still open for release gate 1: refusal of a replaced or wrong daemon and a context change on a real worker (simulated coverage only), and the [onboarding follow-up](#worker-onboarding-follow-up-2026-12-21).
 8. **Per-job resource classes.** Every pool runner gets the same 3 GiB / 1–1.5 CPU, so a repository's heaviest job
    (for example a Next.js build with its TypeScript pass, Postgres and Playwright in one job) can be killed by the pod
    or host memory limit. Let a repository or job label request a larger class, and place it only on workers that

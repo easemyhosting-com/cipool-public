@@ -163,6 +163,30 @@ class Sync(unittest.TestCase):
         self.assertEqual((rows[11]["minutes"], rows[11]["run_seconds"]), (2, 90))
         self.assertEqual(self.ledger.summary("alice")["hosted_minutes"], 3)
 
+    def test_a_finished_job_still_reported_in_progress_does_not_stop_the_ledger(self):
+        """GitHub kept `in_progress` on jobs with a conclusion and an end time; every later scan used to restart."""
+        self.gh.runs["alice/api"] = [run(1), run(2)]
+        stale = job(10, START + 3600, 90, runner="GitHub Actions 3")
+        stale.update(status="in_progress", conclusion="success")
+        self.gh.all_jobs[1] = [stale, job(11, START + 7200, 60, runner="GitHub Actions 4")]
+        self.gh.all_jobs[2] = [job(12, START + 9000, 30, runner="GitHub Actions 5")]
+
+        self.assertIsNotNone(self.ledger.sync("alice"), "the scan completes")
+        self.assertEqual(self.db.one("SELECT minutes FROM usage_jobs WHERE job_id=10")["minutes"], 2)
+        self.assertEqual(self.ledger.summary("alice")["hosted_minutes"], 4)
+        self.assertEqual({r["run_id"] for r in self.db.q("SELECT run_id FROM usage_runs WHERE repo='alice/api'")}, {1, 2})
+
+    def test_a_job_rerunning_under_a_completed_run_still_restarts_the_scan(self):
+        for conclusion, completed_at in ((None, None), ("success", None), (None, iso(START + 60))):
+            with self.subTest(conclusion=conclusion, completed_at=completed_at):
+                self.gh.runs["alice/api"] = [run(1)]
+                active = job(10, START, 60, runner="GitHub Actions 3", status="in_progress")
+                active.update(conclusion=conclusion, completed_at=completed_at)
+                self.gh.all_jobs[1] = [active]
+
+                self.assertIsNone(self.ledger.sync("alice"))
+                self.assertIsNone(self.db.one("SELECT 1 FROM usage_runs WHERE run_id=1"))
+
     def test_a_finished_job_without_an_end_time_is_kept_and_collected_again(self):
         self.gh.runs["alice/api"] = [run(1)]
         open_end = job(20, START + 3600, 60, runner="GitHub Actions 3")
