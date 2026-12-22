@@ -122,7 +122,9 @@ def parse_reserve(value, unit):
         try:
             cpus = float(text)
         except ValueError:
-            raise ValueError("use CPUs such as 0.5, or a percentage such as 25%") from None
+            raise ValueError(
+                "use CPUs such as 0.5, or a percentage such as 25%"
+            ) from None
         if not math.isfinite(cpus) or not 0 <= cpus <= 64:
             raise ValueError("CPUs must be 0-64")
         return f"{cpus:g}"
@@ -135,8 +137,10 @@ def machine_reserve(machine, budget):
     """(reserve CPUs, reserve MiB) for this worker: its override when set, else [placement]'s. A percentage applies to
     the latest sample's total; with no sample it falls back to [placement]."""
     reserve_cpu, reserve_ram = budget[2], budget[3]
-    for key, total, unit in (("reserve_cpus", machine.get("cpu_cores"), "cpu"),
-                             ("reserve_memory", machine.get("ram_total_mib"), "memory")):
+    for key, total, unit in (
+        ("reserve_cpus", machine.get("cpu_cores"), "cpu"),
+        ("reserve_memory", machine.get("ram_total_mib"), "memory"),
+    ):
         try:
             text = parse_reserve(machine.get(key) or "", unit)
         except ValueError:
@@ -160,9 +164,15 @@ def fit(machine, budget):
     """What placement sees on this worker: free CPU and memory after its reserve, against one runner's needs."""
     cpu_free, ram_free = headroom(machine, budget)
     reserve_cpu, reserve_ram = machine_reserve(machine, budget)
-    return {"cpu_free": round(cpu_free, 2), "memory_free_mib": int(ram_free), "cpu_needed": budget[0],
-            "memory_needed_mib": budget[1], "reserve_cpus": round(reserve_cpu, 2), "reserve_memory_mib": reserve_ram,
-            "fits": cpu_free >= budget[0] and ram_free >= budget[1]}
+    return {
+        "cpu_free": round(cpu_free, 2),
+        "memory_free_mib": int(ram_free),
+        "cpu_needed": budget[0],
+        "memory_needed_mib": budget[1],
+        "reserve_cpus": round(reserve_cpu, 2),
+        "reserve_memory_mib": reserve_ram,
+        "fits": cpu_free >= budget[0] and ram_free >= budget[1],
+    }
 
 
 def headroom(machine, budget):
