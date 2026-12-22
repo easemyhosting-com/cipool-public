@@ -1,6 +1,6 @@
 # CIPool roadmap
 
-Public source baseline `d00da87`, checked 2026-12-22. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2026-12-22) and [Next work](#next-work-in-priority-order) first.
+Public source baseline `dfd7f18`, checked 2026-12-22. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2026-12-22) and [Next work](#next-work-in-priority-order) first.
 
 **Commit IDs.** On 2026-12-15 `main`'s history was rewritten to remove personal addresses from commit metadata; file contents are unchanged. IDs cited here that were on `main` have been updated to the rewritten commits. IDs from review rounds on feature branches (for example `11e1a59`, `752216c`, `29b4be0`) were never on `main`; they no longer resolve and are kept only as labels for those rounds.
 
@@ -72,7 +72,7 @@ ledger fix), #50 (runner 2.339.0).
 | A runner with actions/runner 2.339.0 ran a real job | **Real**, 2026-12-15 |
 | Usage ledger records jobs again after the timestamp fix; `cipool compare` on real ledger data | **Real**, 2026-12-15 |
 | Two repositories competing for slots; fair slot sharing | Simulated only |
-| Automatic return to live after a restart with a busy runner (#47) | Simulated only |
+| Automatic return to live after a restart with a busy runner (#47) | **Real**, 2026-12-22, one busy Kubernetes worker |
 | `cipool compare` savings against GitHub's own billing | Not checked |
 | Docker workers in live mode | **Real**, 2026-12-21. A rootless Docker worker passed strict SSH, pinned image and network isolation checks, completed a CI job and removed its container. Jobs on that worker later exhausted host memory while placement headroom checks were off; it now takes a job only when it has headroom. Broader release drills remain open. |
 
@@ -87,8 +87,13 @@ Kubernetes workers rejoined after a fresh check. Whether a runner was busy at th
   runners CIPool does not recognize.
 - **Ledger blocked by one job.** The other two accounts had not finished a scan this month. In each, GitHub listed a job
   of a completed run as `in_progress` although it had a conclusion and an end time, and every scan restarted there.
-  Fixed with simulated tests; confirm after rollout that both accounts record a completed scan. The queue poller
-  read that field too and now applies the same rule (simulated tests only; no queue row was seen stuck this way).
+  Fixed, and confirmed on the deployed controller the same day: within 28 minutes of starting on `dfd7f18`, both
+  accounts recorded a completed scan, and one of them gained 1,380 jobs its ledger had missed. That catch-up made the
+  first router cycle take 688 seconds and used most of the request budget all accounts share, so the other account
+  finished in the second cycle. The queue poller read that field too and now applies the same rule (simulated tests
+  only; no queue row was seen stuck this way).
+- **Restart with a busy runner.** On that rollout one Kubernetes worker was running a job. The controller returned to
+  live by itself without that worker, added it back about seven minutes later, and changed no routing.
 - **Shared node.** Most pods on the controller's node had restarted after failed probes, the sign-in proxy and the
   trace collector among them. That matches the proxy's one-second probe timeouts and the controller's trace export
   errors, and points to an overloaded node rather than to CIPool.
