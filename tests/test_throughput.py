@@ -255,6 +255,43 @@ class Concurrency(unittest.TestCase):
         self.assertEqual({j["repo"] for j in e.demand()}, {"alice/slow", "alice/quick"})
         self.assertEqual(len(slow_calls), 1)
 
+    def second_round(self, first):
+        """What _keep_fresh reads again after readings of {name: (took, age)}, with the 45-second limit."""
+        e, db, _, _ = make_engine()
+        self.addCleanup(db.close)
+        calls = []
+
+        def run(only, start_by):
+            calls.append((only, start_by))
+            return {name: (NOW - age - took, NOW - age) for name, (took, age) in first.items()}
+        e.now = lambda: NOW
+        e._keep_fresh(run)
+        self.assertEqual(calls[0], (None, None))
+        return calls[1:]
+
+    def test_the_second_round_repeats_only_quick_calls(self):
+        # Repeating the 60-second poll would age out the reading that has just arrived.
+        self.assertEqual(self.second_round({"a": (1, 119), "b": (60, 60), "c": (120, 0)}), [({"a"}, NOW + 7.5)])
+        self.assertEqual(self.second_round({"a": (1, 10), "b": (11, 0)}), [])
+
+    def test_the_second_round_fits_the_time_left_for_a_slow_reading(self):
+        # "b" is usable for 5 more seconds, so only calls of up to 2.5 seconds may repeat.
+        self.assertEqual(self.second_round({"a": (1, 60), "a2": (4, 60), "b": (30, 40), "c": (70, 0)}),
+                         [({"a"}, NOW + 2.5)])
+
+    def test_nothing_starts_after_the_second_rounds_deadline(self):
+        e, db, gh, _ = make_engine()
+        self.addCleanup(db.close)
+        add_repo(db, "alice/app")
+        add_machine(db, "box", slots=1)
+        db.x("UPDATE repos SET jobs_checked_at=?", (NOW,))
+        gh.runs = lambda *a: self.fail("polled after the deadline")
+        e._probe_worker = lambda m: self.fail("probed after the deadline")
+        e._keep_fresh = lambda run: self.assertEqual(run({"alice/app", "box"}, e.now() - 1), {})
+        e.collect()
+        e.reconcile_machines()
+        self.assertEqual(db.one("SELECT jobs_checked_at FROM repos")["jobs_checked_at"], NOW)  # kept, not cleared
+
     def test_helper_cpu_is_counted_when_a_call_fails(self):
         e, db, _, _ = make_engine()
         self.addCleanup(db.close)

@@ -619,27 +619,41 @@ class Engine:
 
     def collect(self):
         """Poll every repository, several at a time. Each poll writes only its own repository's rows."""
-        def poll(only):
+        def poll(only, start_by):
             repos = [r for r in self._collection_repos() if only is None or r["full_name"] in only]
-            finished = {}
-            self._parallel(self._collect_repo, repos, lambda r, at: finished.update({r["full_name"]: at}))
-            return finished
+            read = {}
+
+            def collect_repo(r):
+                return None if start_by is not None and self.now() > start_by else self._collect_repo(r)
+
+            def record(r, times):
+                if times:
+                    read[r["full_name"]] = times
+            self._parallel(collect_repo, repos, record)
+            return read
         self._keep_fresh(poll)
 
     def _keep_fresh(self, run):
-        """Call run(None), which reads everything at once and returns when each good reading was taken.
+        """Call run(None, None), which reads everything at once and returns {name: (started, finished)} of good readings.
 
         It ends with its slowest call, and by then the earlier readings can be too old for dispatch to use. Those past a
-        third of that limit are read once more, so one slow repository or worker does not hold up the others."""
-        margin = max(30, self.cfg["loop_interval_s"] * 3) / 3
-        taken = run(None)
-        old = {name for name, at in taken.items() if at is not None and self.now() - at > margin}
+        third of that limit are read once more, so one slow repository or worker does not hold up the others. The second
+        round must not age out the readings it leaves alone: it takes only calls that were quick the first time, and
+        starts none after start_by."""
+        limit = max(30, self.cfg["loop_interval_s"] * 3)
+        room = limit / 3
+        read, now = run(None, None), self.now()
+        for started, finished in read.values():
+            if finished - started > room / 2 and now - finished < limit:
+                room = min(room, limit - (now - finished))
+        old = {name for name, (started, finished) in read.items()
+               if now - finished > limit / 3 and finished - started <= room / 2}
         if old:
-            run(old)
+            run(old, now + room / 2)
 
     def _collect_repo(self, r):
+        """Returns when the poll started and finished, or None if it failed."""
         repo, owner = r["full_name"], r["owner"]
-        """Returns when the poll finished, or None if it failed."""
         poll_started = self.now()
         self.db.x("UPDATE repos SET jobs_checked_at=NULL WHERE full_name=?", (repo,))
         try:
@@ -673,7 +687,7 @@ class Engine:
             self.db.x("UPDATE repos SET jobs_checked_at=?, jobs_poll_started_at=? WHERE full_name=?",
                       (finished, poll_started, repo))
             self.db.resolve_alert("poll-failed", repo)
-            return finished
+            return poll_started, finished
         except (GHError, KeyError, TypeError, ValueError) as e:
             status = e.status if isinstance(e, GHError) else 0
             self.errors[repo] = status
@@ -711,8 +725,8 @@ class Engine:
         """Probe workers at the same time and record each as it answers, so a slow one does not delay the others."""
         self._keep_fresh(self._reconcile_pass)
 
-    def _reconcile_pass(self, only):
-        """Probe and record the workers (those named in `only`, when given). Returns when each good probe answered."""
+    def _reconcile_pass(self, only, start_by):
+        """Probe and record the workers (those named in `only`, when given). Returns the times of each good probe."""
         # Health settings are read once per pass, so a change applies on the next pass without a restart.
         table = health.stored(self.db)
         due, answered = [], {}
@@ -728,11 +742,18 @@ class Engine:
                 continue
             due.append((m, settings, static, m["container_runtime"]))
 
-        def record(item, probe):
+        def probe_worker(item):
+            started = self.now()
+            return None if start_by is not None and started > start_by else (started, self._probe_worker(item[0]))
+
+        def record(item, result):
+            if result is None:
+                return
+            started, probe = result
             self._record_probe(*item, probe)
             if not probe["failure"]:
-                answered[item[0]["name"]] = probe["checked_at"]
-        self._parallel(lambda item: self._probe_worker(item[0]), due, record)
+                answered[item[0]["name"]] = (started, probe["checked_at"])
+        self._parallel(probe_worker, due, record)
         return answered
 
     def _probe_worker(self, m):
