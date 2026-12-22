@@ -204,7 +204,22 @@ def cmd_repo(e, a):
     _change(e, "repo", d)
 
 
+MACHINE_CHANGES = ("enable", "disable", "slots", "cls", "ssh_user", "labels", "allow", "reserve_cpus", "reserve_memory",
+                   "container_engine")
+
+
 def cmd_machine(e, a):
+    if a.remove:
+        if any(getattr(a, k) is not None and getattr(a, k) is not False for k in MACHINE_CHANGES):
+            sys.exit("Remove a worker separately from other worker changes.")
+        try:
+            with e.db.operation("mode"):
+                discovered = e.remove_worker(a.name)
+        except ValueError as error:
+            sys.exit(f"error: {error}")
+        print("removed" + ("; while Tailscale still lists this device it returns as a new, disabled worker"
+                           if discovered else ""))
+        return
     d = {"name": a.name}
     if a.enable: d["enabled"] = True
     if a.disable: d["enabled"] = False
@@ -703,6 +718,8 @@ def main(argv=None):
                    help="accounts (OWNER) or repositories (OWNER/REPO) this worker may run, comma separated; '' allows all")
     m.add_argument("--container-engine", choices=("docker", "podman"),
                    help="select a container engine after draining and disabling the worker")
+    m.add_argument("--remove", action="store_true",
+                   help="forget a disabled worker that has no runners, with its settings and heartbeats")
     m.set_defaults(fn=cmd_machine)
     o = sub.add_parser("owner", help="billing owner settings"); o.add_argument("name")
     o.add_argument("--allowance", type=int); o.add_argument("--reserve", type=int); o.add_argument("--hysteresis", type=int)

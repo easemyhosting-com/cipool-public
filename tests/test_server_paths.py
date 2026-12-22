@@ -325,6 +325,17 @@ class Writes(Base):
         self.e.routing_preview.worker().join(4)
         self.assertEqual(self.get("/api/v1/router-preview"), (200, {"status": "stopped"}))
 
+    def test_remove_machine_forgets_only_a_disabled_worker(self):
+        db = self.db
+        db.x("INSERT INTO machines(name,kind,host,enabled,slots) VALUES('retired','manual','retired.example',1,1)")
+        for body in ({}, {"name": 5}, {"name": "retired", "enabled": False}):
+            self.assertEqual(self.post("/api/v1/remove-machine", body), (400, {"error": "expected a worker name"}))
+        self.assertEqual(self.post("/api/v1/remove-machine", {"name": "retired"})[0], 409)
+        self.assertIsNotNone(db.one("SELECT 1 FROM machines WHERE name='retired'"))
+        db.x("UPDATE machines SET enabled=0 WHERE name='retired'")
+        self.assertEqual(self.post("/api/v1/remove-machine", {"name": "retired"}), (200, {"ok": True}))
+        self.assertEqual(self.post("/api/v1/remove-machine", {"name": "retired"}), (409, {"error": "unknown machine"}))
+
     def test_check_machine(self):
         self.assertEqual(self.post("/api/check-machine", {"name": 5}), (404, {"error": "unknown machine"}))
         self.assertEqual(self.post("/api/check-machine", {"name": "ghost"})[0], 404)

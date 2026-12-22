@@ -281,6 +281,48 @@ class ChangeCommandTests(CLITestCase):
         self.assertEqual(code, 2)
         self.assertIn("not allowed with argument", err)
 
+    def test_machine_remove_forgets_a_disabled_idle_worker_only(self):
+        db = self.seed()
+        db.x("INSERT INTO machine_heartbeats(machine, ts, ok) VALUES('worker-b', 1, 1)")
+        db.x("INSERT INTO alerts(ts, kind, key, detail) VALUES(1, 'unidentified-pods', 'worker-b', '1 pod')")
+        refusal = "error: Disable the worker and wait for its runners to finish before removing it."
+        self.assertEqual(self.run_cli("machine", "worker-a", "--remove")[0], refusal)
+        db.x("UPDATE machines SET enabled=0 WHERE name='worker-a'")
+        self.assertEqual(self.run_cli("machine", "worker-a", "--remove")[0], refusal, "it still has runners")
+        self.assertEqual(self.run_cli("machine", "worker-x", "--remove")[0], "error: unknown machine")
+        for change in (("--slots", "0"), ("--allow", ""), ("--enable",)):
+            with self.subTest(change=change):
+                self.assertEqual(self.run_cli("machine", "worker-b", "--remove", *change)[0],
+                                 "Remove a worker separately from other worker changes.")
+        self.assertEqual({m["name"] for m in db.q("SELECT name FROM machines")}, {"worker-a", "worker-b"})
+
+        code, out, _ = self.run_cli("machine", "worker-b", "--remove")
+        self.assertEqual((code, out), (0, "removed\n"))
+        self.assertEqual([m["name"] for m in db.q("SELECT name FROM machines")], ["worker-a"])
+        self.assertEqual(db.q("SELECT 1 FROM machine_heartbeats WHERE machine='worker-b'"), [])
+        self.assertEqual(db.q("SELECT 1 FROM alerts WHERE key='worker-b' AND resolved_at IS NULL"), [])
+
+        db.x("UPDATE runners SET state='gone' WHERE machine='worker-a'")
+        db.x("UPDATE machines SET kind='ssh', node_id='n1' WHERE name='worker-a'")
+        code, out, _ = self.run_cli("machine", "worker-a", "--remove")
+        self.assertEqual(code, 0)
+        self.assertIn("returns as a new, disabled worker", out)
+        self.assertEqual(db.one("SELECT COUNT(*) AS n FROM runners")["n"], 2, "runner history stays")
+
+    def test_machine_remove_refuses_a_worker_the_configuration_still_names(self):
+        db = self.db()
+        self.write_config('[ssh_hosts]\nbox = "box.example"\n')
+        db.x("INSERT INTO machines(name, kind, host) VALUES('box','static-ssh','box.example')")
+        self.assertIn("[ssh_hosts]", self.run_cli("machine", "box", "--remove")[0])
+        self.write_config("")
+        self.assertEqual(self.run_cli("machine", "box", "--remove")[0], 0)
+        self.assertEqual(db.q("SELECT 1 FROM machines"), [])
+
+        self.seed_live_scope()
+        db.x("UPDATE machines SET enabled=0")
+        self.assertIn("[readiness]", self.run_cli("machine", "worker-a", "--remove")[0])
+        self.assertIsNotNone(db.one("SELECT 1 FROM machines WHERE name='worker-a'"))
+
     def test_machine_change_updates_database(self):
         self.seed()
         code, out, _ = self.run_cli("machine", "worker-b", "--enable", "--slots", "3", "--class", "opportunistic",

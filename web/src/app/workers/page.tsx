@@ -168,6 +168,13 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
   const busy = action.pending !== null;
   const check = m.connection ? workerConnection(m.connection, m.kind, m.container_runtime) : null;
 
+  const [removing, setRemoving] = useState(false);
+  const discovered = m.node_id !== "" && (m.kind === "ssh" || m.kind === "local");
+  // A worker the configuration names would be registered again. An untouched device would only return from discovery.
+  const configured = m.in_inventory && (m.kind === "static-ssh" || m.kind === "kubernetes");
+  const untouched = discovered && !m.ever_enabled && m.slots === 0;
+  const removable = !m.enabled && !m.runners.length && !configured && !untouched;
+
   const admission = m.enabled
     ? { label: "Drain", text: `Draining ${m.name}: new runner launches paused. Running jobs finish.` }
     : m.slots > 0 && m.in_inventory
@@ -247,7 +254,23 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
         {!m.enabled && !admission && m.connection !== "ready" && m.in_inventory ? (
           <span className="text-xs text-slate">Check the connection, then enable it.</span>
         ) : null}
+        {removable && !removing ? (
+          <Button size="sm" disabled={busy} aria-label={`Remove ${m.name}`} onClick={() => setRemoving(true)}>Remove</Button>
+        ) : null}
       </div>
+      {removable && removing ? (
+        <div role="group" aria-label={`Confirm removing ${m.name}`} className="flex flex-wrap items-center gap-2 rounded-lg bg-warn-wash px-3 py-2 text-[13px] text-warn">
+          <p className="basis-full">
+            This deletes the worker&apos;s settings and heartbeats from CIPool. Nothing changes on the machine, and finished jobs stay in the history.
+            {discovered ? " While Tailscale lists this device, it returns as a new, disabled worker." : ""}
+          </p>
+          <Button size="sm" disabled={busy}
+            onClick={() => void action.run(`remove:${m.name}`, `${m.name} removed.`, () => api.removeMachine(m.name))}>
+            Remove worker
+          </Button>
+          <Button size="sm" autoFocus disabled={busy} onClick={() => setRemoving(false)}>Keep</Button>
+        </div>
+      ) : null}
 
       {m.kind === "kubernetes" ? (
         <p className="text-[13px] text-slate">

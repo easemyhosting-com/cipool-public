@@ -46,6 +46,31 @@ describe("Workers page", () => {
     expect(within(device).queryByText("Worker settings")).not.toBeInTheDocument();
   });
 
+  it("removes a disabled worker only after confirmation", async () => {
+    withMachine("spare", { enabled: 0, runners: [], in_inventory: false });
+    routes["/api/v1/remove-machine"] = { body: { ok: true } };
+    render(<WorkersPage />);
+    const worker = await row("spare");
+    await userEvent.click(within(worker).getByRole("button", { name: "Remove spare" }));
+    expect(posts).toEqual([]);
+    await userEvent.click(within(worker).getByRole("button", { name: "Keep" }));
+    expect(within(worker).queryByRole("group", { name: "Confirm removing spare" })).not.toBeInTheDocument();
+    await userEvent.click(within(worker).getByRole("button", { name: "Remove spare" }));
+    await userEvent.click(within(worker).getByRole("button", { name: "Remove worker" }));
+    await waitFor(() => expect(posts).toEqual([expect.objectContaining({ body: { name: "spare" } })]));
+  });
+
+  it.each([
+    ["enabled", { enabled: 1, in_inventory: false }],
+    ["still running a job", { enabled: 0, in_inventory: false, runners: [{ name: "runner-1", repo: "alice/api", state: "busy" }] }],
+    ["a discovered device nobody set up", { enabled: 0, in_inventory: true, kind: "ssh", node_id: "n1", ever_enabled: 0, slots: 0 }],
+    ["named in the configuration", { enabled: 0, in_inventory: true, kind: "static-ssh" }],
+  ])("does not offer to remove a worker that is %s", async (_, over) => {
+    withMachine("spare", { runners: [], ...over });
+    render(<WorkersPage />);
+    expect(within(await row("spare")).queryByRole("button", { name: "Remove spare" })).not.toBeInTheDocument();
+  });
+
   it("keeps a device that lost its tag listed with its runners until they exit", async () => {
     const data = stateFixture();
     data.tailscale = { state: "connected", detail: "" } as typeof data.tailscale;
