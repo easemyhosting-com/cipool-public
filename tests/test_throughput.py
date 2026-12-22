@@ -3,6 +3,7 @@
 import threading
 import time
 import unittest
+from unittest import mock
 
 from test_cipool import NOW, add_machine, add_repo, make_engine, queue_job
 
@@ -159,6 +160,96 @@ class Concurrency(unittest.TestCase):
         self.assertEqual({j["run_id"]: j["status"] for j in db.q("SELECT run_id, status FROM jobs")},
                          {1: "completed", 2: "completed", 4: "queued"})
         self.assertEqual(len(e.demand()), 1)
+
+    def rerun(self, run_status):
+        """Queued job 1 is polled, then GitHub cancels it and a re-run replaces it with job 11."""
+        e, db, gh = self.busy_repo(1)
+        clock = [NOW]
+        e.now = lambda: clock[0]
+        e.collect()
+        gh.replaced_jobs[1] = dict(gh.jobs_[1][0], status="completed", conclusion="cancelled")
+        gh.jobs_[1] = [dict(gh.jobs_[1][0], id=11, status=run_status,
+                            conclusion="failure" if run_status == "completed" else None)]
+        gh.runs_["alice/app"][0]["status"] = run_status
+        clock[0] += 15
+        return e, db, gh, clock
+
+    def states(self, db):
+        return {j["id"]: (j["status"], j["conclusion"]) for j in db.q("SELECT id, status, conclusion FROM jobs")}
+
+    def test_jobs_a_rerun_replaced_do_not_stay_queued_after_the_run_ended(self):
+        e, db, _, clock = self.rerun("completed")
+        e.tick()
+        self.assertEqual(self.states(db), {1: ("completed", "cancelled"), 11: ("completed", "failure")})
+        clock[0] += 15
+        e.gh.job = e.gh.run_jobs = lambda *args: self.fail("a settled run was read again")
+        e.tick()
+
+    def test_jobs_a_rerun_replaced_are_settled_while_the_rerun_is_open(self):
+        e, db, _, _ = self.rerun("queued")
+        e.tick()
+        self.assertEqual(self.states(db), {1: ("completed", "cancelled"), 11: ("queued", None)})
+        self.assertEqual([j["id"] for j in e.demand()], [11])
+
+    def test_a_replaced_job_that_cannot_be_read_does_not_hold_up_the_poll(self):
+        e, db, _, clock = self.rerun("queued")
+        real, seen = e.gh.job, []
+
+        def unreadable(*args):
+            seen.append([j["id"] for j in e.demand()])
+            clock[0] += 70
+            raise GHError(500)
+        e.gh.job = unreadable
+        with mock.patch.object(e, "dispatch", side_effect=lambda *_: seen.append("dispatched")):
+            e.tick()
+        self.assertEqual(seen, ["dispatched", [11]])  # looked up only after dispatch used the poll
+        self.assertEqual(self.states(db)[1], ("queued", None))
+        self.assertEqual(e.demand(), [])  # the slow lookup did not make the poll look newer
+        self.assertEqual(db.q("SELECT kind FROM alerts WHERE resolved_at IS NULL AND kind='poll-failed'"), [])
+        e.gh.job = real
+        e.tick()
+        self.assertEqual(self.states(db)[1], ("completed", "cancelled"))
+
+    def test_a_replaced_job_github_no_longer_has_is_dropped(self):
+        e, db, gh, _ = self.rerun("queued")
+        gh.replaced_jobs.clear()
+        e.tick()
+        self.assertEqual(self.states(db), {11: ("queued", None)})
+
+    def test_jobs_are_not_looked_up_when_the_poll_failed(self):
+        e, db, _, _ = self.rerun("queued")
+        e.gh.job = lambda *args: self.fail("the poll did not say which jobs are missing")
+
+        def runs(*args):
+            raise GHError(500)
+        e.gh.runs = runs
+        e.tick()
+        self.assertEqual(self.states(db)[1], ("queued", None))
+
+    def test_replaced_jobs_are_looked_up_in_rounds_that_pass_unreadable_ones(self):
+        e, db, gh = self.busy_repo(1)
+        first, total, clock = gh.jobs_[1][0], PARALLEL_CALLS * 2, [NOW]
+        e.now = lambda: clock[0]
+        gh.jobs_[1] = [dict(first, id=100 + n) for n in range(total)]
+        e.collect()
+        gh.jobs_[1] = [dict(first, id=200)]
+        last, rounds = 100 + total - 1, []
+
+        def job(owner, repo, job_id):
+            rounds[-1].add(job_id)
+            if job_id != last:
+                raise GHError(500)
+            return dict(first, id=last, status="completed", conclusion="cancelled")
+        e.gh.job = job
+        for _ in range(3):
+            clock[0] += 15
+            rounds.append(set())
+            e.collect()
+            e.settle_replaced_jobs()
+        self.assertEqual([len(r) for r in rounds], [PARALLEL_CALLS] * 3)
+        self.assertEqual(rounds[0] | rounds[1], set(range(100, 100 + total)))
+        self.assertEqual(self.states(db)[last], ("completed", "cancelled"))
+        self.assertEqual(rounds[2], rounds[0])  # the failed ones are tried again
 
     def test_a_run_in_both_lists_is_read_once_as_the_later_list_shows_it(self):
         e, _, _ = self.busy_repo(1)

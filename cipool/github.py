@@ -942,6 +942,13 @@ class GH:
     def run_jobs(self, owner, repo, run_id):
         return self.paged(owner, f"/repos/{repo}/actions/runs/{run_id}/jobs", "jobs", use_etag=True)
 
+    def job(self, owner, repo, job_id):
+        """One job by ID. Unlike `run_jobs`, this still finds a job of an earlier attempt after a re-run."""
+        _, data = self.request(owner, "GET", f"/repos/{repo}/actions/jobs/{job_id}")
+        if not isinstance(data, dict) or data.get("id") != job_id:
+            raise GHError(0, "unexpected GitHub job response")
+        return data
+
     def runners(self, owner, repo):
         return self.paged(owner, f"/repos/{repo}/actions/runners", key="runners")
 

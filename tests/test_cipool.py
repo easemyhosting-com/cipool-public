@@ -24,6 +24,7 @@ class FakeGitHub:
     """Transport that emulates the GitHub endpoints cipool uses."""
     def __init__(self):
         self.vars, self.usage, self.runs_, self.jobs_, self.runners_ = {}, {}, {}, {}, {}
+        self.replaced_jobs = {}  # job ID -> a job of an earlier attempt, which run reads no longer list
         self.calls, self.fail_usage, self.jit_n, self.deleted = [], set(), 0, []
         self.repos = {}
 
@@ -47,6 +48,9 @@ class FakeGitHub:
                 v = self.vars.get(repo)
                 return j({"name": "CI_RUNNER", "value": v}) if v else j({"message": "nf"}, 404)
             self.vars[repo] = json.loads(body)["value"]; return j({}, 204 if method == "PATCH" else 201)
+        if "/actions/jobs/" in path:
+            job = self.replaced_jobs.get(int(path.split("/")[-1]))
+            return j(job) if job else (404, {}, b"{}")
         if "/actions/runs/" in path and path.endswith(("/jobs?per_page=100",)):
             rid = int(path.split("/")[-2]); return j({"jobs": self.jobs_.get(rid, [])})
         if "/actions/runs?created=" in path:

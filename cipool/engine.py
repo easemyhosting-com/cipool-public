@@ -275,6 +275,7 @@ class Engine:
         self._helper_cpu_lock = threading.Lock()
         # Repository polls run side by side and each reads its runs side by side; this bounds their GitHub calls together.
         self._poll_calls = threading.BoundedSemaphore(PARALLEL_CALLS)
+        self._replaced_cursor = 0  # last job ID settle_replaced_jobs looked up
         # Events taken off launch_failures whose launch window is not yet persisted (a database error is retried on the
         # next drain), then those whose window is persisted, awaiting the rest of their handling.
         self._unpersisted_exits = []
@@ -727,6 +728,36 @@ class Engine:
                 self.db.raise_alert("poll-failed", repo, f"{repo}: collection failed (status {status})",
                                     self.notify if self.db.is_live() else None)
             return None
+
+    def settle_replaced_jobs(self):
+        """Record how jobs ended that a re-run replaced: the re-run's jobs have new IDs, and a run read lists only those.
+
+        Such a job is unfinished but missing from its repository's latest poll, so it is never dispatched. This runs
+        last in the tick and looks up one round of jobs, so a slow or failed lookup cannot age or block a poll. Each
+        round continues after the last job tried, so unreadable jobs cannot keep the others from being reached."""
+        replaced = [(j, r) for r in self._collection_repos() if r["jobs_checked_at"] is not None
+                    for j in self.db.q("SELECT id, run_id FROM jobs WHERE repo=? AND status!='completed' AND seen_at<?",
+                                       (r["full_name"], r["jobs_poll_started_at"]))]
+        batch = sorted(replaced, key=lambda x: (x[0]["id"] <= self._replaced_cursor, x[0]["id"]))[:PARALLEL_CALLS]
+        if batch:
+            self._replaced_cursor = batch[-1][0]["id"]
+
+        def read(item):
+            job, repo = item
+            try:
+                return self.gh.job(repo["owner"], repo["full_name"], job["id"])
+            except GHError as e:
+                return e
+
+        def save(item, found):
+            job, repo = item
+            if isinstance(found, GHError):
+                if found.status in (404, 410):
+                    self.db.x("DELETE FROM jobs WHERE id=? AND repo=? AND status!='completed'",
+                              (job["id"], repo["full_name"]))
+            elif found.get("status") == "completed":
+                self._upsert_job(repo["full_name"], {"id": job["run_id"]}, found)
+        self._parallel(read, batch, save)
 
     def _sync_runners(self, r):
         mine = self.db.q("SELECT * FROM runners WHERE repo=? AND state IN ('starting','idle','busy')", (r["full_name"],))
@@ -1892,6 +1923,7 @@ class Engine:
             self._record_delayed_launch_failures()
             self.dispatch(apply, may_write)
             self.check_stuck()
+            self.settle_replaced_jobs()
 
     def stats(self, days=7):
         """Queue and run time per repo and runner type (hosted vs pool) over the last `days`."""

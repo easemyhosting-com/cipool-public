@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Jobs of a run that was re-run no longer stay in the queue view as queued after GitHub cancelled them. A re-run gives its jobs new IDs, and CIPool read only the newest attempt, so it never saw how the earlier jobs ended and asked again on every poll. Such jobs are now looked up by ID after each dispatch, eight at a time, which also clears existing leftovers. They were never dispatched.
 - One slow or unreachable worker no longer delays the health readings of the others. Workers are probed at the same time and each reading is recorded as it arrives.
 - A runner that finished a short job no longer holds its worker slot until the launch window ends (`spawn_grace_s` × 2, 240 s by default). Once GitHub reports its job completed, the slot is released as soon as the launch client has exited and the runtime confirms the container or pod is gone. A runner with no completed job keeps the full window. `cipool unblock` and `cipool retire-runner` no longer wait for the window of a runner whose job completed either; their other checks are unchanged.
 - A restart no longer routes repositories to hosted runners. The router ran before the first tick had checked any worker, read every worker as offline, wrote the hosted value and raised `fleet-offline`. It now waits for the first worker check and otherwise holds existing routing for that cycle.
