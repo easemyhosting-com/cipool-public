@@ -157,10 +157,11 @@ def fair_order(jobs, active_by_repo):
                 del heads[repo]
 
 
-def run_parallel(fn, items, on_result=None, limit=PARALLEL_CALLS):
-    """Call fn on every item, at most `limit` at once. Returns (results in item order, CPU seconds helpers used).
+def run_parallel(fn, items, on_result=None, limit=PARALLEL_CALLS, on_cpu=None):
+    """Call fn on every item, at most `limit` at once. Returns the results in item order.
 
-    on_result(item, result) runs on the calling thread as soon as that item finishes. Every item runs even if one
+    on_result(item, result) runs on the calling thread as soon as that item finishes. on_cpu(seconds) reports the CPU
+    time the helper threads used, also when an item failed. Every item runs even if one
     raises; the first error is raised afterwards. Threads are daemons, so a call still waiting on the network cannot
     hold up a controller that is stopping (ThreadPoolExecutor joins its threads at exit)."""
     items = list(items)
@@ -204,9 +205,11 @@ def run_parallel(fn, items, on_result=None, limit=PARALLEL_CALLS):
                 errors.append(failed)
     for thread in threads:
         thread.join()
+    if on_cpu is not None:
+        on_cpu(sum(cpu))
     if errors:
         raise errors[0]
-    return results, sum(cpu)
+    return results
 
 
 class Engine:
@@ -610,9 +613,9 @@ class Engine:
                           (started, deadline, j["runner_name"], repo))
 
     def _parallel(self, fn, items, on_result=None):
-        results, cpu = run_parallel(fn, items, on_result)
-        self.helper_cpu_s += cpu
-        return results
+        def add_cpu(seconds):
+            self.helper_cpu_s += seconds
+        return run_parallel(fn, items, on_result, on_cpu=add_cpu)
 
     def collect(self):
         """Poll every repository, several at a time. Each poll writes only its own repository's rows."""

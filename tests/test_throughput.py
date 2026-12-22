@@ -113,7 +113,7 @@ class SlotReuse(unittest.TestCase):
 
 class Concurrency(unittest.TestCase):
     def test_results_keep_order_and_every_item_runs_when_one_fails(self):
-        results, _ = run_parallel(lambda n: n * 2, range(20), limit=4)
+        results = run_parallel(lambda n: n * 2, range(20), limit=4)
         self.assertEqual(results, [n * 2 for n in range(20)])
         done = []
 
@@ -254,6 +254,20 @@ class Concurrency(unittest.TestCase):
         e.collect()
         self.assertEqual({j["repo"] for j in e.demand()}, {"alice/slow", "alice/quick"})
         self.assertEqual(len(slow_calls), 1)
+
+    def test_helper_cpu_is_counted_when_a_call_fails(self):
+        e, db, _, _ = make_engine()
+        self.addCleanup(db.close)
+
+        def work(n):
+            until = time.thread_time() + 0.01
+            while time.thread_time() < until:
+                pass
+            if n == 0:
+                raise RuntimeError("failed")
+        with self.assertRaises(RuntimeError):
+            e._parallel(work, range(3))
+        self.assertGreaterEqual(e.helper_cpu_s, 0.03)
 
     def test_an_exit_in_a_helper_reaches_the_caller(self):
         def leave(n):
