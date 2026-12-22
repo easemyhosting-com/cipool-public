@@ -2318,8 +2318,9 @@ class Service:
             if early is None:
                 self.stop_ev.wait(every)
                 continue
-            if early.wait(every):
-                self.stop_ev.wait(min(every, RUNNER_EXIT_TICK_DELAY_S))
+            due = time.monotonic() + every
+            if early.wait(every):  # an exit late in the wait must not push back the regular cycle
+                self.stop_ev.wait(max(0, min(due - time.monotonic(), RUNNER_EXIT_TICK_DELAY_S)))
             early.clear()  # before the cycle reads anything: a runner that exits during it causes another one
 
     def _record_cycle(self, name, wall_s, cpu_s):

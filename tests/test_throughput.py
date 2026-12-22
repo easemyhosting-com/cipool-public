@@ -133,7 +133,7 @@ class Concurrency(unittest.TestCase):
 
         def executor(machine, *args, **kwargs):
             ex = real(machine, *args, **kwargs)
-            ping, capacity = ex.ping, ex.capacity
+            ping = ex.ping
 
             def probe():
                 probes.append(machine["name"])
@@ -142,13 +142,15 @@ class Concurrency(unittest.TestCase):
                     clock[0] = NOW + 90
                     raise TimeoutError
                 return ping()
-
-            def sample():
-                quick_done.set()
-                return capacity()
-            ex.ping, ex.capacity = probe, sample
+            ex.ping = probe
             return ex
-        e._worker_executor = executor
+        record = e._record_probe
+
+        def recorded(machine, *args):
+            record(machine, *args)
+            if machine["name"] == "quick":
+                quick_done.set()  # its duration has been measured, so moving the clock cannot change it
+        e._worker_executor, e._record_probe = executor, recorded
         e.collect()
         e.reconcile_machines()
         self.assertCountEqual(probes, ["quick", "slow", "quick"])
@@ -282,6 +284,22 @@ class EarlyTick(unittest.TestCase):
         self.assertFalse(thread.is_alive(), "the loop waited for the full interval")
         self.assertEqual(len(ticks), 2)
         self.assertEqual(pauses[0], 5)  # GitHub gets time to record the job's end
+
+    def test_a_late_exit_does_not_push_back_the_regular_tick(self):
+        e, db, _, _ = make_engine(live=False)
+        self.addCleanup(db.close)
+        svc, pauses = Service(e), []
+
+        class LateExit:
+            def wait(self, _):
+                time.sleep(0.3)
+                return True
+
+            def clear(self):
+                svc.stop_ev.set()
+        svc.stop_ev.wait = pauses.append
+        svc._loop("tick", lambda: None, 0.4, LateExit())
+        self.assertLessEqual(pauses[0], 0.1)
 
     def test_stop_ends_the_tick_loops_wait(self):
         e, db, _, _ = make_engine(live=False)
