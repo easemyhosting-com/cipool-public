@@ -6,7 +6,7 @@ import unittest
 
 from test_cipool import NOW, add_machine, add_repo, make_engine, queue_job
 
-from cipool.engine import Service, run_parallel
+from cipool.engine import PARALLEL_CALLS, Service, run_parallel
 from cipool.github import GHError
 
 
@@ -81,6 +81,97 @@ class Concurrency(unittest.TestCase):
         e.collect()
         self.assertEqual({r["repo"] for r in db.q("SELECT repo FROM jobs")}, {"alice/a", "bob/c"})
         self.assertEqual([a["key"] for a in db.q("SELECT key FROM alerts WHERE resolved_at IS NULL")], ["alice/b"])
+
+    def busy_repo(self, runs):
+        e, db, gh, _ = make_engine()
+        self.addCleanup(db.close)
+        add_repo(db, "alice/app")
+        for number in range(1, runs + 1):
+            queue_job(gh, "alice/app", number)
+        return e, db, gh
+
+    def test_one_repositorys_runs_are_read_together(self):
+        e, db, _ = self.busy_repo(3)
+        together, real = threading.Barrier(3, timeout=10), e.gh.run_jobs
+
+        def run_jobs(*args):
+            together.wait()  # breaks, failing the poll, unless all three are read at once
+            return real(*args)
+        e.gh.run_jobs = run_jobs
+        e.collect()
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM jobs")["n"], 3)
+        self.assertEqual(len(e.demand()), 3)
+
+    def test_all_polls_together_stay_within_the_call_limit(self):
+        e, db, gh, _ = make_engine()
+        self.addCleanup(db.close)
+        for n in range(4):
+            add_repo(db, f"alice/r{n}")
+            for number in range(1, 7):
+                queue_job(gh, f"alice/r{n}", n * 10 + number)
+        lock, active, peak, transport = threading.Lock(), [0], [0], e.gh.transport
+
+        def slow(*args, **kwargs):
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            time.sleep(0.01)
+            try:
+                return transport(*args, **kwargs)
+            finally:
+                with lock:
+                    active[0] -= 1
+        e.gh.transport = slow
+        e.collect()
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM jobs")["n"], 24)
+        self.assertLessEqual(peak[0], PARALLEL_CALLS)
+        self.assertGreater(peak[0], 4)  # more than one call per repository
+
+    def test_a_failed_run_read_fails_the_poll_and_keeps_the_rest(self):
+        e, db, _ = self.busy_repo(3)
+        real = e.gh.run_jobs
+
+        def run_jobs(owner, repo, run_id):
+            if run_id == 2:
+                raise GHError(500)
+            return real(owner, repo, run_id)
+        e.gh.run_jobs = run_jobs
+        e.collect()
+        self.assertEqual({j["run_id"] for j in db.q("SELECT run_id FROM jobs")}, {1, 3})
+        self.assertEqual(e.demand(), [])  # an incomplete poll starts nothing
+        self.assertEqual([a["kind"] for a in db.q("SELECT kind FROM alerts WHERE resolved_at IS NULL")], ["poll-failed"])
+
+    def test_ended_and_deleted_runs_are_settled_in_one_poll(self):
+        e, db, gh = self.busy_repo(4)
+        e.collect()
+        real = e.gh.run_jobs
+        for run in gh.runs_["alice/app"][:3]:
+            run["status"] = "completed"
+        for number in (1, 2):
+            gh.jobs_[number][0].update(status="completed", conclusion="success")
+
+        def run_jobs(owner, repo, run_id):
+            if run_id == 3:
+                raise GHError(404)
+            return real(owner, repo, run_id)
+        e.gh.run_jobs = run_jobs
+        e.collect()
+        self.assertEqual({j["run_id"]: j["status"] for j in db.q("SELECT run_id, status FROM jobs")},
+                         {1: "completed", 2: "completed", 4: "queued"})
+        self.assertEqual(len(e.demand()), 1)
+
+    def test_a_run_in_both_lists_is_read_once_as_the_later_list_shows_it(self):
+        e, _, _ = self.busy_repo(1)
+        listed, real, saved = [], e.gh.runs, []
+
+        def runs(owner, repo, status):
+            listed.append(status)
+            return [dict(run, status=status) for run in real(owner, repo, "queued")]
+        e.gh.runs = runs
+        e._upsert_job = lambda repo, run, job: saved.append(run["status"])
+        e.collect()
+        self.assertEqual(listed, ["queued", "in_progress"])
+        self.assertEqual(saved, ["in_progress"])
 
     def test_workers_are_probed_together_and_one_failure_stays_its_own(self):
         e, db, _, _ = make_engine()
