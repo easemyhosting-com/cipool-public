@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- The usage ledger no longer fetches the same finished runs on every scan when their runner labels are unknown to CIPool, for example another tool's scale-set name. On an account with many such runs this used up the shared request limit, so scans took several cycles and the `ledger-sync-slow` alert kept returning. Their stored labels are now checked again locally whenever the rules or `fleet_labels` change.
 - A runner that never receives its job configuration now exits after three minutes. Before, one whose controller stopped or gave up first waited until the job time limit (five days by default) and kept its slot, CPU and memory. On a full Kubernetes node that could stop the controller itself from starting again. This needs a runner image built from this version.
 - Jobs of a run that was re-run no longer stay in the queue view as queued after GitHub cancelled them. A re-run gives its jobs new IDs, and CIPool read only the newest attempt, so it never saw how the earlier jobs ended and asked again on every poll. Such jobs are now looked up by ID after each dispatch, eight at a time, which also clears existing leftovers. They were never dispatched.
 - One slow or unreachable worker no longer delays the health readings of the others. Workers are probed at the same time and each reading is recorded as it arrives.
