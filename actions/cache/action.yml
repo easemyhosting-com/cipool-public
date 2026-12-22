@@ -7,7 +7,7 @@ inputs:
     required: false
 outputs:
   cache-hit:
-    description: True when today's exact entry was restored. False after a miss or any other restore. Empty on bypass.
+    description: True when today's exact entry was restored. False after any other restore. Empty on a miss or bypass.
     value: ${{ steps.cache.outputs.cache-hit }}
   matched-key:
     description: The restored key, which can be yesterday's or another lockfile's, or empty on a miss or bypass.
