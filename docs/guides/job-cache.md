@@ -51,8 +51,9 @@ GitHub can let a fork PR read base-branch caches even if this action skips that 
 
 A key includes repository ID, OS, architecture, tool versions, profile, input checksums and the UTC date
 the job started. A job restores today's entry, or the identical key from yesterday. If neither exists, for
-example after a lockfile change, a dependency profile restores the newest entry from those two dates with the
-same tool versions, and the install downloads only what is missing. The `next` profile needs an exact match.
+example after a lockfile change, the `npm`, `pnpm` and `go` profiles restore the newest entry from those two dates with the
+same tool versions, and the install downloads only what is missing. The `pip` and `next` profiles need an
+exact match: pip also caches wheels it built, which can depend on options in the requirements file.
 Only a job that restored nothing saves a new snapshot, after it succeeds. The first successful writer wins. Concurrent cold
 jobs may all miss. Run a normal default-branch build early so other branches can restore it under
 [GitHub cache access rules](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching).
