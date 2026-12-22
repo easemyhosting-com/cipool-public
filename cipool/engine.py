@@ -1782,9 +1782,17 @@ class Engine:
             "start": start, "end": now, "days": opts["lookback_days"],
             "label": "month to date" if not opts["lookback_days"] else f"last {opts['lookback_days']} days"})
 
+    def _refuse_untagged(self, name):
+        """A discovered tailnet device without a configured worker tag is listed but not configurable."""
+        row = self.db.one("SELECT * FROM machines WHERE name=?", (name,))
+        if row and not worker_tagged(row, self.worker_tags):
+            raise ValueError(f"Tag {name} with {' or '.join(self.worker_tags)} in Tailscale, then refresh inventory before "
+                             "configuring it. Only tagged peers are CIPool workers.")
+
     def set_container_engine(self, name, engine):
         if engine not in ("docker", "podman"):
             raise ValueError("Choose Docker or Podman.")
+        self._refuse_untagged(name)
         with self.db.operation("dispatch"):
             updated = self.db.x("""UPDATE machines SET container_runtime=?, docker_mode='', detail='',
                         probe_checked_at=NULL, capacity_checked_at=NULL, fail_count=0, backoff_until=0
@@ -2001,6 +2009,8 @@ class Engine:
         row = self.db.one("SELECT health_override FROM machines WHERE name=?", (machine,))
         if not row:
             raise ValueError(f"unknown worker {machine}")
+        if stored is not None:
+            self._refuse_untagged(machine)  # removing an override stays allowed, as disabling does
         override = health.parse_override(row["health_override"])
         if stored is None:
             override.pop(key, None)
