@@ -542,7 +542,8 @@ A scan can span multiple cycles. The service keeps the next page in memory and s
 After a scan spans cycles, the collector rechecks for newer runs and older reruns through a fixed cutoff. Large
 rechecks can take several cycles. For repositories with a known GitHub ID, the collector can reuse verified
 history more than 65 days old, measured at the start of each UTC day. It reuses a range after verifying its run
-list and ingesting every completed attempt. A finished job whose runner labels CIPool does not recognize is fetched
+list and ingesting every completed attempt. A job with a conclusion and an end time counts as finished even when
+GitHub still lists it as in progress. A finished job whose runner labels CIPool does not recognize is fetched
 once, unless its runner name or labels were missing, or the labels were longer than CIPool stores; the stored labels are checked again at each scan, so a changed `fleet_labels` applies without another request.
 Its minutes stay unknown until then, and an unknown minute in the current month still holds estimates. It relists younger history and any older range with unfinished work.
 The stored ranges reset when the account's repository scope changes or the UTC month rolls over.

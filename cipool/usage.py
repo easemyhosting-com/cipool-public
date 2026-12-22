@@ -162,6 +162,11 @@ def job_timing(job, kind, started, ended):
     return runner_group(kind), ended - started, started - queued if queued is not None and queued <= started else None
 
 
+def job_finished(job):
+    """GitHub can leave `status` at in_progress on a job that ended; a running job has no conclusion or end time."""
+    return job["status"] == "completed" or bool(job.get("conclusion") and job.get("completed_at"))
+
+
 def month_key(now):
     d = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
     return f"{d.year:04d}-{d.month:02d}"
@@ -480,7 +485,7 @@ class Ledger:
         fleet = self.cfg.get("fleet_labels") or []
         unidentified = incomplete = False
         for job in jobs:
-            if job["status"] != "completed":
+            if not job_finished(job):
                 continue
             kind = classify(job.get("labels"), job.get("runner_name"), fleet)
             started_at, completed_at = job.get("started_at"), job.get("completed_at")
@@ -532,7 +537,7 @@ class Ledger:
                     self._uncertain.add(owner)  # its duration is unknown, so this scan cannot vouch for the total
         complete = run["status"] == "completed" and not unidentified and not incomplete
         if complete:
-            if any(job["status"] != "completed" for job in jobs):
+            if not all(job_finished(job) for job in jobs):
                 raise GHError(0, "workflow attempt changed while collecting jobs")
             self.db.x("""INSERT INTO usage_runs(run_id,run_attempt,repo) VALUES(?,?,?)
                          ON CONFLICT(run_id,run_attempt) DO UPDATE SET repo=excluded.repo""",
