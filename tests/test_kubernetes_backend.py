@@ -770,6 +770,82 @@ def pod(name, phase="Running", **labels):
 OURS = {"cipool": "1", "cipool.worker": "cluster-a"}
 
 
+UNSCHEDULABLE = {"phase": "Pending", "conditions": [{
+    "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+    "message": "0/1 nodes are available: 1 Insufficient cpu. preemption: 0/1 nodes are available: "
+               "1 No preemption victims found for incoming pod."}]}
+
+
+class WaitReason(unittest.TestCase):
+    def reason(self, **status):
+        return k8s.wait_reason({"status": {"phase": "Pending", **status}})
+
+    def test_reports_the_schedulers_reason_without_the_preemption_repeat(self):
+        self.assertEqual(k8s.wait_reason({"status": UNSCHEDULABLE}),
+                         "no node can take the pod: 0/1 nodes are available: 1 Insufficient cpu")
+
+    def test_reports_a_container_that_cannot_start_but_not_a_normal_start(self):
+        for key in ("initContainerStatuses", "containerStatuses"):
+            self.assertEqual(self.reason(**{key: [{"state": {"waiting": {"reason": "ImagePullBackOff"}}}]}),
+                             "its container cannot start: ImagePullBackOff")
+            self.assertIsNone(self.reason(**{key: [{"state": {"waiting": {"reason": "ContainerCreating"}}}]}))
+        self.assertIsNone(self.reason(conditions=[{"type": "PodScheduled", "status": "True"}]))
+
+    def test_only_a_pending_pod_waits(self):
+        self.assertIsNone(k8s.wait_reason({"status": {**UNSCHEDULABLE, "phase": "Running"}}))
+
+    def test_bounds_and_cleans_the_message_and_survives_malformed_status(self):
+        def unscheduled(message):
+            return self.reason(conditions=[{"type": "PodScheduled", "status": "False", "message": message}])
+        self.assertLessEqual(len(unscheduled("x" * 5000)), k8s.WAIT_REASON_MAX + 40)
+        self.assertEqual(unscheduled("a\x1b\n b"), "no node can take the pod: a b")
+        self.assertEqual(unscheduled(None), "no node can take the pod")
+        for pod in (None, {}, {"status": None}, {"status": {"phase": "Pending", "conditions": "x"}},
+                    {"status": {"phase": "Pending", "containerStatuses": [None, {"state": None}]}}):
+            self.assertIsNone(k8s.wait_reason(pod))
+
+
+class WaitReasonInState(EngineCase):
+    def setUp(self):
+        super().setUp()
+        self.status, self.fail = UNSCHEDULABLE, False
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES(?,?,?,?,?)",
+                  (POD, "cluster-a", "alice/app", "starting", self.e.now()))
+
+    def kubectl(self, cmd, input=None, timeout=60):
+        if "get" in cmd and "can-i" not in cmd:
+            labels = {"cipool": "1", "cipool.worker": "cluster-a", "cipool.runner": POD}
+            return res(1) if self.fail else res(0, json.dumps({"items": [
+                {"metadata": {"name": POD, "labels": labels}, "status": self.status}]}))
+        return super().kubectl(cmd, input, timeout)
+
+    def shown(self):
+        return self.e.snapshot()["machines"][0]["runners"][0].get("wait_reason")
+
+    def test_shown_until_the_pod_runs(self):
+        self.e.reconcile_machines()
+        self.assertIn("Insufficient cpu", self.shown())
+        self.status = {"phase": "Running"}
+        self.e.reconcile_machines()
+        self.assertIsNone(self.shown())
+
+    def test_dropped_when_the_worker_stops_answering_or_the_reading_is_old(self):
+        self.e.reconcile_machines()
+        checked = self.e.now()
+        self.e.now = lambda: checked + 3600
+        self.assertIsNone(self.shown())
+        self.e.now = lambda: checked
+        self.assertIsNotNone(self.shown())
+        self.fail = True
+        self.e.reconcile_machines()
+        self.assertIsNone(self.shown())
+
+    def test_not_shown_for_a_runner_that_already_started(self):
+        self.e.reconcile_machines()
+        self.db.x("UPDATE runners SET state='busy'")
+        self.assertIsNone(self.shown())
+
+
 class PodIdentity(unittest.TestCase):
     """SIMULATED: which pods in a runner namespace lack CIPool identity (R5)."""
 
