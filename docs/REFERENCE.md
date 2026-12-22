@@ -283,7 +283,7 @@ controller's ServiceAccount with `in_cluster = true`. All six checks are require
 and attach), `k8s_access` (a SelfSubjectRulesReview grants nothing beyond pods and pods/attach in the namespace, and
 nothing cluster-wide or in `default` or `kube-system`), `k8s_admission` (server-side dry runs: Pod Security refuses
 a privileged root pod, the CIPool runner pod policy refuses a pod that mounts a service account token, and the
-unmodified runner pod spec, with its configured deadline, is accepted; a quota or other refusal is unknown), `k8s_egress_gate` (the
+unmodified runner pod spec, with its configured deadline, is accepted; a `priority_class` missing from the cluster fails, and a quota or other refusal is unknown), `k8s_egress_gate` (the
 worker's `egress_gate` lists its own API server address from the kubeconfig plus at least one other prohibited
 endpoint, and each accepts connections from the controller), `image_pull` and `egress`. A
 NetworkPolicy can attach to a new pod seconds after it starts (k3s's embedded controller does, sometimes before the

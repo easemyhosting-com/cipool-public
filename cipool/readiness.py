@@ -466,7 +466,10 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
             # Each specimen must be refused by its own control; a quota or other 403 proves nothing about policy.
             return response.returncode != 0 and marker in text(response) and "exceeded quota" not in text(response)
         quota = any("exceeded quota" in text(r) for r in (refused, token, accepted))
-        if denied(refused, "podsecurity") and denied(token, "validatingadmissionpolicy") and accepted.returncode == 0:
+        if accepted.returncode != 0 and "no priorityclass with name" in text(accepted):
+            status, reason = "fail", ("The worker's priority_class does not exist in the cluster, so every runner pod "
+                                      "is refused. Create the PriorityClass or remove the setting.")
+        elif denied(refused, "podsecurity") and denied(token, "validatingadmissionpolicy") and accepted.returncode == 0:
             status, reason = "pass", ("Admission refused a privileged root pod and a pod with a service account "
                                       "token, and accepted the runner pod spec (server-side dry runs).")
         elif refused.returncode == 0:

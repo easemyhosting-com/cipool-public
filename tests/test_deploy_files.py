@@ -357,6 +357,17 @@ class WorkerEgressRenders(unittest.TestCase):
 
 
 @unittest.skipUnless(KUBECTL, "kubectl is not installed")
+class WorkerPriority(unittest.TestCase):
+    def test_component_makes_runners_yield_and_is_opt_in(self):
+        (priority,) = render("kubernetes-worker/components/priority")
+        self.assertEqual((priority["kind"], priority["metadata"]["name"]), ("PriorityClass", "cipool-runner"))
+        self.assertLess(priority["value"], 0, "below pods that set no class")
+        self.assertEqual(priority["preemptionPolicy"], "Never")
+        self.assertFalse(priority.get("globalDefault", False))
+        self.assertEqual(by_kind(render("kubernetes-worker"), "PriorityClass"), [])
+
+
+@unittest.skipUnless(KUBECTL, "kubectl is not installed")
 class WorkerTokenPolicy(unittest.TestCase):
     """The admission policy that refuses token-mounting pods in labelled runner namespaces. Checks the rendered
     YAML only; CEL is not evaluated here."""

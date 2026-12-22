@@ -20,12 +20,13 @@ CONTEXT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@:/-]{0,252}")
 PATH_RE = re.compile(r"/[A-Za-z0-9._/-]{1,4095}")
 QUANTITY_RE = re.compile(r"[0-9]{1,9}(?:\.[0-9]{1,6})?(?:m|k|Ki|M|Mi|G|Gi|T|Ti)?")
 LABEL_VALUE_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?")
+PRIORITY_CLASS_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*")
 POD_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 RESERVED_NAMESPACES = ("default", "kube-system", "kube-public", "kube-node-lease")
 RESOURCES = ("cpu", "memory", "ephemeral-storage")
 ARCHES = {"x64": "amd64", "arm64": "arm64"}
 KEYS = {"kubeconfig", "in_cluster", "context", "namespace", "slots", "class", "arch", "requests", "limits",
-        "scratch_medium", "egress_gate"}
+        "scratch_medium", "egress_gate", "priority_class"}
 GATE_CONTAINER = "egress-gate"
 # emptyDir medium for the writable paths under [runner] read_only_root: memory (tmpfs, like Docker) or node disk.
 SCRATCH_MEDIUMS = {"memory": "Memory", "disk": ""}
@@ -160,10 +161,22 @@ def validate_worker(name, spec):
         except ValueError:
             raise ValueError(f"kubernetes_workers.{name}.egress_gate must be 1-{MAX_GATE} distinct prohibited "
                              "endpoints, as IPv4:PORT or [IPv6]:PORT; include the worker's API server") from None
-    return {"kubeconfig": kubeconfig, "in_cluster": in_cluster, "context": context, "namespace": namespace,
-            "slots": slots, "class": worker_class, "arch": arch, "scratch_medium": scratch_medium, "egress_gate": gate,
-            "requests": _resources(spec.get("requests"), f"kubernetes_workers.{name}.requests"),
-            "limits": _resources(spec.get("limits"), f"kubernetes_workers.{name}.limits")}
+    worker = {"kubeconfig": kubeconfig, "in_cluster": in_cluster, "context": context, "namespace": namespace,
+              "slots": slots, "class": worker_class, "arch": arch, "scratch_medium": scratch_medium, "egress_gate": gate,
+              "requests": _resources(spec.get("requests"), f"kubernetes_workers.{name}.requests"),
+              "limits": _resources(spec.get("limits"), f"kubernetes_workers.{name}.limits")}
+    priority_class = spec.get("priority_class")
+    if priority_class is not None:
+        if (not isinstance(priority_class, str) or len(priority_class) > 253
+                or not PRIORITY_CLASS_RE.fullmatch(priority_class)):
+            raise ValueError(f"kubernetes_workers.{name}.priority_class must be a PriorityClass name")
+        if priority_class.startswith("system-"):
+            raise ValueError(f"kubernetes_workers.{name}.priority_class must not be a system- class: runners would "
+                             "evict other workloads")
+        # Present only when set: the stored settings are part of a saved live approval's scope, so a key that
+        # appeared on upgrade would void it.
+        worker["priority_class"] = priority_class
+    return worker
 
 
 MAX_GATE = 8
@@ -279,6 +292,8 @@ def pod_overrides(name, repo, worker, runner_cfg):
     }
     if worker.get("arch"):
         spec["nodeSelector"] = {"kubernetes.io/arch": ARCHES[worker["arch"]]}
+    if worker.get("priority_class"):
+        spec["priorityClassName"] = worker["priority_class"]
     if runner_cfg.get("read_only_root"):
         _read_only_root(spec, container, worker, runner_cfg)
     if worker.get("egress_gate"):

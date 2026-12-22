@@ -79,6 +79,15 @@ class Config(unittest.TestCase):
         for quantity in ("1 Gi", "2gb", 2, "-1", "1;rm"):
             self.bad("quantities", limits={"memory": quantity})
 
+    def test_priority_class_is_validated_and_stored_only_when_set(self):
+        for value in ("Runners", "-runners", "runners-", "a..b", "a b", "", "x" * 254, 5, True):
+            self.bad("PriorityClass name", priority_class=value)
+        for value in ("system-cluster-critical", "system-node-critical"):
+            self.bad("system- class", priority_class=value)
+        self.assertEqual(k8s.validate_worker("c", {**WORKER, "priority_class": "ci.low-1"})["priority_class"], "ci.low-1")
+        # The stored settings are compared with a saved live approval; an unset key must not appear on upgrade.
+        self.assertNotIn("priority_class", k8s.validate_worker("c", WORKER))
+
     def test_validate_workers_requires_a_table(self):
         with self.assertRaisesRegex(ValueError, "table"):
             k8s.validate_workers(["cluster-a"])
@@ -149,6 +158,14 @@ class Manifest(unittest.TestCase):
         plain = self.overrides(requests=None, limits=None, arch=None)
         self.assertNotIn("resources", plain["spec"]["containers"][0])
         self.assertNotIn("nodeSelector", plain["spec"])
+
+    def test_priority_class_reaches_the_pod_from_the_stored_settings(self):
+        self.assertNotIn("priorityClassName", self.overrides()["spec"])
+        run = Recorder(res())
+        backend(run, priority_class="cipool-runner").start(POD, "owner/repo", JIT)
+        (argv, _input, _timeout), = run.calls
+        sent = json.loads(next(a for a in argv if a.startswith("--overrides="))[len("--overrides="):])
+        self.assertEqual(sent["spec"]["priorityClassName"], "cipool-runner")
 
     def test_runner_memory_and_cpus_become_limits_when_the_worker_sets_none(self):
         spec = {k: v for k, v in WORKER.items() if k not in ("requests", "limits")}

@@ -1,0 +1,10 @@
+# Below 0, the priority of pods that set no class, so the scheduler may evict a runner to place any such pod.
+# An evicted runner's job fails. preemptionPolicy Never: a waiting runner never evicts another pod.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: cipool-runner
+value: -1
+globalDefault: false
+preemptionPolicy: Never
+description: CIPool runner pods. They yield to workloads with the default priority.
