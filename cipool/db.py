@@ -82,6 +82,17 @@ CREATE TABLE IF NOT EXISTS usage_calibration(
 """
 
 
+# Finished jobs and runners are kept as history; these keep each tick from reading all of it. Created after migration,
+# and only where an older table has the columns.
+HISTORY_INDEXES = (
+    ("jobs_open", "jobs", ("repo", "run_id"), "status!='completed'"),
+    ("jobs_runner", "jobs", ("runner_name",), ""),
+    ("jobs_completed", "jobs", ("completed_at",), "status='completed'"),
+    ("runners_live", "runners", ("machine",), "state!='gone'"),
+    ("runners_state", "runners", ("state",), ""),
+)
+
+
 def default_home():
     return os.environ.get("CIPOOL_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share", "cipool")
 
@@ -203,6 +214,11 @@ class DB:
                                 if configured:
                                     c.execute(f"UPDATE machines SET ever_enabled=1 WHERE {' OR '.join(configured)}")
                 self._install_ledger_scope_triggers(c)
+                for index, table, columns, where in HISTORY_INDEXES:
+                    present = {row["name"] for row in c.execute(f"PRAGMA table_info({table})")}
+                    if {*columns, *(["state" if table == "runners" else "status"] if where else [])} <= present:
+                        c.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {table}({', '.join(columns)})"
+                                  + (f" WHERE {where}" if where else ""))
                 c.commit()
             except BaseException:
                 c.rollback()

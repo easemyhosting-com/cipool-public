@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- One slow or unreachable worker no longer delays the health readings of the others. Workers are probed at the same time and each reading is recorded as it arrives.
 - A runner that finished a short job no longer holds its worker slot until the launch window ends (`spawn_grace_s` × 2, 240 s by default). Once GitHub reports its job completed, the slot is released as soon as the launch client has exited and the runtime confirms the container or pod is gone. A runner with no completed job keeps the full window.
 - A restart no longer routes repositories to hosted runners. The router ran before the first tick had checked any worker, read every worker as offline, wrote the hosted value and raised `fleet-offline`. It now waits for the first worker check and otherwise holds existing routing for that cycle.
 - With `[placement]` enabled, the router no longer treats Kubernetes workers as offline for lack of a CPU and memory sample, which they never get. Only sampled (Docker) workers need a fresh reading.
@@ -16,6 +17,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - The cache action keeps its benefit when a lockfile changes. The npm, pnpm and Go profiles fall back to a snapshot saved for another lockfile with the same tool versions, from the same 48-hour window, and the install downloads only what is missing. The pip and Next.js profiles still need an exact match. Restoring never saves the snapshot again. Keys now start with `cipool-v2-`, so the first job after updating the pinned action is cold.
+- Repositories are polled up to eight at a time, and a tick starts about five seconds after a runner exits instead of waiting for the next `loop_interval_s`. New database indexes keep finished jobs and runners from slowing each tick. They are created at the first start.
 
 ### Added
 
