@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- A runner that never receives its job configuration now exits after three minutes. Before, one whose controller stopped or gave up first waited until the job time limit (five days by default) and kept its slot, CPU and memory. On a full Kubernetes node that could stop the controller itself from starting again. This needs a runner image built from this version.
 - Jobs of a run that was re-run no longer stay in the queue view as queued after GitHub cancelled them. A re-run gives its jobs new IDs, and CIPool read only the newest attempt, so it never saw how the earlier jobs ended and asked again on every poll. Such jobs are now looked up by ID after each dispatch, eight at a time, which also clears existing leftovers. They were never dispatched.
 - One slow or unreachable worker no longer delays the health readings of the others. Workers are probed at the same time and each reading is recorded as it arrives.
 - A runner that finished a short job no longer holds its worker slot until the launch window ends (`spawn_grace_s` × 2, 240 s by default). Once GitHub reports its job completed, the slot is released as soon as the launch client has exited and the runtime confirms the container or pod is gone. A runner with no completed job keeps the full window. `cipool unblock` and `cipool retire-runner` no longer wait for the window of a runner whose job completed either; their other checks are unchanged.

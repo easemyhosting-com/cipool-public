@@ -6,6 +6,7 @@ same rules against the built image.
 """
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -32,6 +33,7 @@ def read(*parts):
         return file.read()
 
 
+@unittest.skipUnless(shutil.which("timeout"), "needs coreutils timeout, which the runner image has and macOS does not")
 class Wrapper(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -45,9 +47,12 @@ class Wrapper(unittest.TestCase):
             file.write(STUB)
         os.chmod(self.listener, 0o755)
 
-    def run_wrapper(self, data, path=None):
-        env = {"PATH": path or os.environ.get("PATH", "/usr/bin:/bin"),
-               "CIPOOL_RUNNER_HOME": self.home, "CIPOOL_TEST_OUT": self.out}
+    def env(self, path=None, **extra):
+        return {"PATH": path or os.environ.get("PATH", "/usr/bin:/bin"),
+                "CIPOOL_RUNNER_HOME": self.home, "CIPOOL_TEST_OUT": self.out, **extra}
+
+    def run_wrapper(self, data, path=None, **extra):
+        env = self.env(path, **extra)
         return subprocess.run(["sh", WRAPPER], input=data, capture_output=True, env=env, timeout=20)
 
     def output(self, name):
@@ -87,6 +92,37 @@ class Wrapper(unittest.TestCase):
     def test_rejects_missing_or_empty_input(self):
         self.assert_rejected(b"", "no JIT config on stdin")
         self.assert_rejected(b"\n", "empty JIT config on stdin")
+
+    def test_exits_when_no_complete_line_arrives_in_time(self):
+        # stdin stays open, as it does for a pod whose controller stopped before it sent the config.
+        for sent in (b"", FAKE_JIT.encode()):
+            with self.subTest(sent=len(sent)):
+                process = subprocess.Popen(["sh", WRAPPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.PIPE, env=self.env(CIPOOL_JIT_WAIT_S="1"))
+                self.addCleanup(process.kill)
+                process.stdin.write(sent)
+                process.stdin.flush()
+                self.assertEqual(process.wait(timeout=15), 64)
+                output = process.stdout.read() + process.stderr.read()
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    stream.close()
+                self.assertIn(b"within 1 seconds", output)
+                self.assertNotIn(FAKE_JIT.encode(), output)
+                self.assertFalse(os.path.exists(os.path.join(self.out, "env")), "the listener must not start")
+
+    def test_the_wait_limit_does_not_apply_once_the_config_arrived(self):
+        with open(self.listener, "w", encoding="utf-8") as file:
+            file.write(STUB + "sleep 2\necho finished > \"$out/finished\"\n")
+        result = self.run_wrapper(FAKE_JIT.encode() + b"\n", CIPOOL_JIT_WAIT_S="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output("finished"), "finished\n")
+
+    def test_rejects_a_wait_limit_that_would_never_end(self):
+        for value in ("0", "00", "-1", "1m", "inf", " 5"):
+            with self.subTest(value=value):
+                result = self.run_wrapper(FAKE_JIT.encode() + b"\n", CIPOOL_JIT_WAIT_S=value)
+                self.assertEqual(result.returncode, 64)
+                self.assertIn(b"CIPOOL_JIT_WAIT_S", result.stderr)
 
     def test_rejects_whitespace_and_more_than_one_token(self):
         for data in (b"   \n", b"\t\n", FAKE_JIT.encode() + b" extra\n", b" " + FAKE_JIT.encode() + b"\n",

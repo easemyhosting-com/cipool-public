@@ -31,6 +31,9 @@ umask 077
 
 RUNNER_HOME=${CIPOOL_RUNNER_HOME:-/home/runner}
 MAX_BYTES=65536
+# Seconds to wait for the JIT config. The controller sends it as soon as the container runs. If the controller stopped
+# or gave up first, it never comes, and a waiting container would keep its worker's slot and reserved CPU and memory.
+JIT_WAIT_S=${CIPOOL_JIT_WAIT_S:-180}
 
 fail() {
     # Never include the input in a message.
@@ -42,11 +45,20 @@ if [ "$(id -u)" = 0 ]; then
     fail "refusing to run as root; set [runner] uid and gid to the image's runner user"
 fi
 
-line=
-if ! IFS= read -r line; then
-    # No newline before EOF. Accept a final unterminated line, reject nothing at all.
-    [ -n "$line" ] || fail "no JIT config on stdin"
-fi
+case $JIT_WAIT_S in
+    ''|*[!0123456789]*|0*) fail "CIPOOL_JIT_WAIT_S must be a whole number of seconds above 0" ;;
+esac
+# sh has no `read` with a time limit, so a child reads the line and passes it back through a pipe, never as an argument.
+# It exits non-zero on EOF before a newline: accept a final unterminated line, reject nothing at all.
+code=0
+# shellcheck disable=SC2016 # expanded by the child
+line=$(timeout -k 5 "$JIT_WAIT_S" sh -c 'IFS= read -r line; code=$?; printf %s "$line"; exit "$code"') || code=$?
+case $code in
+    0) ;;
+    1) [ -n "$line" ] || fail "no JIT config on stdin" ;;
+    124|137) fail "no JIT config on stdin within $JIT_WAIT_S seconds" ;;
+    *) fail "could not read the JIT config from stdin" ;;
+esac
 
 [ -n "$line" ] || fail "empty JIT config on stdin"
 [ "${#line}" -le "$MAX_BYTES" ] || fail "JIT config on stdin is larger than $MAX_BYTES bytes"
