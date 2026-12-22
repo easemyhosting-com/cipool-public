@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from cipool import live, readiness
 from cipool.cli import main
 from cipool.db import DB
+from cipool.machines import process_start
 from cipool.server import apply_change
 from test_cipool import add_machine, add_repo, make_engine
 from test_readiness import TARGET_ARGS
@@ -823,6 +824,72 @@ class LostDaemonTests(unittest.TestCase):
             self.assertIn("changed", self.retire())
         self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
         self.assertFalse(self.shell.cmds)
+
+
+class LostDaemonInsideLaunchWindowTests(LostDaemonTests):
+    """Every check in LostDaemonTests, repeated for a runner that finished its job inside the launch window."""
+
+    def setUp(self):
+        super().setUp()
+        self.db.x("UPDATE runners SET launch_until=?", (self.e.now() + 60,))
+        self.job("completed")
+
+    def job(self, status, repo=REPO):
+        self.db.x("INSERT OR REPLACE INTO jobs(id,repo,runner_name,status) VALUES(8,?,'cipool-test',?)", (repo, status))
+
+    def test_refuses_live_enabled_unconfirmed_pending_and_wrong_backend(self):
+        self.db.x("DELETE FROM jobs")  # its last step expects an open window to refuse
+        super().test_refuses_live_enabled_unconfirmed_pending_and_wrong_backend()
+
+    def test_launch_client_and_orphan_guards(self):
+        for client in ("cipool.engine.launch_pending", "cipool.engine.Engine._client_elsewhere"):
+            with patch(client, return_value=True):
+                self.assertIn("pending or settling", self.retire())
+        # An orphan has no repository to match a job against, so it waits for the window.
+        self.db.x("UPDATE runners SET repo=NULL, state='orphan', runner_id=NULL")
+        self.assertIn("pending or settling", self.retire())
+        self.db.x("UPDATE runners SET launch_until=?", (self.e.now(),))
+        self.assertIsNone(self.retire())
+        self.assertFalse(self.github.calls)
+
+    def test_a_completed_job_waives_no_mode_worker_or_confirmation_check(self):
+        for phrase in ("yes", self.phrase.lower(), self.phrase + " ", self.phrase.replace("box", "other")):
+            self.assertIn("exact worker and runner names", self.e.retire_runner("cipool-test", WORKER, phrase))
+        refusal = "select mode dry and drain"
+        self.db.put("apply", "1")
+        self.assertIn(refusal, self.retire())
+        live.dry(self.db)
+        for change in ("enabled=1", "container_runtime='podman'", "kind='kubernetes'"):
+            with self.subTest(change=change):
+                before = self.db.one("SELECT enabled, container_runtime, kind FROM machines")
+                self.db.x("UPDATE machines SET " + change)
+                self.assertIn(refusal, self.retire())
+                self.db.x("UPDATE machines SET enabled=?, container_runtime=?, kind=?", tuple(before.values()))
+        self.assertFalse(self.github.calls)
+        self.assertIsNone(self.retire())
+
+    def test_without_a_completed_job_retirement_waits_for_the_window(self):
+        for case in (None, ("in_progress", REPO), ("completed", "bob/site")):
+            with self.subTest(case=case):
+                self.db.x("DELETE FROM jobs")
+                if case:
+                    self.job(*case)
+                self.assertIn("pending or settling", self.retire())
+        self.assertFalse(self.github.calls)
+        self.assertEqual(self.db.one("SELECT state FROM runners")["state"], "stopping")
+
+    def test_a_running_client_of_another_process_refuses(self):
+        process = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        self.db.x("UPDATE runners SET launch_client_pid=?, launch_client_start=?",
+                  (process.pid, process_start(process.pid)))
+        self.assertIn("pending or settling", self.retire())
+        self.assertIsNone(process.poll())
+        self.assertFalse(self.github.calls)
+        process.kill()
+        process.wait()
+        self.assertIsNone(self.retire())
 
 
 class ConfiguredReportTests(unittest.TestCase):
