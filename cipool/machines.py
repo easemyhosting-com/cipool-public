@@ -424,6 +424,16 @@ def worker_tagged(machine, worker_tags):
     return bool({t.lower() for t in machine_tags(machine) if t.isascii()} & {t.lower() for t in worker_tags})
 
 
+def worker_tag_guard(worker_tags):
+    """A WHERE clause fragment (and its arguments) matching worker_tagged() inside an UPDATE on `machines`, so the write
+    itself refuses a device whose tag a refresh removed after the caller checked it. Empty when no tag is configured."""
+    if not worker_tags:
+        return "", ()
+    sql = (" AND (kind NOT IN ('ssh','local') OR COALESCE(node_id,'')='' OR EXISTS ("
+           "SELECT 1 FROM json_each(machines.tags) WHERE lower(value) IN (" + ",".join("?" * len(worker_tags)) + ")))")
+    return sql, tuple(t.lower() for t in worker_tags)
+
+
 def worker_os(os_name):
     """Tailnet OSes that can host the Docker executor. Empty means Tailscale did not report one."""
     return (os_name or "").casefold() in ("linux", "macos", "")

@@ -14,7 +14,7 @@ from .appauth import make_tokens
 from .machines import (Executor, LaunchRefused, NAME_RE, StopUnconfirmed, NO_BOUND_MESSAGE, executor_for, launch_pending, pending_launch_names,
                        launch_client_pids, launch_client_alive, process_start, terminate_launch, TERMINATE_BOUND_S, while_client_running, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
                        tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run,
-                       machine_tags, validate_worker_tags, worker_tagged)
+                       machine_tags, validate_worker_tags, worker_tag_guard, worker_tagged)
 from .router import Router, routing_settings, validate_routing_config, validate_routing_setting
 
 
@@ -1793,13 +1793,15 @@ class Engine:
         if engine not in ("docker", "podman"):
             raise ValueError("Choose Docker or Podman.")
         self._refuse_untagged(name)
+        guard, guard_args = worker_tag_guard(self.worker_tags)
         with self.db.operation("dispatch"):
             updated = self.db.x("""UPDATE machines SET container_runtime=?, docker_mode='', detail='',
                         probe_checked_at=NULL, capacity_checked_at=NULL, fail_count=0, backoff_until=0
                     WHERE name=? AND enabled=0 AND kind IN ('local','ssh','static-ssh','manual')
-                      AND NOT EXISTS (SELECT 1 FROM runners WHERE machine=? AND state!='gone')""",
-                    (engine, name, name))
+                      AND NOT EXISTS (SELECT 1 FROM runners WHERE machine=? AND state!='gone')""" + guard,
+                    (engine, name, name, *guard_args))
         if not updated:
+            self._refuse_untagged(name)  # a refresh removed the tag after the check above
             raise ValueError("Choose a disabled container worker with no active runners.")
         self.connection_checks.pop(name, None)
 
@@ -2016,8 +2018,12 @@ class Engine:
             override.pop(key, None)
         else:
             override[key] = stored
-        self.db.x("UPDATE machines SET health_override=? WHERE name=?",
-                  (json.dumps(override, sort_keys=True) if override else "", machine))
+        # Setting an override re-checks the tag in the write itself; removing one stays allowed.
+        guard, guard_args = worker_tag_guard(self.worker_tags) if stored is not None else ("", ())
+        if not self.db.x("UPDATE machines SET health_override=? WHERE name=?" + guard,
+                         (json.dumps(override, sort_keys=True) if override else "", machine, *guard_args)):
+            self._refuse_untagged(machine)
+            raise ValueError(f"unknown worker {machine}")
 
     def routing_settings(self):
         """{key: {"value", "source"}} for the router's settings (global only, no worker overrides)."""

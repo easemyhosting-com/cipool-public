@@ -213,13 +213,12 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=No
     tag_guard = ""
     worker_tags = (cfg.get("tailscale_worker_tags") or []) if cfg is not None else []
     if kind == "machine" and worker_tags and changes and changes != {"enabled": 0}:
-        from .machines import worker_tagged
+        from .machines import worker_tag_guard, worker_tagged
         untagged = (f"Tag {identity} with {' or '.join(worker_tags)} in Tailscale, then refresh inventory before "
                     "configuring it. Only tagged peers are CIPool workers.")
         if not worker_tagged(row, worker_tags):
             return untagged
-        tag_guard = (" AND (kind NOT IN ('ssh','local') OR COALESCE(node_id,'')='' OR EXISTS ("
-                     "SELECT 1 FROM json_each(machines.tags) WHERE lower(value) IN (" + ",".join("?" * len(worker_tags)) + ")))")
+        tag_guard, tag_args = worker_tag_guard(worker_tags)
 
     # Scope cannot expand while the transition's approval is in effect. Drains, disables and restores still work.
     expands_scope = kind in ("repo", "machine") and changes.get("enabled") and not row["enabled"]
@@ -300,7 +299,7 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=No
 
     if changes:
         assignments = ", ".join(f"{field}=?" for field in changes)
-        guard_args = tuple(t.lower() for t in worker_tags) if tag_guard else ()
+        guard_args = tag_args if tag_guard else ()
         if kind == "machine" and "slots" in changes:
             updated = db.x(
                 f"UPDATE {table} SET {assignments} WHERE {key}=? AND ? >= "

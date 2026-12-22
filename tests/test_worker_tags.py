@@ -101,6 +101,7 @@ class TagAdmission(unittest.TestCase):
                                        side_effect=lambda row, tags: next(calls, None) or real(row, tags)):
                     self.db.x("UPDATE machines SET tags='[]' WHERE name='tagged'")
                     err = apply_change(self.db, "machine", {"name": "tagged", **change}, cfg=self.e.cfg)
+                self.assertIsNone(next(calls, None), "the first check used the stub, so the UPDATE guard refused")
                 self.assertIn(TAG, err or "")
                 row = self.db.one("SELECT slots, allowed FROM machines WHERE name='tagged'")
                 self.assertEqual((row["slots"], row["allowed"] or ""), (1, ""))
@@ -119,6 +120,21 @@ class TagAdmission(unittest.TestCase):
         self.assertEqual(self.db.one("SELECT health_override FROM machines WHERE name='plain'")["health_override"], "")
         self.e.set_container_engine("tagged", "podman")
         self.e.set_health_setting("stuck_runner_s", 600, machine="tagged")
+
+    def test_a_tag_removed_after_the_setter_check_still_refuses_the_write(self):
+        from unittest import mock
+        for write in (lambda: self.e.set_container_engine("tagged", "podman"),
+                      lambda: self.e.set_health_setting("stuck_runner_s", 600, machine="tagged")):
+            with self.subTest(write=write):
+                self.db.x("UPDATE machines SET tags='[]' WHERE name='tagged'")
+                # The setter's first check still sees the tag; the write itself must re-check it.
+                with mock.patch.object(self.e, "_refuse_untagged", side_effect=[None, ValueError(TAG)]):
+                    with self.assertRaisesRegex(ValueError, TAG):
+                        write()
+                row = self.db.one("SELECT container_runtime, health_override FROM machines WHERE name='tagged'")
+                self.assertNotEqual(row["container_runtime"], "podman")
+                self.assertEqual(row["health_override"] or "", "")
+                self.db.x("UPDATE machines SET tags=? WHERE name='tagged'", (json.dumps([TAG]),))
 
     def test_an_untagged_peer_is_never_placed_routed_or_checked(self):
         self.db.x("UPDATE machines SET enabled=1")
