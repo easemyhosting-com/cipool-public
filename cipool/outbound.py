@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS outbound_requests(
 CREATE TABLE IF NOT EXISTS outbound_sessions(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, session_key TEXT NOT NULL, box_key TEXT NOT NULL,
   arch TEXT NOT NULL, version TEXT NOT NULL, image TEXT NOT NULL, started REAL NOT NULL, expires REAL NOT NULL,
-  seen REAL NOT NULL, busy INTEGER NOT NULL DEFAULT 1);
+  seen REAL NOT NULL, busy INTEGER NOT NULL DEFAULT 1, seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS outbound_leases(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, session TEXT NOT NULL, runner TEXT NOT NULL UNIQUE, state TEXT NOT NULL,
   changed REAL NOT NULL);
@@ -166,7 +166,9 @@ class Link:
 
     def revoke(self, name):
         """Cut a worker off: its key stops working at once, and a job it runs ends when it next hears from here."""
-        with self._lock:
+        # "mode" also keeps out other processes: a session cannot open while its worker is revoked with the CLI. It is
+        # always taken before the lock of this object.
+        with self.db.operation("mode"), self._lock:
             row = self.db.one("SELECT 1 FROM outbound_workers WHERE name=?", (name,))
             if not row:
                 raise ValueError("unknown outbound worker")
@@ -324,7 +326,7 @@ class Link:
         "join": {"invite", "proof", "key", "start"},
         "hello": {"key", "start"},
         "code": {"request", "code"},
-        "poll": {"session", "busy"},
+        "poll": {"session", "busy", "seq"},
         "got": {"session", "lease"},
         "done": {"session", "lease", "usage"},
     }
@@ -427,13 +429,13 @@ class Link:
             return {"error": "format"}
         if row["code"] is None:
             return {"error": "waiting"}
-        with self._lock:
+        with self.db.operation("mode"), self._lock:
             # Count the try before comparing, so parallel guesses cannot share one.
             if not self.db.atomic([("UPDATE outbound_requests SET tries=tries+1 WHERE id=? AND tries<?",
                                     (row["id"], CODE_TRIES))])[0]:
                 raise wire.Refused
             if not hmac.compare_digest(_hash(row["salt"], code), row["code"]):
-                left = CODE_TRIES - row["tries"] - 1
+                left = CODE_TRIES - self.db.one("SELECT tries FROM outbound_requests WHERE id=?", (row["id"],))["tries"]
                 if left <= 0:
                     self.db.x("DELETE FROM outbound_requests WHERE id=?", (row["id"],))
                     self.db.raise_alert("outbound-code", row["name"], f"{row['name']}: too many wrong codes; the "
@@ -447,6 +449,8 @@ class Link:
         # The owner may have declined it, or revoked the worker, from another process since the row was read.
         if not self.db.atomic([("DELETE FROM outbound_requests WHERE id=?", (row["id"],))])[0]:
             raise wire.Refused
+        if row["repos"] is None and not self.db.one("SELECT 1 FROM outbound_workers WHERE name=? AND key=?", (row["name"], row["key"])):
+            raise wire.Refused  # revoked meanwhile
         writes = []
         if row["repos"] is not None:
             writes += [("INSERT INTO outbound_workers VALUES(?,?,?)", (name, row["key"], now)),
@@ -473,14 +477,17 @@ class Link:
 
     def _poll(self, message, session):
         """Wait up to POLL_S for something the worker should do: start one runner, stop it, or end the session."""
-        if type(message["busy"]) is not bool:
+        if type(message["busy"]) is not bool or type(message["seq"]) is not int or not 0 < message["seq"] < 2**53:
             raise wire.Refused
         # A busy worker asks more often, so it can report the end of its job soon after it happens.
         deadline = time.monotonic() + (wire.BUSY_POLL_S if message["busy"] else wire.POLL_S)
         mine = object()
         with self._lock:
+            # A poll held up on the way may arrive after a newer one. What it says about the worker is out of date.
+            if not self.db.atomic([("UPDATE outbound_sessions SET busy=?, seq=? WHERE id=? AND seq<?",
+                                    (int(message["busy"]), message["seq"], session["id"], message["seq"]))])[0]:
+                return {}
             self._polls[session["id"]] = mine
-            self.db.x("UPDATE outbound_sessions SET busy=? WHERE id=?", (int(message["busy"]), session["id"]))
             self._heard(session)
         while True:
             with self._lock:

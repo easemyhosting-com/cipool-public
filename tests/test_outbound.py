@@ -38,7 +38,7 @@ class Worker:
         self.restart()
 
     def restart(self):
-        self.session_key, self.box_key = wire.SigningKey(), wire.BoxKey()
+        self.session_key, self.box_key, self.seq = wire.SigningKey(), wire.BoxKey(), 0
         self.start = {"session_key": self.session_key.public, "box_key": self.box_key.public, "arch": "arm64",
                       "version": "1", "image": DIGEST}
 
@@ -67,7 +67,8 @@ class Worker:
         return answer
 
     def poll(self, busy=False):
-        return self.send("poll", {"session": self.session, "busy": busy}, self.session_key)
+        self.seq += 1
+        return self.send("poll", {"session": self.session, "busy": busy, "seq": self.seq}, self.session_key)
 
     def got(self, lease):
         return self.send("got", {"session": self.session, "lease": lease}, self.session_key)
@@ -157,7 +158,7 @@ class Setup(Base):
         self.refused(worker.join, wire.invitation(URL, invite, b"x" * 32, public))
         self.assertEqual(len(self.db.q("SELECT 1 FROM outbound_invites")), 1, "a wrong secret does not use up the link")
         self.refused(worker.hello)
-        self.refused(worker.send, "poll", {"session": "s" * 24, "busy": False})
+        self.refused(worker.send, "poll", {"session": "s" * 24, "busy": False, "seq": 99})
         self.refused(worker.send, "nothing", {})
 
     def test_wrong_codes_run_out(self):
@@ -179,6 +180,29 @@ class Setup(Base):
             self.link.approve(worker.request)
         self.clock += outbound.CODE_S
         self.refused(worker.code, code)
+
+    def test_parallel_wrong_codes_are_counted_together(self):
+        worker = Worker(self.link)
+        worker.join(self.invite())
+        self.link.approve(worker.request)
+        row = self.db.one("SELECT * FROM outbound_requests")  # what all of them read before any was counted
+        wrong = {"request": worker.request, "code": "22222222"}
+        with mock.patch.object(outbound, "_hash", return_value=b"other"):
+            self.assertEqual([self.link._code(wrong, row)["left"] for _ in range(5)], [4, 3, 2, 1, 0])
+        self.assertEqual((self.alerts, self.link.pending(), self.db.q("SELECT 1 FROM outbound_requests")), (["outbound-code"], [], []))
+
+    def test_a_worker_revoked_while_its_code_is_checked_opens_no_session(self):
+        worker = self.connected()
+        self.clock += outbound.SILENT_S + 1
+        worker.restart()
+        worker.hello()
+        self.link.approve(worker.request)
+        row = self.db.one("SELECT * FROM outbound_requests")
+        self.link.revoke("laptop")
+        self.db.x("INSERT INTO outbound_requests(id,name,key,session_key,box_key,arch,version,image,expires) VALUES(?,?,?,?,?,?,?,?,?)",
+                  tuple(row[k] for k in ("id", "name", "key", "session_key", "box_key", "arch", "version", "image", "expires")))
+        self.refused(self.link._open_session, row)
+        self.assertIsNone(self.link.session("laptop"))
 
     def test_a_request_declined_while_its_code_is_checked_opens_no_session(self):
         worker = Worker(self.link)
@@ -214,7 +238,7 @@ class LaterStart(Base):
         self.assertFalse(self.link.pending()[0]["first"])
         self.assertEqual(self.link.pending()[0]["repos"], ["alice/app"])
         self.assertIn("session", worker.code(self.link.approve(worker.request)["code"]))
-        self.assertEqual(worker.send("poll", {"session": earlier.session, "busy": False}, earlier.key), {"end": "replaced"})
+        self.assertEqual(worker.send("poll", {"session": earlier.session, "busy": False, "seq": 99}, earlier.key), {"end": "replaced"})
         self.assertEqual(self.db.one("SELECT enabled FROM machines")["enabled"], 1, "the owner's setting is kept")
         self.assertEqual(self.alerts, [])
 
@@ -268,7 +292,7 @@ class LaterStart(Base):
         worker = self.connected()
         thief = Worker(self.link)
         thief.key = worker.key
-        self.refused(thief.send, "poll", {"session": worker.session, "busy": False}, thief.key)
+        self.refused(thief.send, "poll", {"session": worker.session, "busy": False, "seq": 99}, thief.key)
         thief.hello()
         self.assertEqual(self.alerts, ["outbound-second-start"])
         self.assertEqual(worker.poll(), {}, "the open session goes on until the owner approves the other one")
@@ -343,7 +367,7 @@ class LaterStart(Base):
 class Messages(Base):
     def test_each_message_is_accepted_once_on_time_and_unchanged(self):
         worker = self.connected()
-        poll = {"session": worker.session, "busy": False}
+        poll = {"session": worker.session, "busy": False, "seq": 99}
         body = json.dumps(poll).encode()
         headers = wire.sign_request(worker.session_key, "poll", body, self.clock)
         self.link.handle("poll", headers, body)
@@ -360,15 +384,15 @@ class Messages(Base):
         old = self.clock
         self.clock += 5
         worker.link = outbound.Link(self.db, {"outbound_workers": {"url": URL}}, self.link.key, now=lambda: self.clock)
-        self.refused(worker.send, "poll", {"session": worker.session, "busy": False}, worker.session_key, now=old)
+        self.refused(worker.send, "poll", {"session": worker.session, "busy": False, "seq": 99}, worker.session_key, now=old)
         self.refused(worker.poll)  # the same second: the earlier process may have seen it
         self.clock += 1
         self.assertEqual(worker.poll(), {}, "the session itself goes on")
 
     def test_a_worker_cannot_send_anything_extra(self):
         worker = self.connected()
-        self.refused(worker.send, "poll", {"session": worker.session, "busy": False, "host": "x"}, worker.session_key)
-        self.refused(worker.send, "poll", {"session": worker.session, "busy": "yes"}, worker.session_key)
+        self.refused(worker.send, "poll", {"session": worker.session, "busy": False, "seq": 99, "host": "x"}, worker.session_key)
+        self.refused(worker.send, "poll", {"session": worker.session, "busy": "yes", "seq": 99}, worker.session_key)
         self.refused(worker.send, "done", {"session": worker.session, "lease": "l" * 24, "usage": "a\nb"}, worker.session_key)
         worker.restart()
         worker.start["hostname"] = "my-laptop"
@@ -508,6 +532,19 @@ class Jobs(Base):
             stale.join(4)
         self.assertEqual(answers, [{}])
         self.assertEqual(self.backend().list(), {"cipool-r1"})
+
+    def test_a_delayed_poll_cannot_end_a_newer_job(self):
+        worker = self.connected()
+        self.start()
+        lease = worker.poll()["start"]
+        worker.got(lease)
+        worker.poll(busy=True)
+        late = {"session": worker.session, "busy": False, "seq": 1}  # signed before the job, delivered after it began
+        self.assertEqual(worker.send("poll", late, worker.session_key), {})
+        self.assertEqual(self.backend().list(), {"cipool-r1"})
+        self.assertFalse(self.link.ready("laptop"))
+        for seq in (0, -1, True, "5", 2**53):
+            self.refused(worker.send, "poll", {"session": worker.session, "busy": False, "seq": seq}, worker.session_key)
 
     def test_a_silent_worker_goes_offline_and_its_job_is_given_up_later(self):
         worker = self.connected()
