@@ -260,6 +260,7 @@ The CLI reports scoped readiness evidence. Settings, the API, CLI and startup sh
 | HW-04 | Schedules and home-machine guards (idle, AC power, temperature) where data exists | P2 | M | NEW | Outside its window a worker takes no new jobs |
 | HW-05 | Benchmark-scaled stuck and timeout thresholds | P2 | S | NEW | A slow, healthy job is not reaped |
 | HW-06 | Fair placement under contention, keeping priority, age and scopes | P2 | M | PARTIAL | Equal-priority repository sharing is simulated. Verify real contention. Cross-account starvation and maximum queue age remain open. |
+| HW-09 | Record each pool job's peak memory, CPU time, throttling and OOM kills, show them per worker beside the hosted time, and suggest a size class ([design](ROADMAP.md#job-sizing-from-measured-use)) | P1 | L | NEW | Peaks are stored for real jobs on both backends. A killed runner shows missing data, not zero. A suggestion states its sample count and changes no placement by itself |
 
 ### F19 · Organizations, deployment parity and outside operators
 *verify/extend · P1 · Phase 2 · J-09, J-38, J-39*
