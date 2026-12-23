@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
@@ -132,6 +133,13 @@ class QueueRules(unittest.TestCase):
         self.assertEqual((plan[1]["action"], plan[2]["action"]), ("covered", "spawn"))
         self.assertEqual({p["action"] for p in self.dispatch().values()}, {"covered"})
         self.assertEqual(self.db.one("SELECT COUNT(*) n FROM runners")["n"], 2)
+
+    def test_a_worker_removed_during_the_change_is_not_chosen(self):
+        self.db.x("UPDATE machines SET enabled=0 WHERE name='small'")
+        with mock.patch.object(self.e, "_refuse_untagged", self.e.remove_worker):
+            with self.assertRaisesRegex(ValueError, "registered worker"):
+                self.rule("repo", "alice/app", mode="only", machine="small")
+        self.assertEqual(self.db.q("SELECT * FROM queue_rules"), [])
 
     def test_a_pruned_worker_drops_its_choices(self):
         self.rule("repo", "alice/app", mode="only", machine="small")
@@ -283,6 +291,14 @@ jobs:
                 self.assertEqual(changed, [3, 7] if job else [3])
                 if job:
                     self.assertIn("cipool-job-{1}-test-{2}", patched.splitlines()[6])
+
+    def test_every_patched_job_id_gets_a_label_the_controller_accepts(self):
+        for length, patched in ((100, True), (101, False)):
+            text, changed = maint.patch(f"jobs:\n  {'j' * length}:\n    runs-on: ubuntu-latest\n", exact=True)
+            self.assertEqual(bool(changed), patched)
+            if patched:
+                label = self.evaluate(text.splitlines()[2], '["self-hosted","fleet"]', 10 ** 19, 255)[-1]
+                self.assertEqual(queue_rules.exact_label([label], 10 ** 19), label)
 
     def test_patch_upgrades_the_standard_contract(self):
         standard, _ = maint.patch(self.WORKFLOW)

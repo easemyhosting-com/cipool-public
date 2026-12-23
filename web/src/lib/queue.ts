@@ -80,15 +80,17 @@ export function usualSeconds(times: JobTimes | undefined, worker?: string): numb
 
 /** How a group's jobs compare, counting only jobs timed on both sides. */
 export function groupSpeed(jobs: Job[], times: Map<string, JobTimes>): string | null {
-  let hosted = 0, pool = 0;
+  let hosted = 0, pool = 0, compared = 0;
   for (const job of jobs) {
     const t = timesFor(times, job);
-    if (t?.hosted.run_p50_seconds && t.pool.run_p50_seconds) {
+    if (t && t.hosted.run_p50_seconds !== null && t.pool.run_p50_seconds !== null) {
+      compared += 1;
       hosted += t.hosted.run_p50_seconds;
       pool += t.pool.run_p50_seconds;
     }
   }
-  if (!hosted) return null;
+  if (!compared) return null;
+  if (!hosted || !pool) return hosted === pool ? "Pool about as fast" : null; // no ratio to a zero total
   const ratio = pool / hosted;
   if (Math.abs(ratio - 1) < 0.05) return "Pool about as fast";
   return `Pool ${(ratio > 1 ? ratio : 1 / ratio).toFixed(1)}× ${ratio > 1 ? "slower" : "faster"}`;

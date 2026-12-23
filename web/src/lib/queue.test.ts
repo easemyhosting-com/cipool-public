@@ -44,6 +44,9 @@ describe("typical times", () => {
     expect(groupSpeed([job({ job_name: "c" })], index)).toBe("Pool 3.0× faster");
     expect(groupSpeed([job({ job_name: "b" }), job({ job_name: "new" })], index)).toBeNull();
     expect(groupSpeed([job({ job_name: "a" })], indexTimes(comparison(times("a", 100, 102))))).toBe("Pool about as fast");
+    const zero = indexTimes(comparison(times("a", 100, 200), times("b", 100, 0), times("c", 0, 0)));
+    expect(groupSpeed([job({ job_name: "a" }), job({ job_name: "b" })], zero)).toBe("Pool about as fast");
+    expect([groupSpeed([job({ job_name: "b" })], zero), groupSpeed([job({ job_name: "c" })], zero)]).toEqual([null, "Pool about as fast"]);
   });
 
   it("measures progress against the worker's own time when known", () => {

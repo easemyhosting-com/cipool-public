@@ -134,6 +134,29 @@ describe("Queue page", () => {
     expect(within(picker).getByRole("button", { name: "Inherit" })).toHaveAttribute("aria-pressed", "true");
   });
 
+  it("describes the repository's choice that clearing a job's own one restores", async () => {
+    setQueue((jobs) => jobs.map((j) => (j.id === 1000 ? { ...j, placement: { machine: "build-node", mode: "only", scope: "job" } } : j)),
+      { queue_rules: [{ scope: "repo", target: "alice/api", branch: "", prioritized: 0, machine: "ci-host", machine_mode: "only" }] });
+    render(<QueuePage />);
+    const waiting = await waitingTable();
+    await userEvent.click(within(waiting).getByRole("button", { name: /Release \(job 1000\): Only build-node/ }));
+    const picker = within(waiting).getByRole("group", { name: "Worker for Release" });
+    expect(within(picker).getByRole("button", { name: "Only" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(picker).getByRole("button", { name: "Inherit" })).toBeEnabled();
+  });
+
+  it("collapses matches during a search and opens them again for the next one", async () => {
+    render(<QueuePage />);
+    const search = await screen.findByRole("searchbox");
+    await userEvent.type(search, "releas");
+    const waiting = await waitingTable();
+    expect(rowOf(waiting, /^Release/)).toBeDefined();
+    await userEvent.click(screen.getByRole("button", { name: "Collapse all" }));
+    expect(rowOf(waiting, /^Release/)).toBeUndefined();
+    await userEvent.type(search, "e");
+    expect(rowOf(waiting, /^Release/)).toBeDefined();
+  });
+
   it("does not call a repository exact because a search hides its other jobs", async () => {
     setQueue(([first, second]) => [{ ...first, exact: true }, { ...second, repo: first!.repo, job_name: "Other" }]);
     render(<QueuePage />);

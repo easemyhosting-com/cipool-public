@@ -193,12 +193,12 @@ function WaitingGroup({ p, group, boost, placement }: {
         inheritedBoost={boost} inheritedPlacement={placement}
         controls={saved !== undefined || group.jobs.some((j) => j.can_prioritize)} />
       {open ? group.groups.map((g) => <WaitingGroup key={g.key} p={p} group={g} boost={nextBoost} placement={ownPlacement ?? placement} />) : null}
-      {open && group.level === 2 ? group.jobs.map((job) => <WaitingJob key={job.id} p={p} job={job} />) : null}
+      {open && group.level === 2 ? group.jobs.map((job) => <WaitingJob key={job.id} p={p} job={job} parent={ownPlacement ?? placement} />) : null}
     </>
   );
 }
 
-function WaitingJob({ p, job }: { p: WaitingProps; job: Job }) {
+function WaitingJob({ p, job, parent }: { p: WaitingProps; job: Job; parent: Placement | null }) {
   const { state } = p;
   const times = timesFor(p.times, job);
   const own = job.placement?.scope === "job" ? job.placement : null;
@@ -213,7 +213,7 @@ function WaitingJob({ p, job }: { p: WaitingProps; job: Job }) {
       }
       times={times} speed={<Times times={times} />} oldest={job.created_at}
       own={{ prioritized: Boolean(job.prioritized), placement: own }}
-      inheritedBoost={job.boost_scope === "job" ? "" : job.boost_scope} inheritedPlacement={own ? null : job.placement}
+      inheritedBoost={job.boost_scope === "job" ? "" : job.boost_scope} inheritedPlacement={own ? parent : job.placement}
       note={left === null ? null : <span className="tabular pt-0.5 font-mono text-[11px] text-slate">{left} min left</span>}
       controls={job.can_prioritize} />
   );
