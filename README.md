@@ -16,6 +16,8 @@ logs. The Queue page also shows why each job is waiting. A live controller that 
 returns to live mode by itself and does not treat the restart as a pool outage. A disabled listed worker no longer
 blocks that: it stays out of placement until it is enabled and passes its own check. A Kubernetes worker still
 running its own job is held back until its check passes ([live mode and startup](docs/REFERENCE.md#live-mode-and-startup)).
+A new runner image or other `[runner]` setting waits for your approval while the pool keeps running on the approved one
+([changing `[runner]` while live](docs/REFERENCE.md#changing-runner-while-live)).
 
 **Start in dry run.** Connect GitHub, authorize usage reads, check a worker, review the workflow, and preview routing
 from the dashboard. Dry run reads GitHub and saves local settings. GitHub routing writes and runner starts

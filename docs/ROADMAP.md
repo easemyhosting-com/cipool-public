@@ -1,6 +1,6 @@
 # CIPool roadmap
 
-Public source baseline `04e88b1`, checked 2026-12-23. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2026-12-23) and [Next work](#next-work-in-priority-order) first.
+Public source baseline `ce7ace8`, checked 2026-12-23. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2026-12-23) and [Next work](#next-work-in-priority-order) first.
 
 **Commit IDs.** On 2026-12-15 `main`'s history was rewritten to remove personal addresses from commit metadata; file contents are unchanged. IDs cited here that were on `main` have been updated to the rewritten commits. IDs from review rounds on feature branches (for example `11e1a59`, `752216c`, `29b4be0`) were never on `main`; they no longer resolve and are kept only as labels for those rounds.
 
@@ -64,7 +64,9 @@ fallback when no worker is online. Merged and deployed by 2026-12-15: #41 (`pool
 package), #44 (Kubernetes readiness profile, several workers), #45 (egress gate), #46 (several repositories, fair slot
 sharing, onboarding skill), #47 (live retry after a restart refused for unknown checks), #48 (`cipool compare`, usage
 ledger fix), #50 (runner 2.339.0). Since then an amd64 rootless Docker worker was added with two slots, now one
-([details](#first-amd64-worker-2026-12-23)).
+([details](#first-amd64-worker-2026-12-23)). The deployed controller is `49333e8`, which includes #104 (peak memory and CPU
+per job, repository launch alerts). Queue priority and worker choice (#105) and keeping the pool live while a new runner
+image waits for approval come after it and are not deployed yet.
 
 | Evidence | Level |
 | --- | --- |
@@ -75,6 +77,8 @@ ledger fix), #50 (runner 2.339.0). Since then an amd64 rootless Docker worker wa
 | Usage ledger records jobs again after the timestamp fix; `cipool compare` on real ledger data | **Real**, 2026-12-15 |
 | Two repositories competing for slots; fair slot sharing | Simulated only |
 | Automatic return to live after a restart with a busy runner (#47) | **Real**, 2026-12-22, one busy Kubernetes worker |
+| Pool stays live on the approved runner image while a new one waits for approval | Simulated only |
+| Queue priority and worker choice (#105) | Simulated only |
 | `cipool compare` savings against GitHub's own billing | Not checked |
 | Docker workers in live mode | **Real**, 2026-12-21. A rootless Docker worker passed strict SSH, pinned image and network isolation checks, completed a CI job and removed its container. Jobs on that worker later exhausted host memory while placement headroom checks were off; it now takes a job only when it has headroom. Broader release drills remain open. |
 
