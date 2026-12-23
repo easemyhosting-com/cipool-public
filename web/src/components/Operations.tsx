@@ -31,8 +31,12 @@ export function useAction(live: boolean, refresh: () => Promise<void>) {
       setFeedback({ tone: "error", text: e instanceof Error ? e.message : "The change was rejected." });
       return false;
     } finally {
-      setPending(null);
-      await refresh();
+      // Controls stay disabled until the saved state is back, so a quick second change cannot build on the old one.
+      try {
+        await refresh();
+      } finally {
+        setPending(null);
+      }
     }
   }
 
