@@ -86,8 +86,8 @@ state=$RUNNER_HOME/.cipool
     2>/dev/null || fail "runner state directory $state is not writable"
 
 # Print `cipool-usage v=1 NAME=NUMBER ...` from this container's cgroup v2 counters (docs/DOCKER.md#measured-use).
-# A counter that cannot be read is left out, never printed as 0. A limit of 0 means no limit. It
-# starts no process: a job can leave the container at its process limit, and sh exits at once when it cannot fork.
+# A counter that cannot be read is left out, never printed as 0. A limit of 0 means no limit. This starts no process: a
+# job can leave the container at its process limit, and sh exits at once when it cannot fork.
 usage_report() {
     dir=${CIPOOL_CGROUP_DIR:-}
     if [ -z "$dir" ]; then
@@ -133,9 +133,9 @@ cd "$RUNNER_HOME"
 ) &
 listener_pid=$!
 # As PID 1 this shell gets the runtime's stop signal, so pass it on. A background child of sh ignores SIGINT, so both
-# arrive as SIGTERM, which the listener handles as a shutdown.
+# arrive as SIGTERM, which the listener handles as a shutdown. One is enough: later signals are ignored.
 signalled=0
-trap 'signalled=1; kill -TERM "$listener_pid" 2>/dev/null || true' TERM INT
+trap 'trap "" TERM INT; signalled=1; kill -TERM "$listener_pid" 2>/dev/null || true' TERM INT
 unset line
 code=''
 while :; do

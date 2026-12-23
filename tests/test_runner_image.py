@@ -219,6 +219,17 @@ class Wrapper(unittest.TestCase):
         result = self.run_wrapper(FAKE_JIT.encode() + b"\n", CIPOOL_CGROUP_DIR=path)
         self.assertEqual((result.returncode, result.stdout), (0, b""))
 
+    @staticmethod
+    def end(process):
+        """End the wrapper's whole process group, the stub listener included, then reap it and close its pipes."""
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass  # already gone (macOS refuses a group that holds only an exited process)
+        process.wait(timeout=10)
+        for stream in (process.stdin, process.stdout):
+            stream.close()
+
     def test_passes_a_stop_signal_on_and_still_reports(self):
         with open(self.listener, "w", encoding="utf-8") as file:
             file.write(STUB + "trap 'echo stopped > \"$out/stopped\"; exit 5' TERM\n"
@@ -232,8 +243,9 @@ class Wrapper(unittest.TestCase):
                                            stderr=subprocess.DEVNULL,
                                            env=self.env(CIPOOL_CGROUP_DIR=self.cgroup(**self.COUNTERS)),
                                            # sh cannot trap a signal it inherits as ignored, as background jobs do.
-                                           preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
-                self.addCleanup(process.kill)
+                                           preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+                                           start_new_session=True)
+                self.addCleanup(self.end, process)
                 process.stdin.write(FAKE_JIT.encode() + b"\n")
                 process.stdin.flush()
                 deadline = time.monotonic() + 10

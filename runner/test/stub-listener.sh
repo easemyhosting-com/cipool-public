@@ -63,8 +63,15 @@ while True:
     except OSError:
         pass  # try again at once, to take the slot this listener frees when it exits
 ' &
-    sleep 2
-    exit 7
+    # Exit 7 only once the kernel has refused a fork (pids.events). Builtins only: this shell cannot fork by then either.
+    tries=0
+    while [ "$tries" -lt 1000000 ]; do
+        tries=$((tries + 1))
+        read -r key refused < /sys/fs/cgroup/pids.events || break
+        if [ "$key" = max ] && [ "$refused" -gt 0 ]; then exit 7; fi
+    done
+    bad "the process limit was reached"
+    exit 1
 fi
 
 # Give smoke.sh time to look at the container from the host (docker inspect, ps) while it runs.
