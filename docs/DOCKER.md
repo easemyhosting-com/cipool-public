@@ -746,8 +746,9 @@ an SBOM. The artifact attestation step failed ("Feature not available for user-o
 the provenance is unsigned. Later published images have been pulled on real workers
 and have run real JIT jobs ([current state](ROADMAP.md#current-state-2026-12-23)).
 The controller image built locally for arm64 passed `deploy/docker/smoke.sh`, and the `docker run --network host`
-quick start answered on loopback in a local Docker VM. Not verified yet: the controller image workflow on GitHub-hosted
-runners, and pulling the published image on a real host.
+quick start answered on loopback in a local Docker VM. The published controller image has since been
+built on GitHub-hosted runners and deployed on a real Kubernetes host ([current state](ROADMAP.md#current-state-2026-12-23)).
+Pulling it for a Docker Compose deployment is not verified.
 Runner hardening (2026-12-01, local arm64 Docker 29, no GitHub): the image built from `runner/` passed the smoke
 test with and without the `read_only_root` flags. The real runner listener, started with the exact command
 `Executor.start` builds for `read_only_root = true`, `tmpfs_size = "512m"` and `network = "none"`, decoded and
