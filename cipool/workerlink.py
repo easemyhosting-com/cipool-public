@@ -23,6 +23,8 @@ BUSY_POLL_S = 5
 # only after the longer time, so a job is never written off while it may still be running.
 WORKER_GIVE_UP_S = 600
 CONTROLLER_GIVE_UP_S = 900
+# A job still running when its session ends gets this much longer. Both sides then end it.
+FINISH_S = 3600
 # No 0/O, 1/I/L, or vowels, so a code cannot be misread or spell a word.
 CODE_ALPHABET = "23456789BCDFGHJKMNPQRSTVWXZ"
 CODE_LENGTH = 8
@@ -187,5 +189,8 @@ def seal(receiver, data, *context):
     """Encrypt `data` so only the holder of `receiver` reads it. The fixed nonce is safe: every call makes a new key."""
     key = X25519PrivateKey.generate()
     sender = _raw(key)
-    shared = key.exchange(X25519PublicKey.from_public_bytes(unb64(receiver, 32)))
+    try:
+        shared = key.exchange(X25519PublicKey.from_public_bytes(unb64(receiver, 32)))
+    except ValueError:  # a key chosen to make the shared secret predictable
+        raise Refused from None
     return b64(sender + ChaCha20Poly1305(_box(shared, sender, receiver, context)).encrypt(b"\0" * 12, data, None))

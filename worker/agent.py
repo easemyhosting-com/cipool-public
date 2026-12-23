@@ -45,10 +45,24 @@ class Controller:
             raise NoAnswer(type(error).__name__) from None
 
 
+def jobs_address():
+    """This container's address on the network it shares with the runner alone.
+
+    The agent also has a network that this computer's other programs can reach. Listening there would let any of them
+    ask for a job."""
+    while True:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect((socket.gethostbyname("runner"), RUNNER_PORT))  # sends nothing; picks the route
+                return probe.getsockname()[0]
+        except OSError:
+            time.sleep(1)  # the runner container is starting
+
+
 class Runner:
     """The runner container's connection. One connection is one container life and gets at most one job."""
 
-    def __init__(self, address=("0.0.0.0", RUNNER_PORT)):
+    def __init__(self, address):
         self._lock = threading.Lock()
         self._connection, self._given, self._last = None, False, b""
         self._server = socket.create_server(address, backlog=4)
@@ -194,10 +208,15 @@ def connect(url, path=STATE, ask=input, say=print):
     return controller, session_key, box_key, result["session"], result["expires_in"]
 
 
-def work(controller, key, box_key, session, runner, say=print, clock=time.time, sleep=time.sleep):
-    """Ask for jobs until the controller ends the session. Returns the reason."""
+def work(controller, key, box_key, session, seconds, runner, say=print, clock=time.time, sleep=time.sleep):
+    """Ask for jobs until the session ends. Returns the reason."""
     lease, heard, wait = None, clock(), 1
+    # The controller ends the session. This is the worker's own limit, whatever the controller says.
+    last = clock() + seconds + wire.FINISH_S
     while True:
+        if clock() > last:
+            runner.stop()
+            return "expired"
         if lease and not runner.working:
             say("Job ended.")
             try:
@@ -220,7 +239,8 @@ def work(controller, key, box_key, session, runner, say=print, clock=time.time, 
             runner.stop()
             return answer["end"]
         if "stop" in answer:
-            runner.stop()
+            if answer["stop"] == lease:
+                runner.stop()
             sleep(1)
         elif "start" in answer and lease is None:
             try:
@@ -235,8 +255,8 @@ def work(controller, key, box_key, session, runner, say=print, clock=time.time, 
 
 def main():
     url = wire.controller_url(os.environ.get("CIPOOL_URL", ""))
-    runner = Runner()
-    reason = work(*connect(url)[:4], runner)
+    runner = Runner((jobs_address(), RUNNER_PORT))
+    reason = work(*connect(url), runner)
     print({"expired": "This session has ended. Start the worker again for a new code.",
            "replaced": "This worker was started somewhere else."}.get(reason, "The session has ended."))
 

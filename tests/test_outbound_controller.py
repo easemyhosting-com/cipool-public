@@ -27,6 +27,7 @@ class Controller(unittest.TestCase):
         self.e = Engine(self.db, gh=base.gh, cfg=cfg, run=sh, now=lambda: self.clock)
         self.e._sync_inventory = lambda: None
         self.link = self.e.outbound
+        self.clock += 1
         for name in ("POLL_S", "BUSY_POLL_S"):
             patch = mock.patch.object(wire, name, 0)
             patch.start()
@@ -93,6 +94,25 @@ class Dispatch(Controller):
             self.e.tick()
         self.assertEqual(self.e.last_plan[0]["action"], "wait")
         self.assertEqual(self.db.q("SELECT kind FROM alerts WHERE kind='machine-down'"), [])
+
+    def test_a_worker_that_vanishes_during_a_job_does_not_keep_the_slot(self):
+        worker = self.connect()
+        self.enable()
+        queue_job(self.g, "alice/app", 1)
+        self.e.tick()
+        worker.got(worker.poll()["start"])
+        self.g.jobs_[1][0].update(status="completed", conclusion="failure", runner_name=self.runner()["name"])
+        next(r for r in self.g.runs_["alice/app"] if r["id"] == 1)["status"] = "completed"
+        self.clock += outbound.SILENT_S + 60
+        self.e.tick()
+        self.assertNotEqual(self.runner()["state"], "gone", "the worker may still be running it")
+        self.clock += wire.CONTROLLER_GIVE_UP_S
+        for _ in range(3):
+            self.clock += 60
+            self.e.tick()
+        self.assertEqual(self.runner()["state"], "gone")
+        self.link.revoke("laptop")
+        self.e.remove_worker("laptop")
 
     def test_tailnet_discovery_leaves_the_worker_alone(self):
         from cipool.machines import sync_machines

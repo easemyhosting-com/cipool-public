@@ -85,6 +85,7 @@ class Base(unittest.TestCase):
         self.alerts = []
         self.link = outbound.Link(self.db, {"outbound_workers": {"url": URL}}, wire.SigningKey(),
                                   now=lambda: self.clock, notify=lambda *a: self.alerts.append(a[0]))
+        self.clock += 1  # nothing signed in the second the controller started is accepted
         for name in ("POLL_S", "BUSY_POLL_S"):
             patch = mock.patch.object(wire, name, 0)
             patch.start()
@@ -225,6 +226,47 @@ class LaterStart(Base):
         worker.done(lease)
         self.assertEqual(worker.poll(), {"end": "expired"})
 
+    def test_a_worker_that_stays_busy_does_not_outlast_its_session(self):
+        worker = self.connected()
+        self.backend().start("cipool-r1", "alice/app", "JIT")
+        lease = worker.poll()["start"]
+        worker.got(lease)
+
+        def busy_until(end):
+            answer = {}
+            while self.clock < end and not answer:
+                self.clock += 60
+                answer = worker.poll(busy=True)
+                self.link.refresh()
+            return answer
+        end = self.clock + 8 * 3600 + wire.FINISH_S
+        self.assertEqual(busy_until(end), {}, "a job may finish within the hour after the session")
+        self.assertEqual(busy_until(end + 180), {"stop": lease})
+        self.assertEqual(self.backend().list(), {"cipool-r1"})
+        for _ in range(16):
+            self.clock += 60
+            worker.poll(busy=True)
+            self.link.refresh()
+        self.assertEqual(self.backend().list(), set(), "claiming to be busy does not keep the slot")
+        self.assertEqual(worker.poll(busy=True), {"end": "expired"})
+
+    def test_a_revoked_worker_cannot_hold_its_job_or_report_figures(self):
+        worker = self.connected()
+        seen = []
+        for name, finishes in (("cipool-r1", True), ("cipool-r2", False)):
+            self.backend().start(name, "alice/app", "JIT", on_output=seen.append)
+            lease = worker.poll()["start"]
+            worker.got(lease)
+            if finishes:
+                worker.done(lease, "cipool-usage v=1 cpu_usec=1")
+        self.link.revoke("laptop")
+        self.clock += wire.CONTROLLER_GIVE_UP_S + 1
+        self.assertEqual(worker.poll(busy=True), {"stop": lease})
+        self.link.refresh()
+        self.assertEqual(self.link.runners("laptop"), set())
+        worker.done(lease, "cipool-usage v=1 cpu_usec=2")
+        self.assertEqual(seen, [b"cipool-usage v=1 cpu_usec=1"])
+
     def test_revoking_stops_the_job_and_the_key(self):
         worker = self.connected()
         self.backend().start("cipool-r1", "alice/app", "JIT")
@@ -261,6 +303,8 @@ class Messages(Base):
         self.clock += 5
         worker.link = outbound.Link(self.db, {"outbound_workers": {"url": URL}}, self.link.key, now=lambda: self.clock)
         self.refused(worker.send, "poll", {"session": worker.session, "busy": False}, worker.session_key, now=old)
+        self.refused(worker.poll)  # the same second: the earlier process may have seen it
+        self.clock += 1
         self.assertEqual(worker.poll(), {}, "the session itself goes on")
 
     def test_a_worker_cannot_send_anything_extra(self):
@@ -288,6 +332,11 @@ class Messages(Base):
         self.refused(box.open, sealed, "session", "other")
         self.refused(wire.BoxKey().open, sealed, "session", "lease")
         self.refused(box.open, sealed[:-4] + "AAAA", "session", "lease")
+
+    def test_a_key_that_cannot_keep_a_secret_is_refused(self):
+        worker = Worker(self.link)
+        worker.start["box_key"] = wire.b64(bytes(32))
+        self.refused(worker.join, self.invite())
 
     def test_links_and_addresses_are_strict(self):
         text = self.invite()
@@ -388,6 +437,10 @@ class Jobs(Base):
         worker.got(lease)
         with self.assertRaises(StopUnconfirmed):
             self.link.stop("cipool-r1", wait_s=0)
+        started = time.monotonic()
+        with self.assertRaises(StopUnconfirmed):
+            self.link.stop("cipool-r1", wait_s=30)
+        self.assertLess(time.monotonic() - started, 5, "asking again does not wait again")
         self.assertEqual(worker.poll(busy=True), {"stop": lease})
         worker.done(lease)
         self.backend().stop("cipool-r1")
@@ -469,7 +522,7 @@ class OverHttp(Base):
         def approve():
             words.append(self.link.pending()[0]["words"])
             return self.approve()
-        (controller, key, box, session, _), said = self.connect(self.invite(), "wrong", approve)
+        (controller, key, box, session, seconds), said = self.connect(self.invite(), "wrong", approve)
         self.assertIn(words[0], said)
         self.assertEqual(stat.S_IMODE(os.stat(self.state).st_mode), 0o600)
         with open(self.state, encoding="utf-8") as file:
@@ -489,7 +542,7 @@ class OverHttp(Base):
         threading.Thread(target=container, daemon=True).start()
         reasons = []
         loop = threading.Thread(target=lambda: reasons.append(
-            agent.work(controller, key, box, session, runner, say=lambda *_: None, sleep=lambda _: time.sleep(0.02))), daemon=True)
+            agent.work(controller, key, box, session, seconds, runner, say=lambda *_: None, sleep=lambda _: time.sleep(0.02))), daemon=True)
         loop.start()
         self.backend().start("cipool-r1", "alice/app", "JITSECRET", on_exit=lambda: events.append("exit"),
                              on_output=lambda out: events.append(out))
@@ -500,6 +553,29 @@ class OverHttp(Base):
         self.link.revoke("laptop")
         loop.join(10)
         self.assertEqual(reasons, ["expired"])
+
+    def test_the_agent_ends_by_itself_and_ignores_a_stop_for_another_job(self):
+        clock, calls = [0.0], []
+        runner = SimpleNamespace(ready=False, working=True, stop=lambda: calls.append(clock[0]))
+
+        class Endless:
+            def call(self, _key, _op, _message):
+                clock[0] += 600
+                return {"stop": "another-lease"}
+        self.assertEqual(agent.work(Endless(), None, None, "s", 7200, runner, say=calls.append, clock=lambda: clock[0],
+                                    sleep=lambda _: None), "expired")
+        self.assertEqual(calls, [7200 + wire.FINISH_S + 600])
+
+    def test_a_slow_request_is_cut_off(self):
+        with mock.patch.object(outbound, "REQUEST_S", 0.5), socket.create_connection(self.server.server_address) as slow:
+            slow.settimeout(5)
+            started = time.monotonic()
+            with self.assertRaises(OSError):
+                while time.monotonic() - started < 4:
+                    slow.sendall(b"X")
+                    time.sleep(0.1)
+                self.fail("a request that never ends kept its connection")
+            self.assertLess(time.monotonic() - started, 3)
 
     def test_an_idle_runner_is_not_told_to_stop(self):
         runner = agent.Runner(("127.0.0.1", 0))

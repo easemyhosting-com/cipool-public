@@ -215,6 +215,7 @@ def main():
         fixture.cfg['runner']['image'] = ''
         fixture.live_blocker = 'Configure a verified runner image to go live.'
         fixture.outbound = outbound.Link(fixture.db, {"outbound_workers": {"url": URL}}, workerlink.SigningKey(), now=fixture.now)
+        fixture.outbound._started = 0  # the preview's clock stands still
         invitations = None
         if args.scenario != "empty":
             for login in ("alice", "bob"):

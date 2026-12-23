@@ -44,6 +44,17 @@ COPY cipool /srv/cipool
     run("docker", "build", "-q", "-t", IMAGE, tmp)
 
 
+def steal(compose, env):
+    """Try to take the next job from outside: from the host's own network, and from the agent's internet network."""
+    agent = run("docker", "ps", "-q", "--filter", f"label=com.docker.compose.project={PROJECT}", "--filter",
+                "label=com.docker.compose.service=agent").split()[0]
+    networks = json.loads(run("docker", "inspect", agent))[0]["NetworkSettings"]["Networks"]
+    name, details = next((n, d) for n, d in networks.items() if n.endswith("_internet"))
+    script = f"exec 3<>/dev/tcp/{details['IPAddress']}/8701 && echo connected || echo refused"
+    return " ".join(run("docker", "run", "--rm", "--network", network, "--entrypoint", "bash", IMAGE, "-c",
+                        script + " 2>/dev/null").split()[-1] for network in ("host", name))
+
+
 def main(runner_image):
     host = http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler)
     threading.Thread(target=host.serve_forever, daemon=True).start()
@@ -59,7 +70,7 @@ def main(runner_image):
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         worker = subprocess.Popen([*compose, "run", "--rm", "-T", "--no-deps", "--use-aliases", "agent"], env=env, text=True,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        stop = threading.Timer(60, lambda: (events.kill(), worker.kill()))
+        stop = threading.Timer(80, lambda: (events.kill(), worker.kill()))
         stop.start()
 
         def early_exit():
@@ -67,7 +78,7 @@ def main(runner_image):
             time.sleep(3)  # enough to read the last events of a run that went well
             events.kill()
         threading.Thread(target=early_exit, daemon=True).start()
-        words, jobs = "", {}
+        words, jobs, stolen = "", {}, "not tried"
         for line in events.stdout:
             if not line.startswith("{"):
                 print("  controller:", line.rstrip())
@@ -80,6 +91,8 @@ def main(runner_image):
                     worker.stdin.flush()
                 except BrokenPipeError:
                     break
+            elif event["kind"] == "steal":
+                stolen = steal(compose, env)
             elif event["kind"] == "job":
                 jobs[event["name"]] = event
             elif event["kind"] == "finished":
@@ -93,11 +106,12 @@ def main(runner_image):
         for name in ("cipool-first", "cipool-second"):
             usage = jobs.get(name, {}).get("usage")
             check(f"{name} ran and reported its use", bool(usage) and usage[0].startswith("cipool-usage v=1 memory_peak="), str(jobs))
-        check("a job is stopped on request", jobs.get("cipool-stopped", {}).get("seconds", 99) < 15, str(jobs))
+        check("another program on this computer cannot reach the agent", stolen == "refused refused", stolen)
+        check("a job that ignores the stop is ended anyway", 15 < jobs.get("cipool-stubborn", {}).get("seconds", 99) < 40, str(jobs))
         check("the session ends when the worker is revoked", worker.returncode == 0 and "session has ended" in said, said)
         logs = run(*compose, "logs", "--no-log-prefix", "runner", env=env)
         probes = [line.split()[1:] for line in logs.splitlines() if line.startswith("probe: ")]
-        check("three jobs probed the network", sum(p == ["config", "reached"] for p in probes) == 3, logs)
+        check("both ordinary jobs tried to get out", sum(p == ["config", "reached"] for p in probes) == 2, logs)
         for name in sorted({p[0] for p in probes}):
             wrong = [p[1] for p in probes if p[0] == name and (p[1] == "reached") != EXPECTED.get(name, False)]
             check(f"{name} is {'reached' if EXPECTED.get(name) else 'blocked'}", not wrong)

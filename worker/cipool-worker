@@ -14,5 +14,6 @@ case $(docker info --format '{{.OperatingSystem}}') in
 esac
 trap 'docker compose down --timeout 25 >/dev/null 2>&1 || true' EXIT
 trap 'exit 130' INT TERM
+trap 'exit 129' HUP # the terminal was closed
 docker compose up --detach --quiet-pull gateway runner >/dev/null
 docker compose run --rm --no-deps --use-aliases agent
