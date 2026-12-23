@@ -20,9 +20,9 @@ exec 5< <(printf '%s\n' "$jit") 6> >(tail -n 1 | head -c 600 >&3)
 job=$!
 exec 5<&- 6>&-
 unset jit
-# This script is PID 1, which a job in the container can neither signal nor trace (worker/Dockerfile), so it watches for the stop itself: a line from the
-# agent, or the end of the connection. It starts no process here, so a job that uses up the process limit cannot block
-# it either. When it exits, the kernel ends everything left in the container.
+# This script is PID 1, which a job in the container can neither signal nor trace (worker/Dockerfile), so it watches for
+# the stop itself: a line from the agent, or the end of the connection. It starts no process here, so a job that uses up
+# the process limit cannot block it either. When it exits, the kernel ends everything left in the container.
 left=
 while kill -0 "$job" 2>/dev/null; do
     IFS= read -r -t 1 _ <&3

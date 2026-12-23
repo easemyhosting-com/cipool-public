@@ -305,10 +305,11 @@ them in the proxy instructions. A second review of the fixes found nothing major
 - **Isolation of the computer.** Jobs run non-root, without capabilities, on an internal Docker network with no host address. The gateway checks
   names against a list and refuses a name unless every address is public, then connects to the address it checked. The TLS handshake
   must name the same server and must not hide it; the HTTP host inside TLS is not visible to the gateway.
-- **Ending a job.** The runner container's PID 1 watches for the stop itself, because a job cannot signal PID 1. It also runs in a shell its user cannot read,
-  so the kernel refuses to let a job trace it or open its connection to the agent. If a job still does not end, the agent leaves a minute after
-  the stop and the containers are removed. The controller ends a
-  session's job one hour after the session, and the agent keeps the same limit on its own.
+- **Ending a job.** The runner container's PID 1 watches for the stop itself, because a job cannot signal PID 1. It also runs in a shell its user
+  cannot read, so the kernel refuses to let a job trace it or read its memory and descriptors. Two helper programs that pass on the usage line
+  hold the agent connection too and lack this protection: on a host that lets any process trace another (`kernel.yama.ptrace_scope=0`), a job
+  could take the connection from them and swallow a stop. If a job does not end, the agent leaves a minute after the stop and the containers
+  are removed. The controller ends a session's job one hour after the session, and the agent keeps the same limit on its own.
 - **Residual risk.** The computer's owner can read a job's code and secrets and can falsify its results. A container escape reaches Docker's
   virtual machine. Allowed hosts, GitHub included, can receive data from a job. A compromised controller can send any job, within the
   same limits. A TLS-ending proxy in front of the dashboard can act as the owner.
