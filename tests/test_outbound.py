@@ -137,6 +137,17 @@ class Setup(Base):
         self.clock += outbound.INVITE_S
         self.refused(Worker(self.link).join, text)
 
+    def test_two_computers_racing_for_one_link_cannot_both_join(self):
+        invite, secret, _ = wire.read_invitation(self.invite(), URL)
+        row = self.db.one("SELECT * FROM outbound_invites")  # what both read before either has used the link
+        messages = []
+        for worker in (Worker(self.link), Worker(self.link)):
+            proof = wire.join_proof(secret, worker.key.public, worker.session_key.public, worker.box_key.public)
+            messages.append({"invite": invite, "proof": proof, "key": worker.key.public, "start": worker.start})
+        self.link._join(messages[0], row)
+        self.refused(self.link._join, messages[1], row)
+        self.assertEqual(len(self.link.pending()), 1)
+
     def test_the_link_alone_or_the_address_alone_is_not_enough(self):
         invite, _, public = wire.read_invitation(self.invite(), URL)
         worker = Worker(self.link)
