@@ -288,14 +288,15 @@ node's pod log files. Never run with a real job.
 
 Added 2026-12-23 with the feature. An independent review the same day found two major problems, both fixed and tested: programs on the
 computer could take a job from the agent, and revoking or expiry did not bound a running job. Its nine smaller findings are fixed too, one of
-them in the proxy instructions. Design and user guide:
+them in the proxy instructions. A second review of the fixes found nothing major. Design and user guide:
 [outbound workers](../OUTBOUND_WORKERS.md). Code: `cipool/workerlink.py`, `cipool/outbound.py`, `worker/`.
 
 - **New public surface.** `/worker/v1/` must skip the sign-in proxy. It runs on its own loopback listener with no dashboard route, at most
   32 connections, 8 KiB bodies and 15 seconds to send a whole request. Messages that do not verify get one identical answer. Rate limits by address
   belong in the proxy in front, because the controller sees only the proxy's address.
 - **Identity.** Ed25519 signatures on every request and reply, over the operation, a time (60 seconds either way), a nonce accepted once and
-  a hash of the body. Messages from before the controller started are refused, because the record of nonces is in memory. A session uses
+  a hash of the body. The record of nonces is in memory, so messages from before the controller started are refused. A worker whose clock runs up to a minute fast can
+  have a message accepted twice across a restart, by a proxy that recorded it; the most it does is waste one job offer. A session uses
   keys that exist only in the agent's memory.
 - **Approval.** Joining needs an unexpired one-time link, the owner's approval behind the sign-in, and a code of 8 characters from 27 (about
   38 bits), 5 minutes and 5 tries. The code is stored as a salted hash. The link's secret is stored until it is used or expires.
@@ -303,7 +304,8 @@ them in the proxy instructions. Design and user guide:
   sent once.
 - **Isolation of the computer.** Jobs run non-root, without capabilities, on an internal Docker network with no host address. The gateway checks
   names against a list and refuses a name unless every address is public, then connects to the address it checked.
-- **Ending a job.** The runner container's PID 1 watches for the stop itself, because a job cannot signal PID 1. The controller ends a
+- **Ending a job.** The runner container's PID 1 watches for the stop itself, because a job cannot signal PID 1. On a host that lets any process trace another
+  (`kernel.yama.ptrace_scope=0`) a job could freeze it; the agent then removes the containers a minute after the stop. The controller ends a
   session's job one hour after the session, and the agent keeps the same limit on its own.
 - **Residual risk.** The computer's owner can read a job's code and secrets and can falsify its results. A container escape reaches Docker's
   virtual machine. Allowed hosts, GitHub included, can receive data from a job. A compromised controller can send any job, within the

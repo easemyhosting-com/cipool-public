@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS outbound_requests(
 CREATE TABLE IF NOT EXISTS outbound_sessions(
   id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, session_key TEXT NOT NULL, box_key TEXT NOT NULL,
   arch TEXT NOT NULL, version TEXT NOT NULL, image TEXT NOT NULL, started REAL NOT NULL, expires REAL NOT NULL,
-  seen REAL NOT NULL);
+  seen REAL NOT NULL, busy INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS outbound_leases(
   id TEXT PRIMARY KEY, name TEXT NOT NULL, session TEXT NOT NULL, runner TEXT NOT NULL UNIQUE, state TEXT NOT NULL,
   changed REAL NOT NULL);
@@ -196,6 +196,11 @@ class Link:
         return self.db.one("SELECT * FROM outbound_sessions WHERE name=? AND expires>? AND seen>?",
                            (name, self.now(), self.now() - SILENT_S))
 
+    def ready(self, name):
+        """True when the worker is connected and last said it was free. Its runner needs a moment between jobs."""
+        session = self.session(name)
+        return session is not None and not session["busy"]
+
     def refresh(self):
         """Mark workers online or offline and settle leases that ran out. Called once per tick."""
         with self._lock:
@@ -243,9 +248,9 @@ class Link:
         """End a lease once and report it to the dispatcher."""
         ended = self.db.atomic([(f"UPDATE outbound_leases SET state='ended', changed=? WHERE id=? AND state IN {ACTIVE}",
                                  (self.now(), lease))])[0]
-        self._boxes.pop(lease, None)
-        on_failure, on_exit, on_output = self._calls.pop(lease, (None, None, None))
-        if ended:
+        if ended:  # only one caller ends it, and only that one reports it
+            self._boxes.pop(lease, None)
+            on_failure, on_exit, on_output = self._calls.pop(lease, (None, None, None))
             if usage and on_output:
                 on_output(usage.encode())
             if failed and on_failure:
@@ -437,7 +442,8 @@ class Link:
                        ("""INSERT INTO machines(name,kind,host,arch,slots,class,allowed,enabled)
                            VALUES(?,?,?,?,1,'opportunistic',?,0)""", (name, KIND, KIND, row["arch"], row["repos"]))]
         writes += [("DELETE FROM outbound_sessions WHERE name=?", (name,)),
-                   ("INSERT INTO outbound_sessions VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   ("""INSERT INTO outbound_sessions(id,name,session_key,box_key,arch,version,image,started,expires,seen)
+                       VALUES(?,?,?,?,?,?,?,?,?,?)""",
                     (session, name, row["session_key"], row["box_key"], row["arch"], row["version"], row["image"], now,
                      now + hours * 3600, now)),
                    ("UPDATE machines SET online=1, last_seen=?, arch=? WHERE name=?", (now, row["arch"], name))]
@@ -461,6 +467,7 @@ class Link:
         mine = object()
         with self._lock:
             self._polls[session["id"]] = mine
+            self.db.x("UPDATE outbound_sessions SET busy=? WHERE id=?", (int(message["busy"]), session["id"]))
         self._heard(session)
         while True:
             with self._lock:

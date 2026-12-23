@@ -11,6 +11,7 @@ except ImportError:  # in the repository's tests
 VERSION = "1"
 STATE = "/state/worker.json"
 RUNNER_PORT = 8701
+STOP_S = 60  # the runner container ends its job within 20 seconds of a stop
 USAGE = re.compile(rb"cipool-usage [ -~]{1,480}")
 
 
@@ -49,14 +50,20 @@ def jobs_address():
     """This container's address on the network it shares with the runner alone.
 
     The agent also has a network that this computer's other programs can reach. Listening there would let any of them
-    ask for a job."""
+    ask for a job. So an answer that leads out through that network is not used: a name server outside may answer for
+    "runner" before its container has started."""
+    def address_towards(host):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect((host, RUNNER_PORT))  # sends nothing; picks the route
+            return probe.getsockname()[0]
     while True:
         try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-                probe.connect((socket.gethostbyname("runner"), RUNNER_PORT))  # sends nothing; picks the route
-                return probe.getsockname()[0]
+            found = address_towards(socket.gethostbyname("runner"))
+            if found != address_towards("192.0.2.1"):  # any outside address: the way out of this container
+                return found
         except OSError:
-            time.sleep(1)  # the runner container is starting
+            pass
+        time.sleep(1)
 
 
 class Runner:
@@ -213,6 +220,12 @@ def work(controller, key, box_key, session, seconds, runner, say=print, clock=ti
     lease, heard, wait = None, clock(), 1
     # The controller ends the session. This is the worker's own limit, whatever the controller says.
     last = clock() + seconds + wire.FINISH_S
+    asked = None  # when the job was first told to stop
+
+    def stop():
+        nonlocal asked
+        runner.stop()
+        asked = clock() if asked is None else asked
     while True:
         if clock() > last:
             runner.stop()
@@ -223,11 +236,14 @@ def work(controller, key, box_key, session, seconds, runner, say=print, clock=ti
                 controller.call(key, "done", {"session": session, "lease": lease, "usage": runner.usage()})
             except NoAnswer:
                 pass  # the next poll says the runner is free, which ends the job there too
-            lease = None
+            lease = asked = None
+        if lease and asked is not None and clock() - asked > STOP_S:
+            return "stuck"  # the start script then removes the containers
         # Wall time, so time asleep counts: past this the controller may give the job up, so end it here first.
         if lease and clock() - heard > wire.WORKER_GIVE_UP_S:
-            say("The controller has been out of reach for too long. Ending the job.")
-            runner.stop()
+            if asked is None:
+                say("The controller has been out of reach for too long. Ending the job.")
+            stop()
         try:
             answer = controller.call(key, "poll", {"session": session, "busy": not runner.ready})
             heard, wait = clock(), 1
@@ -240,7 +256,7 @@ def work(controller, key, box_key, session, seconds, runner, say=print, clock=ti
             return answer["end"]
         if "stop" in answer:
             if answer["stop"] == lease:
-                runner.stop()
+                stop()
             sleep(1)
         elif "start" in answer and lease is None:
             try:
@@ -258,7 +274,8 @@ def main():
     runner = Runner((jobs_address(), RUNNER_PORT))
     reason = work(*connect(url), runner)
     print({"expired": "This session has ended. Start the worker again for a new code.",
-           "replaced": "This worker was started somewhere else."}.get(reason, "The session has ended."))
+           "replaced": "This worker was started somewhere else.",
+           "stuck": "The job did not stop. Removing its container."}.get(reason, "The session has ended."))
 
 
 if __name__ == "__main__":

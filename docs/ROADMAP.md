@@ -387,12 +387,11 @@ get out. Checked on Docker Engine 29.2 in a Colima VM on arm64.
 
 **Next, in order**
 
-1. A second independent look at the fixes from the first security review (2026-12-23) before any controller exposes the API.
-2. A real job from a private test repository, in dry-run-safe conditions agreed with the owner. Find out which tools ignore the proxy.
-3. Readiness checks for this worker type, so live mode can accept it: image digest, session, and the network probes run from the worker.
-4. Publish the worker image with provenance, so a computer needs no checkout.
-5. Check Docker Desktop on macOS and Windows, and an amd64 computer.
-6. Consider a passkey for the approval step, so an open browser session is not enough.
+1. A real job from a private test repository, in dry-run-safe conditions agreed with the owner. Find out which tools ignore the proxy.
+2. Readiness checks for this worker type, so live mode can accept it: image digest, session, and the network probes run from the worker.
+3. Publish the worker image with provenance, so a computer needs no checkout.
+4. Check Docker Desktop on macOS and Windows, and an amd64 computer.
+5. Consider a passkey for the approval step, so an open browser session is not enough.
 
 ### Queue reporting during offboarding
 

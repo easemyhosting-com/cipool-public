@@ -40,6 +40,7 @@ class Controller(unittest.TestCase):
         worker.start["image"] = self.e.cfg["runner"]["image"].rpartition("@")[2]
         worker.join(self.link.invite("laptop", ["alice/app"])["link"])
         worker.code(self.link.approve(worker.request)["code"])
+        worker.poll()
         return worker
 
     def enable(self):
@@ -75,6 +76,17 @@ class Dispatch(Controller):
         self.assertEqual(self.runner()["state"], "gone")
         self.assertEqual(self.db.one("SELECT memory_peak, workspace, arch FROM runner_measurements"),
                          {"memory_peak": 7, "workspace": "memory", "arch": "arm64"})
+
+    def test_a_worker_that_says_it_is_busy_is_not_offered_a_job(self):
+        worker = self.connect()
+        self.enable()
+        queue_job(self.g, "alice/app", 1)
+        worker.poll(busy=True)
+        self.e.tick()
+        self.assertEqual((self.e.last_plan[0]["action"], self.runner(), self.g.jit_n), ("wait", None, 0))
+        worker.poll()
+        self.e.tick()
+        self.assertEqual(self.e.last_plan[0]["action"], "spawn")
 
     def test_only_named_repositories_run_there(self):
         self.connect()

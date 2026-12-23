@@ -986,6 +986,8 @@ class Engine:
                 continue  # a discovered peer without a worker tag is not a CIPool worker
             if live_now and not live.placeable(self.db, m["name"]):
                 continue  # held back at a restart or enabled after the approval: waits for its own probe (recheck)
+            if m["kind"] == outbound.KIND and not (self.outbound and self.outbound.ready(m["name"])):
+                continue  # its runner container is still ending the last job
             counts = self.db.one("""SELECT COUNT(*) active,
                         SUM(CASE WHEN state IN ('starting','idle') THEN 1 ELSE 0 END) pending
                         FROM runners WHERE machine=? AND state!='gone'""", (m["name"],))

@@ -49,10 +49,12 @@ def steal(compose, env):
     agent = run("docker", "ps", "-q", "--filter", f"label=com.docker.compose.project={PROJECT}", "--filter",
                 "label=com.docker.compose.service=agent").split()[0]
     networks = json.loads(run("docker", "inspect", agent))[0]["NetworkSettings"]["Networks"]
-    name, details = next((n, d) for n, d in networks.items() if n.endswith("_internet"))
-    script = f"exec 3<>/dev/tcp/{details['IPAddress']}/8701 && echo connected || echo refused"
-    return " ".join(run("docker", "run", "--rm", "--network", network, "--entrypoint", "bash", IMAGE, "-c",
-                        script + " 2>/dev/null").split()[-1] for network in ("host", name))
+    address = {name.rpartition("_")[2]: details["IPAddress"] for name, details in networks.items()}
+    results = []
+    for network, target in (("host", "internet"), (f"{PROJECT}_internet", "internet"), ("host", "jobs")):
+        script = f"timeout 3 bash -c 'exec 3<>/dev/tcp/{address[target]}/8701' 2>/dev/null && echo connected || echo refused"
+        results.append(run("docker", "run", "--rm", "--network", network, "--entrypoint", "bash", IMAGE, "-c", script).strip())
+    return " ".join(results)
 
 
 def main(runner_image):
@@ -106,7 +108,7 @@ def main(runner_image):
         for name in ("cipool-first", "cipool-second"):
             usage = jobs.get(name, {}).get("usage")
             check(f"{name} ran and reported its use", bool(usage) and usage[0].startswith("cipool-usage v=1 memory_peak="), str(jobs))
-        check("another program on this computer cannot reach the agent", stolen == "refused refused", stolen)
+        check("another program on this computer cannot reach the agent", stolen == "refused refused refused", stolen)
         check("a job that ignores the stop is ended anyway", 15 < jobs.get("cipool-stubborn", {}).get("seconds", 99) < 40, str(jobs))
         check("the session ends when the worker is revoked", worker.returncode == 0 and "session has ended" in said, said)
         logs = run(*compose, "logs", "--no-log-prefix", "runner", env=env)
