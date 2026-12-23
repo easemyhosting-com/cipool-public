@@ -85,6 +85,12 @@ cpus = ""                        # e.g. "2"
 # [ssh_hosts]
 # worker-a = "worker-a.example.test"
 
+# Optional outbound workers: computers that connect to this controller over HTTPS (docs/OUTBOUND_WORKERS.md). Off without url.
+# [outbound_workers]
+# url = "https://cipool.example.com"  # only /worker/v1/ on it goes to the port below, past the sign-in proxy
+# port = 8789
+# session_hours = 8
+
 # Optional Kubernetes namespaces as workers: one runner pod per job (unit-tested only; see docs/KUBERNETES.md).
 # Needs kubectl on the controller and the RBAC in deploy/kubernetes-worker. Arrives disabled; enable it in the
 # dashboard. Use exactly one of kubeconfig (absolute path) or in_cluster = true.

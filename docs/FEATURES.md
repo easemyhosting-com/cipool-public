@@ -291,7 +291,7 @@ The CLI reports scoped readiness evidence. Settings, the API, CLI and startup sh
 | ID | Task | P | Size | Accept |
 |---|---|---|---|---|
 | CRED-07 | Tailscale SSH with tag ACLs, or OpenSSH certificates that live minutes | P2 | L | An expired certificate is rejected |
-| HW-08 | Outbound-only worker agent for machines behind NAT | P2 | L | A NAT'd worker enrolls with a short-lived token |
+| HW-08 | [Outbound worker](OUTBOUND_WORKERS.md) for machines the controller cannot reach. *Partial:* built and tested with stand-in jobs; no real job yet, refused in live mode, image not published | P2 | L | A NAT'd worker enrolls with a one-time link and code, and runs a real approved job in live mode |
 | CRED-08 | Pluggable JWT signer (command, TPM, KMS such as OCI Vault); RS256 is fixed by GitHub | P2 | L | No key file on the controller, and GitHub accepts the JWT |
 | CRED-09 | Split Apps: billing-only, and runner-minting on routed repositories only | P2 | L | Billing works without Administration permission |
 | PQ-03 | Crypto inventory page | P3 | S | Every algorithm in use and who controls it |

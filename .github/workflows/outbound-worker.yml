@@ -1,0 +1,38 @@
+name: Outbound worker
+
+# Runs the outbound worker's containers against a stand-in controller (worker/test/smoke.py, docs/OUTBOUND_WORKERS.md).
+# Nothing is published.
+
+on:
+  pull_request:
+    paths:
+      - worker/**
+      - runner/**
+      - cipool/outbound.py
+      - cipool/workerlink.py
+      - .github/workflows/outbound-worker.yml
+  push:
+    branches: [main]
+    paths:
+      - worker/**
+      - runner/**
+      - cipool/outbound.py
+      - cipool/workerlink.py
+      - .github/workflows/outbound-worker.yml
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Containers and isolation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the runner image
+        run: docker build -t cipool-runner:ci runner
+      - name: Run the worker against a stand-in controller
+        run: python3 worker/test/smoke.py cipool-runner:ci

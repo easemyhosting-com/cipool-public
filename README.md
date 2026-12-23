@@ -178,6 +178,7 @@ Building a wheel before the dashboard export exists produces a CLI/API-only pack
 - Queue grouped by profile, repository and pull request, with typical run times on GitHub and on the pool.
 - Drain a worker without interrupting busy jobs and resume it within the same live approval.
 - Workers over SSH or on the controller host with [Docker, Colima, Docker Desktop, or Podman](docs/DOCKER.md#choose-a-worker-runtime), and opt-in Kubernetes namespace workers. The Docker bootstrap creates a dedicated `cipool` login, and Get started lets you select a discovered Tailscale peer.
+- [Outbound workers](docs/OUTBOUND_WORKERS.md) for a computer without SSH or Tailscale: it connects over HTTPS after a one-time link, your approval and a code. Tested with stand-in jobs; not yet accepted in live mode.
 - One-job, non-root runner containers that receive their just-in-time config on stdin. Opt-in rootless Docker,
   read-only root filesystem and egress network.
 - Per-worker allow-lists, worker heartbeats, stuck-runner detection and report-only alerts in the dashboard. Stuck-runner alerts are local by default. Explicitly configured health modes can send notifications through ntfy, which has simulated coverage.
@@ -196,6 +197,7 @@ Building a wheel before the dashboard export exists produces a CLI/API-only pack
 | GitHub App private key and client secret | The controller's private App directory, `~/.config/cipool/app` on a host or the App directory on its persistent volume. GitHub installation tokens are minted for each installation and held in memory. |
 | Personal GitHub billing sign-in | One protected `users/OWNER.json` under the App directory, with the access and refresh tokens for that account. Organizations read usage through their own App installation. |
 | Optional GitHub PAT | A protected file named for the account in `CIPOOL_TOKEN_DIR`, or injected as a per-owner environment variable. A host install can also use that owner's existing `gh` login. |
+| Outbound workers | The controller's signing key, `outbound-workers.key` beside its database. The database holds only the workers' public keys. |
 | SSH and Kubernetes access | The controller's SSH identity and verified `known_hosts`, plus a scoped kubeconfig or service-account identity for Kubernetes. Mount private files separately from ordinary configuration. |
 | Tailscale enrollment | A one-time deployment secret for a sidecar. After enrollment, the sidecar keeps its identity in a private Compose volume or Kubernetes state Secret. A host install uses the host daemon's state. |
 
