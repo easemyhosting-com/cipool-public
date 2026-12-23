@@ -109,8 +109,9 @@ def use_runner(engine, runner, waiting=None):
 
 def runner_update(engine):
     """What the owner sees about waiting [runner] settings, or None."""
+    live = engine.db.is_live()  # first: it takes up settings approved elsewhere, which then wait no longer
     waiting = engine.waiting_runner
-    if waiting is None or not engine.db.is_live():  # in dry run, going live covers the new settings
+    if waiting is None or not live:  # in dry run, going live covers the new settings
         return None
     current = engine.cfg["runner"]
     return {"changes": [{"key": key, "current": str(current.get(key, "")), "new": str(waiting.get(key, ""))}
@@ -423,7 +424,8 @@ def can_resume(cfg, db, machine):
         return False
 
 
-def save(db, live, intent, checked=(), bindings=None, policies=None, workers=None, verified=None, runner=None):
+def save(db, live, intent, checked=(), bindings=None, policies=None, workers=None, verified=None, runner=None,
+         pending=None):
     """workers: the listed workers checked for this live session. Parking or dry mode leaves the last session's list,
     so a restart can tell which workers that approval verified."""
     names = json.dumps(sorted({repo.casefold() for repo in checked}))
@@ -435,6 +437,8 @@ def save(db, live, intent, checked=(), bindings=None, policies=None, workers=Non
     values.append((WORKER_POLICIES, json.dumps(policies or {})))
     if runner is not None:
         values.append((RUNNER, json.dumps(runner)))
+    if pending is not None:
+        values.append((PENDING, json.dumps(pending)))
     if bindings is not None:
         values.append((DOCKER, json.dumps(bindings)))
     db.atomic([("INSERT INTO settings(key,value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -453,10 +457,12 @@ def approve_runner(engine, provided):
     checks have passed on at least one worker, and keeps running on them if one fails. A busy Kubernetes worker gets no
     new runner until its own check passes (recheck). Runners already started finish on the old image."""
     intent = engine.db.get(INTENT)  # read first: a switch to dry run from here on wins over this approval
-    if engine.waiting_runner is None or not engine.db.is_live():
+    live = engine.db.is_live()
+    waiting = engine.waiting_runner
+    if waiting is None or not live:
         return outcome(None, (), [readiness.result("runner_update", "controller", "fail", "controller configuration",
                                                     "No runner settings wait for approval.")])
-    return enable(engine, provided, expected=intent, runner=engine.waiting_runner)
+    return enable(engine, provided, expected=intent, runner=waiting)
 
 
 def enable(engine, provided, *, saved=None, expected=UNSET, runner=None):
@@ -494,11 +500,17 @@ def enable(engine, provided, *, saved=None, expected=UNSET, runner=None):
         if update or saved is not None and saved == stamp(cfg, db.q, previous):
             decision, deferred = defer_busy_workers(db, decision, workers, machines)
             # At a restart the image is a known one. A new one must have run on some worker before it replaces the old.
-            if update and deferred and not set(enabled_workers(workers, machines)) - set(deferred):
+            if update and deferred and not probed - set(deferred):
                 decision, deferred = dict(decision, ready=False, checks=[*decision["checks"], readiness.result(
                     "runner_update", "controller", "unknown", "tracked runners",
                     "Every worker is busy, so none could check the new settings. The pool keeps running with the "
                     "current ones. Try again when a worker is free.")]), []
+        if saved is not None and saved == stamp(cfg, db.q, previous):
+            decision, held = hold_out_waiting_workers(db, decision, workers, machines)
+            deferred = sorted({*deferred, *held})
+            for worker in held:
+                if worker in previous:
+                    bindings.setdefault(worker, previous[worker])
         if saved is not None and (saved != stamp(cfg, db.q, previous) or (decision["ready"] and previous != bindings)):
             decision = outcome(decision["repositories"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
                 readiness.result("live_intent", "controller", "fail", "saved operator confirmation",
@@ -575,12 +587,27 @@ def defer_busy_workers(db, decision, workers, machines):
     return dict(decision, checks=checks, ready=readiness.passed(checks)), deferred
 
 
+def hold_out_waiting_workers(db, decision, workers, machines):
+    """On a restart with an unchanged approval, a worker that was already waiting for a passing check (recheck) goes on
+    waiting. Its failed checks do not stop the workers that were in use. Returns (decision, workers held out)."""
+    before = checked_workers(db)
+    enabled = set(enabled_workers(workers, machines))
+    waiting = set() if before is None else enabled - before
+    if not enabled - waiting:
+        return decision, []  # none was in use: nothing to restore
+    held = sorted({row["scope"] for row in blocking(decision) if row["scope"] in waiting})
+    checks = [dict(check, required=False) if check["scope"] in held and check["status"] != "pass" else check
+              for check in decision["checks"]]
+    return dict(decision, checks=checks, ready=readiness.passed(checks)), held
+
+
 def deferred_alert(db, deferred):
     db.resolve_alert(DEFERRED, "controller")
     if deferred:
         db.raise_alert(DEFERRED, "controller",
-                       f"Live mode restored without {', '.join(deferred)}: a CIPool runner held the pod quota during "
-                       "the restart checks. The controller re-probes and adds each worker back automatically.")
+                       f"Live mode runs without {', '.join(deferred)}: busy during the checks, or not passing them yet. "
+                       "The controller checks again every few minutes and adds each worker back once it passes. "
+                       "cipool readiness --configured shows what is missing.")
 
 
 def checked_workers(db):
@@ -688,7 +715,8 @@ def startup(engine, *, requested=False, force_dry=False, provided=None):
         # Park persisted live mode before doing any network I/O or starting the service loops.
         saved = db.get(INTENT, "") if saved_live else pending
         parked = f"dry:{uuid4().hex}"
-        save(db, False, parked)
+        # Recorded together, so a restart that cuts off the checks below finds the approval and checks again.
+        save(db, False, parked, pending=None if requested else {"saved": saved, "parked": parked})
     decision = enable(engine, provided, saved=None if requested else saved, expected=parked)
     if (saved_live or pending is not None) and not decision.get("ready"):
         parked_runners_alert(db)
