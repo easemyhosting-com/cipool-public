@@ -97,6 +97,12 @@ Kubernetes workers rejoined after a fresh check. Whether a runner was busy at th
 - **Shared node.** Most pods on the controller's node had restarted after failed probes, the sign-in proxy and the
   trace collector among them. That matches the proxy's one-second probe timeouts and the controller's trace export
   errors, and points to an overloaded node rather than to CIPool.
+- **Node outage.** Later that day the same node stopped answering for about 20 minutes: load average passed 130 on two
+  CPUs, about half of CPU time was waiting for disk, and the cluster service had just restarted after a failure, its
+  seventh in two days. The first six were before this rollout. The trigger is not established. The controller process
+  survived, resumed live by itself and ran 63 router cycles by the next morning with a median of 298 seconds and no
+  open alert. Nothing was dispatched meanwhile, because the controller has one replica on that node. Reduce the node's
+  load or move the controller before relying on it.
 
 Measured on the two Kubernetes workers up to 2026-12-15: pool jobs ran 3.4-10.5x longer than the same jobs on hosted
 runners (1 to 1.5 CPU per pod, single-threaded test settings). The operator accepts slower jobs for the hosted minutes saved.
@@ -236,7 +242,7 @@ The Docker recovery command below has simulated coverage only.
 
 Each item names what done looks like. Keep evidence levels separate (simulated, checked against the code, real).
 
-1. **Verify on real services what is simulated.** Two repositories queuing at once against two one-slot workers (each gets a runner; neither waits for the other's whole burst). A controller restart while a runner pod is busy, returning to live by itself. `cipool compare` against GitHub's job durations and billing for a month.
+1. **Verify on real services what is simulated.** Two repositories queuing at once against two one-slot workers (each gets a runner; neither waits for the other's whole burst). `cipool compare` against GitHub's job durations and billing for a month.
    **Deployment check, 2026-12-17:** the reachable Docker controller reports dry run, an empty queue and no running jobs. Its deployed image predates `cipool compare`. The available Kubernetes worker credentials cannot list nodes or pods, so this inspection could not verify worker readiness, fairness, or busy-runner restart recovery. No production state was changed; all three real-service checks remain open.
 2. **Savings shown to the operator.** Implemented in the checkout. The Overview uses the same month-to-date estimate
    as `cipool compare`. Recommendations shows timing and estimated savings per job, including when pool time is
@@ -256,21 +262,24 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    access restrictions and capacity requirements.
 5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. Builds and fake-JIT smoke tests passed locally on amd64 and arm64. Publish after the pin lands, repin the deployment, rerun readiness and confirm the approved scope again. A `[runner]` change voids the saved approval by design.
 6. **Phase 1 real-service checks.** The [offline rehearsals](#offline-rehearsals-2026-12-18) cover the local fixture, delayed-write recovery after restart and active drain. Verify the remote fixture and rehearse recovery and Kubernetes drain under owner supervision.
-7. **Docker workers in live mode.** A rootless Docker worker ran a real job on 2026-12-21 ([current state](#current-state-2026-12-22)). The full readiness check pulls the exact digest on the verified rootless daemon. Still open for release gate 1: refusal of a replaced or wrong daemon and a context change on a real worker (simulated coverage only), and the [onboarding follow-up](#worker-onboarding-follow-up-2026-12-21).
-8. **Per-job resource classes.** Every pool runner gets the same 3 GiB / 1–1.5 CPU, so a repository's heaviest job
+7. **More Docker workers.** Planned: one amd64 Linux host as an `opportunistic` worker, after rootless setup, a pinned host
+   key, readiness and a new live approval. It would be the first amd64 worker, so check that pooled workflows do not
+   assume arm64. A macOS worker stays registered with no slots.
+8. **Docker workers in live mode.** A rootless Docker worker ran a real job on 2026-12-21 ([current state](#current-state-2026-12-22)). The full readiness check pulls the exact digest on the verified rootless daemon. Still open for release gate 1: refusal of a replaced or wrong daemon and a context change on a real worker (simulated coverage only), and the [onboarding follow-up](#worker-onboarding-follow-up-2026-12-21).
+9. **Per-job resource classes.** Every pool runner gets the same 3 GiB / 1–1.5 CPU, so a repository's heaviest job
    (for example a Next.js build with its TypeScript pass, Postgres and Playwright in one job) can be killed by the pod
    or host memory limit. Let a repository or job label request a larger class, and place it only on workers that
    offer it. Until then, split heavy jobs or keep them hosted.
-9. **Recover jobs lost to a killed runner.** When a job's runner is OOM-killed, GitHub reports "lost communication"
+10. **Recover jobs lost to a killed runner.** When a job's runner is OOM-killed, GitHub reports "lost communication"
    and the job fails. Consider one opt-in, bounded automatic rerun for runner-lost failures only, and give the runner
    listener a lower OOM priority than job processes so failures surface as exit 137.
-10. **Measure before optimising the controller.** `cipool status` and the dashboard now report the controller's
+11. **Measure before optimising the controller.** `cipool status` and the dashboard now report the controller's
    resident memory, CPU and per-loop cycle times ([controller resource use](REFERENCE.md#controller-resource-use)).
    Collect a week of figures from the deployed controller under real queues. Decide from them whether a loop needs
    work: for example, splitting `engine.py` (about 2,200 lines) or `router.py` (about 1,400 lines) by concern, caching
    repeated reads, or moving a measured hot path out of Python. File size alone is not the reason to change. Keep
    each change measured against the same figures.
-11. **Contributor tooling.** The `uv` pilot is complete. The [Ruff and Pyright pilot](#contributor-tooling-and-release-operations) checks `cipool/bootstrap.py`, `cipool/capacity.py` and `cipool/preview.py`. Expand coverage one module at a time.
+12. **Contributor tooling.** The `uv` pilot is complete. The [Ruff and Pyright pilot](#contributor-tooling-and-release-operations) checks `cipool/bootstrap.py`, `cipool/capacity.py` and `cipool/preview.py`. Expand coverage one module at a time.
 
 ### Queue reporting during offboarding
 
