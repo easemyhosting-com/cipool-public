@@ -22,6 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 
 - An idle runner is kept past `idle_timeout_s` only while a waiting job fits its labels. Before, any waiting job of its repository kept it.
+- A new runner image, or any other `[runner]` change, no longer ends live mode at the restart. The controller keeps running jobs with the settings you approved and shows the new ones in Settings, where you approve them when it suits you (`cipool mode runner` does the same). Nothing runs on settings you have not approved. The controller must first start once in live mode on this version ([details](docs/REFERENCE.md#changing-runner-while-live)).
 - The cache action keeps its benefit when a lockfile changes. The npm, pnpm and Go profiles fall back to a snapshot saved for another lockfile with the same tool versions, from the same 48-hour window, and the install downloads only what is missing. The pip and Next.js profiles still need an exact match. Restoring never saves the snapshot again. Keys now start with `cipool-v2-`, so the first job after updating the pinned action is cold.
 - Repositories are polled at the same time, and so are the runs within one repository, with at most eight GitHub reads open together. A tick starts about five seconds after a runner exits instead of waiting for the next `loop_interval_s`. New database indexes keep finished jobs and runners from slowing each tick. They are created at the first start.
 

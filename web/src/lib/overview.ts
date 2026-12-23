@@ -75,6 +75,7 @@ export const ALERT_TITLES: Record<string, string> = {
   "worker-silent": "Worker heartbeat is overdue",
   "stuck-job": "Job waiting too long",
   "machine-down": "Worker backing off",
+  "runner-update-waiting": "New runner settings wait for approval",
   "all-machines-down": "No workers available",
   "fleet-offline": "Pool offline",
   "spawn-failed": "Runner failed to start",

@@ -171,6 +171,7 @@ export const api = {
   /** Runs the router without applying anything; it reads usage from GitHub and writes no variables. */
   startRoutingPreview: () => post("router-preview", {}, OkSchema),
   routingPreviewStatus: () => request("/api/v1/router-preview", RoutingPreviewStatusSchema),
+  approveRunner: (confirmation: string) => post("runner-update", { confirmation }, OkSchema, LIVE_CHECK_TIMEOUT_MS),
   setDryMode: () => post("mode", { live: false }, OkSchema),
   setLiveMode: (confirmation: string) => post("mode", { live: true, confirmation }, OkSchema, LIVE_CHECK_TIMEOUT_MS),
   prioritize: (id: number, prioritized: boolean) => post("priority", { id, prioritized }, OkSchema),

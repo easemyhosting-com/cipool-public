@@ -292,7 +292,7 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    40 minutes. Before using history to influence placement, verify enough samples for the same job and worker
    configuration. Any time-based preference applies only among workers that meet the job's existing labels,
    access restrictions and capacity requirements.
-5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. Builds and fake-JIT smoke tests passed locally on amd64 and arm64. Publish after the pin lands, repin the deployment, rerun readiness and confirm the approved scope again. A `[runner]` change voids the saved approval by design.
+5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. Builds and fake-JIT smoke tests passed locally on amd64 and arm64. Publish after the pin lands, repin the deployment, rerun readiness and [approve the new image](REFERENCE.md#changing-runner-while-live); the pool keeps running on the approved one until then.
 6. **Phase 1 real-service checks.** The [offline rehearsals](#offline-rehearsals-2026-12-18) cover the local fixture, delayed-write recovery after restart and active drain. Verify the remote fixture and rehearse recovery and Kubernetes drain under owner supervision.
 7. **More Docker workers.** The first amd64 worker joined on 2026-12-23 and ran out of memory with two slots
    ([evidence](#first-amd64-worker-2026-12-23)). It now runs one. Next: complete a build and a browser job on it.
@@ -368,8 +368,8 @@ disk-backed workspace and more CPU would probably help that job more than a high
 job's first pool runs give the same answer for pool sizing without editing workflows, so start there.
 
 **Before using the figures:** `memory.peak` includes reclaimable page cache, so it can overstate need; compare it with sampled
-process and workspace memory. Samples are kept as long as the job history. A new runner image or `[runner]` change voids
-the live approval, so ship step 1 with another runner release. This work supplies the evidence for per-job resource classes
+process and workspace memory. Samples are kept as long as the job history. A new runner image waits for
+[approval](REFERENCE.md#changing-runner-while-live) while the pool keeps running on the approved one. This work supplies the evidence for per-job resource classes
 (item 9) and the routing contract RTE-06, and does not replace the placement fix in item 7.
 
 **Done when:** a month of real pool jobs has recorded peaks, one small job runs on a worker that could not fit a

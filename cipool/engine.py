@@ -246,6 +246,7 @@ class Engine:
         self.placement_budget = capacity.limits(self.cfg.get("placement", {}))
         self.last_live_readiness = None
         self.live_blocker = None
+        self.waiting_runner = None  # [runner] settings from the configuration that wait for approval (live.py)
         try:
             validate_runner_config(self.cfg["runner"])
         except ValueError as error:

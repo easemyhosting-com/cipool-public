@@ -322,6 +322,23 @@ which listed repositories had their checks: re-enabling one of them keeps live m
 disabled when the approval was given (or while readiness ran) leaves live mode until readiness runs and the phrase is
 confirmed again. At least one listed
 repository must be enabled. Enabling a repository that is not listed voids the approval, as before.
+
+#### Changing `[runner]` while live
+
+A new runner image, or any other `[runner]` change, does not stop the pool. The approval covers exact settings, so after the restart the
+controller keeps starting jobs with the settings you approved, raises `runner-update-waiting`, and shows the new ones under **Settings →
+Controller mode**. Type the phrase shown there to approve them, or run `cipool mode runner` and then
+`cipool mode runner --confirm-live 'USE RUNNER ...'`. CIPool runs the readiness checks with the new settings first. If one fails, nothing
+changes. Jobs already running finish on the old image; a Kubernetes worker that is busy during the checks joins again once its own check
+passes, within about five minutes.
+
+- To drop the update, put the approved settings back in the configuration.
+- Switching to dry run and then live approves the configuration as it is then, new settings included.
+- Any other change that the approval covers (`[readiness]`, `fleet_labels`, a worker's connection) still ends live mode at the restart. So does
+  a `[runner]` change made in the same step as one of these.
+- The controller must have started once in live mode, on this version or later, with the approved settings. An upgrade from an older
+  version that changes `[runner]` in the same step needs a new approval, as before.
+
 Verify billing access, the runner's supported version and stdin contract, and the rollback plan as part of
 the separate [owner approval checklist](guides/going-live.md#before-you-start).
 

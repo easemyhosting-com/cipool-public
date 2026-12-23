@@ -379,6 +379,7 @@ def make_handler(engine, web_root=WEB_DIST):
             state = engine.snapshot()
             state["live_confirmation"] = live.confirmation(engine.cfg)
             state["live_readiness"] = engine.last_live_readiness
+            state["runner_update"] = live.runner_update(engine)
             state["auth"]["billing_setup"] = onboarding.billing_status() if onboarding else {}
             return state
 
@@ -569,7 +570,7 @@ def make_handler(engine, web_root=WEB_DIST):
                 return self._collaborator_invitation(d)
             routes = {"repo", "machine", "owner", "mode", "discover", "router", "alert-resolve", "priority", "queue-rule",
                       "check-machine", "remove-machine", "add-worker", "github-app", "github-billing", "tailscale-connect",
-                      "repo-confirm-hosted", "routing-setting"}
+                      "repo-confirm-hosted", "routing-setting", "runner-update"}
             prefix, _, kind = self.path.rpartition("/")
             if self.path != "/api/v1/router-preview" and (prefix not in ("/api", "/api/v1") or kind not in routes):
                 return self._send(404, '{"error":"not found"}')
@@ -668,6 +669,13 @@ def make_handler(engine, web_root=WEB_DIST):
                     return self._send(400, '{"error":"invalid alert id"}')
                 engine.db.x("UPDATE alerts SET resolved_at=strftime('%s','now') WHERE id=? AND resolved_at IS NULL", (int(d.get("id", 0)),))
                 return self._send(200, '{"ok":true}')
+            if kind == "runner-update":
+                if set(d) != {"confirmation"}:
+                    return self._send(400, '{"error":"expected a confirmation"}')
+                decision = live.approve_runner(engine, d["confirmation"])
+                body = {"ok": True} if decision["ready"] else {"error": "The new runner settings were not approved. The "
+                        "pool keeps running with the current ones.", "readiness": decision}
+                return self._send(200 if decision["ready"] else 409, json.dumps(body))
             if kind == "mode":
                 if d.get("live") is True and set(d) <= {"live", "confirmation"}:
                     decision = live.enable(engine, d.get("confirmation"))

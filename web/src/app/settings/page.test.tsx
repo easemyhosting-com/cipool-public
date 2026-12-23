@@ -219,4 +219,49 @@ describe("Settings page", () => {
     await userEvent.click(within(placement).getByRole("button", { name: "Use default" }));
     await waitFor(() => expect(posts[0]).toMatchObject({ body: { key: "pool_without_worker", value: null } }));
   });
+
+  describe("new runner settings", () => {
+    const update = { changes: [{ key: "image", current: "runner@sha256:old", new: "runner@sha256:new" }], confirmation: "USE RUNNER abc123def456" };
+
+    it("shows what changes while live, and approves only the exact phrase", async () => {
+      withState((d) => Object.assign(d, { live: true, live_blocker: "", runner_update: update }));
+      routes["/api/v1/runner-update"] = { body: { ok: true } };
+      render(<SettingsPage />);
+      const form = await screen.findByRole("form", { name: "New runner settings" });
+      expect(form).toHaveTextContent("The pool is running normally with the settings you approved before.");
+      expect(form).toHaveTextContent("Now: runner@sha256:old");
+      expect(form).toHaveTextContent("New: runner@sha256:new");
+      const user = userEvent.setup();
+      const approve = within(form).getByRole("button", { name: "Approve" });
+      await user.type(within(form).getByRole("textbox"), "USE RUNNER abc");
+      expect(approve).toBeDisabled();
+      await user.type(within(form).getByRole("textbox"), "123def456");
+      await user.click(approve);
+      await waitFor(() => expect(posts.map((p) => [p.url, p.body])).toEqual([["/api/v1/runner-update", { confirmation: update.confirmation }]]));
+      expect(await screen.findByText("New runner settings approved. The next jobs use them.")).toBeInTheDocument();
+    });
+
+    it("lists the failed checks and keeps the form when a check fails", async () => {
+      withState((d) => Object.assign(d, { live: true, live_blocker: "", runner_update: update }));
+      routes["/api/v1/runner-update"] = { status: 409, body: {
+        error: "The new runner settings were not approved. The pool keeps running with the current ones.",
+        readiness: { profile: "p", repository: "example/app", worker: "worker-a", ready: false, checks: [
+          { check: "image_pull", scope: "worker-a", status: "fail", source: "s", checked_at: null, reason: "Cannot pull it.", required: true }] },
+      } };
+      render(<SettingsPage />);
+      const form = await screen.findByRole("form", { name: "New runner settings" });
+      const user = userEvent.setup();
+      await user.type(within(form).getByRole("textbox"), update.confirmation);
+      await user.click(within(form).getByRole("button", { name: "Approve" }));
+      expect(await screen.findByText(/The pool keeps running with the current ones/)).toBeInTheDocument();
+      expect(within(form).getByRole("list")).toHaveTextContent("image_pull (worker-a, fail). Cannot pull it.");
+    });
+
+    it("shows nothing when no settings wait", async () => {
+      withState((d) => Object.assign(d, { live: true, live_blocker: "" }));
+      render(<SettingsPage />);
+      await section("Controller mode");
+      expect(screen.queryByRole("form", { name: "New runner settings" })).toBeNull();
+    });
+  });
 });

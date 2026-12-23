@@ -85,7 +85,8 @@ repositories = ["OWNER/FIRST", "OWNER/REPO"]
 workers = ["WORKER-A", "WORKER-B"]
 ```
 
-Changing `[readiness]` or `[runner]` voids the saved approval, so the controller restarts in dry run, and dry run
+A `[runner]` change alone keeps the pool live on the approved settings until the owner approves the new ones (`cipool mode runner`).
+Changing `[readiness]` voids the saved approval, so the controller restarts in dry run, and dry run
 does not reap runners. Deploy only when no runner exists at all, starting and idle ones included: every worker's
 runner namespace has no pods (`kubectl -n cipool-runners get pods`), or no `label=cipool=1` container runs on a Docker
 worker. Otherwise drain first ([rollback and drain](https://github.com/easemyhosting-com/cipool-public/blob/main/docs/guides/rollback-and-drain.md)). Then deploy the configuration (for a GitOps
