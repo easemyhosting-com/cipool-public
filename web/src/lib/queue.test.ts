@@ -27,6 +27,11 @@ describe("queue grouping", () => {
     expect(groups[1]!.groups[1]!.groups[0]).toMatchObject({ name: "Unknown branch", rule: null });
   });
 
+  it("names and links a branch by its newest PR", () => {
+    const jobs = [79, 80, 78].map((pr_number, id) => job({ id, head_branch: "fix", pr_number }));
+    expect(groupJobs(jobs)[0]!.groups[0]!.groups[0]).toMatchObject({ name: "PR #80", pr: 80 });
+  });
+
   it("finds the saved choice for exactly one level", () => {
     const saved = { scope: "branch" as const, target: "acme/api", branch: "fix", prioritized: 1, machine: "", machine_mode: "" as const };
     expect(findRule([saved], { scope: "branch", target: "acme/api", branch: "fix" })).toBe(saved);

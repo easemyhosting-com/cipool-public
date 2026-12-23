@@ -16,6 +16,8 @@ export interface QueueGroup {
   level: 0 | 1 | 2;
   name: string;
   detail: string;
+  /** The branch's pull request, the newest one when it has several. */
+  pr: number | null;
   jobs: Job[];
   groups: QueueGroup[];
 }
@@ -26,10 +28,10 @@ export const LEVEL_NAMES: Record<RuleScope, string> = { owner: "profile", repo: 
 export function groupJobs(jobs: Job[]): QueueGroup[] {
   const roots: QueueGroup[] = [];
   const index = new Map<string, QueueGroup>();
-  const enter = (siblings: QueueGroup[], group: Omit<QueueGroup, "jobs" | "groups">, job: Job) => {
+  const enter = (siblings: QueueGroup[], group: Omit<QueueGroup, "pr" | "jobs" | "groups">, job: Job) => {
     let found = index.get(group.key);
     if (!found) {
-      found = { ...group, jobs: [], groups: [] };
+      found = { ...group, pr: null, jobs: [], groups: [] };
       index.set(group.key, found);
       siblings.push(found);
     }
@@ -46,7 +48,9 @@ export function groupJobs(jobs: Job[]): QueueGroup[] {
       key: `branch:${job.repo}:${branch}`, level: 2, name: branch || "Unknown branch", detail: "",
       rule: branch ? { scope: "branch", target: job.repo, branch } : null,
     }, job);
-    if (job.pr_number) Object.assign(group, { name: `PR #${job.pr_number}`, detail: branch });
+    if (job.pr_number && job.pr_number > (group.pr ?? 0)) {
+      Object.assign(group, { pr: job.pr_number, name: `PR #${job.pr_number}`, detail: branch });
+    }
   }
   return roots;
 }
