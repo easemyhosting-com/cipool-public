@@ -712,7 +712,8 @@ table inet cipool_egress {
 For rootless Linux Docker, use the [CLI egress probe](REFERENCE.md#worker-egress-probe) to check public TLS
 and prohibited TCP paths from a throwaway container on the configured network. Use known listening fixtures
 on each denied path, including a service on the worker's own address and a sibling on the runner network.
-Real worker verification remains open.
+The probe has passed on real rootless workers with their own firewall rules ([evidence](ROADMAP.md#first-amd64-worker-2026-12-23)),
+not with the example rules above.
 
 - If your resolver is on the LAN, its rule must come before the private-range drop, as above.
 - DNS stays open to that resolver, which a job can use as a slow covert channel. Port filtering does not stop data
