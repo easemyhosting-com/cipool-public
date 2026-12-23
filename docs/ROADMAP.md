@@ -62,8 +62,8 @@ pod or container, deleted when the job ends. Routing is pool-first through the a
 fallback when no worker is online. Merged and deployed by 2026-12-15: #41 (`pool_without_worker`), #43 (runner image
 package), #44 (Kubernetes readiness profile, several workers), #45 (egress gate), #46 (several repositories, fair slot
 sharing, onboarding skill), #47 (live retry after a restart refused for unknown checks), #48 (`cipool compare`, usage
-ledger fix), #50 (runner 2.339.0). Since then an amd64 rootless Docker worker was added with one slot, and the operator
-disabled one Kubernetes worker ([details](#first-amd64-worker-2026-12-23)).
+ledger fix), #50 (runner 2.339.0). Since then an amd64 rootless Docker worker was added with one slot
+([details](#first-amd64-worker-2026-12-23)).
 
 | Evidence | Level |
 | --- | --- |
@@ -120,15 +120,15 @@ slots, in the same rollout as `04e88b1`. All of this was observed on real servic
   host swapped, and it stopped answering SSH and the controller. The jobs were cancelled, and the host was restarted.
   The controller stayed live and kept its other workers.
 - **One slot works so far.** After the restart the worker rejoined live mode with one slot and the default reserve, and a
-  lint and typecheck job passed in under six minutes. A dependency scan had also run to the end earlier. Next.js
-  builds, tests and browser jobs on amd64 are still unverified. The pooled workflows contain no fixed CPU architecture.
+  lint and typecheck job (under 6 minutes) and a test shard with its own Postgres (under 15 minutes) both passed. A
+  dependency scan had also run to the end earlier. Next.js builds and browser jobs on amd64 are still unverified. The pooled workflows contain no fixed CPU architecture.
 - **Resuming after a slot change.** Live mode resumes a disabled worker only with the slots it was approved with. The
   worker was resumed at its approved two slots and lowered to one at once, before its first probe.
 - Two setup gaps showed up before live use. A Tailscale SSH worker needs the worker tag before a tagged controller can
   log in, as [documented](guides/tailscale.md#workers-that-run-tailscale-ssh). A firewall that blocks private addresses
   also blocked the LAN resolver, so jobs could not resolve GitHub until the worker used
   [public resolvers](DOCKER.md#rootless-docker-workers).
-- The operator had disabled the Kubernetes worker on the controller's overloaded node; it stays disabled.
+- The operator had disabled the Kubernetes worker on the controller's overloaded node before this rollout.
 
 Earlier that day two jobs of a pooled repository were killed (exit 137) at the 3 GiB limit on the arm64 rootless worker.
 With a read-only root, rootless Docker counts workspace files as job memory, so a large checkout leaves less for the
