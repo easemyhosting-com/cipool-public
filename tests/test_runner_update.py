@@ -321,6 +321,109 @@ class RunnerUpdate(unittest.TestCase):
         e.db.x("UPDATE machines SET allowed='bob/other' WHERE name=?", (WORKER,))
         self.assertFalse(self.restart().db.is_live(), "the same setting on a worker in use still stops live mode")
 
+    def test_a_waiting_worker_and_a_busy_one_do_not_stop_the_rest_at_a_restart(self):
+        for status in ("unknown", "fail"):
+            with self.subTest(status=status):
+                self.setUp()
+                db = self.e.db
+                live.dry(db)
+                for name in ("cluster", "waiting"):
+                    add_machine(db, name, kind="kubernetes")
+                self.cfg["readiness"] = {"repository": REPO, "workers": [WORKER, "cluster", "waiting"],
+                                         "egress_targets": TARGET_ARGS}
+                self.e = self.boot()
+                self.assertTrue(self.check(live.enable, self.e, live.confirmation(self.e.cfg))["ready"])
+                db.put(live.CHECKED_WORKERS, json.dumps([WORKER, "cluster"]))
+                db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('cipool-x','cluster',?,'busy',0)", (REPO,))
+                statuses = {"cluster": "unknown", "waiting": status}
+
+                def report(cfg, _repo, worker, *_args, **_kwargs):
+                    return {"docker_binding": BINDING,
+                            "checks": [PASS | {"scope": worker, "status": statuses.get(worker, "pass")}]}
+                later = self.boot()
+                with patch.object(readiness, "report", side_effect=report):
+                    self.assertTrue(live.startup(later)["ready"])
+                self.assertEqual([live.placeable(later.db, w) for w in (WORKER, "cluster", "waiting")], [True, False, False])
+                statuses["cluster"] = "fail"
+                db.put(live.CHECKED_WORKERS, json.dumps([WORKER, "cluster"]))
+                with patch.object(readiness, "report", side_effect=report):
+                    self.assertFalse(live.startup(self.boot())["ready"], "a failed check on a worker in use still blocks")
+
+    def test_a_waiting_worker_joins_only_when_it_may_run_every_enabled_repository(self):
+        e = self.two_docker_workers()
+        e.db.put(live.CHECKED_WORKERS, json.dumps([WORKER]))
+        e.db.x("UPDATE machines SET allowed='bob/other' WHERE name='second'")
+        passing = self.evidence(None, "pass")
+        for _ in range(2):
+            self.assertTrue(self.restart().db.is_live())
+            with patch.object(readiness, "report", side_effect=passing) as probe:
+                self.assertEqual((live.recheck(e), probe.call_count), ([], 0))
+
+        def report(*args, **kwargs):  # the owner narrows the allow-list while the probe runs
+            e.db.x("UPDATE machines SET allowed='bob/other' WHERE name='second'")
+            return passing(*args, **kwargs)
+        e.db.x("UPDATE machines SET allowed='' WHERE name='second'")
+        with patch.object(readiness, "report", side_effect=report):
+            self.assertEqual(live.recheck(e), [])
+        e.db.x("UPDATE machines SET allowed='' WHERE name='second'")
+        with patch.object(readiness, "report", side_effect=passing):
+            self.assertEqual(live.recheck(e), ["second"])
+
+    def test_an_equal_number_written_differently_waits_like_any_change(self):
+        self.cfg["runner"]["cpus"] = 2
+        live.dry(self.e.db)
+        self.e = self.boot()
+        self.assertTrue(self.check(live.enable, self.e, PHRASE)["ready"])
+        e = self.restart(cpus=2.0)
+        self.assertTrue(e.db.is_live())
+        self.assertEqual(live.runner_update(e)["changes"], [{"key": "cpus", "current": "2", "new": "2.0"}])
+
+    def test_a_worker_called_controller_does_not_hide_controller_checks(self):
+        db = self.e.db
+        live.dry(db)
+        add_machine(db, "controller", kind="kubernetes")
+        self.cfg["readiness"] = {"repository": REPO, "workers": [WORKER, "controller"], "egress_targets": TARGET_ARGS}
+        self.e = self.boot()
+        self.assertTrue(self.check(live.enable, self.e, live.confirmation(self.e.cfg))["ready"])
+        for state in ("waiting", "busy"):
+            with self.subTest(state):
+                db.put(live.CHECKED_WORKERS, json.dumps([WORKER] if state == "waiting" else [WORKER, "controller"]))
+                if state == "busy":
+                    db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('cipool-x','controller',?,'busy',0)", (REPO,))
+
+                def report(cfg, _repo, worker, *_args, **_kwargs):
+                    if worker == WORKER:
+                        raise OSError("probe failed")  # reported as an unknown check of the controller itself
+                    return {"docker_binding": BINDING, "checks": [PASS | {"scope": worker}]}
+                with patch.object(readiness, "report", side_effect=report):
+                    self.assertFalse(live.startup(self.boot())["ready"])
+                live.dry(db)
+                self.assertTrue(self.check(live.enable, self.e, live.confirmation(self.e.cfg))["ready"])
+
+    def test_an_update_older_than_the_approved_one_is_not_offered(self):
+        service, command = self.restart(NEW), self.boot(NEW[:-1] + "2")
+        self.assertTrue(self.check(live.approve_runner, command, live.runner_update(command)["confirmation"])["ready"])
+        live.waiting_alert(service)
+        self.assertEqual((service.db.is_live(), live.runner_update(service), self.alerts(service)), (True, None, []))
+
+    def test_the_notification_is_sent_after_the_mode_lock_is_released(self):
+        import threading
+        self.restart(NEW)
+        self.e.db.x("UPDATE alerts SET resolved_at=1")
+        engine, free = self.boot(NEW), []
+
+        def notify(*_args, **_kwargs):
+            def take():
+                with engine.db.operation("mode"):
+                    free.append(True)
+            thread = threading.Thread(target=take, daemon=True)
+            thread.start()
+            thread.join(2)
+            free.append(not thread.is_alive())
+        engine.notify = notify
+        self.check(live.startup, engine)
+        self.assertEqual(free, [True, True])
+
     def test_a_replaced_daemon_on_a_worker_in_use_still_stops_live_mode(self):
         self.two_docker_workers()
         later = self.boot()

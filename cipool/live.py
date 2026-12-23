@@ -90,7 +90,7 @@ def hold_approved_runner(engine):
     engine.waiting_runner = None
     try:
         intent, held = saved_intent(db), json.loads(db.get(RUNNER) or "null")
-        if intent is None or not isinstance(held, dict) or held == cfg["runner"]:
+        if intent is None or not isinstance(held, dict):
             return
         bindings = docker_bindings(db)
         if stamp(cfg, db.q, bindings) == intent or stamp({**cfg, "runner": held}, db.q, bindings) != intent:
@@ -115,7 +115,8 @@ def runner_update(engine):
         return None
     current = engine.cfg["runner"]
     return {"changes": [{"key": key, "current": str(current.get(key, "")), "new": str(waiting.get(key, ""))}
-                        for key in sorted({*current, *waiting}) if current.get(key) != waiting.get(key)],
+                        for key in sorted({*current, *waiting})
+                        if json.dumps(current.get(key)) != json.dumps(waiting.get(key))],  # 2 and 2.0 differ, as in stamp()
             "confirmation": runner_phrase(waiting)}
 
 
@@ -148,8 +149,7 @@ def in_force(engine):
         validate_runner_config(approved)
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
         return False
-    waiting = engine.waiting_runner
-    use_runner(engine, approved, waiting if waiting != approved else None)
+    use_runner(engine, approved)  # settings that waited here are older than this approval: no longer offered
     return True
 
 
@@ -497,7 +497,10 @@ def enable(engine, provided, *, saved=None, expected=UNSET, runner=None):
             if worker not in probed and worker in previous and worker not in bindings:
                 bindings[worker] = previous[worker]
         deferred, held = [], []
-        if update or saved is not None and saved == stamp(cfg, db.q, previous):
+        restored = saved is not None and saved == stamp(cfg, db.q, previous)
+        if restored:  # first: a worker that already waits must not keep a busy one from being deferred
+            decision, held = hold_out_waiting_workers(db, decision, workers, machines, bindings, previous)
+        if update or restored:
             decision, deferred = defer_busy_workers(db, decision, workers, machines)
             # At a restart the image is a known one. A new one must have run on some worker before it replaces the old.
             if update and deferred and not probed - set(deferred):
@@ -505,15 +508,14 @@ def enable(engine, provided, *, saved=None, expected=UNSET, runner=None):
                     "runner_update", "controller", "unknown", "tracked runners",
                     "Every worker is busy, so none could check the new settings. The pool keeps running with the "
                     "current ones. Try again when a worker is free.")]), []
-        if saved is not None and saved == stamp(cfg, db.q, previous):
-            decision, held = hold_out_waiting_workers(db, decision, workers, machines, bindings, previous)
-            deferred = sorted({*deferred, *held})
+        deferred = sorted({*deferred, *held})
         if saved is not None and (saved != stamp(cfg, db.q, previous) or (decision["ready"] and previous != bindings)):
             decision = outcome(decision["repositories"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
                 readiness.result("live_intent", "controller", "fail", "saved operator confirmation",
                                  "Saved approval is missing or belongs to a different canary. " + RETRY)])
         if not decision["ready"]:
             return decision
+        entered = False
         with db.operation("mode"):
             repos, workers = scope(cfg)
             current = inventory(db.q, repos, workers)
@@ -546,12 +548,14 @@ def enable(engine, provided, *, saved=None, expected=UNSET, runner=None):
                      cfg["runner"])
                 if runner is not None:
                     use_runner(engine, runner)
-                waiting_alert(engine)
                 clear_pending(db)
                 db.resolve_alert(PARKED, "controller")
                 db.resolve_alert(REFUSED, "controller")
                 deferred_alert(db, deferred)
-                return decision
+                entered = True
+        if entered:
+            waiting_alert(engine)  # may send a notification, so not under the lock: a switch to dry run never waits for it
+            return decision
         return outcome(decision["repositories"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
             readiness.result("scope_changed", "controller", "unknown", "controller state",
                              "Mode or scope changed while readiness was checked. " + RETRY)])
@@ -569,7 +573,8 @@ def defer_busy_workers(db, decision, workers, machines):
     before = verified_workers(db)
     candidates = {
         w for w in workers
-        if (machines.get(w) or {}).get("kind") == kubernetes.KIND and (machines.get(w) or {}).get("enabled") == 1
+        if w != "controller"  # the scope of the controller's own checks, which are never deferred
+        and (machines.get(w) or {}).get("kind") == kubernetes.KIND and (machines.get(w) or {}).get("enabled") == 1
         and (before is None or w in before)  # verified in the approved session (older approvals checked every worker)
         and db.one("SELECT 1 FROM runners WHERE machine=? AND state!='gone'", (w,))}
     rows = blocking(decision)
@@ -595,6 +600,7 @@ def hold_out_waiting_workers(db, decision, workers, machines, bindings, approved
     waiting = set() if before is None else enabled - before
     if not enabled - waiting:
         return decision, []  # none was in use: nothing to restore
+    waiting.discard("controller")  # the scope of the controller's own checks, as in defer_busy_workers
     held = sorted({row["scope"] for row in blocking(decision) if row["scope"] in waiting}
                   | {worker for worker in waiting if worker in bindings and bindings[worker] != approved.get(worker)})
     for worker in held:
@@ -648,9 +654,15 @@ def placeable(db, worker):
     return names is None or worker in names
 
 
+def admitted_workers(cfg, repos, workers, state):
+    return {check["scope"] for check in scope_checks(cfg, repos, workers, state)
+            if check["check"] == "worker_admission" and check["status"] == "pass"}
+
+
 def recheck(engine):
     """While live, probe enabled listed workers that are not yet placeable (held back at a restart, or enabled after
-    the approval). A worker joins only when its own checks pass for the approved identity; nothing else changes.
+    the approval). A worker joins only when its own checks pass for the approved identity and it may run every enabled
+    listed repository, as at a restart; nothing else changes.
     Returns the names that joined."""
     db = engine.db
     # One consistent picture: an approval of new runner settings changes the approval and the settings under this lock.
@@ -661,7 +673,8 @@ def recheck(engine):
     if names is None:
         return []
     repos, workers = scope(cfg)
-    stored, machines, _, _ = inventory(db.q, repos, workers)
+    state = inventory(db.q, repos, workers)
+    stored, machines, _, _ = state
     pending = [w for w in enabled_workers(workers, machines) if w not in names]
     if not pending:
         deferred_alert(db, [])
@@ -670,9 +683,12 @@ def recheck(engine):
     approved = docker_bindings(db)
     targets = egress.targets_from_args(cfg["readiness"].get("egress_targets", []))
     joined = []
+    admitted = admitted_workers(cfg, repos, workers, state)
     for worker in pending:
         if engine.draining.is_set():
             return []  # a stopping service starts no new probe
+        if worker not in admitted:
+            continue
         try:
             evidence = readiness.report(cfg, repo, worker, stored[repo], machines[worker], probe_worker=True,
                                         probe_github=False, egress_targets=targets, run=engine.run,
@@ -691,10 +707,12 @@ def recheck(engine):
         with db.operation("mode"):
             # The evidence belongs to this approval and to the workers as probed: a mode change, a new approval or an
             # identity change since then (for example another SSH login) discards it, and the next pass probes again.
-            now = inventory(db.q, repos, workers)[1]
-            if not (not engine.draining.is_set() and db.is_live() and db.get(INTENT) == intent and checked_workers(db) == names and all(
-                    identity(now.get(w) or {}) == identity(machines[w]) and (now.get(w) or {}).get("enabled") == 1
-                    for w in joined)):
+            fresh = inventory(db.q, repos, workers)
+            now = fresh[1]
+            if not (not engine.draining.is_set() and db.is_live() and db.get(INTENT) == intent
+                    and checked_workers(db) == names and set(joined) <= admitted_workers(cfg, repos, workers, fresh)
+                    and all(identity(now.get(w) or {}) == identity(machines[w]) and (now.get(w) or {}).get("enabled") == 1
+                            for w in joined)):
                 return []
             verified = (verified_workers(db) or set()) | set(joined)
             db.atomic([("INSERT INTO settings(key,value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET "
