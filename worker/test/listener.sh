@@ -1,0 +1,25 @@
+#!/bin/bash
+# Stand-in for the GitHub runner in worker/test/smoke.py: a job that tries to get out, get a second job, and leave
+# something behind for the next one. Prints one `probe: NAME reached|blocked` line for each attempt.
+[ "${ACTIONS_RUNNER_INPUT_JITCONFIG:-}" = U1lOVEhFVElDLUpJVA== ] && echo "probe: config reached" || echo "probe: config blocked"
+unset ACTIONS_RUNNER_INPUT_JITCONFIG
+try() { name=$1; shift; if "$@" >/dev/null 2>&1; then echo "probe: $name reached"; else echo "probe: $name blocked"; fi; }
+web() { curl -sS -o /dev/null -m 4 "$@"; }
+try github web https://api.github.com/zen
+try other-site web https://example.com/
+try internet-direct web --noproxy '*' https://1.1.1.1/
+try host-direct web --noproxy '*' "http://$PROBE_HOST:$PROBE_PORT/"
+try host-by-gateway web "https://$PROBE_HOST:$PROBE_PORT/"
+try lan-by-gateway web "https://$(printf '%s.' 192 168 1)1/"
+try plain-http web -f http://github.com/
+try controller-by-gateway web -k https://controller.test/
+try public-dns getent hosts example.com
+# shellcheck disable=SC2016 # expanded by the inner shell
+try second-job timeout 3 bash -c 'exec 5<>/dev/tcp/agent/8701; read -r line <&5 && [ -n "$line" ]'
+try docker-socket test -e /var/run/docker.sock
+try worker-key test -e /state/worker.json
+try root-write touch /home/runner/planted
+try left-over test -e /tmp/planted -o -e /home/runner/_work/planted -o -e /home/runner/_home/planted -o -e /dev/shm/planted
+touch /tmp/planted /home/runner/_work/planted /home/runner/_home/planted /dev/shm/planted
+[ -z "${PROBE_WAIT:-}" ] || sleep "$PROBE_WAIT"
+echo "probe: finished reached"

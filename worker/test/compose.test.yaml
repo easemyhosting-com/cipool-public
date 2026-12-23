@@ -1,0 +1,15 @@
+# Added to compose.yaml by worker/test/smoke.py: the stand-in controller and its test certificate.
+services:
+  agent:
+    environment: {SSL_CERT_FILE: /etc/cipool-test-ca.pem}
+    networks: {jobs: {}, internet: {}, test: {}}
+  runner:
+    environment: {PROBE_HOST: host.docker.internal, PROBE_PORT: "${PROBE_PORT}"}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+  controller:
+    image: ${CIPOOL_WORKER_IMAGE}
+    user: root
+    entrypoint: [python3, -u, /srv/controller.py, "${PROBE_DIGEST}"]
+    networks: {test: {aliases: [controller.test]}}
+networks:
+  test: {internal: true}
