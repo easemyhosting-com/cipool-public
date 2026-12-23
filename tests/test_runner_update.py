@@ -241,6 +241,59 @@ class RunnerUpdate(unittest.TestCase):
         self.assertIn("Every worker is busy", decision["checks"][-1]["reason"])
         self.assertEqual((e.db.is_live(), e.cfg["runner"]["image"], live.placeable(e.db, busy)), (True, OLD, True))
 
+    def test_a_restart_during_the_startup_checks_does_not_forget_live_mode(self):
+        class Killed(BaseException):
+            """The process ends here: no handler or cleanup runs."""
+        for image in (OLD, NEW):
+            with self.subTest(image=image):
+                self.setUp()
+                for _ in range(2):
+                    engine = self.boot(image)
+                    with patch.object(readiness, "report", side_effect=Killed), self.assertRaises(Killed):
+                        live.startup(engine)
+                e = self.restart(image)
+                self.assertEqual((e.db.is_live(), e.cfg["runner"]["image"]), (True, OLD))
+                live.dry(e.db)
+                self.assertFalse(self.restart(image).db.is_live(), "an owner's dry run is still kept")
+
+    def test_a_worker_that_never_passed_does_not_stop_the_others_at_a_restart(self):
+        for status in ("unknown", "fail"):
+            with self.subTest(status=status):
+                self.setUp()
+                e, busy = self.with_cluster()
+                with patch.object(readiness, "report", side_effect=self.evidence(busy, "unknown")):
+                    self.assertTrue(live.approve_runner(e, live.runner_update(e)["confirmation"])["ready"])
+                e.db.x("UPDATE runners SET state='gone'")
+                for _ in range(2):
+                    later = self.boot(NEW)
+                    with patch.object(readiness, "report", side_effect=self.evidence(busy, status)):
+                        self.assertTrue(live.startup(later)["ready"])
+                    self.assertEqual((later.db.is_live(), live.placeable(later.db, WORKER), live.placeable(later.db, busy)),
+                                     (True, True, False))
+                    self.assertIn("live-deferred-workers", self.alerts(later))
+                later = self.boot(NEW)
+                with patch.object(readiness, "report", side_effect=self.evidence(WORKER, "fail")):
+                    self.assertFalse(live.startup(later)["ready"], "a worker in use that fails still stops live mode")
+
+    def test_no_alert_after_an_approval_made_elsewhere(self):
+        service, command = self.restart(NEW), self.boot(NEW)
+        service.db.x("UPDATE alerts SET resolved_at=1")
+        self.assertTrue(self.check(live.approve_runner, command, live.runner_update(command)["confirmation"])["ready"])
+        live.waiting_alert(service)
+        self.assertEqual((self.alerts(service), live.runner_update(service)), ([], None))
+
+    def test_a_worker_enabled_during_the_checks_does_not_count_as_checked(self):
+        e, busy = self.with_cluster()
+        e.db.x("UPDATE machines SET enabled=0 WHERE name=?", (WORKER,))
+        evidence = self.evidence(busy, "unknown")
+
+        def report(*args, **kwargs):
+            e.db.x("UPDATE machines SET enabled=1 WHERE name=?", (WORKER,))
+            return evidence(*args, **kwargs)
+        with patch.object(readiness, "report", side_effect=report):
+            self.assertFalse(live.approve_runner(e, live.runner_update(e)["confirmation"])["ready"])
+        self.assertEqual(e.cfg["runner"]["image"], OLD)
+
     def test_approving_with_the_cli_before_the_controller_restarts_keeps_the_pool_live(self):
         for earlier in (OLD, NEW[:-1] + "2"):  # the service knows no update, or an earlier one
             with self.subTest(earlier=earlier):

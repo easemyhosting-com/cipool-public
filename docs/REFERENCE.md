@@ -330,8 +330,8 @@ controller keeps starting jobs with the settings you approved, raises `runner-up
 Controller mode**. Type the phrase shown there to approve them, or run `cipool mode runner` and then
 `cipool mode runner --confirm-live 'USE RUNNER ...'`. CIPool runs the readiness checks with the new settings first. If one fails, or
 every worker is busy, nothing changes. Jobs already running finish on the old image. A Kubernetes worker that is busy during the checks gets
-no new job until its own check has passed, usually within about five minutes; if it cannot use the new image, it stays out and
-`live-deferred-workers` stays open.
+no new job until its own check has passed, usually within about five minutes; if it cannot use the new image, it stays out, also
+after a restart, and `live-deferred-workers` stays open.
 
 - To drop the update, put the approved settings back in the configuration.
 - Switching to dry run and then live approves the configuration as it is then, new settings included.
