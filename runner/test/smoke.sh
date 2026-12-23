@@ -70,12 +70,9 @@ valid_run() {
 }
 # stdout must hold the usage line and nothing else, with the limits set above and non-zero use (cgroup v2, Linux 5.19+).
 check_usage() {
-    if [ "$(wc -l < "$work/stdout")" -eq 1 ] \
-        && grep -Eq '^cipool-usage v=1( [a-z_]+=[0-9]+)+$' "$work/stdout" \
-        && grep -Eq ' memory_peak=[1-9]' "$work/stdout" && grep -q ' memory_limit=536870912' "$work/stdout" \
-        && grep -q ' memory_shmem=' "$work/stdout" && grep -q ' oom_kills=0' "$work/stdout" \
-        && grep -Eq ' cpu_usec=[1-9]' "$work/stdout" && grep -q ' throttled_usec=' "$work/stdout" \
-        && grep -q ' cpu_limit_milli=1500' "$work/stdout"
+    expected='cipool-usage v=1 memory_peak=[1-9][0-9]* memory_limit=536870912 memory_shmem=[0-9]+ oom_kills=0'
+    expected="$expected cpu_usec=[1-9][0-9]* throttled_usec=[0-9]+ cpu_limit_milli=1500"
+    if [ "$(wc -l < "$work/stdout")" -eq 1 ] && grep -Eq "^$expected\$" "$work/stdout"
     then pass "$1: stdout is one usage line"; else fail "$1: stdout is one usage line"; fi
 }
 valid_run default
