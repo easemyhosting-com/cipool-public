@@ -87,12 +87,12 @@ unchanged.
 | Question 1, dashboard access | Remote access is an opt-in Compose profile: Tailscale Serve (tailnet-only HTTPS) to `oauth2-proxy` with Google sign-in limited to listed addresses. Loopback stays trusted. |
 | Question 2, co-tenancy | Per-worker allow-lists (accounts or repositories) are enforced at placement, reservation and after registration; idle runners of a revoked repository are reaped. Rootless Docker is available as an opt-in bootstrap mode (see below) and is still required before live use on shared hosts. |
 | Question 3, `extra_labels` | Validated: at most ten labels from `a-z0-9._-`, 50 characters each; cipool's own labels and GitHub-hosted runner names are refused. |
-| Question 4, runner image | Owner decision: a cipool-built image with provenance (roadmap item 3). Built in `runner/` and published from CI with unsigned buildx provenance and an SBOM (the attestation step fails on a user-owned private repository); not yet run on a real worker. See [runner image supply chain](#runner-image-supply-chain-and-jit-exposure). |
+| Question 4, runner image | Owner decision: a cipool-built image with provenance (roadmap item 3). Built in `runner/` and published from CI with unsigned buildx provenance and an SBOM (the attestation step fails on a user-owned private repository); since run on real workers. See [runner image supply chain](#runner-image-supply-chain-and-jit-exposure). |
 | Question 5, token files | Enforced: a token file other users can read or replace is refused and disables that owner's credential, with no fallback. A Kubernetes secret mounted at 0440 with the pod's `fsGroup` is accepted. |
 
 Mitigated when enabled (2026-12-01): runner network egress limits and a read-only root filesystem for runner
 containers are opt-in settings, off by default. Until an operator turns them on, the gap stays as reviewed. See
-[runner hardening](#runner-hardening-opt-in). Still open: the runner image (item 7), and verifying rootless Docker on a real shared worker. The dashboard mode report is advisory. Live Docker admission and runner launch independently require rootless operation.
+[runner hardening](#runner-hardening-opt-in). Still open: the runner image (item 7). Rootless Docker now runs on a real shared worker ([evidence](../ROADMAP.md#first-amd64-worker-2026-12-23)). The dashboard mode report is advisory. Live Docker admission and runner launch independently require rootless operation.
 
 ### Recovery after daemon destruction
 
@@ -116,7 +116,9 @@ This changes the worker trust boundary for workers bootstrapped with `CIPOOL_ROO
 - **New exposure:** the host must allow unprivileged user namespaces, which widens the kernel attack surface for
   every local user; files owned by `cipool` (its home, the rootless image store) are now inside what a compromised
   job could reach after an escape. Operators remain responsible for host isolation and login permissions.
-- **Verification:** simulated tests only (fake commands and files). Not run on a real host.
+- **Verification:** the bootstrap ran on one real Ubuntu 26.04 amd64 host. There `cipool` was refused by the system
+  daemon, and readiness and real jobs ran on its own daemon ([evidence](../ROADMAP.md#first-amd64-worker-2026-12-23)). Containment
+  of a container escape was not tested. Other distributions have simulated tests only.
 
 ### Docker Compose network namespace
 
