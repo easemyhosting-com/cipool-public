@@ -124,7 +124,8 @@ With `read_only_root`, a job's workspace files count as memory, so several large
 
 1. Disable the worker (`cipool machine NAME --disable`) and cancel its jobs in GitHub. The other workers stay live.
 2. If SSH does not recover, restart the host.
-3. When the host answers, run `cipool unblock RUNNER` for each runner still reported as stuck, and check that
+3. When the host answers, wait until CIPool tracks no runner on this worker; live mode cleans up finished ones by
+   itself. Run `cipool unblock RUNNER` only for a runner that `cipool health` still lists as stuck. Check that
    `docker ps` as `cipool` lists no runner.
 4. Set fewer slots with `cipool machine NAME --slots 1` ([sizing](../DOCKER.md#size-a-docker-worker-for-placement)).
 5. Drain the other workers and wait until no runner is tracked, then

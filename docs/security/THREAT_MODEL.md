@@ -311,8 +311,9 @@ the `docker run` command and the pod spec are unchanged (pinned by tests), and s
   host-level enforcement (node firewall rules or a CNI host-endpoint policy).
 - **Verified:** unit tests (argv, pod spec, validation); the image's smoke test with and without the read-only
   flags; the real listener under the controller's exact read-only command with a fake config and no network, on a
-  local arm64 Docker host. *Not verified:* a real job read-only, rootless Docker, the firewall examples on a real
-  worker, and the NetworkPolicy on a cluster.
+  local arm64 Docker host. Real jobs have since run read-only under rootless Docker, behind a host
+  firewall for the worker login ([evidence](../ROADMAP.md#first-amd64-worker-2026-12-23)). *Not verified:* the documented firewall
+  examples as written on a real worker, and the NetworkPolicy on a cluster.
 
 ### Runner image supply chain and JIT exposure
 

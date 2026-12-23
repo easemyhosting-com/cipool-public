@@ -260,9 +260,9 @@ reserve protects the host's other services, so lower it only as far as they can 
 `memory_mib_per_runner` instead lowers every runner's memory cap, which large builds may not fit. Without placement, a
 busy host can run out of memory: the kernel then kills jobs, and GitHub reports the runner as having lost communication.
 
-Placement checks memory only when it starts a runner. It counts each active runner's full limit against the host's total
-memory less the reserve, but not the memory other services use. A job that is small at that moment can grow later, so
-several slots and the host's services can together need more memory than the host has. Set slots so that every runner at its memory limit,
+Placement checks memory only when it starts a runner. It checks the memory available at that moment, and
+separately each active runner's full limit against the host's total memory, both less the reserve. It does not add the
+future growth of running jobs to what other services use, so together they can need more memory than the host has. Set slots so that every runner at its memory limit,
 plus the host's other services, fits in physical memory: a 7 GiB host that runs other services fits one 3 GiB runner.
 Do not count swap: on a real worker, two 3 GiB jobs pushed the host into swap until it stopped answering SSH.
 
@@ -303,8 +303,9 @@ What rootless mode changes:
   `net.ipv4.ping_group_range` to include the worker's IDs.
 - **DNS.** On a host that uses `systemd-resolved`, containers get the upstream resolver, often the LAN router. If you
   block private addresses for the `cipool` login, every lookup in a job then fails although the image pull works. As
-  `cipool`, set `{"dns": ["1.1.1.1", "1.0.0.1"]}` (or other public resolvers) in `~/.config/docker/daemon.json` and
-  run `systemctl --user restart docker` while the worker is drained.
+  `cipool`, add `"dns": ["1.1.1.1", "1.0.0.1"]` (or other public resolvers) to `~/.config/docker/daemon.json`, keeping
+  any existing keys. With the worker drained, restart its daemon:
+  `sudo -u cipool -H env XDG_RUNTIME_DIR=/run/user/$(id -u cipool) systemctl --user restart docker`.
 - **Storage.** Images and containers live under `~cipool/.local/share/docker`, separate from the system daemon,
   so the runner image is pulled again (`cipool maintain --apply` pulls into the rootless store). `overlay2` needs
   kernel 5.11 or later (or a distribution backport); older kernels need `fuse-overlayfs`, otherwise Docker falls
@@ -323,7 +324,8 @@ To go back to the system daemon, drain the worker, then as `cipool` run
 
 To confirm a worker is rootless, run `cipool machines` after its next probe. The `docker` column shows `rootless`, and after a switch back to the default path it shows `rootful` once the worker's Docker context points at the system daemon.
 
-Rootless mode is covered by simulated tests only (fake commands and files); it has not been run on a real host.
+The rootless bootstrap has run on one real host, Ubuntu 26.04 on amd64 ([evidence](ROADMAP.md#first-amd64-worker-2026-12-23)). Other
+distributions are covered by simulated tests only (fake commands and files).
 
 ### Workers that run Tailscale SSH
 
@@ -731,8 +733,8 @@ a real Linux x64 worker over a tailnet, in dry run. No runner has been started t
 For remote access, `oauth2-proxy` was run in that deployment's network namespace and redirected unauthenticated
 and forged requests to Google sign-in. A complete sign-in through Tailscale Serve has not been verified yet.
 The macOS worker bootstrap has only been rendered and syntax-checked; it has not been run on a real Mac.
-The Linux bootstrap's rootless mode has only been run against fake commands and files; it has not been run on a
-real host.
+The Linux bootstrap's rootless mode has run on one real Ubuntu 26.04 amd64 host ([evidence](ROADMAP.md#first-amd64-worker-2026-12-23));
+other distributions are covered with fake commands and files only.
 The runner image (`runner/`) was built for arm64 on a local Docker host and passed the smoke test there (stub
 listener, fake config: simulated). The real runner listener in that build read a fake config from
 `ACTIONS_RUNNER_INPUT_JITCONFIG`, logged it masked and removed the variable, then failed for lack of credentials
