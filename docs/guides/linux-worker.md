@@ -127,6 +127,7 @@ With `read_only_root`, a job's workspace files count as memory, so several large
 3. When the host answers, run `cipool unblock RUNNER` for each runner still reported as stuck, and check that
    `docker ps` as `cipool` lists no runner.
 4. Set fewer slots with `cipool machine NAME --slots 1` ([sizing](../DOCKER.md#size-a-docker-worker-for-placement)).
-5. Switch to dry run, enable the worker, run `cipool readiness --configured` and give a new
+5. Drain the other workers and wait until no runner is tracked, then
+   [switch to dry run](rollback-and-drain.md#switch-back-to-dry-run). Enable every worker you want in the pool, run `cipool readiness --configured` and give a new
    [live approval](../REFERENCE.md#live-mode-and-startup). Live mode refuses to resume a disabled worker whose slots
    differ from the approved number.
