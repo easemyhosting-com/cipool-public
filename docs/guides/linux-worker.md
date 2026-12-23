@@ -130,8 +130,8 @@ With `read_only_root`, a job's workspace files count as memory, so several large
    and `unblock` refuses. Remove the parked runners [by hand](rollback-and-drain.md#switch-back-to-dry-run), then
    bring live mode back without this worker: it returns by itself with an unchanged approval and passing checks,
    otherwise approve it again. The entries then clear and you can continue. Live mode needs at least one enabled
-   listed worker, so if this is the only one, enable it in dry run first, run readiness and approve live mode. New jobs
-   can then start on it, so do step 4 as soon as its entries clear.
+   listed worker. If this is the only one, cancel or hold its queued pool jobs, enable it in dry run, run readiness and
+   approve live mode, then disable it again at once. Its entries still clear while it is disabled.
 4. Set fewer slots with `cipool machine NAME --slots 1` ([sizing](../DOCKER.md#size-a-docker-worker-for-placement)).
 5. Drain the other workers and wait until no runner is tracked, then
    [switch to dry run](rollback-and-drain.md#switch-back-to-dry-run). Enable every worker you want in
