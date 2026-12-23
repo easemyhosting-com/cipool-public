@@ -62,7 +62,7 @@ pod or container, deleted when the job ends. Routing is pool-first through the a
 fallback when no worker is online. Merged and deployed by 2026-12-15: #41 (`pool_without_worker`), #43 (runner image
 package), #44 (Kubernetes readiness profile, several workers), #45 (egress gate), #46 (several repositories, fair slot
 sharing, onboarding skill), #47 (live retry after a restart refused for unknown checks), #48 (`cipool compare`, usage
-ledger fix), #50 (runner 2.339.0). Since then an amd64 rootless Docker worker was added, now paused, and the operator
+ledger fix), #50 (runner 2.339.0). Since then an amd64 rootless Docker worker was added with one slot, and the operator
 disabled one Kubernetes worker ([details](#first-amd64-worker-2026-12-23)).
 
 | Evidence | Level |
@@ -119,9 +119,11 @@ slots, in the same rollout as `04e88b1`. All of this was observed on real servic
   and a test shard) started while they were still small, then grew. Their in-memory workspaces reached about 4 GiB, the
   host swapped, and it stopped answering SSH and the controller. The jobs were cancelled, and the host was restarted.
   The controller stayed live and kept its other workers.
-- **One job ran to the end:** a dependency scan, which
-  correctly reported a known advisory. Builds and tests on amd64 are still unverified. The pooled workflows contain no
-  fixed CPU architecture.
+- **One slot works so far.** After the restart the worker rejoined live mode with one slot and the default reserve, and a
+  lint and typecheck job passed in under six minutes. A dependency scan had also run to the end earlier. Next.js
+  builds, tests and browser jobs on amd64 are still unverified. The pooled workflows contain no fixed CPU architecture.
+- **Resuming after a slot change.** Live mode resumes a disabled worker only with the slots it was approved with. The
+  worker was resumed at its approved two slots and lowered to one at once, before its first probe.
 - Two setup gaps showed up before live use. A Tailscale SSH worker needs the worker tag before a tagged controller can
   log in, as [documented](guides/tailscale.md#workers-that-run-tailscale-ssh). A firewall that blocks private addresses
   also blocked the LAN resolver, so jobs could not resolve GitHub until the worker used
@@ -288,7 +290,8 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. Builds and fake-JIT smoke tests passed locally on amd64 and arm64. Publish after the pin lands, repin the deployment, rerun readiness and confirm the approved scope again. A `[runner]` change voids the saved approval by design.
 6. **Phase 1 real-service checks.** The [offline rehearsals](#offline-rehearsals-2026-12-18) cover the local fixture, delayed-write recovery after restart and active drain. Verify the remote fixture and rehearse recovery and Kubernetes drain under owner supervision.
 7. **More Docker workers.** The first amd64 worker joined on 2026-12-23 and ran out of memory with two slots
-   ([evidence](#first-amd64-worker-2026-12-23)). Next: complete real jobs on it with one slot. In code, make placement
+   ([evidence](#first-amd64-worker-2026-12-23)). It now runs one. Next: complete a
+   build and a browser job on it. In code, make placement
    refuse a runner when all active runners at their full memory limit, plus the memory other services use, would not
    fit; today a running job counts only for what it uses now. Also consider disk-backed workspaces for Docker workers,
    which Kubernetes workers already have. A macOS worker stays registered with no slots.
