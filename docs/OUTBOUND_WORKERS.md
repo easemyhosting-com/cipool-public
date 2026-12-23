@@ -88,7 +88,9 @@ The computer needs Docker Engine 28 or later, and Docker Compose. With Docker De
    that works once, for 10 minutes.
 2. On the computer, run `./cipool-worker` and paste the link.
 3. The worker shows a page address and four words. Open the page and sign in. **Approve only if it shows the same four words.**
-4. The page shows a code. Type it into the worker within 5 minutes. After 5 wrong tries the request is cancelled.
+4. The page shows a code. Type it into the worker within 5 minutes. After 5 wrong tries the request is cancelled. If the worker then
+   says the request expired although the page accepted the code, its answer was lost: remove the worker on the Workers page and
+   start again with a new link.
 5. The worker is registered but disabled. **Leave it disabled for now.** While it is enabled, the controller cannot enter live mode for any
    worker, because this worker type has no readiness checks yet.
 
@@ -106,8 +108,9 @@ holds after a power cut. GitHub may list the lost job as running for a while lon
 within about 25 seconds when it is connected. A worker that does not obey loses its slot after 15 minutes. What a computer you no
 longer trust does with a job it already has cannot be undone, so also cancel that run on GitHub.
 
-**To use a revoked worker again,** or after the controller's key was lost: remove the worker on the Workers page, run
-`docker volume rm cipool-worker_state` on the computer to delete its old key, and connect it with a new link.
+**To use a revoked worker again,** or after the controller's key was lost: remove the worker on the Workers page, stop
+`./cipool-worker` on the computer if it still runs, run `docker volume rm cipool-worker_state` there to delete its old key, and
+connect it with a new link.
 
 ## What a job can reach
 
@@ -116,7 +119,7 @@ longer trust does with a job it already has cannot be undone, so also cancel tha
 | GitHub, its package and artifact hosts, npm, PyPI and nodejs.org, on port 443 | Yes, through the worker's gateway |
 | Hosts you add in `CIPOOL_ALLOW`, such as `registry.example.com` or `.example.com` | Yes, if every address is public |
 | Any other site, plain HTTP, SSH, DNS for public names | No |
-| The computer itself, its network, other containers, the controller | No |
+| The computer itself, its network, other containers, the controller | No, unless you add the controller's name to `CIPOOL_ALLOW` |
 | The Docker socket, any folder of the computer, the worker's key | No |
 
 The other way round, programs on the computer cannot ask the agent for a job: it listens only on the network it shares with the runner.
@@ -137,8 +140,10 @@ shared with it. That is why file sharing must be off.
 
 | Message | Contents |
 | --- | --- |
+| First start | The link's ID and a proof that the worker has the link's secret, then as for Start |
 | Start | Public keys, processor type, worker version, runner image digest |
-| Ask for work | Session ID, busy or free |
+| Code | Request ID and the code you typed |
+| Ask for work | Session ID, busy or free, and the number of this request |
 | Job received | Session and lease ID |
 | Job ended, or cut off by the last stop | Session and lease ID, and the job's [CPU and memory line](DOCKER.md#measured-use) |
 
@@ -179,5 +184,5 @@ volume: someone who controls the computer can use it during a session you approv
 ## Check it yourself
 
 `python3 worker/test/smoke.py RUNNER_IMAGE` runs the shipped containers with a stand-in controller over TLS. A stand-in job tries to reach
-the computer, the network, the internet, a second job and files from the job before it. It also tries to
+the computer, the network, the internet, a second job, the runner's connection to the agent and files from the job before it. It also tries to
 take a job from outside the containers, and to ignore a stop. It takes about 45 seconds.

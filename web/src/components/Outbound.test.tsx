@@ -240,7 +240,7 @@ describe("outbound workers in the list", () => {
     name: "laptop", kind: "outbound", ssh_user: "", docker_mode: "", container_runtime: "", arch: "arm64", os: "",
     backend: { type: "outbound", namespace: null, measures_headroom: false },
     enabled: 1, slots: 1, online: 0, busy: 0, waiting: 0, ever_enabled: 1, capacity_checked_at: null, probe_checked_at: null,
-    cpu_cores: null, cpu_load: null, ram_available_mib: null, allowed: "", connection: null,
+    cpu_cores: null, cpu_load: null, ram_available_mib: null, allowed: "", connection: "ready",
   });
 
   it("shows its type and session time, and hides the SSH login and container engine", async () => {
@@ -282,11 +282,18 @@ describe("outbound workers in the list", () => {
   });
 
   it.each(["laptop", "constructor"])("offers removal, not another revoke, once %s is revoked", async (name) => {
-    serve(snapshot({ machines: [{ ...laptop, name, enabled: 0 }], outbound: { enabled: true, requests: [], workers: {} } }));
+    serve(snapshot({ machines: [{ ...laptop, name, enabled: 0, connection: "unreachable" }], outbound: { enabled: true, requests: [], workers: {} } }));
     await renderWorkers();
     expect(await screen.findByRole("button", { name: `Remove ${name}` })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: `Revoke connection to ${name}` })).toBeNull();
     expect(screen.queryByRole("button", { name: /Resume|Enable/ })).toBeNull();
+  });
+
+  it("shows not connected once it has gone quiet, although its session runs on", async () => {
+    serve(snapshot({ machines: [{ ...laptop, connection: "unreachable" }], outbound: { enabled: true, requests: [], workers: { laptop: 7 * 3600 } } }));
+    await renderWorkers();
+    expect((await screen.findAllByText("Not connected")).length).toBeGreaterThan(1);
+    expect(screen.queryByText(/Connected,|^Ready$/)).toBeNull();
   });
 
   it("shows not connected once the session has ended", async () => {

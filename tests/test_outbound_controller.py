@@ -186,6 +186,17 @@ class Dispatch(Controller):
             self.assertEqual(self.db.q(f"SELECT 1 FROM {table} WHERE name='laptop'"), [])
         self.connect()
 
+    def test_a_removal_that_fails_part_way_keeps_the_worker_whole(self):
+        self.connect()
+        self.link.revoke("laptop")
+        self.db.x("CREATE TRIGGER fail BEFORE DELETE ON outbound_sessions BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+        with self.assertRaises(Exception):
+            self.e.remove_worker("laptop")
+        self.assertTrue(self.db.q("SELECT 1 FROM machines WHERE name='laptop'"))
+        self.db.x("DROP TRIGGER fail")
+        self.e.remove_worker("laptop")
+        self.assertEqual(self.db.q("SELECT 1 FROM outbound_sessions WHERE name='laptop'"), [])
+
     def test_removing_the_worker_while_the_feature_is_off_forgets_its_key_too(self):
         worker = self.connect()
         self.link.revoke("laptop")
@@ -260,7 +271,7 @@ class Dashboard(Controller):
 
     def test_the_owner_changes_its_repositories_but_not_to_all_or_to_more_jobs(self):
         self.connect()
-        for change, status in (({"allowed": ""}, 400), ({"slots": 2}, 400), ({"allowed": "alice/other"}, 200), ({"enabled": True}, 200)):
+        for change, status in (({"allowed": ""}, 400), ({"allowed": "alice"}, 400), ({"allowed": "alice/app,bob"}, 400), ({"slots": 2}, 400), ({"allowed": "alice/other"}, 200), ({"enabled": True}, 200)):
             self.assertEqual(self.ask("/api/v1/machine", {"name": "laptop", **change})[0], status, change)
         self.assertEqual(self.db.one("SELECT allowed, slots, enabled FROM machines WHERE name='laptop'"),
                          {"allowed": "alice/other", "slots": 1, "enabled": 1})

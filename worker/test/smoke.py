@@ -10,7 +10,7 @@ IMAGE, PROJECT, DIGEST = "cipool-worker:smoke", "cipool-worker-smoke", "sha256:"
 # What each ordinary job must report (listener.sh), and whether it may get through.
 EXPECTED = {**dict.fromkeys(("config", "github", "own-server", "finished"), True), **dict.fromkeys((
     "other-site", "other-site-by-handshake", "internet-direct", "host-direct", "host-by-gateway", "lan-by-gateway", "plain-http",
-    "controller-by-gateway", "public-dns", "second-job", "supervisor", "docker-socket", "worker-key", "root-write", "left-over"), False)}
+    "controller-by-gateway", "public-dns", "second-job", "runner-connection", "supervisor", "docker-socket", "worker-key", "root-write", "left-over"), False)}
 failures = []
 
 
@@ -47,17 +47,19 @@ COPY cipool /srv/cipool
     run("docker", "build", "-q", "-t", IMAGE, tmp)
 
 
-def steal(compose, env):
-    """Try to take the next job from outside: from the host's own network, and from the agent's internet network."""
-    agent = run("docker", "ps", "-q", "--filter", f"label=com.docker.compose.project={PROJECT}", "--filter",
-                "label=com.docker.compose.service=agent").split()[0]
-    networks = json.loads(run("docker", "inspect", agent))[0]["NetworkSettings"]["Networks"]
+def steal():
+    """Try to take the next job from outside: from the host's own network, and from the agent's internet network. Also
+    returns how every container of the project was started, read while the agent runs."""
+    containers = json.loads(run("docker", "inspect", *run("docker", "ps", "-q", "--filter",
+                                                          f"label=com.docker.compose.project={PROJECT}").split()))
+    agent = next(c for c in containers if c["Config"]["Labels"]["com.docker.compose.service"] == "agent")
+    networks = agent["NetworkSettings"]["Networks"]
     address = {name.rpartition("_")[2]: details["IPAddress"] for name, details in networks.items()}
     results = []
     for network, target in (("host", "internet"), (f"{PROJECT}_internet", "internet"), ("host", "jobs")):
         script = f"timeout 3 bash -c 'exec 3<>/dev/tcp/{address[target]}/8701' 2>/dev/null && echo connected || echo refused"
         results.append(run("docker", "run", "--rm", "--network", network, "--entrypoint", "bash", IMAGE, "-c", script).strip())
-    return " ".join(results)
+    return " ".join(results), containers
 
 
 class Host(http.server.BaseHTTPRequestHandler):
@@ -99,7 +101,7 @@ def main(runner_image):
             time.sleep(3)  # enough to read the last events of a run that went well
             events.kill()
         threading.Thread(target=early_exit, daemon=True).start()
-        words, jobs, stolen = "", {}, "not tried"
+        words, jobs, stolen, containers = "", {}, "not tried", []
         for line in events.stdout:
             if not line.startswith("{"):
                 print("  controller:", line.rstrip())
@@ -113,7 +115,7 @@ def main(runner_image):
                 except BrokenPipeError:
                     break
             elif event["kind"] == "steal":
-                stolen = steal(compose, env)
+                stolen, containers = steal()
             elif event["kind"] == "job":
                 jobs[event["name"]] = event
             elif event["kind"] == "finished":
@@ -138,10 +140,11 @@ def main(runner_image):
             wanted = "reached" if expected else "blocked"
             seen = [p[1] for p in probes if p[0] == name]
             check(f"{name} is {wanted}", seen == [wanted, wanted], str(seen))
-        details = json.loads(run("docker", "inspect", *run(*compose, "ps", "-aq", "gateway", "runner", env=env).split()))
+        details = [c for c in containers if c["Config"]["Labels"]["com.docker.compose.service"] in ("agent", "gateway", "runner")]
         check("no container has a host folder, the Docker socket or a published port",
-              all(not c["HostConfig"]["Binds"] and not c["HostConfig"]["PortBindings"]
-                  and not [m for m in c["Mounts"] if m["Type"] == "bind"] for c in details))
+              sorted(c["Config"]["Labels"]["com.docker.compose.service"] for c in details) == ["agent", "gateway", "runner"]
+              and all(not [b for b in c["HostConfig"]["Binds"] or [] if b.startswith("/")] and not c["HostConfig"]["PortBindings"]
+                      and not [m for m in c["Mounts"] if m["Type"] == "bind"] for c in details), str(len(details)))
         check("the job's configuration is not in the logs", "U1lOVEhFVElDLUpJVA" not in logs + said)
         if failures:
             print(said, logs[-3000:], sep="\n---\n")
