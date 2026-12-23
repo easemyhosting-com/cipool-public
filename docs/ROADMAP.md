@@ -121,7 +121,8 @@ slots, in the same rollout as `04e88b1`. All of this was observed on real servic
   The controller stayed live and kept its other workers.
 - **One slot works so far.** After the restart the worker rejoined live mode with one slot and the default reserve, and a
   lint and typecheck job (under 6 minutes) and a test shard with its own Postgres (under 15 minutes) both passed. A
-  dependency scan had also run to the end earlier. Next.js builds and browser jobs on amd64 are still unverified. The pooled workflows contain no fixed CPU architecture.
+  dependency scan had also run to the end earlier. Next.js builds and browser jobs on amd64 are still unverified. The
+  pooled workflows contain no fixed CPU architecture.
 - **Resuming after a slot change.** Live mode resumes a disabled worker only with the slots it was approved with. The
   worker was resumed at its approved two slots and lowered to one at once, before its first probe.
 - Two setup gaps showed up before live use. A Tailscale SSH worker needs the worker tag before a tagged controller can
@@ -292,8 +293,9 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 7. **More Docker workers.** The first amd64 worker joined on 2026-12-23 and ran out of memory with two slots
    ([evidence](#first-amd64-worker-2026-12-23)). It now runs one. Next: complete a build and a browser job on it.
    In code, make placement refuse a runner when all active runners at their full memory limit, plus the memory other
-   services use, would not fit; today a running job counts only for what it uses now. Also consider disk-backed workspaces for Docker workers,
-   which Kubernetes workers already have. A macOS worker stays registered with no slots.
+   services use, would not fit. Today it compares those limits with the host's total memory less the reserve, and
+   separately checks the memory available now, so a job that grows later can take memory other services already use.
+   Also consider disk-backed workspaces for Docker workers, which Kubernetes workers already have. A macOS worker stays registered with no slots.
 8. **Docker workers in live mode.** A rootless Docker worker ran a real job on 2026-12-21 ([current state](#current-state-2026-12-22)). The full readiness check pulls the exact digest on the verified rootless daemon. Still open for release gate 1: refusal of a replaced or wrong daemon and a context change on a real worker (simulated coverage only), and the [onboarding follow-up](#worker-onboarding-follow-up-2026-12-21).
 9. **Per-job resource classes.** Every pool runner gets the same 3 GiB / 1–1.5 CPU, so a repository's heaviest job
    (for example a Next.js build with its TypeScript pass, Postgres and Playwright in one job) can be killed by the pod
