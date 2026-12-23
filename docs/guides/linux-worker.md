@@ -126,7 +126,8 @@ With `read_only_root`, a job's workspace files count as memory, so several large
 2. If SSH does not recover, restart the host.
 3. When the host answers, wait until CIPool tracks no runner on this worker; live mode cleans up finished ones by
    itself. Run `cipool unblock RUNNER` only for a runner that `cipool health` still lists as stuck. Check that
-   `docker ps` as `cipool` lists no runner.
+   `docker ps` as `cipool` lists no runner. If the controller also restarted and is in dry run, it cleans up nothing
+   and `unblock` refuses: remove the parked runners [by hand](rollback-and-drain.md#switch-back-to-dry-run) first.
 4. Set fewer slots with `cipool machine NAME --slots 1` ([sizing](../DOCKER.md#size-a-docker-worker-for-placement)).
 5. Drain the other workers and wait until no runner is tracked, then
    [switch to dry run](rollback-and-drain.md#switch-back-to-dry-run). Enable every worker you want in
