@@ -123,6 +123,9 @@ Everything in the dashboard is also in the CLI:
 | `unblock RUNNER [--force]` | Remove a stuck runner's container and deregister it; refuses a runner not classified stuck unless `--force`, and refuses (keeping the slot) while the controller's launch client for that runner is still running. That refusal names the client's process group and refers to the identity checks in [DOCKER.md](DOCKER.md) before any signal; it prints no signal command, because the group number may have been reused by then. When the controller ends a hung client itself, it sends SIGTERM and then SIGKILL to the launch's process group, so a process that outlives SIGTERM is ended too, and the slot stays reserved for one more launch window. A client that exits on its own during the unblock is left alone, and its exit opens the window. While that window is open, reap passes keep the slot reserved. They leave a runner that has not come online or taken a job untouched, but can still deregister and stop one that was already seen online. After the window ends, reap retries cleanup on each pass and releases the slot only once it confirms the runner is gone from the worker runtime and from GitHub. While either is unreachable, the slot stays reserved. A job GitHub reported completed on that runner ends the launch window, so the unblock does not wait for it and no new window holds the slot. The check for a running launch client is unchanged |
 | `settings get\|set\|unset KEY [VALUE] [--machine NAME]` | Health settings (below); `--machine` reads or writes that worker's override |
 
+`cipool outbound invite NAME --repo OWNER/REPO`, `pending`, `approve REQUEST`, `decline REQUEST` and `revoke NAME` connect and disconnect an
+[outbound worker](OUTBOUND_WORKERS.md).
+
 `cipool worker bootstrap --os linux|macos [--from CIDRS]` prints the worker bootstrap script (the controller key path comes from
 `CIPOOL_SSH_IDENTITY`). `cipool fleethub [--apply]` previews or publishes FleetHub observations.
 

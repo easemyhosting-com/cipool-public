@@ -1,7 +1,7 @@
 """Outbound workers: the signed protocol, the controller's side, and the worker's agent and gateway.
 
 Simulated: the agent talks to a real worker API over loopback HTTP, with a fake clock and a fake runner container. TLS,
-the containers and their networks are covered by worker/test/smoke.sh."""
+the containers and their networks are covered by worker/test/smoke.py."""
 import contextlib
 import json
 import os

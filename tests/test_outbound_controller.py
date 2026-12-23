@@ -107,6 +107,51 @@ class Dispatch(Controller):
         self.assertEqual(self.e.last_plan[0]["action"], "wait")
         self.assertEqual(self.db.q("SELECT kind FROM alerts WHERE kind='machine-down'"), [])
 
+    def test_a_power_cut_during_a_job_does_not_hold_the_slot(self):
+        worker = self.connect()
+        self.enable()
+        queue_job(self.g, "alice/app", 1)
+        self.e.tick()
+        lost = self.runner()["name"]
+        lease = worker.poll()["start"]
+        worker.got(lease)
+        # GitHub has not noticed: the runner is offline there, still busy, and cannot be deleted.
+        self.g.runners_["alice/app"] = [{"id": 101, "name": lost, "status": "offline", "busy": True}]
+        self.g.jobs_[1][0].update(status="in_progress", runner_name=lost)
+        next(r for r in self.g.runs_["alice/app"] if r["id"] == 1)["status"] = "in_progress"
+        self.clock += 60
+        worker.poll(busy=True)
+        self.e.tick()
+        self.assertEqual(self.runner()["state"], "busy")
+        worker.restart()
+        worker.start["image"] = self.e.cfg["runner"]["image"].rpartition("@")[2]
+        worker.hello()
+        worker.code(self.link.approve(worker.request)["code"])
+        worker.done(lease)
+        queue_job(self.g, "alice/app", 2)
+        answers = []
+        for _ in range(3):
+            self.clock += 15
+            answers.append(worker.poll())
+            self.e.tick()
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name=?", (lost,))["state"], "gone")
+        self.assertIn("start", [key for answer in answers for key in answer], "the next job starts within 45 s of the restart")
+        self.assertEqual(self.g.deleted, [], "GitHub refuses to delete a busy runner")
+
+    def test_a_running_job_that_github_calls_busy_keeps_its_slot(self):
+        worker = self.connect()
+        self.enable()
+        queue_job(self.g, "alice/app", 1)
+        self.e.tick()
+        worker.got(worker.poll()["start"])
+        name = self.runner()["name"]
+        self.g.runners_["alice/app"] = [{"id": 101, "name": name, "status": "online", "busy": True}]
+        for _ in range(20):
+            self.clock += 30
+            worker.poll(busy=True)
+            self.e.tick()
+        self.assertEqual(self.runner()["state"], "busy")
+
     def test_a_worker_that_vanishes_during_a_job_does_not_keep_the_slot(self):
         worker = self.connect()
         self.enable()
@@ -140,6 +185,18 @@ class Dispatch(Controller):
         for table in ("machines", "outbound_workers", "outbound_sessions"):
             self.assertEqual(self.db.q(f"SELECT 1 FROM {table} WHERE name='laptop'"), [])
         self.connect()
+
+    def test_removing_the_worker_while_the_feature_is_off_forgets_its_key_too(self):
+        worker = self.connect()
+        self.link.revoke("laptop")
+        self.db.x("INSERT INTO outbound_workers VALUES('laptop', ?, 0)", (worker.key.public,))
+        self.e.outbound = None
+        self.e.remove_worker("laptop")
+        self.assertEqual(self.db.q("SELECT name FROM outbound_workers"), [])
+        self.e.outbound = self.link
+        worker.restart()
+        with self.assertRaises(wire.Refused):
+            worker.hello()
 
     def test_live_mode_refuses_it_until_it_has_its_own_checks(self):
         self.connect()

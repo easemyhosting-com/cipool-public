@@ -10,7 +10,7 @@ IMAGE, PROJECT, DIGEST = "cipool-worker:smoke", "cipool-worker-smoke", "sha256:"
 # What each ordinary job must report (listener.sh), and whether it may get through.
 EXPECTED = {**dict.fromkeys(("config", "github", "own-server", "finished"), True), **dict.fromkeys((
     "other-site", "other-site-by-handshake", "internet-direct", "host-direct", "host-by-gateway", "lan-by-gateway", "plain-http",
-    "controller-by-gateway", "public-dns", "second-job", "docker-socket", "worker-key", "root-write", "left-over"), False)}
+    "controller-by-gateway", "public-dns", "second-job", "supervisor", "docker-socket", "worker-key", "root-write", "left-over"), False)}
 failures = []
 
 

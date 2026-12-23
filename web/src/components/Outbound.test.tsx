@@ -303,7 +303,7 @@ describe("outbound workers in the list", () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Revoke connection to laptop" }));
     const confirm = screen.getByRole("group", { name: "Confirm revoking laptop" });
-    expect(within(confirm).getByText(/must be connected again with a new link/)).toBeInTheDocument();
+    expect(within(confirm).getByText(/connect it with a new link/)).toBeInTheDocument();
 
     await user.click(within(confirm).getByRole("button", { name: "Keep" }));
     expect(screen.queryByRole("group", { name: "Confirm revoking laptop" })).toBeNull();

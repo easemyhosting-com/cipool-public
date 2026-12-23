@@ -178,7 +178,7 @@ Building a wheel before the dashboard export exists produces a CLI/API-only pack
 - Queue grouped by profile, repository and pull request, with typical run times on GitHub and on the pool.
 - Drain a worker without interrupting busy jobs and resume it within the same live approval.
 - Workers over SSH or on the controller host with [Docker, Colima, Docker Desktop, or Podman](docs/DOCKER.md#choose-a-worker-runtime), and opt-in Kubernetes namespace workers. The Docker bootstrap creates a dedicated `cipool` login, and Get started lets you select a discovered Tailscale peer.
-- [Outbound workers](docs/OUTBOUND_WORKERS.md) for a computer without SSH or Tailscale: it connects over HTTPS after a one-time link, your approval and a code. Tested with stand-in jobs; not yet accepted in live mode.
+- [Outbound workers](docs/OUTBOUND_WORKERS.md) for a computer without SSH or Tailscale: it connects over HTTPS after a one-time link, your approval and a code. It cannot run jobs yet: live mode does not accept it until its readiness checks are built.
 - One-job, non-root runner containers that receive their just-in-time config on stdin. Opt-in rootless Docker,
   read-only root filesystem and egress network.
 - Per-worker allow-lists, worker heartbeats, stuck-runner detection and report-only alerts in the dashboard. Stuck-runner alerts are local by default. Explicitly configured health modes can send notifications through ntfy, which has simulated coverage.
