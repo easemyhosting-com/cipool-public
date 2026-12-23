@@ -129,7 +129,9 @@ With `read_only_root`, a job's workspace files count as memory, so several large
    `docker ps` as `cipool` lists no runner. If the controller also restarted and is in dry run, it cleans up nothing
    and `unblock` refuses. Remove the parked runners [by hand](rollback-and-drain.md#switch-back-to-dry-run), then
    bring live mode back without this worker: it returns by itself with an unchanged approval and passing checks,
-   otherwise approve it again. The entries then clear and you can continue.
+   otherwise approve it again. The entries then clear and you can continue. Live mode needs at least one enabled
+   listed worker, so if this is the only one, enable it in dry run first, run readiness and approve live mode. New jobs
+   can then start on it, so do step 4 as soon as its entries clear.
 4. Set fewer slots with `cipool machine NAME --slots 1` ([sizing](../DOCKER.md#size-a-docker-worker-for-placement)).
 5. Drain the other workers and wait until no runner is tracked, then
    [switch to dry run](rollback-and-drain.md#switch-back-to-dry-run). Enable every worker you want in
