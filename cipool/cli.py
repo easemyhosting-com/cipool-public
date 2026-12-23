@@ -314,9 +314,12 @@ def cmd_readiness(a):
         sys.exit("--configured uses the configured scope, fixtures and default disk threshold without probe overrides.")
     try:
         with readiness.read_db(a.db) as query:
-            decision = live.report(load_config(a.config), query)
+            decision, held = live.configured_report(load_config(a.config), query)
     except (OSError, sqlite3.Error, ValueError):
-        decision = live.outcome(None, None, [live.unavailable()])
+        decision, held = live.outcome(None, None, [live.unavailable()]), False
+    if held:
+        print("Checked with the approved [runner] settings, which the pool uses. The ones in the configuration wait for "
+              "approval: see cipool mode runner.", file=sys.stderr)
     readiness.print_report(decision, as_json=a.json)
     if not decision["ready"]:
         sys.exit(1)

@@ -5,9 +5,10 @@ import copy
 import io
 import json
 import os
+import random
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -499,6 +500,219 @@ class RunnerUpdate(unittest.TestCase):
         with patch.object(readiness, "report", side_effect=report):
             self.assertEqual((live.recheck(e), probed, e.cfg["runner"]["image"]), ([], [OLD, NEW], NEW))
             self.assertEqual((live.recheck(e), probed[-1]), ([WORKER], NEW))
+
+    def test_a_second_restart_with_a_waiting_docker_worker_and_a_busy_cluster_worker_keeps_the_pool_live(self):
+        for later_status in ("unknown", "pass", "fail", "raise"):  # what the busy worker shows once its job has ended
+            with self.subTest(later_status=later_status):
+                self.setUp()
+                e = self.with_cluster()[0]
+                e.db.put(live.CHECKED_WORKERS, json.dumps(["cluster"]))
+                results = {WORKER: "fail", "cluster": "unknown"}
+                for _ in range(3):
+                    later = self.boot()
+                    with patch.object(readiness, "report", side_effect=probe(results)):
+                        self.assertTrue(live.startup(later)["ready"])
+                        self.assertEqual((later.db.is_live(), live.recheck(later)), (True, []))
+                later.db.x("UPDATE runners SET state='gone'")
+                results["cluster"] = later_status
+                later = self.boot()
+                with patch.object(readiness, "report", side_effect=probe(results)), \
+                        patch.object(readiness, "repository_checks", return_value=[PASS | {"scope": REPO}]):
+                    self.assertTrue(live.startup(later)["ready"])
+                self.assertEqual((later.db.is_live(), live.placeable(later.db, "cluster"), live.placeable(later.db, WORKER)),
+                                 (True, later_status == "pass", False))
+
+    def test_github_is_still_checked_when_no_worker_could_be_probed(self):
+        e = self.two_docker_workers()
+        for status in ("unknown", "fail"):
+            e.db.put(live.CHECKED_WORKERS, "[]")
+            with patch.object(readiness, "report", side_effect=OSError), \
+                    patch.object(readiness, "repository_checks", return_value=[PASS | {"scope": REPO, "status": status}]):
+                decision = live.startup(self.boot())
+            self.assertFalse(decision["ready"])
+            self.assertEqual([c["scope"] for c in live.blocking(decision)], [REPO])
+
+    def test_a_waiting_docker_worker_without_an_approved_daemon_does_not_block_an_update(self):
+        self.two_docker_workers(second_enabled=False).db.x("UPDATE machines SET enabled=1 WHERE name='second'")
+        for others, approved in (("fail", False), ("pass", True)):
+            e = self.restart(NEW)
+            with patch.object(readiness, "report", side_effect=probe({WORKER: others})):
+                self.assertEqual(live.approve_runner(e, live.runner_update(e)["confirmation"])["ready"], approved)
+        self.assertEqual((e.db.is_live(), e.cfg["runner"]["image"]), (True, NEW))
+        self.assertEqual((live.placeable(e.db, WORKER), live.placeable(e.db, "second")), (True, False))
+
+    def test_only_an_unusable_worker_that_passes_does_not_prove_a_new_image(self):
+        e = self.two_docker_workers(second_enabled=False)
+        e.db.x("UPDATE machines SET enabled=1-enabled")
+        e = self.boot(NEW)
+        self.assertFalse(self.check(live.approve_runner, e, live.runner_update(e)["confirmation"])["ready"])
+        self.assertEqual((e.db.is_live(), e.cfg["runner"]["image"]), (True, OLD))
+
+    def test_the_readiness_command_checks_the_settings_the_pool_uses(self):
+        self.restart(NEW)
+        cfg = copy.deepcopy(self.cfg)
+        cfg["runner"]["image"] = NEW
+        for expected in (OLD, NEW):
+            out, err = io.StringIO(), io.StringIO()
+            args = SimpleNamespace(configured=True, repo=None, worker=None, probe_worker=False, probe_github=False, json=True,
+                                   probe_egress=False, egress_target=None, min_free_gib=5, db=self.path, config=None)
+            with patch.object(cli, "load_config", return_value=copy.deepcopy(cfg)), redirect_stdout(out), redirect_stderr(err):
+                self.check(cli.cmd_readiness, args)
+            self.assertEqual(self.probed, [expected])
+            self.assertTrue(json.loads(out.getvalue())["ready"])
+            self.assertEqual("wait for approval" in err.getvalue(), expected == OLD)
+            live.dry(self.e.db)  # then going live covers the configuration, so that is what the command checks
+
+    def test_random_sequences_of_restarts_never_stop_the_pool_without_a_reason(self):
+        for seed in range(15):
+            with self.subTest(seed=seed):
+                self.setUp()
+                Sequence(self, random.Random(seed)).run(30)
+
+
+def probe(results):
+    """Readiness evidence per worker: pass, fail, unknown, raise (the probe itself failed) or daemon (another one)."""
+    def report(_cfg, _repo, worker, *_args, **_kwargs):
+        status = results.get(worker, "pass")
+        if status == "raise":
+            raise OSError("probe failed")
+        binding = ["unix:///run/docker.sock", "replacement"] if status == "daemon" else BINDING
+        return {"docker_binding": binding,
+                "checks": [PASS | {"scope": worker, "status": "pass" if status == "daemon" else status}]}
+    return report
+
+
+class Sequence:
+    """Random restarts, crashes, jobs, probe results, pauses and runner updates against a small model of the rule:
+    a restart ends live mode only when a worker that was in use does not pass, and is not merely busy."""
+    DOCKER, CLUSTER = ("docker-1", "docker-2"), ("cluster-1", "cluster-2")
+
+    def __init__(self, test, rng):
+        self.t, self.rng, self.db = test, rng, test.e.db
+        self.workers = [*self.DOCKER, *self.CLUSTER]
+        live.dry(self.db)
+        self.db.x("DELETE FROM machines")
+        for name in self.DOCKER:
+            add_machine(self.db, name)
+        for name in self.CLUSTER:
+            add_machine(self.db, name, kind="kubernetes")
+        self.db.x("UPDATE machines SET container_runtime='docker', ever_enabled=1 WHERE kind!='kubernetes'")
+        test.cfg["readiness"] = {"repository": REPO, "workers": self.workers, "egress_targets": TARGET_ARGS}
+        self.config, self.busy, self.daemons, self.log = OLD, set(), set(), []
+        self.enabled = set(self.workers)
+        self.approve()
+
+    def approve(self):
+        """The owner types the phrase with every enabled worker healthy."""
+        self.results = dict.fromkeys(self.workers, "pass")
+        self.enabled = set(self.rng.sample(self.workers, self.rng.randint(1, 4))) | self.busy
+        for name in self.workers:
+            self.db.x("UPDATE machines SET enabled=? WHERE name=?", (int(name in self.enabled), name))
+        self.e = self.t.boot(self.config)
+        if self.busy & set(self.DOCKER):
+            self.finish(self.busy & set(self.DOCKER))  # daemons can change only after a drain
+        self.t.assertTrue(self.call(live.enable, self.e, live.confirmation(self.e.cfg))["ready"], self.log)
+        self.approved, self.in_use, self.verified = self.config, set(self.enabled), set(self.enabled)
+        self.daemons |= self.enabled & set(self.DOCKER)  # a paused worker keeps the daemon approved earlier
+
+    def call(self, function, *args):
+        self.images = set()
+        evidence = probe(self.results)
+
+        def report(cfg, *rest, **kwargs):
+            self.images.add(cfg["runner"]["image"])
+            return evidence(cfg, *rest, **kwargs)
+        with patch.object(readiness, "report", side_effect=report), \
+                patch.object(readiness, "repository_checks", return_value=[PASS | {"scope": REPO}]):
+            return function(*args)
+
+    def passes(self, worker):
+        return self.results[worker] == "pass" and (worker in self.CLUSTER or worker in self.daemons)
+
+    def only_busy(self, worker):
+        return (worker in self.CLUSTER and worker in self.busy and worker in self.verified
+                and self.results[worker] in ("unknown", "raise"))
+
+    def finish(self, workers):
+        for worker in workers:
+            self.db.x("UPDATE runners SET state='gone' WHERE machine=?", (worker,))
+        self.busy = self.busy - set(workers)
+
+    def restart(self, crash=False):
+        self.e = self.t.boot(self.config)
+        if crash:
+            with patch.object(readiness, "report", side_effect=KeyboardInterrupt), self.t.assertRaises(KeyboardInterrupt):
+                live.startup(self.e)
+            self.e = self.t.boot(self.config)
+        in_use = self.in_use & self.enabled
+        blockers = {w for w in in_use if not self.passes(w) and not self.only_busy(w)}
+        decision = self.call(live.startup, self.e)
+        self.t.assertEqual(self.e.db.is_live(), not blockers, (self.log, live.blocking(decision)))
+        self.t.assertEqual(self.images, {self.approved}, self.log)
+        if not blockers:
+            self.joined({w for w in self.enabled if self.passes(w)})
+        elif all(self.results[w] in ("unknown", "raise") for w in blockers):
+            self.t.assertIsNotNone(self.e.live_retry, self.log)
+            for worker in blockers:
+                self.results[worker] = "pass"
+            self.t.assertTrue(self.call(live.retry, self.e, *self.e.live_retry), self.log)
+            self.t.assertTrue(self.e.db.is_live(), self.log)
+            self.joined({w for w in self.enabled if self.passes(w)})
+        else:
+            self.approve()
+
+    def joined(self, workers):
+        self.in_use, self.verified = set(workers), self.verified | set(workers)
+
+    def update(self):
+        waiting = live.runner_update(self.e)
+        self.t.assertEqual(waiting is not None, self.e.cfg["runner"]["image"] != self.config, self.log)
+        if waiting is None:
+            return
+        unusable = {w for w in self.enabled - self.in_use if w in self.DOCKER
+                    and (w not in self.daemons or self.results[w] == "daemon")}
+        rest = self.enabled - unusable
+        proven = {w for w in rest if self.passes(w)}
+        accepted = bool(proven) and all(self.passes(w) or self.only_busy(w) for w in rest)
+        self.t.assertEqual(self.call(live.approve_runner, self.e, waiting["confirmation"])["ready"], accepted, self.log)
+        if accepted:
+            self.approved = self.config
+            self.joined(proven)
+
+    def run(self, steps):
+        for _ in range(steps):
+            step = self.rng.choice(("restart", "restart", "crash", "probe", "probe", "job", "finish", "recheck", "pause",
+                                    "resume", "image", "update"))
+            worker = self.rng.choice(self.workers)
+            self.log.append((step, worker, dict(self.results), sorted(self.in_use), sorted(self.busy)))
+            if step in ("restart", "crash"):
+                self.restart(step == "crash")
+            elif step == "probe":
+                self.results[worker] = self.rng.choice(("pass", "fail", "unknown", "raise")
+                                                       + (("daemon",) if worker in self.DOCKER else ()))
+            elif step == "job" and worker in self.in_use & self.enabled - self.busy:
+                self.busy = self.busy | {worker}
+                self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES(?,?,?,'busy',0)",
+                          (f"cipool-{len(self.log)}", worker, REPO))
+                if worker in self.CLUSTER:
+                    self.results[worker] = "unknown"  # the job holds the pod quota
+            elif step == "finish":
+                self.finish({worker})
+            elif step == "recheck":
+                expected = {w for w in self.enabled - self.in_use if self.passes(w)}
+                self.t.assertEqual(set(self.call(live.recheck, self.e)), expected, self.log)
+                self.joined(self.in_use | expected)
+            elif step in ("pause", "resume") and (step == "resume" or self.enabled - {worker}):
+                self.enabled = self.enabled | {worker} if step == "resume" else self.enabled - {worker}
+                self.db.x("UPDATE machines SET enabled=? WHERE name=?", (int(step == "resume"), worker))
+            elif step == "image":
+                self.config = self.rng.choice((OLD, NEW))
+                self.restart()
+            elif step == "update":
+                self.update()
+            self.t.assertTrue(self.e.db.is_live(), self.log)
+            self.t.assertEqual({w for w in self.workers if live.placeable(self.e.db, w)}, self.in_use, self.log)
+            self.t.assertEqual(self.e.cfg["runner"]["image"], self.approved, self.log)
 
 
 if __name__ == "__main__":

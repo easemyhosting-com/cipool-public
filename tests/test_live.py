@@ -207,7 +207,8 @@ esac
         with patch.object(readiness, "report", side_effect=RuntimeError("private error")):
             decision = live.enable(self.e, PHRASE)
         self.assertEqual(rows(decision)["readiness"], "unknown")
-        self.assertIn("cipool readiness --configured", decision["checks"][-1]["reason"])
+        self.assertIn("cipool readiness --configured",
+                      next(c["reason"] for c in decision["checks"] if c["check"] == "readiness"))
         self.assertNotIn("private error", json.dumps(decision))
         self.assertFalse(self.db.is_live())
         self.assertEqual(rows(live.report(self.cfg, Mock(side_effect=sqlite3.OperationalError))), {"readiness": "unknown"})

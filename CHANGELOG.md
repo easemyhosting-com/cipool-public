@@ -9,7 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - A controller that is restarted again while its startup checks run no longer forgets that it was live. Before, the second start came up in dry run without an alert and needed the approval phrase again.
-- A worker that was already held out of placement no longer stops the others from returning to live mode at the next restart.
+- A worker that was already held out of placement no longer stops the controller from returning to live mode at the next restart, however many restarts follow each other.
+- `cipool readiness --configured` checks the approved `[runner]` settings while different ones wait for approval, so it explains why a worker is held out.
 - A `spawn-failed` alert that names a repository now clears when a runner for that repository starts. It is raised when GitHub fails the repository or registration check, but only the worker's alert was cleared, so one HTTP 500 stayed open forever and hid later ones.
 - One job that GitHub still lists as `in_progress` after its run completed no longer stops an account's usage ledger. Such a job already has a conclusion and an end time, but the collector took it for a re-run in progress, dropped the scan and hit the same job again on the next one, so the account never recorded a completed scan. A job with both is now counted as finished, in the ledger and in the queue, where it would have stayed listed as running.
 - The usage ledger no longer fetches the same finished runs on every scan when their runner labels are unknown to CIPool, for example another tool's scale-set name. On an account with many such runs this used up the shared request limit, so scans took several cycles and the `ledger-sync-slow` alert kept returning. Their stored labels are now checked again locally whenever the rules or `fleet_labels` change.
