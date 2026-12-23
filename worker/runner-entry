@@ -3,10 +3,15 @@
 # Compose restarts the container after each job; its root is read-only and its tmpfs mounts start empty.
 set -u
 # The agent starts last, and only takes a connection while no other runner has one.
-until { exec 3<>/dev/tcp/agent/8701; } 2>/dev/null; do sleep 2; done
+# It closes a connection it does not want, so ask again until a job arrives.
+while :; do
+    until { exec 3<>/dev/tcp/agent/8701; } 2>/dev/null; do sleep 2; done
+    IFS= read -r jit <&3 && break
+    exec 3>&-
+    sleep 1
+done
 # A silent descriptor to wait on without starting `sleep`.
 exec 4<> <(:)
-IFS= read -r jit <&3 || exit 0
 # Descriptor 3 stays out of the job. The config goes in on stdin. Only the last line of its output, the usage line, goes
 # back. (3>&- comes after it: that process needs 3.)
 /usr/local/bin/cipool-runner < <(printf '%s\n' "$jit") > >(tail -n 1 | head -c 600 >&3) 3>&- 4>&- &

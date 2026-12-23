@@ -88,7 +88,8 @@ Without the dashboard, use `cipool outbound invite NAME --repo OWNER/REPO`, `pen
 
 Run `./cipool-worker`, open the page it shows, compare the words, approve, and type the new code. The session lasts
 `session_hours`. A short network failure does not need a new code; a restart does. When the time is up no new job starts, and a running
-one gets up to one more hour before both sides end it. Press Ctrl-C to stop at once, which ends a running job.
+one gets up to one more hour before both sides end it. Press Ctrl-C to stop at once, which ends a running job. If you
+stop during a job and start again, the worker gets its next job after about 15 minutes, once the controller is sure the first one is over.
 
 **Revoke connection** on the Workers page stops new jobs and new sessions at once and tells the worker to end its job, which it does
 within about 25 seconds when it is connected. A worker that does not obey loses its slot after 15 minutes. What a computer you no
@@ -105,6 +106,9 @@ longer trust does with a job it already has cannot be undone, so also cancel tha
 | The Docker socket, any folder of the computer, the worker's key | No |
 
 The other way round, programs on the computer cannot ask the agent for a job: it listens only on the network it shares with the runner.
+
+The gateway also checks that a job's TLS handshake names the site it asked for, because one CDN address serves many sites. It cannot see
+inside the encrypted connection, so an allowed CDN that routes by what is inside could still pass a request on.
 
 Tools that ignore the `HTTPS_PROXY` setting cannot connect at all. There is no `docker build`, `services:` or `container:`, as on
 every CIPool worker.

@@ -40,18 +40,14 @@ export function OutboundRequests({ requests, connectId, action }: {
   if (!requests.length && !issued.length && !connectMissing) return null;
 
   async function approve(r: OutboundRequest) {
-    const received: { code?: string } = {};
-    const ok = await action.run(`outbound-approve:${r.id}`, `Approved ${r.name}. Type the code into the worker.`, async () => {
+    // Shown as soon as it arrives: the controller gives a code only once, so nothing after this may lose it.
+    await action.run(`outbound-approve:${r.id}`, `Approved ${r.name}. Type the code into the worker.`, async () => {
       const result = await api.outboundApprove(r.id);
-      received.code = result.code;
+      setHandled((current) => [...current, r.id]);
+      setIssued((current) => [...current.filter((i) => i.id !== r.id), { id: r.id, name: r.name, code: result.code }]);
+      setFocusId(r.id);
       return result;
     });
-    if (ok && received.code) {
-      const code = received.code;
-      setHandled((current) => [...current, r.id]);
-      setIssued((current) => [...current.filter((i) => i.id !== r.id), { id: r.id, name: r.name, code }]);
-      setFocusId(r.id);
-    }
   }
 
   async function decline(r: OutboundRequest) {
