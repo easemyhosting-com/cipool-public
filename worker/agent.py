@@ -215,7 +215,8 @@ def connect(url, path=STATE, ask=input, say=print):
         op, message = "join", {"invite": invite, "proof": proof, "key": key.public, "start": start}
     else:
         if state["url"] != url:
-            raise SystemExit(f"This worker belongs to {state['url']}. Remove its volume to connect it to another one.")
+            raise SystemExit(f"This worker belongs to {state['url']}. To connect it to another one, run "
+                             "`docker volume rm cipool-worker_state` first.")
         key, public = wire.SigningKey(wire.unb64(state["key"], 32)), state["controller"]
         controller = Controller(url, public)
         op, message = "hello", {"key": key.public, "start": start}
@@ -223,7 +224,8 @@ def connect(url, path=STATE, ask=input, say=print):
         answer = controller.call(key, op, message)
     except NoAnswer:
         raise SystemExit("No valid answer from the controller. Check this computer's connection and clock first. "
-                         "Otherwise the link has expired or been used, or this worker was revoked.") from None
+                         "Otherwise the link has expired or been used, or this worker was revoked: then remove it on the "
+                         "dashboard, run `docker volume rm cipool-worker_state` here, and connect it with a new link.") from None
     say(f"\nOpen this page and sign in:\n  {answer['approve']}\n\nApprove only if it shows these words:\n  "
         f"{wire.check_words(public, key.public, session_key.public, answer['request'])}\n")
     while True:

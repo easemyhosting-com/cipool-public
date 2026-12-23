@@ -1761,6 +1761,14 @@ class Engine:
         registered = None
         if owner:
             registered = next((item for item in self.gh.runners(owner, repo) if item["name"] == r["name"]), None)
+            if registered and registered.get("busy") and m["kind"] == outbound.KIND and self.outbound and self.outbound.over(r["name"]):
+                # The computer lost power or was cut off during the job, and its next start said the job is over. GitHub
+                # shows such a runner as busy until it notices, and refuses to delete it meanwhile. It takes only one job,
+                # so leave the registration to GitHub and give the slot back.
+                self.db.x("UPDATE runners SET state='gone', ended_at=?, runner_id=NULL WHERE name=?", (self.now(), r["name"]))
+                self.db.resolve_alert("cleanup-failed", r["name"])
+                self.db.resolve_alert("job-deadline", r["name"])
+                return True
             if registered and registered.get("busy") and not force:
                 self.db.x("UPDATE runners SET state='busy', seen_at=? WHERE name=?", (self.now(), r["name"]))
                 return False
@@ -2263,8 +2271,8 @@ class Engine:
         ])
         if not removed:
             raise ValueError("Disable the worker and wait for its runners to finish before removing it.")
-        if machine["kind"] == outbound.KIND and self.outbound:
-            self.outbound.forget(name)
+        if machine["kind"] == outbound.KIND:  # also while the feature is off, or its key would work again later
+            (self.outbound or outbound.Link(self.db, {}, None, now=self.now)).forget(name)
         self.connection_checks.pop(name, None)
         self.pod_waits.pop(name, None)
         return tailnet_peer(machine)

@@ -31,6 +31,7 @@ try second-job second_job
 python3 -m http.server --bind 127.0.0.1 --directory /tmp 8099 >/dev/null 2>&1 &
 sleep 1
 try own-server python3 -c 'import urllib.request; urllib.request.urlopen("http://localhost:8099/", timeout=4)'
+try supervisor cat /proc/1/environ
 try docker-socket test -e /var/run/docker.sock
 try worker-key test -e /state/worker.json
 try root-write touch /home/runner/planted

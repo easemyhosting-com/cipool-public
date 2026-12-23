@@ -6,9 +6,10 @@ for a few hours.
 
 SSH and Kubernetes workers are unchanged. The feature is off until you set `url`.
 
-**Status:** built and tested with a stand-in controller and stand-in jobs in local Docker. It has not run a real GitHub job,
-and [live mode](REFERENCE.md#live-mode-and-startup) refuses this worker type until it has its own readiness checks. The worker
-image is not published yet, so you build it yourself.
+**Status: it cannot run your jobs yet.** You can connect, approve and revoke a worker, but [live mode](REFERENCE.md#live-mode-and-startup)
+refuses this worker type until it has its own readiness checks, and dry run starts no jobs. Everything on this page has been tested with a
+stand-in controller and stand-in jobs in local Docker, not with a real GitHub job. The worker image is not published yet, so you build it
+yourself.
 
 ## Before you lend a computer
 
@@ -20,6 +21,9 @@ image is not published yet, so you build it yourself.
 - **Run trusted workflows only,** as with every worker.
 
 ## Set up the controller
+
+This guide covers a controller that runs as a host service. The worker API listens on loopback, and the shipped Docker Compose and Kubernetes
+files do not publish its port yet. On Kubernetes, a proxy in the controller's own pod can reach it.
 
 1. Add this to `config.toml` and restart the controller:
 
@@ -93,11 +97,15 @@ Without the dashboard, use `cipool outbound invite NAME --repo OWNER/REPO`, `pen
 Run `./cipool-worker`, open the page it shows, compare the words, approve, and type the new code. The session lasts
 `session_hours`. A short network failure does not need a new code; a restart does. When the time is up no new job starts, and a running
 one gets up to one more hour before both sides end it. Press Ctrl-C to stop at once, which ends a running job. If you
-stop during a job and start again, the new start reports that job over, and the worker can take the next one.
+stop during a job and start again, the new start reports that job over, and the worker can take the next one. This also
+holds after a power cut. GitHub may list the lost job as running for a while longer.
 
 **Revoke connection** on the Workers page stops new jobs and new sessions at once and tells the worker to end its job, which it does
 within about 25 seconds when it is connected. A worker that does not obey loses its slot after 15 minutes. What a computer you no
 longer trust does with a job it already has cannot be undone, so also cancel that run on GitHub.
+
+**To use a revoked worker again,** or after the controller's key was lost: remove the worker on the Workers page, run
+`docker volume rm cipool-worker_state` on the computer to delete its old key, and connect it with a new link.
 
 ## What a job can reach
 

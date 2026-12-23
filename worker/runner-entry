@@ -1,4 +1,5 @@
-#!/bin/bash
+#!/usr/local/bin/cipool-supervisor-sh
+# shellcheck shell=bash
 # The outbound worker's runner container: one job per container life, received from the agent over one held connection.
 # Compose restarts the container after each job; its root is read-only and its tmpfs mounts start empty.
 set -u
@@ -19,7 +20,7 @@ exec 5< <(printf '%s\n' "$jit") 6> >(tail -n 1 | head -c 600 >&3)
 job=$!
 exec 5<&- 6>&-
 unset jit
-# This script is PID 1, which a job in the container cannot signal, so it watches for the stop itself: a line from the
+# This script is PID 1, which a job in the container can neither signal nor trace (worker/Dockerfile), so it watches for the stop itself: a line from the
 # agent, or the end of the connection. It starts no process here, so a job that uses up the process limit cannot block
 # it either. When it exits, the kernel ends everything left in the container.
 left=

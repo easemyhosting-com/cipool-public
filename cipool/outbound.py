@@ -289,6 +289,10 @@ class Link:
             WHERE m.kind=? AND m.online=0 AND r.state IN ('starting','idle','busy') AND NOT EXISTS (
                 SELECT 1 FROM outbound_leases l WHERE l.runner=r.name AND l.state IN {ACTIVE})""", (KIND,))]
 
+    def over(self, runner):
+        """True when the worker itself confirmed that this runner's job ended, or the lease was given up."""
+        return self.db.one("SELECT 1 FROM outbound_leases WHERE runner=? AND state='ended'", (runner,)) is not None
+
     def runners(self, name):
         return {r["runner"] for r in
                 self.db.q(f"SELECT runner FROM outbound_leases WHERE name=? AND state IN {ACTIVE}", (name,))}

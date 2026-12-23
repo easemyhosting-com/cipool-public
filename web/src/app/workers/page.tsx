@@ -316,7 +316,7 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
       {outbound && known && revoking ? (
         <div role="group" aria-label={`Confirm revoking ${m.name}`} className="flex flex-wrap items-center gap-2 rounded-lg bg-warn-wash px-3 py-2 text-[13px] text-warn">
           <p className="basis-full">
-            This ends {m.name}&apos;s current job and disconnects it. It must be connected again with a new link from this page.
+            This ends {m.name}&apos;s current job and disconnects it. To use it again, remove it here, delete its key on that computer, and connect it with a new link.
           </p>
           <Button size="sm" disabled={busy} onClick={() => void revoke()}>Revoke connection</Button>
           <Button size="sm" autoFocus disabled={busy} onClick={() => setRevoking(false)}>Keep</Button>
