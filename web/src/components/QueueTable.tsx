@@ -2,7 +2,7 @@
 import { ChevronRight } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
 import { githubUrl, pullRequestUrl } from "@/lib/operations";
-import { age, waitReason } from "@/lib/overview";
+import { age, queuedPoolJobs, waitReason } from "@/lib/overview";
 import {
   duration, findRule, groupJobs, groupSpeed, LEVEL_NAMES, placementLabel, progress, timesFor, usualSeconds,
   type JobTimes, type QueueGroup, type RuleTarget,
@@ -126,9 +126,9 @@ function WaitingRow({ p, level, rule, title, name, times, speed, oldest, own, in
   times?: JobTimes;
   speed: ReactNode;
   oldest: number;
-  own: { prioritized: boolean; placement: Pick<Placement, "machine" | "mode"> | null };
+  own: { prioritized: boolean; placement: Placement | null };
   inheritedBoost: RuleScope | "";
-  inheritedPlacement: Pick<Placement, "machine" | "mode"> | null;
+  inheritedPlacement: Placement | null;
   note?: ReactNode;
   controls: boolean;
   action: string;
@@ -165,7 +165,7 @@ function WaitingRow({ p, level, rule, title, name, times, speed, oldest, own, in
         </span>
       </div>
       {choosing && rule && controls ? (
-        <WorkerChoice id={panel} title={title} own={own.placement} state={p.state} times={times} disabled={p.busy}
+        <WorkerChoice id={panel} title={title} own={own.placement} inherited={inheritedPlacement} state={p.state} times={times} disabled={p.busy}
           onChoose={(choice) => p.onRule(rule, title, choice)} />
       ) : null}
     </>
@@ -173,14 +173,15 @@ function WaitingRow({ p, level, rule, title, name, times, speed, oldest, own, in
 }
 
 function WaitingGroup({ p, group, boost, placement }: {
-  p: WaitingProps; group: QueueGroup; boost: RuleScope | ""; placement: Pick<Placement, "machine" | "mode"> | null;
+  p: WaitingProps; group: QueueGroup; boost: RuleScope | ""; placement: Placement | null;
 }) {
   const open = p.isOpen(group);
   const saved = findRule(p.state.queue_rules, group.rule);
-  const ownPlacement = saved?.machine && saved.machine_mode ? { machine: saved.machine, mode: saved.machine_mode } : null;
+  const ownPlacement = saved?.machine && saved.machine_mode ? { machine: saved.machine, mode: saved.machine_mode, scope: saved.scope } : null;
   const nextBoost = saved?.prioritized ? group.rule!.scope : boost;
   const title = group.rule?.scope === "repo" ? String(group.rule.target) : group.level === 2 ? `${group.jobs[0]!.repo} ${group.name}` : group.name;
-  const exact = group.jobs.every((j) => j.exact);
+  // Every waiting job counts, also those a search hides.
+  const exact = queuedPoolJobs(p.state).every((j) => j.exact || j.repo !== group.jobs[0]!.repo);
   return (
     <>
       <WaitingRow p={p} level={group.level} rule={group.rule} title={title} action={title}

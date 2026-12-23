@@ -120,6 +120,27 @@ describe("Queue page", () => {
     expect(posts[1]).toMatchObject({ body: { scope: "job", target: 1000, mode: "any" } });
   });
 
+  it("shows an inherited worker choice and keeps the saved mode when a change is refused", async () => {
+    setQueue((jobs) => jobs.map((j) => (j.id === 1000 ? { ...j, placement: { machine: "ci-host", mode: "only", scope: "repo" } } : j)));
+    render(<QueuePage />);
+    const waiting = await waitingTable();
+    await userEvent.click(within(waiting).getByRole("button", { name: /Release \(job 1000\): Only ci-host/ }));
+    const picker = within(waiting).getByRole("group", { name: "Worker for Release" });
+    expect(within(picker).getByRole("button", { name: "Inherit" })).toHaveAttribute("aria-pressed", "true");
+    expect(picker).toHaveTextContent("Follows the repository: only ci-host.");
+    routes["/api/v1/queue-rule"] = { status: 409, body: { error: "Choose a registered worker." } };
+    await userEvent.click(within(picker).getByRole("button", { name: /^build-node/ }));
+    expect(await screen.findByText("Not saved: Choose a registered worker.")).toBeInTheDocument();
+    expect(within(picker).getByRole("button", { name: "Inherit" })).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("does not call a repository exact because a search hides its other jobs", async () => {
+    setQueue(([first, second]) => [{ ...first, exact: true }, { ...second, repo: first!.repo, job_name: "Other" }]);
+    render(<QueuePage />);
+    await userEvent.type(await screen.findByRole("searchbox"), "release");
+    expect(rowOf(await waitingTable(), /^api/)).toHaveTextContent("1 job · Best effort");
+  });
+
   it("lists saved choices so they can be undone while nothing is queued", async () => {
     setQueue(() => [], { queue_rules: [{ scope: "branch", target: "alice/api", branch: "fix", prioritized: 1, machine: "ci-host", machine_mode: "prefer" }] });
     render(<QueuePage />);

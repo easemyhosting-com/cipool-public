@@ -145,7 +145,7 @@ def _job_source(j):
 
 def _queue_target(a):
     """(scope, target, branch) from a job ID, --profile, or --repo with an optional --branch."""
-    if sum(x is not None for x in (a.id, a.profile, a.repo)) != 1 or (a.branch and not a.repo):
+    if sum(x is not None for x in (a.id, a.profile, a.repo)) != 1 or (a.branch is not None and not (a.repo and a.branch)):
         sys.exit("give one job ID, --profile, or --repo with an optional --branch")
     if a.id is not None:
         return "job", a.id, ""
@@ -174,7 +174,7 @@ def cmd_place(e, a):
         e.set_queue_rule(scope, target, branch, mode=mode, machine=a.prefer or a.only)
     except ValueError as error:
         sys.exit(str(error))
-    print("any compatible worker" if a.any else f"{mode} {a.prefer or a.only}")
+    print("worker choice undone" if a.any else f"{mode} {a.prefer or a.only}")
 
 
 def cmd_confirm_hosted(e, a):

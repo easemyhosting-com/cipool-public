@@ -7,7 +7,7 @@ it as a container on a machine with a free slot. Priority decides whose job gets
 free slot. Runners connect outbound to GitHub; there is no webhook and no public endpoint.
 """
 import contextlib, json, os, queue, re, secrets, sqlite3, sys, threading, time, traceback, urllib.request
-from collections import deque
+from collections import Counter, deque
 
 from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
@@ -1077,23 +1077,30 @@ class Engine:
         return self._choose_machine(machines, labels, repo)
 
     @staticmethod
-    def _covering_runner(job, runners, reserved_labels, reserved_machines):
-        """The starting or idle runner that can take this job, or None when it still needs one.
+    def _cover(demand, runners_by_repo):
+        """{job ID: the starting or idle runner that can take it}. Jobs left out still need a runner.
 
-        A runner started for another waiting job's own label is left to that job. So is a runner on a worker that a
-        waiting job insists on, unless nothing else fits. A job that insists on a worker is covered only there. One
-        with its own label is covered by its runner wherever that is, because GitHub gives it to no other job."""
-        usable = []
-        for runner in runners:
-            labels = set(json.loads(runner["labels"] or "[]"))
-            if job["label_set"] <= labels and (job["exact"] or not labels & reserved_labels):
-                usable.append(runner)
-        choice = job["placement"]
-        if choice and not job["exact"]:
-            there = [r for r in usable if r["machine"] == choice["machine"]]
-            if there or choice["mode"] == "only":
-                return there[0] if there else None
-        return min(usable, key=lambda r: r["machine"] in reserved_machines, default=None)
+        Jobs that insist on a worker choose first and only among its runners, so no other job counts on those. A runner
+        started for another waiting job's own label is left to that job. A job with its own label is covered by its
+        runner wherever that is, because GitHub gives it to no other job."""
+        reserved = {j["exact"] for j in demand if j["exact"]}
+        covered = {}
+
+        def insists(job):
+            return bool(job["placement"]) and job["placement"]["mode"] == "only" and not job["exact"]
+
+        for job in sorted(demand, key=lambda j: not insists(j)):  # stable: dispatch order within each half
+            runners, choice = runners_by_repo.get(job["repo"], []), job["placement"]
+            usable = []
+            for runner in runners:
+                labels = set(json.loads(runner["labels"] or "[]"))
+                if (job["label_set"] <= labels and (job["exact"] or not labels & reserved)
+                        and (not insists(job) or runner["machine"] == choice["machine"])):
+                    usable.append(runner)
+            if usable:
+                covered[job["id"]] = min(usable, key=lambda r: bool(choice) and r["machine"] != choice["machine"])
+                runners.remove(covered[job["id"]])
+        return covered
 
     def _choose_machine(self, machines, labels, repo):
         compatible = [m for m in machines if labels <= m["labels"]]
@@ -1168,18 +1175,11 @@ class Engine:
             "SELECT repo, COUNT(*) c FROM runners WHERE state!='gone' GROUP BY repo")}
         plan = []
         demand = self.demand()
-        reserved_labels = {j["exact"] for j in demand if j["exact"]}
-        reserved_machines = {}
-        for j in demand:
-            if j["placement"] and j["placement"]["mode"] == "only" and not j["exact"]:
-                reserved_machines.setdefault(j["repo"], set()).add(j["placement"]["machine"])
+        covering = self._cover(demand, covered)
         for j in fair_order(demand, active_by_repo):
             repo = j["repo"]
             item = {"job_id": j["id"], "repo": repo, "job": j["job_name"], "priority": j["priority"], "action": "", "machine": "", "reason": ""}
-            matches = covered.get(repo, [])
-            match = self._covering_runner(j, matches, reserved_labels, reserved_machines.get(repo, set()))
-            if match:
-                matches.remove(match)
+            if j["id"] in covering:
                 item.update(action="covered", reason="a runner for this repo is already starting, stopping, or idle")
             elif j["max_slots"] and active_by_repo.get(repo, 0) >= j["max_slots"]:
                 item.update(action="wait", reason=f"repo cap of {j['max_slots']} slots reached")
@@ -2223,9 +2223,6 @@ class Engine:
             (f"DELETE FROM machine_heartbeats WHERE machine=? AND {gone}", (name, name)),
             (f"""UPDATE alerts SET resolved_at=? WHERE key=? AND resolved_at IS NULL
                  AND kind IN ({",".join("?" * len(kinds))}) AND {gone}""", (self.now(), name, *kinds, name)),
-            # Jobs told to use only this worker would otherwise wait for it forever.
-            (f"UPDATE queue_rules SET machine='',machine_mode='' WHERE machine=? AND {gone}", (name, name)),
-            ("DELETE FROM queue_rules WHERE prioritized=0 AND machine=''", ()),
         ])
         if not removed:
             raise ValueError("Disable the worker and wait for its runners to finish before removing it.")
@@ -2314,13 +2311,17 @@ class Engine:
         # Collection continues during drain while a runner is tracked. Keep records outside
         # that scope for reconciliation without presenting their last status as current.
         monitored = {repo["full_name"] for repo in self._collection_repos()}
+        # Two calls of one reusable workflow in a run ask for the same label, so GitHub can swap their runners.
+        own_labels = Counter()
+        for job in jobs:
+            job["exact"] = queue_rules.exact_label(json.loads(job["labels"] or "[]"), job.pop("run_id"))
+            own_labels[job["repo"], job["exact"]] += job["status"] == "queued"
         queue, unmonitored = [], []
         for job in jobs:
             in_scope = job["repo"] in monitored
             (queue if in_scope else unmonitored).append(job)
-            labels = set(json.loads(job["labels"] or "[]"))
-            job["pool"] = fleet <= labels
-            job["exact"] = queue_rules.exact_label(labels, job.pop("run_id")) is not None
+            job["pool"] = fleet <= set(json.loads(job["labels"] or "[]"))
+            job["exact"] = job["exact"] is not None and own_labels[job["repo"], job["exact"]] <= 1
             job["can_prioritize"] = in_scope and job["id"] in demand
         # Preserve the dispatcher's fair-share ordering within each priority tier.
         # A boost or undo takes effect in the display even before the next dispatch.

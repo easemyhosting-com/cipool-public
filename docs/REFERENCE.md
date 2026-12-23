@@ -673,6 +673,8 @@ job of a repository has one.
   to one, restore the standard contract.
 - Change every pooled job in the repository. A job without its own label can still take a runner reserved for another;
   CIPool then starts a new runner for that job.
+- Jobs of a reusable workflow that one run calls more than once share a label, so GitHub can swap their runners. Queue then
+  shows **Best effort** while they wait together.
 - A reserved runner whose job was cancelled is removed after `idle_timeout_s` unless another waiting job fits it.
 - Hosted routing does not change: without a pool value in `CI_RUNNER`, the job uses the hosted fallback.
 

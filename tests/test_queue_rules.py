@@ -118,6 +118,27 @@ class QueueRules(unittest.TestCase):
             self.assertEqual({p["action"] for p in self.dispatch().values()}, {"covered"})
         self.assertEqual(self.db.one("SELECT COUNT(*) n FROM runners")["n"], 2)
 
+    def test_a_preferring_job_does_not_claim_the_runner_another_job_insists_on(self):
+        self.db.x("UPDATE machines SET slots=4")
+        self.queue(1)
+        self.order()
+        self.rule("job", 1, mode="only", machine="small")
+        self.assertEqual(self.dispatch()[1]["machine"], "small")
+        self.queue(2, branch="feature")
+        self.e.collect()
+        self.assertIsNone(self.e.prioritize(2, True))
+        self.rule("branch", "alice/app", "feature", mode="prefer", machine="small")
+        plan = self.dispatch()
+        self.assertEqual((plan[1]["action"], plan[2]["action"]), ("covered", "spawn"))
+        self.assertEqual({p["action"] for p in self.dispatch().values()}, {"covered"})
+        self.assertEqual(self.db.one("SELECT COUNT(*) n FROM runners")["n"], 2)
+
+    def test_a_pruned_worker_drops_its_choices(self):
+        self.rule("repo", "alice/app", mode="only", machine="small")
+        self.db.x("DELETE FROM machines WHERE name='small'")
+        self.queue(1)
+        self.assertEqual(self.dispatch()[1]["machine"], "big")
+
     def test_removing_a_worker_drops_its_choices_and_keeps_priorities(self):
         self.rule("repo", "alice/app", mode="only", machine="small")
         self.rule("owner", "bob", mode="only", machine="small")
@@ -213,6 +234,12 @@ class ExactRunners(QueueRules):
         self.e.collect()
         self.assertEqual({j["id"]: j["exact"] for j in self.e.snapshot()["queue"]}, {1: True, 2: False})
 
+    def test_a_label_two_waiting_jobs_share_is_not_exact(self):
+        self.queue(1)
+        self.g.jobs_[1].append({**self.g.jobs_[1][0], "id": 2})
+        self.e.collect()
+        self.assertEqual({j["id"]: j["exact"] for j in self.e.snapshot()["queue"]}, {1: False, 2: False})
+
 
 class ExactContract(unittest.TestCase):
     WORKFLOW = """on: push
@@ -247,6 +274,15 @@ jobs:
         self.assertIn("""|| '"ubuntu-24.04"')""", lines[12])
         self.assertEqual([r["kind"] for r in maint.lint(text)], ["routed", "other", "routed"])
         self.assertEqual(maint.patch(text, exact=True)[1], [], "idempotent")
+
+    def test_patch_never_uses_another_jobs_id(self):
+        for key, job in (('"test":', "test"), ("'test':", "test"), ("test :", "test"), ("? test", None), ("bad id:", None)):
+            with self.subTest(key=key):
+                text = f"jobs:\n  build:\n    runs-on: ubuntu-latest\n  {key}\n    needs:\n    - build\n    runs-on: ubuntu-latest\n"
+                patched, changed = maint.patch(text, exact=True)
+                self.assertEqual(changed, [3, 7] if job else [3])
+                if job:
+                    self.assertIn("cipool-job-{1}-test-{2}", patched.splitlines()[6])
 
     def test_patch_upgrades_the_standard_contract(self):
         standard, _ = maint.patch(self.WORKFLOW)

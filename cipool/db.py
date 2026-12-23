@@ -59,6 +59,11 @@ CREATE TABLE IF NOT EXISTS queue_rules(
   scope TEXT NOT NULL, target TEXT NOT NULL, branch TEXT NOT NULL DEFAULT '',
   prioritized INTEGER NOT NULL DEFAULT 0, machine TEXT NOT NULL DEFAULT '', machine_mode TEXT NOT NULL DEFAULT '',
   updated_at REAL NOT NULL, PRIMARY KEY(scope, target, branch));
+-- However a worker leaves (removed, or pruned with its tailnet peer), jobs told to use only it must not wait forever.
+CREATE TRIGGER IF NOT EXISTS queue_rules_worker_gone AFTER DELETE ON machines BEGIN
+  UPDATE queue_rules SET machine='', machine_mode='' WHERE machine=OLD.name;
+  DELETE FROM queue_rules WHERE prioritized=0 AND machine='';
+END;
 CREATE TABLE IF NOT EXISTS runners(
   name TEXT PRIMARY KEY, machine TEXT, repo TEXT, runner_id INTEGER, state TEXT,
   spawned_at REAL, seen_at REAL, ended_at REAL, labels TEXT, job_started_at REAL, deadline_at REAL);
