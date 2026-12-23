@@ -64,7 +64,8 @@ def maintain(db, cfg, run, apply=False, machine=None):
 RUNS_ON = re.compile(r"^(\s*runs-on:\s*)(.*?)\s*$")
 
 
-KEY = re.compile(r"^( *)([A-Za-z_][A-Za-z0-9_-]*):(?:\s|$)")
+KEY = re.compile(r"""^( *)(["']?)([^\s"':#-][^"':#]*?)\2 *:(?:\s|$)""")
+JOB_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
 STANDARD = re.compile(re.escape(CONTRACT).replace("%s", '"(ubuntu-[a-z0-9.]+)"'))
 
 
@@ -98,8 +99,9 @@ def patch(text, exact=False):
     parents = []  # (indent, key) of the mappings around the current line
     for i, line in enumerate(text.splitlines(), 1):
         key = KEY.match(line)
-        if key:
-            indent = len(key.group(1))
+        if line.strip() and not line.lstrip().startswith("#"):
+            # Any other line at a mapping's indent also ends it, so its key is never taken for a later job's.
+            indent = len(line) - len(line.lstrip())
             parents = [p for p in parents if p[0] < indent]
         kind = classify(line)
         m = RUNS_ON.match(line)
@@ -111,14 +113,14 @@ def patch(text, exact=False):
             runner = standard and standard.group(1)
         if runner and exact:
             job = parents[1][1] if len(parents) == 2 and parents[0] == (0, "jobs") else None
-            if job:
+            if job and JOB_ID.fullmatch(job):
                 line = m.group(1) + EXACT_CONTRACT % (job, json.dumps(runner))
                 changed.append(i)
         elif runner:
             line = m.group(1) + CONTRACT % json.dumps(runner)
             changed.append(i)
         if key:
-            parents.append((indent, key.group(2)))
+            parents.append((indent, key.group(3)))
         out.append(line)
     return "\n".join(out) + ("\n" if text.endswith("\n") else ""), changed
 

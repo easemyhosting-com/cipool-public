@@ -89,7 +89,7 @@ export default function QueuePage() {
     }
     const done = "prioritized" in change
       ? change.prioritized ? `${name} goes first until you undo it.` : "Priority restored."
-      : change.mode === "any" ? `${name} can use any worker.`
+      : change.mode === "any" ? `${name} no longer has its own worker choice.`
         : change.mode === "only" ? `${name} waits for ${change.machine}.` : `${name} uses ${change.machine} first.`;
     void action.run(key, done, () => api.setQueueRule(rule, change));
   }

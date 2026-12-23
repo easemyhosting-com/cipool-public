@@ -403,7 +403,8 @@ class ChangeCommandTests(CLITestCase):
             with self.subTest(argv=argv):
                 self.assertEqual(self.run_cli(*argv)[0], 0)
                 self.assertEqual(self.engines[-1].set_queue_rule.mock_calls, [call])
-        for argv in (("prioritize",), ("prioritize", "1", "--profile", "acct-one"), ("prioritize", "--profile", "x", "--branch", "b")):
+        for argv in (("prioritize",), ("prioritize", "1", "--profile", "acct-one"), ("prioritize", "--profile", "x", "--branch", "b"),
+                     ("prioritize", "--repo", "acct-one/app", "--branch", "")):
             with self.subTest(argv=argv):
                 self.assertNotEqual(self.run_cli(*argv)[0], 0)
 

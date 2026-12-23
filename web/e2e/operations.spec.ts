@@ -123,7 +123,7 @@ test.describe("Queue (P6)", () => {
     await expect(waiting.getByRole("button", { name: /^Worker for alice\/web .*\(job \d+\): Only build-node$/ }).first()).toBeVisible();
     await page.getByText("Saved choices (1)").click();
     await page.getByRole("button", { name: "Undo saved worker build-node for alice/web" }).click();
-    await reported(page, "alice/web can use any worker.");
+    await reported(page, "alice/web no longer has its own worker choice.");
     await expect(page.getByText(/^Saved choices/)).toHaveCount(0);
   });
 
