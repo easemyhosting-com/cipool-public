@@ -308,7 +308,7 @@ sequenceDiagram
   - per-worker allow-lists limit which accounts or repositories a worker runs, checked at placement, at
     reservation and after runner registration;
   - worker extra labels are limited to a safe set and cannot claim cipool's own or GitHub-hosted labels.
-- **Kubernetes namespace (opt-in, tested on a throwaway local cluster):** the controller's kubeconfig or service account can create,
+- **Kubernetes namespace (opt-in, in live use on real clusters, [evidence](ROADMAP.md#current-state-2026-12-23)):** the controller's kubeconfig or service account can create,
   get, list, watch and delete pods and attach to them in one runner namespace, and nothing else (the Role in
   `deploy/kubernetes-worker/`; it cannot read pod logs). Anyone else who can attach to or
   exec into pods there can read a runner's JIT config and job output, so the namespace must be dedicated to
@@ -319,19 +319,19 @@ sequenceDiagram
   bootstrap; the `cipool` login gets its own daemon and no `docker` group). The first Linux Docker profile's
   [CLI readiness report](REFERENCE.md#readiness-report) requires a fresh daemon check through the selected
   worker login and local Unix socket.
-- **Opt-in runner hardening, checked locally only:** `[runner] read_only_root` makes the runner's root filesystem
+- **Opt-in runner hardening, read-only root in use for real jobs ([evidence](ROADMAP.md#first-amd64-worker-2026-12-23)):** `[runner] read_only_root` makes the runner's root filesystem
   read-only (pods get `readOnlyRootFilesystem`), with writes limited to size-capped tmpfs or `emptyDir` mounts.
   `[runner] network` attaches Docker runners to a network the operator created. The egress limit itself is the
   operator's firewall (an example is in [DOCKER.md](DOCKER.md#egress-attach-runners-to-your-own-network)) or,
   on Kubernetes, the opt-in NetworkPolicy component in `deploy/kubernetes-worker/components/egress`. CIPool
   creates neither the firewall rules nor the network. Off by default; runners can then reach any address the
   worker can. The [opt-in CLI egress probe](REFERENCE.md#worker-egress-probe) checks selected destinations
-  from a temporary container in the existing Docker worker boundary. It has simulated coverage.
-- **Built and published from CI, not yet verified on a real worker:** a cipool-built runner image with buildx
-  provenance and an SBOM. The GitHub artifact attestation step fails on a user-owned private repository, so the
-  provenance is unsigned.
-- **Built in CI, not yet pulled on a real host:** the controller image (`ghcr.io/<owner>/<repository>`), with the same
-  provenance, SBOM and unsigned-attestation limits as the runner image.
+  from a temporary container in the existing Docker worker boundary. It has passed on real rootless workers. The
+  example firewall rules are not verified as written.
+- **Built and published from CI, in live use:** the runner image and the controller image
+  (`ghcr.io/<owner>/<repository>`), with buildx provenance and an SBOM ([evidence](ROADMAP.md#current-state-2026-12-23)). Images published from the
+  public repository also carry a GitHub artifact attestation. That step fails on a user-owned private repository, so
+  images built there have unsigned provenance only.
 
 ## Onboarding path
 
