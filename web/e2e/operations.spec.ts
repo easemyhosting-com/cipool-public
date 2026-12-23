@@ -93,7 +93,7 @@ test.describe("Queue (P6)", () => {
   test("prioritizes a job and undoes it", async ({ page }) => {
     await page.goto("/queue/");
     const waiting = page.getByRole("region", { name: "Waiting for the pool" });
-    const prioritize = waiting.getByRole("button", { name: /^Prioritize / }).first();
+    const prioritize = waiting.getByRole("button", { name: /^Prioritize .* \(job \d+\)$/ }).first();
     const label = (await prioritize.getAttribute("aria-label"))!;
     const job = label.replace(/^Prioritize /, "");
     await prioritize.click();
@@ -101,6 +101,40 @@ test.describe("Queue (P6)", () => {
     await waiting.getByRole("button", { name: `Undo priority for ${job}` }).click();
     await reported(page, "Priority restored.");
     await expect(waiting.getByRole("button", { name: label })).toBeVisible();
+  });
+
+  test("prioritizes a PR so its jobs inherit it, then requires a worker for a repository", async ({ page }) => {
+    await page.goto("/queue/");
+    const waiting = page.getByRole("table", { name: "Jobs waiting for the pool" });
+    const pr = waiting.getByRole("row").filter({ has: page.getByRole("button", { name: /^PR #/ }) }).first();
+    const label = (await pr.getByRole("button", { name: /^Prioritize / }).getAttribute("aria-label"))!;
+    await pr.getByRole("button", { name: label }).click();
+    await reported(page, `goes first until you undo it. ${DRY_RUN}`);
+    await expect(waiting.getByText("Via PR").first()).toBeVisible();
+    await pr.getByRole("button", { name: label.replace("Prioritize", "Undo priority for") }).click();
+    await reported(page, "Priority restored.");
+    await expect(waiting.getByText("Via PR")).toHaveCount(0);
+
+    await waiting.getByRole("button", { name: "Worker for alice/web: Any worker" }).click();
+    const picker = waiting.getByRole("group", { name: "Worker for alice/web" });
+    await picker.getByRole("button", { name: "Only", exact: true }).click();
+    await picker.getByRole("button", { name: /^build-node/ }).click();
+    await reported(page, "alice/web waits for build-node.");
+    await expect(waiting.getByRole("button", { name: /^Worker for alice\/web .*\(job \d+\): Only build-node$/ }).first()).toBeVisible();
+    await page.getByText("Saved choices (1)").click();
+    await page.getByRole("button", { name: "Undo saved worker build-node for alice/web" }).click();
+    await reported(page, "alice/web can use any worker.");
+    await expect(page.getByText(/^Saved choices/)).toHaveCount(0);
+  });
+
+  test("collapses groups and compares run times", async ({ page }) => {
+    await page.goto("/queue/");
+    const waiting = page.getByRole("table", { name: "Jobs waiting for the pool" });
+    await expect(waiting.getByText(/Pool \d\.\d× (slower|faster)/).first()).toBeVisible();
+    await page.getByRole("button", { name: "Collapse all" }).click();
+    await expect(waiting.getByRole("button", { name: /\(job \d+\)$/ })).toHaveCount(0);
+    await page.getByRole("button", { name: "Expand all" }).click();
+    await expect(waiting.getByRole("button", { name: /\(job \d+\)$/ }).first()).toBeVisible();
   });
 });
 

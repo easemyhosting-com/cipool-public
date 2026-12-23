@@ -134,7 +134,7 @@ def safe_route(path):
         return path_only
     allowed = {
         "/api/state", "/api/repo", "/api/machine", "/api/owner", "/api/mode",
-        "/api/discover", "/api/router", "/api/alert-resolve", "/api/priority",
+        "/api/discover", "/api/router", "/api/alert-resolve", "/api/priority", "/api/queue-rule",
         "/api/check-machine", "/api/add-worker", "/api/github-app", "/api/github-billing",
         "/api/worker-bootstrap", "/api/recommendations", "/api/tailscale-connect",
         "/github/app/callback", "/api/v1/integrations", "/api/v1/onboarding", "/api/v1/router-preview",

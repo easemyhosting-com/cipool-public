@@ -567,6 +567,7 @@ Browser or curl POST /api/mode → `_local_request` → header check → `apply_
 
 *   **Unresolved:** `connectionHelp` is set via innerHTML at `cipool/ui.html:538`. Settle by reading that function and confirming it embeds only static strings or escaped data (machine names/hosts come from tailnet).
 *   **By design:** `alert-resolve` and `priority` accept any int id with no ownership concept (`cipool/server.py:187-196`). Single-operator model.
+*   **By design:** `queue-rule` stores priority and worker choices for known targets only. They reorder and narrow placement; admission, allow-lists, slots and headroom are still checked for every launch. A job's own `cipool-job-…` label is accepted only when it names that job's run, so a workflow cannot ask for a runner reserved for another run.
 *   **By design:** When the bind port is 80 the bare IP is also accepted as Host (`cipool/server.py:122-123`). Low impact.
 
 #### Known non-findings

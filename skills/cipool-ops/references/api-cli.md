@@ -40,6 +40,7 @@ curl -fsS --max-time 10 "$origin/api/v1/machine" \
 | `machine` | `name` plus requested settings such as `slots`, `class`, `allowed` or `enabled`. First enable checks readiness. A disabled worker can retain active runners while draining. |
 | `add-worker`, `check-machine` | Registration takes `name`, `host`, `user`, `slots`, `class`; connection check takes `name`. Registration persists disabled state. A connection check can probe SSH, Docker or Kubernetes and record the result. |
 | `repo`, `owner` | Use `full_name` or `login` respectively with the documented settings. Repo admission requires restored GitHub access and explicit workflow attestation after review. |
+| `queue-rule` | `scope` (`owner`, `repo`, `branch`, `job`), `target` (login, `owner/repo` or numeric job ID), `branch` for a branch, and either boolean `prioritized` or `mode` (`any`, `prefer`, `only`) with `machine`. Choices other than a job's stay until undone. |
 | `priority`, `alert-resolve` | Use numeric `id` and boolean `prioritized` for priority. Use numeric `id` for alert resolution. |
 | `discover`, `router` | Send `{}`. Discovery runs asynchronously. Routing preview reads GitHub and may update local records. It sends no variable writes and rejects overlapping previews. The dispatch plan in `state.plan` is a separate view of job placement. |
 | `mode` | Takes `{"live":false}` or `{"live":true}`. The live transition requires the approved canary and runner configuration. |

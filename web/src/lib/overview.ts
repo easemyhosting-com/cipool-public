@@ -43,7 +43,7 @@ export function waitReason(job: Job, plan: PlanRow[]): string {
   if (job.is_fork) return "Event is not eligible for pool dispatch";
   if (!job.can_prioritize) return "Repository or job eligibility is not confirmed";
   if (p?.action === "spawn") return p.machine ? `Would start a runner on ${p.machine}` : "Would start a runner";
-  if (p) return p.reason.replace("compatible machine", "compatible worker");
+  if (p) return p.reason.replaceAll("compatible machine", "compatible worker");
   return "Waiting for a fresh dispatch plan";
 }
 

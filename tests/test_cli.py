@@ -391,6 +391,22 @@ class ChangeCommandTests(CLITestCase):
         self.engines[1].prioritize.assert_called_once_with(101, False)
         self.assertIn("priority restored", out)
 
+    def test_prioritize_and_place_a_repository_branch_and_profile(self):
+        self.on_engine = lambda e: setattr(e, "set_queue_rule", mock.Mock(return_value=None))
+        for argv, call in (
+            (("prioritize", "--profile", "acct-one"), mock.call("owner", "acct-one", "", prioritized=True)),
+            (("prioritize", "--repo", "acct-one/app", "--undo"), mock.call("repo", "acct-one/app", "", prioritized=False)),
+            (("place", "--repo", "acct-one/app", "--branch", "fix", "--only", "w1"),
+             mock.call("branch", "acct-one/app", "fix", mode="only", machine="w1")),
+            (("place", "101", "--any"), mock.call("job", 101, "", mode="any", machine=None)),
+        ):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.run_cli(*argv)[0], 0)
+                self.assertEqual(self.engines[-1].set_queue_rule.mock_calls, [call])
+        for argv in (("prioritize",), ("prioritize", "1", "--profile", "acct-one"), ("prioritize", "--profile", "x", "--branch", "b")):
+            with self.subTest(argv=argv):
+                self.assertNotEqual(self.run_cli(*argv)[0], 0)
+
     def test_prioritize_error_exits(self):
         code, out, _ = self.run_cli("prioritize", "999")
         self.assertIsInstance(code, str)

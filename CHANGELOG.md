@@ -21,11 +21,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- An idle runner is kept past `idle_timeout_s` only while a waiting job fits its labels. Before, any waiting job of its repository kept it.
 - The cache action keeps its benefit when a lockfile changes. The npm, pnpm and Go profiles fall back to a snapshot saved for another lockfile with the same tool versions, from the same 48-hour window, and the install downloads only what is missing. The pip and Next.js profiles still need an exact match. Restoring never saves the snapshot again. Keys now start with `cipool-v2-`, so the first job after updating the pinned action is cold.
 - Repositories are polled at the same time, and so are the runs within one repository, with at most eight GitHub reads open together. A tick starts about five seconds after a runner exits instead of waiting for the next `loop_interval_s`. New database indexes keep finished jobs and runners from slowing each tick. They are created at the first start.
 
 ### Added
 
+- Queue groups waiting and running jobs by profile, repository and pull request, with expand and collapse. Every level has a priority control, and a control to prefer or require one worker. Profile, repository and pull request choices stay until undone; a job's priority still ends after an hour ([priority and worker choices](docs/REFERENCE.md#priority-and-worker-choices)). `cipool prioritize` takes `--profile`, `--repo` and `--branch`, and `cipool place` chooses a worker.
+- Queue shows each job's typical time on GitHub-hosted runners and on the pool, and on each worker when choosing one.
+- Opt-in per-job runner labels (`cipool workflow patch --exact`), so GitHub gives a runner only to the job it was started for ([exact job targeting](docs/REFERENCE.md#exact-job-targeting)). Update the controller before the workflows.
 - The controller records each pool runner's peak memory, in-memory files, CPU time, throttled time, OOM kills and limits in the new `runner_measurements` table ([measured use](docs/DOCKER.md#measured-use)). The runner prints them when its job ends, so this needs a runner image built from this version; older images keep working and record nothing. A runner that is killed has no figures, never zeros. Nothing shows the figures yet, and they do not affect placement.
 - The Workers page says why a Kubernetes runner pod is not running yet: the scheduler's reason, for example `1 Insufficient cpu`, or a container that cannot start, for example `ImagePullBackOff`. It comes from the pod list CIPool already reads, so it needs no extra access.
 - **Remove** on the Workers page and `cipool machine NAME --remove` forget a disabled worker that has no active runners and is no longer named in the configuration. Before, a worker could only be disabled.

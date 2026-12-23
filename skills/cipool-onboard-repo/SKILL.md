@@ -60,6 +60,10 @@ the fallback label to the one the job uses today.
 runs-on: ${{ fromJSON(((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '"ubuntu-24.04"') }}
 ```
 
+If the operator wants priority and worker choices to apply to one exact job or PR, use `cipool workflow patch PATH --exact`
+instead. It needs a controller that supports [per-job labels](../../docs/REFERENCE.md#exact-job-targeting); an older one
+leaves such jobs waiting.
+
 Do not route `pull_request` jobs, including same-repository ones, to the pool: CIPool starts no runner for them, so
 such a job waits unless GitHub hands it to a runner started for another job.
 `cipool workflow lint PATH` lists each job's `runs-on` as routed, routable or left alone, and
@@ -146,7 +150,7 @@ Report what ran on the pool and what was only simulated.
 - Total concurrency is the sum of the enabled workers' slots: `cipool machine WORKER --slots N`. On a Kubernetes
   worker, keep the runner namespace's pod quota equal to its slots.
 - Per project: `cipool repo OWNER/REPO --max-slots N`.
-- Order: a job moved up with `cipool prioritize JOB_ID`, then higher repository priority, then, within the same
+- Order: a choice made with `cipool prioritize` (job, then PR branch, repository, profile), then higher repository priority, then, within the same
   priority, the repository with fewer runners, oldest job first. A burst of jobs from one repository therefore cannot
   hold every slot while another repository waits. Jobs that do not fit wait in the queue and start as runners finish.
 - A runner takes one job and is removed when the job ends, so its CPU and memory return to the worker at once.

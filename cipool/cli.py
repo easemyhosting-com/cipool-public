@@ -113,11 +113,21 @@ def cmd_tailscale(e, a):
 def cmd_queue(e, a):
     s = e.snapshot()
     now = time.time()
-    _table([{"id": j["id"], "pri": "boosted" if j["prioritized"] else j["priority"],
+    scopes = {"owner": "profile", "branch": "PR"}
+    _table([{"id": j["id"], "pri": ("boosted" if j["prioritized"] else
+                                    f"via {scopes.get(j['boost_scope'], j['boost_scope'])}" if j["boost_scope"] else j["priority"]),
+             "worker": f"{j['placement']['mode']} {j['placement']['machine']}" if j["placement"] else "",
              "repo": j["repo"], "pr": _job_source(j), "job": j["job_name"], "state": j["status"],
              "age": _dur(now - j["created_at"]) if j["created_at"] else "", "runner": j["runner_name"] or "",
              "link": j.get("html_url") or ""}
-            for j in s["queue"]], ["id", "pri", "repo", "pr", "job", "state", "age", "runner", "link"])
+            for j in s["queue"]], ["id", "pri", *(["worker"] if any(j["placement"] for j in s["queue"]) else []), "repo", "pr", "job", "state", "age", "runner", "link"])
+
+    if s.get("queue_rules"):
+        print("\nSaved choices (stay until undone):")
+        _table([{"for": r["target"] + (f" · {r['branch']}" if r["branch"] else ""),
+                 "priority": "prioritized" if r["prioritized"] else "",
+                 "worker": f"{r['machine_mode']} {r['machine']}" if r["machine"] else ""}
+                for r in s["queue_rules"]], ["for", "priority", "worker"])
 
     if s.get("unmonitored_queue"):
         print("\nUnmonitored jobs (last known state only, check GitHub):")
@@ -133,11 +143,38 @@ def _job_source(j):
     return j.get("head_branch") or ""
 
 
+def _queue_target(a):
+    """(scope, target, branch) from a job ID, --profile, or --repo with an optional --branch."""
+    if sum(x is not None for x in (a.id, a.profile, a.repo)) != 1 or (a.branch and not a.repo):
+        sys.exit("give one job ID, --profile, or --repo with an optional --branch")
+    if a.id is not None:
+        return "job", a.id, ""
+    return ("owner", a.profile, "") if a.profile else ("branch" if a.branch else "repo", a.repo, a.branch or "")
+
+
 def cmd_prioritize(e, a):
-    err = e.prioritize(a.id, not a.undo)
-    if err:
-        sys.exit(err)
-    print("priority restored" if a.undo else "provisioning prioritized for up to one hour")
+    scope, target, branch = _queue_target(a)
+    if scope == "job":
+        err = e.prioritize(target, not a.undo)
+        if err:
+            sys.exit(err)
+        print("priority restored" if a.undo else "provisioning prioritized for up to one hour")
+        return
+    try:
+        e.set_queue_rule(scope, target, branch, prioritized=not a.undo)
+    except ValueError as error:
+        sys.exit(str(error))
+    print("priority restored" if a.undo else "prioritized until undone")
+
+
+def cmd_place(e, a):
+    scope, target, branch = _queue_target(a)
+    mode = "any" if a.any else "prefer" if a.prefer else "only"
+    try:
+        e.set_queue_rule(scope, target, branch, mode=mode, machine=a.prefer or a.only)
+    except ValueError as error:
+        sys.exit(str(error))
+    print("any compatible worker" if a.any else f"{mode} {a.prefer or a.only}")
 
 
 def cmd_confirm_hosted(e, a):
@@ -438,7 +475,7 @@ def cmd_workflow(e, a):
         _table(maint.lint(text), ["line", "kind", "text"])
         print("\nrouted = reads CI_RUNNER; hosted-linux = can be routed (`cipool workflow patch`); other = left alone on purpose")
     else:
-        new, changed = maint.patch(text)
+        new, changed = maint.patch(text, exact=a.exact)
         if not changed:
             print("nothing to change"); return
         print(maint.diff(text, new, os.path.basename(a.path)))
@@ -689,10 +726,19 @@ def main(argv=None):
     ts = sub.add_parser("tailscale", help="check or connect the controller to Tailscale")
     ts.add_argument("action", choices=["status", "connect"], nargs="?", default="status")
     ts.set_defaults(fn=cmd_tailscale)
-    priority = sub.add_parser("prioritize", help="temporarily prioritize runner provisioning for a queued job")
-    priority.add_argument("id", type=int, help="GitHub job ID")
+    priority = sub.add_parser("prioritize", help="prioritize runner provisioning for a job, PR branch, repository or profile")
+    place = sub.add_parser("place", help="prefer or require a worker for a job, PR branch, repository or profile")
+    for x in (priority, place):
+        x.add_argument("id", type=int, nargs="?", help="GitHub job ID (a job's priority lasts up to one hour)")
+        x.add_argument("--profile", help="GitHub account"); x.add_argument("--repo", help="owner/repo")
+        x.add_argument("--branch", help="with --repo: the branch, or the PR's head branch")
     priority.add_argument("--undo", action="store_true")
     priority.set_defaults(fn=cmd_prioritize)
+    where = place.add_mutually_exclusive_group(required=True)
+    where.add_argument("--prefer", metavar="WORKER", help="use this worker first, or another when it has no room")
+    where.add_argument("--only", metavar="WORKER", help="wait for this worker")
+    where.add_argument("--any", action="store_true", help="undo the choice")
+    place.set_defaults(fn=cmd_place)
     w = sub.add_parser("watch", help="live terminal view"); w.add_argument("--every", type=int, default=3); w.set_defaults(fn=cmd_watch)
     r = sub.add_parser("router", help="one-shot router run (dry run unless --apply)")
     r.add_argument("--apply", action="store_true"); r.add_argument("--owner"); r.add_argument("--repo"); r.set_defaults(fn=cmd_router)
@@ -740,7 +786,9 @@ def main(argv=None):
                     help="select a repository and its read or write role (repeatable)")
     ac.set_defaults(fn=cmd_access)
     wf = sub.add_parser("workflow", help="lint or patch a workflow file for CI_RUNNER routing"); wf.add_argument("action", choices=["lint", "patch"])
-    wf.add_argument("path"); wf.add_argument("--write", action="store_true"); wf.set_defaults(fn=cmd_workflow)
+    wf.add_argument("path"); wf.add_argument("--write", action="store_true")
+    wf.add_argument("--exact", action="store_true", help="patch: give each job its own label, so its runner takes no other job")
+    wf.set_defaults(fn=cmd_workflow)
     mt = sub.add_parser("maintain", help="disk report; --apply pulls the runner image and prunes"); mt.add_argument("--apply", action="store_true"); mt.add_argument("--machine"); mt.set_defaults(fn=cmd_maintain)
     st = sub.add_parser("stats", help="queue and run times per repo and runner type"); st.add_argument("--days", type=int, default=7); st.set_defaults(fn=cmd_stats)
     cp = sub.add_parser("compare", help="per job: hosted vs pool run time and the hosted cost the pool saved")

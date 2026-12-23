@@ -12,7 +12,7 @@ export const owner = (over: Partial<Owner> = {}): Owner => ({
 
 export const machine = (over: Partial<Machine> = {}): Machine => ({
   name: "box", node_id: "", class: "always_on", enabled: 1, slots: 4, online: 1, busy: 1, waiting: 1, backoff_until: 0,
-  cpu_cores: 8, cpu_load: 2.5, ram_available_mib: 6144, capacity_checked_at: 1000, kind: "manual", ssh_user: "cipool",
+  cpu_cores: 8, cpu_load: 2.5, ram_available_mib: 6144, ram_total_mib: 16384, capacity_checked_at: 1000, kind: "manual", ssh_user: "cipool",
   os: "linux", arch: "x64", allowed: "", docker_mode: "rootless", container_runtime: "", detail: "", last_seen: 1000, probe_checked_at: 1000,
   in_inventory: true, tags: [], tagged: true, reserve_cpus: "", reserve_memory: "", fit: null, ever_enabled: 1, connection: null, runners: [], heartbeat: null, failed_probes_1h: 0, silent: false, stuck_runners: [], health_override: "", backend: null,
   ...over,
@@ -20,7 +20,8 @@ export const machine = (over: Partial<Machine> = {}): Machine => ({
 
 export const job = (over: Partial<Job> = {}): Job => ({
   id: 1, repo: "acme/api", job_name: "test", workflow: "CI", status: "queued", created_at: 0, is_fork: 0,
-  priority: 5, prioritized: 0, pool: true, can_prioritize: true, html_url: "", runner_name: "", started_at: null, head_branch: "", pr_number: null, ...over,
+  priority: 5, prioritized: 0, pool: true, can_prioritize: true, html_url: "", runner_name: "", started_at: null, head_branch: "", pr_number: null,
+  owner: "acme", boost_scope: "", placement: null, exact: false, ...over,
 });
 
 export const repo = (over: Partial<Repo> = {}): Repo => ({

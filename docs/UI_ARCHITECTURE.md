@@ -95,11 +95,11 @@ Implemented endpoints. Integration and onboarding status values come from the sn
 | `GET /api/v1/state` | Same data as `/api/state`, including the configured live confirmation phrase and latest refusal report if available |
 | `GET /api/v1/integrations` | One entry per connector (id, group, status, one-line summary, next action), plus a `github` block: App slug, install link, and each account's repository access, billing sign-in and next action |
 | `GET /api/v1/onboarding` | Six steps with state (`done`, `active`, `todo`, `locked`) and the dry-run acceptance checks |
-| `POST /api/v1/<action>` | Same actions and validation as `POST /api/<action>`. The new UI uses every one: `machine` (enable, slots, class, allow-list, login), `repo` (enable, priority, max slots, expected minutes, concurrent jobs), `owner` (enable, allowance, reserve, hysteresis, usage mode), `priority`, `discover`, `add-worker`, `check-machine`, `alert-resolve`, `router` (dry-run router pass: reads usage, writes nothing), `mode` (requires typed approval and passing scoped readiness before going live, and returns the report on HTTP 409), `github-app` and `github-billing`. |
+| `POST /api/v1/<action>` | Same actions and validation as `POST /api/<action>`. The new UI uses every one: `machine` (enable, slots, class, allow-list, login), `repo` (enable, priority, max slots, expected minutes, concurrent jobs), `owner` (enable, allowance, reserve, hysteresis, usage mode), `priority`, `queue-rule` (`scope` `owner`, `repo`, `branch` or `job`, its `target`, a `branch` name for a branch, and either `prioritized` or `mode` `any`, `prefer` or `only` with a `machine`), `discover`, `add-worker`, `check-machine`, `alert-resolve`, `router` (dry-run router pass: reads usage, writes nothing), `mode` (requires typed approval and passing scoped readiness before going live, and returns the report on HTTP 409), `github-app` and `github-billing`. |
 | `GET /api/v1/collaborator-invitations` | The configured recipient and locally eligible repositories with recorded GitHub IDs and available roles, plus the batch limit in `max_grants`. Read may appear for a personal repository if the saved owner type is stale; live preview rejects that role for personal repositories |
 | `POST /api/v1/collaborator-invitations` | Send `grants` with `repo`, `github_id` from GET, and `role` to get a single-use preview token. Send `preview` with `action` set to `apply` or `cancel` to use it. See the [request and response contract](REFERENCE.md#collaborator-invitations). |
 | `GET /api/v1/recommendations?days=N` | Read-only advice from the usage ledger (`cipool/recommend.py`), shown on the Recommendations screen |
-| `GET /api/v1/comparison?owner=X&days=N` | Read-only hosted versus pool run time and estimated savings per job, shown on Recommendations |
+| `GET /api/v1/comparison?owner=X&days=N` | Read-only hosted versus pool run time, the median on each worker, and estimated savings per job, shown on Recommendations and Queue |
 | `GET /github/app/callback` | Finishes App creation, then redirects to `/get-started/` on the current origin (a plain-text confirmation when the dashboard isn't built). Dashboard creation behind a proxy builds the callback from `CIPOOL_DASHBOARD_URL`; the terminal flow uses its loopback callback server. |
 | `GET /` without a build | 503, plain text: build `web/` or use the published image |
 | `HEAD /...` | Next.js prefetches routes with `HEAD`. Only static dashboard files answer it; other paths return 405 |
@@ -171,7 +171,7 @@ scoped readiness and typed confirmation, and show timings.
 
 Each one is covered by `web/e2e` (2026-12-01) through the real handler and the simulated preview controller:
 refresh, add, check, slots, drain and resume in `operations.spec.ts` (Workers); repository enable, priority and
-cap (Repositories); prioritize and undo (Queue); resolve, router preview and timings (Activity); the mode guard and
+cap (Repositories); prioritize and undo, PR priority, worker choice and grouping (Queue); resolve, router preview and timings (Activity); the mode guard and
 the Go live confirmation and Cancel (Settings); App creation and the usage sign-in in `setup.spec.ts`. Limits of the
 simulation: App creation and the usage sign-in reach the controller and show its refusal (the preview has no App, and
 the sign-in button is revealed by changing that browser's copy of the integrations response); going live is checked

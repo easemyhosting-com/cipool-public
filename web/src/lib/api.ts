@@ -20,7 +20,7 @@ import {
   RoutingPreviewStatusSchema,
   WorkerBootstrapSchema,
 } from "./types";
-import type { WorkerSystem } from "./types";
+import type { RuleScope, WorkerSystem } from "./types";
 
 export class ApiError extends Error {
   constructor(
@@ -174,6 +174,10 @@ export const api = {
   setDryMode: () => post("mode", { live: false }, OkSchema),
   setLiveMode: (confirmation: string) => post("mode", { live: true, confirmation }, OkSchema, LIVE_CHECK_TIMEOUT_MS),
   prioritize: (id: number, prioritized: boolean) => post("priority", { id, prioritized }, OkSchema),
+  /** One priority or worker choice for a profile, repository, branch or job. */
+  setQueueRule: (rule: { scope: RuleScope; target: string | number; branch?: string },
+    change: { prioritized: boolean } | { mode: "any" } | { mode: "prefer" | "only"; machine: string }) =>
+    post("queue-rule", { ...rule, ...change }, OkSchema),
   setUsageMode: ({ login, mode }: { login: string; mode: "auto" | "estimate" }) =>
     post("owner", { login, usage_mode: mode }, OkSchema),
   startBilling: (owner: string) => post("github-billing", { owner }, BillingStartSchema),

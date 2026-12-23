@@ -274,6 +274,7 @@ The Docker recovery command below has simulated coverage only.
 Each item names what done looks like. Keep evidence levels separate (simulated, checked against the code, real).
 
 1. **Verify on real services what is simulated.** Two repositories queuing at once against two one-slot workers (each gets a runner; neither waits for the other's whole burst). `cipool compare` against GitHub's job durations and billing for a month.
+   Also check [per-job labels](REFERENCE.md#exact-job-targeting) on a disposable repository: GitHub evaluates the `runs-on` expression with and without a matrix, the reserved runner takes only its job, and a re-run gets its own runner. Priority and worker choices have simulated coverage only.
    **Deployment check, 2026-12-17:** the reachable Docker controller reports dry run, an empty queue and no running jobs. Its deployed image predates `cipool compare`. The available Kubernetes worker credentials cannot list nodes or pods, so this inspection could not verify worker readiness, fairness, or busy-runner restart recovery. No production state was changed; all three real-service checks remain open.
 2. **Savings shown to the operator.** Implemented in the checkout. The Overview uses the same month-to-date estimate
    as `cipool compare`. Recommendations shows timing and estimated savings per job, including when pool time is
