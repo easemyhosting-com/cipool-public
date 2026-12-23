@@ -531,7 +531,8 @@ class Link:
         lease, usage = _text(message["lease"], wire.ID), _text(message["usage"], r"[ -~]{0,512}")
         with self._lock:
             self._heard(session)
-            if self.db.one("SELECT 1 FROM outbound_leases WHERE id=? AND session=?", (lease, session["id"])):
+            # A new start may end the job of an earlier start of the same worker: only that worker's volume knows the ID.
+            if self.db.one("SELECT 1 FROM outbound_leases WHERE id=? AND name=?", (lease, session["name"])):
                 self._end(lease, usage=usage if session["expires"] else "")  # 0: revoked or replaced: not kept
         return {}
 

@@ -227,6 +227,33 @@ class LaterStart(Base):
         self.backend().start("cipool-r2", "alice/app", "JIT")
         self.assertIn("start", new.poll())
 
+    def test_a_restart_during_a_job_frees_the_slot_at_once(self):
+        worker = self.connected()
+        ended = []
+        self.backend().start("cipool-r1", "alice/app", "JIT", on_exit=lambda: ended.append(1))
+        lease = worker.poll()["start"]
+        worker.got(lease)
+        worker.restart()
+        worker.hello()
+        worker.code(self.link.approve(worker.request)["code"])
+        self.assertEqual(self.backend().list(), {"cipool-r1"})
+        worker.done(lease, "cipool-usage v=1 cpu_usec=1")
+        worker.poll()
+        self.backend().start("cipool-r2", "alice/app", "JIT")
+        self.assertIn("start", worker.poll())
+        self.assertEqual(ended, [1])
+
+    def test_a_worker_cannot_end_another_workers_job(self):
+        worker = self.connected()
+        self.backend().start("cipool-r1", "alice/app", "JIT")
+        lease = worker.poll()["start"]
+        worker.got(lease)
+        other = Worker(self.link)
+        other.join(self.invite("other"))
+        other.code(self.link.approve(other.request)["code"])
+        other.done(lease)
+        self.assertEqual(self.link.runners("laptop"), {"cipool-r1"})
+
     def test_a_copied_key_cannot_use_the_open_session_and_raises_an_alert(self):
         worker = self.connected()
         thief = Worker(self.link)
@@ -584,7 +611,8 @@ class OverHttp(Base):
         threading.Thread(target=container, daemon=True).start()
         reasons = []
         loop = threading.Thread(target=lambda: reasons.append(
-            agent.work(controller, key, box, session, seconds, runner, say=lambda *_: None, sleep=lambda _: time.sleep(0.02))), daemon=True)
+            agent.work(controller, key, box, session, seconds, runner, say=lambda *_: None, sleep=lambda _: time.sleep(0.02),
+                       last_job=os.path.join(self.tmp.name, "job.json"))), daemon=True)
         loop.start()
         self.backend().start("cipool-r1", "alice/app", "JITSECRET", on_exit=lambda: events.append("exit"),
                              on_output=lambda out: events.append(out))
@@ -605,8 +633,23 @@ class OverHttp(Base):
                 clock[0] += 600
                 return {"stop": "another-lease"}
         self.assertEqual(agent.work(Endless(), None, None, "s", 7200, runner, say=calls.append, clock=lambda: clock[0],
-                                    sleep=lambda _: None), "expired")
+                                    sleep=lambda _: None, last_job=os.path.join(self.tmp.name, "job.json")), "expired")
         self.assertEqual(calls, [7200 + wire.FINISH_S + 600])
+
+    def test_the_agent_reports_a_job_cut_off_by_a_restart_before_it_asks_for_work(self):
+        path, calls = os.path.join(self.tmp.name, "job.json"), []
+        agent.save(path, {"lease": "l-earlier"})
+
+        class Controller:
+            def call(self, _key, op, message):
+                calls.append((op, message.get("lease")))
+                if len(calls) == 1:
+                    raise agent.NoAnswer  # tried again until it is heard
+                return {"end": "expired"}
+        agent.work(Controller(), None, None, "s", 60, SimpleNamespace(ready=True, working=False, stop=lambda: None),
+                   sleep=lambda _: None, last_job=path)
+        self.assertEqual(calls, [("done", "l-earlier"), ("done", "l-earlier"), ("poll", None)])
+        self.assertEqual(agent.load(path), {})
 
     def test_the_agent_leaves_when_a_job_will_not_stop(self):
         clock, stops = [0.0], []
@@ -620,7 +663,7 @@ class OverHttp(Base):
                     return {"run": True}
                 return {"stop": "l1"} if message["busy"] and runner.working else {"start": "l1", "box": wire.seal(box.public, b"JIT", "s", "l1")}
         self.assertEqual(agent.work(Controller(), None, box, "s", 7200, runner, say=lambda _: None, clock=lambda: clock[0],
-                                    sleep=lambda _: None), "stuck")
+                                    sleep=lambda _: None, last_job=os.path.join(self.tmp.name, "job.json")), "stuck")
         self.assertLess(clock[0] - stops[0], agent.STOP_S + 15)
 
     def test_the_agent_does_not_listen_where_a_foreign_name_server_points(self):

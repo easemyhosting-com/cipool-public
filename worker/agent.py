@@ -10,6 +10,8 @@ except ImportError:  # in the repository's tests
 
 VERSION = "1"
 STATE = "/state/worker.json"
+# The job this worker was last given. A start that was cut off leaves it behind, and the next one reports that job over.
+LAST_JOB = "/state/job.json"
 RUNNER_PORT = 8701
 CALL_S = wire.POLL_S + 20  # for one whole call, however slowly the answer arrives
 QUIET_S = 1  # after a runner container ends, before the next one is taken
@@ -229,9 +231,12 @@ def connect(url, path=STATE, ask=input, say=print):
     return controller, session_key, box_key, result["session"], result["expires_in"]
 
 
-def work(controller, key, box_key, session, seconds, runner, say=print, clock=time.time, sleep=time.sleep):
+def work(controller, key, box_key, session, seconds, runner, say=print, clock=time.time, sleep=time.sleep, last_job=LAST_JOB):
     """Ask for jobs until the session ends. Returns the reason."""
     lease, heard, wait = None, clock(), 1
+    # The start script removed the containers of any earlier start, so the job they ran is over. Saying so frees the slot
+    # at once; without it the controller waits until it can be sure.
+    earlier = load(last_job)
     # The controller ends the session. This is the worker's own limit, whatever the controller says.
     last = clock() + seconds + wire.FINISH_S
     asked = None  # when the job was first told to stop
@@ -248,6 +253,7 @@ def work(controller, key, box_key, session, seconds, runner, say=print, clock=ti
             say("Job ended.")
             try:
                 controller.call(key, "done", {"session": session, "lease": lease, "usage": runner.usage()})
+                save(last_job, {})
             except NoAnswer:
                 pass  # the next poll says the runner is free, which ends the job there too
             lease = asked = None
@@ -259,6 +265,10 @@ def work(controller, key, box_key, session, seconds, runner, say=print, clock=ti
                 say("The controller has been out of reach for too long. Ending the job.")
             stop()
         try:
+            if earlier:
+                controller.call(key, "done", {"session": session, "lease": earlier["lease"], "usage": ""})
+                save(last_job, {})
+                earlier = None
             answer = controller.call(key, "poll", {"session": session, "busy": not runner.ready})
             heard, wait = clock(), 1
         except NoAnswer:
@@ -275,6 +285,7 @@ def work(controller, key, box_key, session, seconds, runner, say=print, clock=ti
         elif "start" in answer and lease is None:
             try:
                 configuration = box_key.open(answer["box"], session, answer["start"])
+                save(last_job, {"lease": answer["start"]})  # before it can run
                 if controller.call(key, "got", {"session": session, "lease": answer["start"]}).get("run") is True:
                     if runner.give(configuration):
                         say("Job started.")
