@@ -2,9 +2,11 @@
 
 Simulated: the agent talks to a real worker API over loopback HTTP, with a fake clock and a fake runner container. TLS,
 the containers and their networks are covered by worker/test/smoke.sh."""
+import contextlib
 import json
 import os
 import socket
+import ssl
 import stat
 import sys
 import tempfile
@@ -202,9 +204,28 @@ class LaterStart(Base):
         self.assertFalse(self.link.pending()[0]["first"])
         self.assertEqual(self.link.pending()[0]["repos"], ["alice/app"])
         self.assertIn("session", worker.code(self.link.approve(worker.request)["code"]))
-        self.refused(worker.send, "poll", {"session": earlier.session, "busy": False}, earlier.key)
+        self.assertEqual(worker.send("poll", {"session": earlier.session, "busy": False}, earlier.key), {"end": "replaced"})
         self.assertEqual(self.db.one("SELECT enabled FROM machines")["enabled"], 1, "the owner's setting is kept")
         self.assertEqual(self.alerts, [])
+
+    def test_replacing_a_copy_that_runs_a_job_stops_it_before_the_slot_is_free(self):
+        old = self.connected()
+        self.backend().start("cipool-r1", "alice/app", "JIT")
+        lease = old.poll()["start"]
+        old.got(lease)
+        new = Worker(self.link)
+        new.key = old.key
+        new.hello()
+        self.assertIn("session", new.code(self.link.approve(new.request)["code"]))
+        self.assertEqual((new.poll(), self.backend().list()), ({}, {"cipool-r1"}))
+        with self.assertRaisesRegex(RuntimeError, "already has a job"):
+            self.backend().start("cipool-r2", "alice/app", "JIT")
+        self.assertEqual(old.poll(busy=True), {"stop": lease})
+        old.done(lease)
+        self.assertEqual((self.backend().list(), old.poll()), (set(), {"end": "replaced"}))
+        self.assertEqual(self.link.workers(), {"laptop": 8 * 3600})
+        self.backend().start("cipool-r2", "alice/app", "JIT")
+        self.assertIn("start", new.poll())
 
     def test_a_copied_key_cannot_use_the_open_session_and_raises_an_alert(self):
         worker = self.connected()
@@ -390,6 +411,27 @@ class Jobs(Base):
         self.clock += outbound.OFFER_S + 1
         self.link.refresh()
         self.assertEqual((self.events, worker.poll()), ([("failed", 1)], {}))
+
+    def test_a_receipt_at_the_last_moment_is_not_overruled(self):
+        worker = self.connected()
+        self.start()
+        self.clock += outbound.OFFER_S + 1
+        rows, collected = self.db.q, threading.Event()
+
+        def slow(sql, *args):
+            found = rows(sql, *args)
+            if "LEFT JOIN outbound_sessions" in sql and "l.state" in sql:
+                collected.wait(0.5)  # the worker collects the job while the overdue leases are being read
+            return found
+
+        with mock.patch.object(self.db, "q", slow):
+            thread = threading.Thread(target=self.link.refresh)
+            thread.start()
+            time.sleep(0.1)
+            answer = worker.poll()
+            collected.set()
+            thread.join(5)
+        self.assertEqual((answer, self.events), ({}, [("failed", 1)]), "withdrawn, so it is not handed out as well")
 
     def test_a_job_whose_receipt_is_lost_never_runs(self):
         worker = self.connected()
@@ -614,6 +656,50 @@ class OverHttp(Base):
                 self.fail("a request that never ends kept its connection")
             self.assertLess(time.monotonic() - started, 3)
 
+    def test_answers_that_break_off_or_never_end_do_not_stop_the_agent(self):
+        def answer(connection, kind):
+            connection.recv(65536)
+            connection.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nab")
+            while kind == "slow":
+                time.sleep(0.1)
+                connection.sendall(b"x")
+        for kind in ("cut", "slow"):
+            with self.subTest(kind), socket.create_server(("127.0.0.1", 0)) as server:
+                def serve():
+                    connection, _ = server.accept()
+                    with connection:
+                        try:
+                            answer(connection, kind)
+                        except OSError:
+                            pass
+                threading.Thread(target=serve, daemon=True).start()
+                controller = agent.Controller(URL, wire.SigningKey().public)
+                controller.url = f"http://127.0.0.1:{server.getsockname()[1]}"
+                started = time.monotonic()
+                with mock.patch.object(agent, "CALL_S", 0.6), self.assertRaises(agent.NoAnswer):
+                    controller.call(wire.SigningKey(), "poll", {})
+                self.assertLess(time.monotonic() - started, 3)
+
+    def test_a_connection_from_the_container_that_just_ended_is_not_the_next_runner(self):
+        runner = agent.Runner(("127.0.0.1", 0))
+        first = socket.create_connection(runner.address)
+        while not runner.ready:
+            time.sleep(0.01)
+        runner.give(b"JIT")
+        first.close()
+        while runner.working:
+            time.sleep(0.01)
+        with socket.create_connection(runner.address) as leftover:
+            leftover.settimeout(3)
+            self.assertEqual(leftover.recv(10), b"")
+        self.assertFalse(runner.ready)
+        time.sleep(agent.QUIET_S)
+        with socket.create_connection(runner.address):
+            deadline = time.monotonic() + 3
+            while not runner.ready and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(runner.ready)
+
     def test_an_idle_runner_is_not_told_to_stop(self):
         runner = agent.Runner(("127.0.0.1", 0))
         with socket.create_connection(runner.address) as connection:
@@ -630,7 +716,7 @@ class OverHttp(Base):
         self.connect(self.invite(), self.approve)
         (_, _, _, session, _), said = self.connect("2222-2222", self.approve)
         self.assertIn("Not approved yet", said)
-        self.assertEqual(self.db.one("SELECT id FROM outbound_sessions")["id"], session)
+        self.assertEqual(self.link.session("laptop")["id"], session)
 
     def test_the_agent_refuses_another_controller(self):
         with self.assertRaisesRegex(SystemExit, "not a connection link"):
@@ -678,6 +764,61 @@ class Gateway(unittest.TestCase):
         self.assertIsNone(ok("github.com", method="GET"))
         with self.assertRaises(SystemExit):
             gateway.rules("https://a.example/")
+
+    @staticmethod
+    def hello(name):
+        """A real ClientHello from Python's TLS library."""
+        context, out = ssl.create_default_context(), ssl.MemoryBIO()
+        context.check_hostname = name is not None
+        tls = context.wrap_bio(ssl.MemoryBIO(), out, server_hostname=name)
+        with contextlib.suppress(ssl.SSLWantReadError):
+            tls.do_handshake()
+        return out.read()
+
+    def test_the_tls_handshake_must_name_the_same_server(self):
+        hello = self.hello("registry.npmjs.org")
+        self.assertEqual(gateway.server_name(hello), "registry.npmjs.org")
+        for size in range(len(hello)):
+            self.assertIsNone(gateway.server_name(hello[:size]), size)
+        body = hello[5:]
+        split = b"".join(hello[:3] + len(part).to_bytes(2, "big") + part for part in (body[:3], body[3:90], body[90:]))
+        self.assertEqual(gateway.server_name(split), "registry.npmjs.org", "one hello in several records")
+        self.assertEqual(gateway.server_name(self.hello(None)), "", "no name")
+        hidden = hello.replace(b"\x00\x17\x00\x00", b"\xfe\x0d\x00\x00")  # any empty extension, relabelled
+        self.assertNotEqual(hidden, hello)
+        self.assertEqual(gateway.server_name(hidden), "", "encrypted ClientHello")
+        for other in (b"GET / HTTP/1.1\r\n\r\n", b"SSH-2.0-x\r\n", b"\x16\x03\x01\x00\x00", b"\x16\x03\x01\x00\x04\x02\x00\x00\x00"):
+            self.assertEqual(gateway.server_name(other), "", other)
+        for at in range(5, len(hello)):  # damaged input is refused or misses the name; it never crashes the gateway
+            gateway.server_name(hello[:at] + b"\xff" + hello[at + 1:])
+
+    def test_only_a_matching_handshake_is_passed_on(self):
+        for asked, sent, passed in (("github.com", "github.com", True), ("github.com", "evil.example.com", False)):
+            with self.subTest(sent=sent), socket.create_server(("127.0.0.1", 0)) as upstream:
+                connect, reached = socket.create_connection, []
+
+                def to_upstream(address, timeout):
+                    reached.append(address)
+                    return connect(upstream.getsockname(), timeout)
+                job, client = socket.socketpair()
+                with job, mock.patch.object(gateway, "public_address", return_value="203.0.113.9"), \
+                        mock.patch.object(gateway.socket, "create_connection", to_upstream):
+                    thread = threading.Thread(target=gateway.serve, args=(client, gateway.rules(gateway.ALLOW)), daemon=True)
+                    thread.start()
+                    job.settimeout(5)
+                    job.sendall(f"CONNECT {asked}:443 HTTP/1.1\r\n\r\n".encode())
+                    self.assertTrue(job.recv(100).startswith(b"HTTP/1.1 200"))
+                    hello = self.hello(sent)
+                    job.sendall(hello)
+                    if passed:
+                        server, _ = upstream.accept()
+                        with server:
+                            server.settimeout(5)
+                            self.assertEqual(server.recv(65536), hello)
+                    else:
+                        self.assertEqual(job.recv(100), b"")
+                    self.assertEqual(reached, [("203.0.113.9", 443)] if passed else [])
+                thread.join(5)
 
     def test_a_name_that_points_inside_is_refused(self):
         for addresses, expected in ((["140.82.112.3"], "140.82.112.3"), ([ip(192, 168, 1, 1)], None), (["127.0.0.1"], None),

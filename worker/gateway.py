@@ -1,10 +1,15 @@
 """The outbound worker's only way out for jobs: an HTTPS proxy that opens allowed public names on port 443 and nothing
-else. The runner container's own network has no route to the internet, the laptop or the local network."""
-import ipaddress, os, re, socket, threading
+else. The runner container's own network has no route to the internet, the laptop or the local network.
+
+The name a job asks for must also be the name in its TLS handshake: on an address shared by many sites, such as a CDN's,
+the handshake is what selects the site."""
+import ipaddress, os, re, socket, threading, time
 
 PORT = 3128
 MAX_CONNECTIONS = 256
 IDLE_S = 900
+HELLO_S = 15
+MAX_HELLO = 65536
 NAME = re.compile(r"(?!-)[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+")
 # What the GitHub runner itself needs, plus the npm and Python package registries. CIPOOL_ALLOW adds names.
 ALLOW = """github.com api.github.com codeload.github.com ghcr.io .actions.githubusercontent.com
@@ -45,6 +50,68 @@ def target(request, allowed):
     return host
 
 
+def server_name(data):
+    """The name in a TLS ClientHello. None while `data` is an incomplete one; '' when it is anything else, names no
+    server, or hides the real name (encrypted ClientHello)."""
+    hello, at = b"", 0
+    while len(hello) < 4 or len(hello) < 4 + int.from_bytes(hello[1:4], "big"):  # it may span several records
+        head = data[at:at + 5]
+        if head and head[0] != 22 or len(head) > 1 and head[1] != 3 or hello and hello[0] != 1:
+            return ""
+        size = int.from_bytes(head[3:5], "big")
+        if len(head) == 5 and not 0 < size <= 16640:
+            return ""
+        if len(head) < 5 or len(data) < at + 5 + size:
+            return None
+        hello += data[at + 5:at + 5 + size]
+        at += 5 + size
+    if hello[0] != 1:
+        return ""
+
+    def field(source, start, width):
+        """The bytes of a length-prefixed field, and where it ends."""
+        end = start + width + int.from_bytes(source[start:start + width], "big")
+        if start + width > len(source) or end > len(source):
+            raise ValueError
+        return source[start + width:end], end
+    try:
+        body, _ = field(hello, 1, 3)
+        _, at = field(body, 34, 1)  # after the version and random: session ID
+        _, at = field(body, at, 2)  # cipher suites
+        _, at = field(body, at, 1)  # compression methods
+        extensions, _ = field(body, at, 2)
+        names, at = [], 0
+        while at < len(extensions):
+            kind = int.from_bytes(extensions[at:at + 2], "big")
+            value, at = field(extensions, at + 2, 2)
+            if kind == 0xFE0D:
+                return ""
+            if kind == 0:
+                entries, _ = field(value, 0, 2)
+                name, end = field(entries, 1, 2)
+                if entries[0] != 0 or end != len(entries):
+                    return ""
+                names.append(name.decode("ascii").lower())
+        return names[0] if len(names) == 1 else ""
+    except (ValueError, IndexError):
+        return ""
+
+
+def read_hello(client, data):
+    """Read until the ClientHello is complete. Returns (server name or '', everything read)."""
+    limit = time.monotonic() + HELLO_S
+    while (name := server_name(data)) is None:
+        left = limit - time.monotonic()
+        if left <= 0 or len(data) > MAX_HELLO:
+            return "", data
+        client.settimeout(left)
+        more = client.recv(16384)
+        if not more:
+            return "", data
+        data += more
+    return name, data
+
+
 def copy(source, sink):
     try:
         while data := source.recv(65536):
@@ -77,12 +144,15 @@ def serve(client, allowed):
                 print(f"gateway: refused {''.join(c for c in name if c.isprintable())}", flush=True)
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
                 return
+            client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            named, early = read_hello(client, early)
+            if named != host:
+                print(f"gateway: refused a connection to {host} that asked for another server", flush=True)
+                return
             with socket.create_connection((address, 443), 10) as upstream:
-                client.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 client.settimeout(IDLE_S)
                 upstream.settimeout(IDLE_S)
-                if early:
-                    upstream.sendall(early)
+                upstream.sendall(early)
                 back = threading.Thread(target=copy, args=(upstream, client), daemon=True)
                 back.start()
                 copy(client, upstream)

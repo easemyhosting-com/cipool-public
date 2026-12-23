@@ -303,7 +303,8 @@ them in the proxy instructions. A second review of the fixes found nothing major
 - **Runner configuration.** Encrypted to the session key (X25519, HKDF, ChaCha20-Poly1305), bound to the session and lease, held in memory and
   sent once.
 - **Isolation of the computer.** Jobs run non-root, without capabilities, on an internal Docker network with no host address. The gateway checks
-  names against a list and refuses a name unless every address is public, then connects to the address it checked.
+  names against a list and refuses a name unless every address is public, then connects to the address it checked. The TLS handshake
+  must name the same server and must not hide it; the HTTP host inside TLS is not visible to the gateway.
 - **Ending a job.** The runner container's PID 1 watches for the stop itself, because a job cannot signal PID 1. On a host that lets any process trace another
   (`kernel.yama.ptrace_scope=0`) a job could freeze it; the agent then removes the containers a minute after the stop. The controller ends a
   session's job one hour after the session, and the agent keeps the same limit on its own.

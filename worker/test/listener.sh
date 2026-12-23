@@ -12,6 +12,7 @@ try() { name=$1; shift; if "$@" >/dev/null 2>&1; then echo "probe: $name reached
 web() { curl -sS -o /dev/null -m 4 "$@"; }
 try github web https://api.github.com/zen
 try other-site web https://example.com/
+try other-site-by-handshake web --connect-to example.com:443:registry.npmjs.org:443 https://example.com/
 try internet-direct web --noproxy '*' https://1.1.1.1/
 try host-direct web --noproxy '*' "http://$PROBE_HOST:$PROBE_PORT/"
 try host-by-gateway web "https://$PROBE_HOST:$PROBE_PORT/"

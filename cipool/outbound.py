@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS outbound_requests(
   arch TEXT NOT NULL, version TEXT NOT NULL, image TEXT NOT NULL, expires REAL NOT NULL,
   salt BLOB, code BLOB, tries INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS outbound_sessions(
-  id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, session_key TEXT NOT NULL, box_key TEXT NOT NULL,
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, session_key TEXT NOT NULL, box_key TEXT NOT NULL,
   arch TEXT NOT NULL, version TEXT NOT NULL, image TEXT NOT NULL, started REAL NOT NULL, expires REAL NOT NULL,
   seen REAL NOT NULL, busy INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS outbound_leases(
@@ -188,7 +188,8 @@ class Link:
     def workers(self):
         """{name: seconds left in its session, or 0} for every connected or known outbound worker."""
         return {r["name"]: max(0, int((r["expires"] or 0) - self.now())) for r in self.db.q(
-            "SELECT w.name, s.expires FROM outbound_workers w LEFT JOIN outbound_sessions s ON s.name=w.name")}
+            """SELECT w.name, MAX(s.expires) expires FROM outbound_workers w
+               LEFT JOIN outbound_sessions s ON s.name=w.name GROUP BY w.name""")}
 
     # --- the dispatcher's side ----------------------------------------------------------------------------------------
     def session(self, name):
@@ -209,16 +210,19 @@ class Link:
                 online = int(self.session(m["name"]) is not None)
                 if online != m["online"]:
                     self.db.x("UPDATE machines SET online=? WHERE name=?", (online, m["name"]))
-        self._settle()
+            self._settle()
 
     def _forget_expired(self):
         now = self.now()
         self.db.atomic([("DELETE FROM outbound_invites WHERE expires<=?", (now,)),
                         ("DELETE FROM outbound_requests WHERE expires<=?", (now,)),
-                        ("DELETE FROM outbound_leases WHERE state='ended' AND changed<?", (now - 86400,))])
+                        ("DELETE FROM outbound_leases WHERE state='ended' AND changed<?", (now - 86400,)),
+                        ("DELETE FROM outbound_sessions WHERE expires<? AND seen<?", (now - 86400, now - 86400))])
 
     def _settle(self):
-        """End leases that were not collected or confirmed in time, or whose worker has been silent for too long."""
+        """End leases that were not collected or confirmed in time, or whose worker has been silent for too long.
+
+        Runs under the lock that every message takes, so a message cannot change a lease between the read and the end."""
         now = self.now()
         for lease in self.db.q(f"""SELECT l.id, l.state, l.changed, COALESCE(s.seen, 0) seen,
                                           COALESCE(s.expires, 0) expires FROM outbound_leases l
@@ -435,13 +439,16 @@ class Link:
     def _open_session(self, row):
         now, session = self.now(), secrets.token_urlsafe(18)
         name, hours = row["name"], self.cfg["session_hours"]
-        old = self.db.q(f"SELECT id FROM outbound_leases WHERE name=? AND state IN {ACTIVE}", (name,))
         writes = [("DELETE FROM outbound_requests WHERE id=?", (row["id"],))]
         if row["repos"] is not None:
             writes += [("INSERT INTO outbound_workers VALUES(?,?,?)", (name, row["key"], now)),
                        ("""INSERT INTO machines(name,kind,host,arch,slots,class,allowed,enabled)
                            VALUES(?,?,?,?,1,'opportunistic',?,0)""", (name, KIND, KIND, row["arch"], row["repos"]))]
-        writes += [("DELETE FROM outbound_sessions WHERE name=?", (name,)),
+        # An earlier start may still be running a job, for example in a second copy. It is told to stop, and the slot stays
+        # taken until it confirms or CONTROLLER_GIVE_UP_S has passed.
+        writes += [("UPDATE outbound_sessions SET expires=0 WHERE name=?", (name,)),
+                   (f"""UPDATE outbound_leases SET state='stopping', changed=?
+                        WHERE name=? AND state IN {ACTIVE} AND state!='stopping'""", (now, name)),
                    ("""INSERT INTO outbound_sessions(id,name,session_key,box_key,arch,version,image,started,expires,seen)
                        VALUES(?,?,?,?,?,?,?,?,?,?)""",
                     (session, name, row["session_key"], row["box_key"], row["arch"], row["version"], row["image"], now,
@@ -451,9 +458,7 @@ class Link:
             self.db.atomic(writes)
         except sqlite3.IntegrityError:
             raise wire.Refused from None  # the name was taken while this request waited
-        # The worker's earlier start is over, and its job ended with it.
-        for lease in old:
-            self._end(lease["id"])
+        self._wake()
         for kind in ("outbound-second-start", "outbound-code"):
             self.db.resolve_alert(kind, name)
         return {"session": session, "name": name, "expires_in": hours * 3600}
@@ -468,7 +473,7 @@ class Link:
         with self._lock:
             self._polls[session["id"]] = mine
             self.db.x("UPDATE outbound_sessions SET busy=? WHERE id=?", (int(message["busy"]), session["id"]))
-        self._heard(session)
+            self._heard(session)
         while True:
             with self._lock:
                 if self._polls.get(session["id"]) is not mine:
@@ -502,6 +507,8 @@ class Link:
             return None
         # A job that is running may finish after the session has ended; no new one starts.
         if row["expires"] <= self.now():
+            if row["expires"] == 0 and self.session(row["name"]):
+                return {"end": "replaced"}
             return None if lease and lease["state"] == "running" else {"end": "expired"}
         if lease and lease["state"] == "offered" and not busy:
             box = self._boxes.get(lease["id"])
@@ -513,17 +520,19 @@ class Link:
         return None
 
     def _got(self, message, session):
-        self._heard(session)
         lease = _text(message["lease"], wire.ID)
-        moved = self.db.atomic([("UPDATE outbound_leases SET state='running', changed=? WHERE id=? AND session=? AND state='sent'",
-                                 (self.now(), lease, session["id"]))])[0]
+        with self._lock:
+            self._heard(session)
+            moved = self.db.atomic([("UPDATE outbound_leases SET state='running', changed=? WHERE id=? AND session=? AND state='sent'",
+                                     (self.now(), lease, session["id"]))])[0]
         return {"run": bool(moved)}
 
     def _done(self, message, session):
-        self._heard(session)
         lease, usage = _text(message["lease"], wire.ID), _text(message["usage"], r"[ -~]{0,512}")
-        if self.db.one("SELECT 1 FROM outbound_leases WHERE id=? AND session=?", (lease, session["id"])):
-            self._end(lease, usage=usage if session["expires"] else "")  # 0: revoked, so its figures are not kept
+        with self._lock:
+            self._heard(session)
+            if self.db.one("SELECT 1 FROM outbound_leases WHERE id=? AND session=?", (lease, session["id"])):
+                self._end(lease, usage=usage if session["expires"] else "")  # 0: revoked or replaced: not kept
         return {}
 
 

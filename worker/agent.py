@@ -1,7 +1,7 @@
 """The outbound worker's agent: connects to one controller, asks for work, and hands each job to the runner container.
 
 It holds the worker's key. It cannot start containers and has no access to Docker or to files on the host."""
-import json, os, platform, re, socket, sys, threading, time, urllib.error, urllib.request
+import http.client, json, os, platform, re, socket, sys, threading, time, urllib.error, urllib.request
 
 try:
     import workerlink as wire
@@ -11,6 +11,8 @@ except ImportError:  # in the repository's tests
 VERSION = "1"
 STATE = "/state/worker.json"
 RUNNER_PORT = 8701
+CALL_S = wire.POLL_S + 20  # for one whole call, however slowly the answer arrives
+QUIET_S = 1  # after a runner container ends, before the next one is taken
 STOP_S = 60  # the runner container ends its job within 20 seconds of a stop
 USAGE = re.compile(rb"cipool-usage [ -~]{1,480}")
 
@@ -32,6 +34,25 @@ class Controller:
         self._open = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open
 
     def call(self, key, op, message):
+        """One call, bounded as a whole: the timeout of a socket covers only one read, and this worker's own limits on a
+        job must be checked however slowly a proxy passes the answer on."""
+        result = []
+
+        def run():
+            try:
+                result.append(self._call(key, op, message))
+            except NoAnswer as error:
+                result.append(error)
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(CALL_S)
+        if not result:
+            raise NoAnswer("too slow")
+        if isinstance(result[0], NoAnswer):
+            raise result[0]
+        return result[0]
+
+    def _call(self, key, op, message):
         body = json.dumps(message).encode()
         headers = wire.sign_request(key, op, body, time.time())
         # Some proxies refuse Python's default User-Agent.
@@ -42,7 +63,7 @@ class Controller:
                 reply, signature = answer.read(4 * wire.MAX_BODY), answer.headers.get("Cipool-Signature")
             wire.check_reply(self.public, op, headers["Cipool-Nonce"], reply, signature)
             return json.loads(reply)
-        except (OSError, ValueError, wire.Refused, urllib.error.URLError) as error:
+        except (OSError, ValueError, http.client.HTTPException, wire.Refused) as error:
             raise NoAnswer(type(error).__name__) from None
 
 
@@ -72,6 +93,7 @@ class Runner:
     def __init__(self, address):
         self._lock = threading.Lock()
         self._connection, self._given, self._last = None, False, b""
+        self._quiet = 0  # a connection made before this time may be from the container that has just ended
         self._server = socket.create_server(address, backlog=4)
         self.address = self._server.getsockname()
         threading.Thread(target=self._accept, daemon=True).start()
@@ -89,12 +111,13 @@ class Runner:
     def _accept(self):
         while True:
             connection, _ = self._server.accept()
+            made = time.monotonic()
             with self._lock:
-                taken = self._connection is not None
+                taken = self._connection is not None or made < self._quiet
                 if not taken:
                     self._connection, self._given = connection, False
             if taken:
-                connection.close()  # a job asking for another job
+                connection.close()  # a job asking for another job; a new runner container tries again
                 continue
             threading.Thread(target=self._read, args=(connection,), daemon=True).start()
 
@@ -108,16 +131,7 @@ class Runner:
         found = USAGE.findall(kept)
         with self._lock:
             self._last = found[-1] if found and self._given else b""
-            # A job may have queued a connection of its own. Its container is ending, so drop what is waiting; the next
-            # container connects again.
-            time.sleep(0.5)
-            self._server.settimeout(0)
-            try:
-                while True:
-                    self._server.accept()[0].close()
-            except OSError:
-                pass
-            self._server.settimeout(None)
+            self._quiet = time.monotonic() + QUIET_S
             self._connection = None
         connection.close()
 
