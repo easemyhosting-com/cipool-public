@@ -196,10 +196,10 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
   const focusLinkedWorker = useLinkedFocus(id);
   // An outbound worker has no SSH login, container engine, probe or CPU reading: its session is its connection.
   const outbound = isOutboundWorker(m);
-  const session = state.outbound.workers[m.name] ?? 0;
-  const status = outbound ? outboundState(m, session > 0) : machineState(m, state, state.placement_enabled);
   // After a revoke the worker is known only by name: it can be removed, not revoked again.
-  const known = m.name in state.outbound.workers;
+  const known = Object.hasOwn(state.outbound.workers, m.name);
+  const session = known ? state.outbound.workers[m.name] ?? 0 : 0;
+  const status = outbound ? outboundState(m, session > 0) : machineState(m, state, state.placement_enabled);
   const notes = healthNotes(m, state.now);
   const shortfall = m.enabled && !outbound ? fitShortfall(m) : null;
   const allowedTo = allowList(m.allowed);

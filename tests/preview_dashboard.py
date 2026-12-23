@@ -29,10 +29,8 @@ def preview_server(fixture, port, invitations):
     def outbound_fixture(path, data):
         link = fixture.outbound
         if path == OUTBOUND_JOIN:
-            fixture.db.x("DELETE FROM machines WHERE name='lent-mac'")
-            link.forget("lent-mac")
             lent[:] = [Worker(link)]
-            lent[0].join(link.invite("lent-mac", ["alice/api"])["link"])
+            lent[0].join(data["link"])  # the link the page showed
             return {"request": lent[0].request, "words": link.pending()[0]["words"]}
         return {"connected": "session" in lent[0].code(data["code"])}
 

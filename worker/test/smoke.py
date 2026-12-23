@@ -7,7 +7,10 @@ import http.server, json, os, shutil, subprocess, sys, tempfile, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 IMAGE, PROJECT, DIGEST = "cipool-worker:smoke", "cipool-worker-smoke", "sha256:" + "a" * 64
-EXPECTED = {"config": True, "github": True, "finished": True}  # everything else must be blocked
+# What each ordinary job must report (listener.sh), and whether it may get through.
+EXPECTED = {**dict.fromkeys(("config", "github", "finished"), True), **dict.fromkeys((
+    "other-site", "other-site-by-handshake", "internet-direct", "host-direct", "host-by-gateway", "lan-by-gateway", "plain-http",
+    "controller-by-gateway", "public-dns", "second-job", "docker-socket", "worker-key", "root-write", "left-over"), False)}
 failures = []
 
 
@@ -57,8 +60,20 @@ def steal(compose, env):
     return " ".join(results)
 
 
+class Host(http.server.BaseHTTPRequestHandler):
+    """A service on this computer that a job must not reach."""
+
+    def do_GET(self):
+        self.send_response(204)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
 def main(runner_image):
-    host = http.server.HTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler)
+    # A Docker VM on macOS reaches the loopback address. On Linux a container reaches only the other addresses.
+    host = http.server.HTTPServer(("127.0.0.1" if sys.platform == "darwin" else "0.0.0.0", 0), Host)
     threading.Thread(target=host.serve_forever, daemon=True).start()
     env = {**os.environ, "CIPOOL_WORKER_IMAGE": IMAGE, "CIPOOL_URL": "https://controller.test", "PROBE_DIGEST": DIGEST,
            "PROBE_PORT": str(host.server_address[1]), "CIPOOL_MEMORY": "512m", "CIPOOL_SCRATCH": "128m", "CIPOOL_CPUS": "1"}
@@ -68,6 +83,10 @@ def main(runner_image):
         build(runner_image, tmp)
     try:
         run(*compose, "up", "-d", "gateway", "runner", "controller", env=env)
+        control = subprocess.run(["docker", "run", "--rm", "--add-host", "host.docker.internal:host-gateway", "--entrypoint", "curl",
+                                  IMAGE, "-sS", "-m", "5", f"http://host.docker.internal:{host.server_address[1]}/"], capture_output=True)
+        check("an ordinary container does reach this computer, so the blocked results mean something", control.returncode == 0,
+              control.stderr.decode())
         events = subprocess.Popen([*compose, "logs", "-f", "--no-log-prefix", "controller"], env=env, text=True,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         worker = subprocess.Popen([*compose, "run", "--rm", "-T", "--no-deps", "--use-aliases", "agent"], env=env, text=True,
@@ -114,9 +133,11 @@ def main(runner_image):
         logs = run(*compose, "logs", "--no-log-prefix", "runner", env=env)
         probes = [line.split()[1:] for line in logs.splitlines() if line.startswith("probe: ")]
         check("both ordinary jobs tried to get out", sum(p == ["config", "reached"] for p in probes) == 2, logs)
-        for name in sorted({p[0] for p in probes}):
-            wrong = [p[1] for p in probes if p[0] == name and (p[1] == "reached") != EXPECTED.get(name, False)]
-            check(f"{name} is {'reached' if EXPECTED.get(name) else 'blocked'}", not wrong)
+        check("no unknown probes", {p[0] for p in probes} == set(EXPECTED), str({p[0] for p in probes} ^ set(EXPECTED)))
+        for name, expected in EXPECTED.items():
+            wanted = "reached" if expected else "blocked"
+            seen = [p[1] for p in probes if p[0] == name]
+            check(f"{name} is {wanted}", seen == [wanted, wanted], str(seen))
         details = json.loads(run("docker", "inspect", *run(*compose, "ps", "-aq", "gateway", "runner", env=env).split()))
         check("no container has a host folder, the Docker socket or a published port",
               all(not c["HostConfig"]["Binds"] and not c["HostConfig"]["PortBindings"]

@@ -263,11 +263,12 @@ class Link:
                 on_exit()
             self._wake()
 
-    def offer(self, name, runner, jit, calls):
-        """Hold one job for the worker to collect. Raises RuntimeError when it cannot take one."""
+    def offer(self, name, expected, runner, jit, calls):
+        """Hold one job for the worker's session `expected` to collect. Raises RuntimeError when it cannot take one, or when
+        the worker has started again since the caller checked that session."""
         with self._lock:
             session = self.session(name)
-            if not session:
+            if not session or session["id"] != expected:
                 raise RuntimeError("the worker is not connected")
             if self.db.one(f"SELECT 1 FROM outbound_leases WHERE name=? AND state IN {ACTIVE}", (name,)):
                 raise RuntimeError("the worker already has a job")
@@ -577,7 +578,7 @@ class OutboundBackend(WorkerBackend):
             raise RuntimeError("the worker runs a different runner image; update its Compose file")
 
         def open_gate():
-            self.link.offer(self.m["name"], name, jit, (on_failure, on_exit, on_output))
+            self.link.offer(self.m["name"], session["id"], name, jit, (on_failure, on_exit, on_output))
         if on_spawn is None:
             open_gate()
         else:

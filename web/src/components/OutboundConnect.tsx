@@ -36,7 +36,7 @@ function OutboundInvite({ repos, onDone }: { repos: string[]; onDone: () => void
   const [picked, setPicked] = useState<string[]>([]);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [link, setLink] = useState<string | null>(null);
+  const [made, setMade] = useState<{ name: string; link: string } | null>(null);
   const [copyNote, setCopyNote] = useState<string | null>(null);
   const nameHint = useId();
   const repoHint = useId();
@@ -52,7 +52,7 @@ function OutboundInvite({ repos, onDone }: { repos: string[]; onDone: () => void
     setError(null);
     try {
       const result = await api.outboundInvite(name, chosen);
-      setLink(result.link);
+      setMade({ name, link: result.link });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not create the link.");
     } finally {
@@ -69,11 +69,12 @@ function OutboundInvite({ repos, onDone }: { repos: string[]; onDone: () => void
     }
   }
 
-  if (link !== null) {
+  if (made !== null) {
+    const { link } = made;
     return (
       <section id="outbound-connect" aria-label="Your connection link" className="flex flex-col gap-3 rounded-[10px] border border-line p-3.5">
         <label className="flex flex-col gap-1.5">
-          <span className="text-[13px] font-medium">Link for {name}</span>
+          <span className="text-[13px] font-medium">Link for {made.name}</span>
           <div className="flex flex-wrap gap-2">
             <input readOnly value={link} aria-label="Connection link" onFocus={(e) => e.currentTarget.select()}
               spellCheck={false} className={`${INPUT} min-w-0 flex-1`} />

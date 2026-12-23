@@ -14,6 +14,7 @@ STATE = "/state/worker.json"
 LAST_JOB = "/state/job.json"
 RUNNER_PORT = 8701
 CALL_S = wire.POLL_S + 20  # for one whole call, however slowly the answer arrives
+MAX_SLOW_CALLS = 8  # calls given up on whose threads have not ended yet
 QUIET_S = 1  # after a runner container ends, before the next one is taken
 STOP_S = 60  # the runner container ends its job within 20 seconds of a stop
 USAGE = re.compile(rb"cipool-usage [ -~]{1,480}")
@@ -33,11 +34,16 @@ class Controller:
 
     def __init__(self, url, public):
         self.url, self.public = wire.controller_url(url), public
+        self._slow = []
         self._open = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open
 
     def call(self, key, op, message):
         """One call, bounded as a whole: the timeout of a socket covers only one read, and this worker's own limits on a
         job must be checked however slowly a proxy passes the answer on."""
+        self._slow = [thread for thread in self._slow if thread.is_alive()]
+        if len(self._slow) >= MAX_SLOW_CALLS:
+            time.sleep(1)
+            raise NoAnswer("too many slow calls")
         result = []
 
         def run():
@@ -49,12 +55,14 @@ class Controller:
         thread.start()
         thread.join(CALL_S)
         if not result:
+            self._slow.append(thread)
             raise NoAnswer("too slow")
         if isinstance(result[0], NoAnswer):
             raise result[0]
         return result[0]
 
     def _call(self, key, op, message):
+        limit = time.monotonic() + CALL_S
         body = json.dumps(message).encode()
         headers = wire.sign_request(key, op, body, time.time())
         # Some proxies refuse Python's default User-Agent.
@@ -62,7 +70,11 @@ class Controller:
             **headers, "Content-Type": "application/json", "User-Agent": "cipool-worker"})
         try:
             with self._open(request, timeout=wire.POLL_S + 15) as answer:
-                reply, signature = answer.read(4 * wire.MAX_BODY), answer.headers.get("Cipool-Signature")
+                reply, signature = b"", answer.headers.get("Cipool-Signature")
+                while part := answer.read1(65536):
+                    reply += part
+                    if len(reply) > 4 * wire.MAX_BODY or time.monotonic() > limit:
+                        raise ValueError("too long or too slow")
             wire.check_reply(self.public, op, headers["Cipool-Nonce"], reply, signature)
             return json.loads(reply)
         except (OSError, ValueError, http.client.HTTPException, wire.Refused) as error:

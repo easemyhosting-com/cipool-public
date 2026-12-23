@@ -34,12 +34,16 @@ image is not published yet, so you build it yourself.
    browser login. Send everything else to the sign-in proxy as before. For example, in nginx, in front of the sign-in proxy:
 
     ```nginx
+    # In the http block:
+    limit_req_zone $binary_remote_addr zone=worker:1m rate=5r/s;
+
+    # In the server block:
     location /worker/v1/ {
       proxy_pass http://127.0.0.1:8789;
       proxy_read_timeout 60s;            # the worker waits up to 25 seconds for a job
       client_max_body_size 8k;
       proxy_request_buffering on;        # nginx's default: a slow sender waits here, not at the controller
-      limit_req zone=worker burst=20;    # limit_req_zone $binary_remote_addr zone=worker:1m rate=5r/s;
+      limit_req zone=worker burst=20;
     }
     ```
 
