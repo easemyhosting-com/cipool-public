@@ -242,6 +242,16 @@ class ExactRunners(QueueRules):
         self.e.collect()
         self.assertEqual({j["id"]: j["exact"] for j in self.e.snapshot()["queue"]}, {1: True, 2: False})
 
+    def test_only_holds_for_a_label_two_waiting_jobs_share(self):
+        self.queue(1)
+        self.assertEqual(self.dispatch()[1]["machine"], "big")
+        self.g.jobs_[1].append({**self.g.jobs_[1][0], "id": 2})
+        self.e.collect()
+        self.rule("job", 1, mode="only", machine="small")
+        plan = self.dispatch()
+        self.assertEqual((plan[1]["action"], plan[1]["machine"], plan[2]["action"]), ("spawn", "small", "covered"))
+        self.assertEqual({p["action"] for p in self.dispatch().values()}, {"covered"})
+
     def test_a_label_two_waiting_jobs_share_is_not_exact(self):
         self.queue(1)
         self.g.jobs_[1].append({**self.g.jobs_[1][0], "id": 2})

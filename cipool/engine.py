@@ -1088,19 +1088,20 @@ class Engine:
 
         Jobs that insist on a worker choose first and only among its runners, so no other job counts on those. A runner
         started for another waiting job's own label is left to that job. A job with its own label is covered by its
-        runner wherever that is, because GitHub gives it to no other job."""
-        reserved = {j["exact"] for j in demand if j["exact"]}
+        runner wherever that is, because GitHub gives it to no other job. A label that several waiting jobs share (one
+        reusable workflow called twice in a run) gives no such guarantee."""
+        reserved = Counter((j["repo"], j["exact"]) for j in demand if j["exact"])
         covered = {}
 
         def insists(job):
-            return bool(job["placement"]) and job["placement"]["mode"] == "only" and not job["exact"]
+            return bool(job["placement"]) and job["placement"]["mode"] == "only" and reserved[job["repo"], job["exact"]] != 1
 
         for job in sorted(demand, key=lambda j: not insists(j)):  # stable: dispatch order within each half
             runners, choice = runners_by_repo.get(job["repo"], []), job["placement"]
             usable = []
             for runner in runners:
                 labels = set(json.loads(runner["labels"] or "[]"))
-                if (job["label_set"] <= labels and (job["exact"] or not labels & reserved)
+                if (job["label_set"] <= labels and (job["exact"] or not any((job["repo"], label) in reserved for label in labels))
                         and (not insists(job) or runner["machine"] == choice["machine"])):
                     usable.append(runner)
             if usable:

@@ -164,6 +164,25 @@ describe("Queue page", () => {
     expect(rowOf(await waitingTable(), /^api/)).toHaveTextContent("1 job · Best effort");
   });
 
+  it("keeps the picker disabled until a saved choice is shown", async () => {
+    render(<QueuePage />);
+    const waiting = await waitingTable();
+    await userEvent.click(within(waiting).getByRole("button", { name: /^Worker for alice\/api Release \(job 1000\)/ }));
+    const picker = within(waiting).getByRole("group", { name: "Worker for Release" });
+    const answer = globalThis.fetch;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    vi.stubGlobal("fetch", async (...args: Parameters<typeof fetch>) => {
+      if (args[1]?.method !== "POST") await held;
+      return answer(...args);
+    });
+    await userEvent.click(within(picker).getByRole("button", { name: /^ci-host/ }));
+    await screen.findByText(/^Release uses ci-host first\./);
+    expect(within(picker).getByRole("button", { name: "Only" })).toBeDisabled();
+    release();
+    await waitFor(() => expect(within(picker).getByRole("button", { name: "Only" })).toBeEnabled());
+  });
+
   it("lists saved choices so they can be undone while nothing is queued", async () => {
     setQueue(() => [], { queue_rules: [{ scope: "branch", target: "alice/api", branch: "fix", prioritized: 1, machine: "ci-host", machine_mode: "prefer" }] });
     render(<QueuePage />);
