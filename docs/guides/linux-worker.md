@@ -6,8 +6,9 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
 > **Verified on.** Real services, dry run, for the default mode: the bootstrap ran on real Linux hosts, their host
 > keys were pinned, and the connection check passed from a controller on Docker Compose. No runner has been
 > started on a worker. The lingering step is checked against code only; its effect on CPU has not been measured.
-> Rootless mode (`CIPOOL_ROOTLESS=1`) is covered by simulated tests with fake commands and files; it has never run
-> on a real host.
+> Rootless mode (`CIPOOL_ROOTLESS=1`): the bootstrap converted one real Ubuntu 26.04 amd64 host on 2026-12-23. That
+> worker then passed readiness and was assigned real jobs, but two heavy jobs at once exhausted its memory
+> ([roadmap](../ROADMAP.md#first-amd64-worker-2026-12-23)). Other distributions are covered by simulated tests only.
 
 ## Before you start
 
@@ -113,4 +114,6 @@ Host worker-ci
 | "WARNING: loginctl enable-linger cipool failed." | Each controller login will start and stop the user manager. Check `loginctl` on the host. |
 | A queued job says "No compatible worker allows this repository" | Every free worker's allow-list excludes the repository. Add it under **Only run** or clear the list. |
 | A queued job says "No compatible worker has enough CPU and memory" | With placement on, the worker's free CPU or available memory is below one runner plus the reserve. See [size a Docker worker](../DOCKER.md#size-a-docker-worker-for-placement). |
+| On a rootless worker whose firewall blocks private addresses, jobs cannot resolve `github.com` | Containers inherit the host's LAN resolver, which the firewall blocks. Set public resolvers for the worker login ([rootless Docker workers](../DOCKER.md#rootless-docker-workers)). |
+| The worker stops answering SSH while two jobs run | It is probably out of memory. With `read_only_root`, workspace files count as memory. Disable the worker, cancel the jobs, then return with one slot ([sizing](../DOCKER.md#size-a-docker-worker-for-placement)). |
 | The `docker` column reads `unknown` | The worker has not been probed since it was enabled. Wait for the next dispatch cycle. |
