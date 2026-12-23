@@ -98,6 +98,15 @@ if [ "$code" = 143 ]; then pass "stop signal: the listener got it"; else
     fail "stop signal: the listener got it (exit $code)"; fi
 check_usage "stop signal"
 
+# A job that leaves the container at its process limit: the report is still printed and the exit status kept.
+extra="--pids-limit 40 --env CIPOOL_SMOKE_FILL=1"
+code=0
+run_runner "$user" < "$work/valid" > "$work/stdout" 2> "$out" || code=$?
+if [ "$code" = 7 ]; then pass "process limit: the exit status is kept"; else
+    fail "process limit: the exit status is kept (exit $code)"; fi
+check_usage "process limit"
+extra=
+
 # 2. Bad input must fail closed: exit 64, listener never started, input never echoed.
 expect_reject() {
     label=$1 input=$2 as=${3:-$user}

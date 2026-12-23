@@ -22,9 +22,9 @@
 #
 # The listener is started directly instead of through run.sh: run.sh and run-helper.sh are bash processes that would
 # stay alive for the whole job with the config in their environ. This script also stays alive, but sets the variable
-# only in the child that becomes the listener, so its own environ never holds the config. The cost is that the runner's in-place self-update
-# and restart loop (exit code 2/3/4 handling in run-helper.sh) is not used; the container exits instead, and the
-# image is rebuilt when GitHub releases a new runner.
+# only in the child that becomes the listener, so its own environ never holds the config. The cost is that the runner's
+# in-place self-update and restart loop (exit code 2/3/4 handling in run-helper.sh) is not used; the container exits
+# instead, and the image is rebuilt when GitHub releases a new runner.
 #
 # The only writes here are placeholders in $RUNNER_HOME/.cipool (see below); the input is never written. The container
 # runs with --rm, so whatever the runner writes under its root goes away with the container.
@@ -86,8 +86,8 @@ state=$RUNNER_HOME/.cipool
     2>/dev/null || fail "runner state directory $state is not writable"
 
 # Print `cipool-usage v=1 NAME=NUMBER ...` from this container's cgroup v2 counters (docs/DOCKER.md#measured-use).
-# A counter that cannot be read is left out, never printed as 0. A limit of 0 means no limit. Only shell builtins are
-# used, so this works in a container that is at its memory or process limit.
+# A counter that cannot be read is left out, never printed as 0. A limit of 0 means no limit. It
+# starts no process: a job can leave the container at its process limit, and sh exits at once when it cannot fork.
 usage_report() {
     dir=${CIPOOL_CGROUP_DIR:-}
     if [ -z "$dir" ]; then
@@ -101,18 +101,18 @@ usage_report() {
     add() {
         case $2 in ''|*[!0123456789]*) ;; *) report="$report $1=$2" ;; esac
     }
-    # The value of KEY in a file of `KEY VALUE` lines.
+    # Add NAME from the line `KEY VALUE` of FILE: keyed NAME FILE KEY.
     keyed() {
         while read -r key value; do
-            if [ "$key" = "$2" ]; then printf %s "$value"; return 0; fi
-        done < "$dir/$1"
+            if [ "$key" = "$3" ]; then add "$1" "$value"; return 0; fi
+        done < "$dir/$2"
     }
     value=''; read -r value < "$dir/memory.peak"; add memory_peak "$value"
     value=''; read -r value < "$dir/memory.max"; [ "$value" != max ] || value=0; add memory_limit "$value"
-    add memory_shmem "$(keyed memory.stat shmem)"
-    add oom_kills "$(keyed memory.events oom_kill)"
-    add cpu_usec "$(keyed cpu.stat usage_usec)"
-    add throttled_usec "$(keyed cpu.stat throttled_usec)"
+    keyed memory_shmem memory.stat shmem
+    keyed oom_kills memory.events oom_kill
+    keyed cpu_usec cpu.stat usage_usec
+    keyed throttled_usec cpu.stat throttled_usec
     quota='' period=''; read -r quota period < "$dir/cpu.max"
     case $quota:$period in
         max:*) add cpu_limit_milli 0 ;;
@@ -146,6 +146,8 @@ while :; do
     if [ "$waited" != 127 ] || [ -z "$code" ]; then code=$waited; fi
     [ "$signalled" = 1 ] || break
 done
-# Never let the report change the job's exit status.
-(set +e; usage_report) 2>/dev/null || true
+# Never let the report change the job's exit status, not even when nobody reads stdout any more.
+trap '' PIPE
+set +e
+usage_report 2>/dev/null
 exit "$code"

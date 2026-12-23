@@ -51,6 +51,22 @@ if [ "$dirs_ok" = 1 ]; then ok "/tmp, _work, _diag and HOME are writable"; else
 if touch /home/runner/.cipool-root-probe 2>/dev/null; then rm -f /home/runner/.cipool-root-probe
     echo "stub: info root is writable"; else echo "stub: info root is read-only"; fi
 
+# Leave the container at its process limit, as a job with runaway children can: a process that takes every free slot.
+if [ -n "${CIPOOL_SMOKE_FILL:-}" ]; then
+    python3 -c '
+import os, time
+while True:
+    try:
+        if os.fork() == 0:
+            time.sleep(60)
+            os._exit(0)
+    except OSError:
+        pass  # try again at once, to take the slot this listener frees when it exits
+' &
+    sleep 2
+    exit 7
+fi
+
 # Give smoke.sh time to look at the container from the host (docker inspect, ps) while it runs.
 sleep 4
 exit "$status"
