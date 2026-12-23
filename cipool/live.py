@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 import sqlite3
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 from . import egress, kubernetes, readiness
@@ -80,25 +81,42 @@ def saved_intent(db):
     return intent if intent and intent.startswith("approved:") else None
 
 
-def hold_approved_runner(engine):
-    """Keep the approved [runner] settings in use when the configuration has different ones and nothing else that the
-    approval covers has changed. A new runner image then waits for the owner instead of ending live mode.
+def approved_runner(cfg, db):
+    """The approved [runner] settings when the configuration has different ones and nothing else that the approval
+    covers has changed, or None.
 
     The saved settings are used only if they, with today's configuration, give exactly the approved fingerprint, so a
     changed or damaged copy is never used."""
-    cfg, db = engine.cfg, engine.db
-    engine.waiting_runner = None
     try:
         intent, held = saved_intent(db), json.loads(db.get(RUNNER) or "null")
         if intent is None or not isinstance(held, dict):
-            return
+            return None
         bindings = docker_bindings(db)
         if stamp(cfg, db.q, bindings) == intent or stamp({**cfg, "runner": held}, db.q, bindings) != intent:
-            return
+            return None
         validate_runner_config(held)
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
-        return
-    use_runner(engine, held, waiting=cfg["runner"])
+        return None
+    return held
+
+
+def hold_approved_runner(engine):
+    """Keep the approved [runner] settings in use while different ones wait for the owner (approved_runner). A new
+    runner image then does not end live mode."""
+    engine.waiting_runner = None
+    held = approved_runner(engine.cfg, engine.db)
+    if held is not None:
+        use_runner(engine, held, waiting=engine.cfg["runner"])
+
+
+def configured_report(cfg, query):
+    """(report, whether it used the approved [runner] settings because different ones wait) for cipool readiness
+    --configured. While live it tests what the pool runs on, so it explains why a worker waits."""
+    def get(key, default=None):
+        rows = query("SELECT value FROM settings WHERE key=?", (key,))
+        return rows[0]["value"] if rows else default
+    held = approved_runner(cfg, SimpleNamespace(q=query, get=get))
+    return report(cfg if held is None else {**cfg, "runner": held}, query), held is not None
 
 
 def use_runner(engine, runner, waiting=None):
@@ -309,8 +327,9 @@ def report(cfg, query, *, run=readiness._run, clock=time.time, bindings=None):
             probed.append(worker)
         except Exception:
             # Probe transport, parsing and configuration failures must never permit live or prevent dry startup.
-            checks.append(unavailable())
-    for other in admitted[1:]:
+            checks.append(unavailable(worker))
+    # Each worker's probe includes the first repository's GitHub checks. When none completed, run them on their own.
+    for other in admitted[1:] if probed else admitted:
         try:
             merge(readiness.repository_checks(cfg, other, state[0][other], clock=clock))
         except Exception:
@@ -318,8 +337,8 @@ def report(cfg, query, *, run=readiness._run, clock=time.time, bindings=None):
     return outcome(repos, workers, checks, profiles, checked=admitted, probed=probed)
 
 
-def unavailable():
-    return readiness.result("readiness", "controller", "unknown", "controller readiness", UNAVAILABLE)
+def unavailable(scope="controller"):
+    return readiness.result("readiness", scope, "unknown", "controller readiness", UNAVAILABLE)
 
 
 def outcome(repos, workers, checks, profiles=(), checked=(), probed=()):
@@ -498,16 +517,16 @@ def enable(engine, provided, *, saved=None, expected=UNSET, runner=None):
                 bindings[worker] = previous[worker]
         deferred, held = [], []
         restored = saved is not None and saved == stamp(cfg, db.q, previous)
-        if restored:  # first: a worker that already waits must not keep a busy one from being deferred
-            decision, held = hold_out_waiting_workers(db, decision, workers, machines, bindings, previous)
         if update or restored:
+            # First: a worker that already waits must not keep a busy one from being deferred.
+            decision, held = hold_out_waiting_workers(db, decision, workers, machines, bindings, previous, update)
             decision, deferred = defer_busy_workers(db, decision, workers, machines)
             # At a restart the image is a known one. A new one must have run on some worker before it replaces the old.
-            if update and deferred and not probed - set(deferred):
-                decision, deferred = dict(decision, ready=False, checks=[*decision["checks"], readiness.result(
+            if update and (deferred or held) and not probed - {*deferred, *held}:
+                decision = dict(decision, ready=False, checks=[*decision["checks"], readiness.result(
                     "runner_update", "controller", "unknown", "tracked runners",
-                    "Every worker is busy, so none could check the new settings. The pool keeps running with the "
-                    "current ones. Try again when a worker is free.")]), []
+                    "Every worker is busy or waiting for its own check, so none could check the new settings. The pool "
+                    "keeps running with the current ones. Try again when a worker is free.")])
         deferred = sorted({*deferred, *held})
         if saved is not None and (saved != stamp(cfg, db.q, previous) or (decision["ready"] and previous != bindings)):
             decision = outcome(decision["repositories"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
@@ -591,25 +610,30 @@ def defer_busy_workers(db, decision, workers, machines):
     return dict(decision, checks=checks, ready=readiness.passed(checks)), deferred
 
 
-def hold_out_waiting_workers(db, decision, workers, machines, bindings, approved):
-    """On a restart with an unchanged approval, a worker that was already waiting for a passing check (recheck) goes on
-    waiting: neither its failed checks nor a Docker daemon the owner has not approved stop the workers that were in use.
+def hold_out_waiting_workers(db, decision, workers, machines, bindings, approved, update=False):
+    """A worker that waits for a passing check (recheck) receives no runner, so it never decides about live mode.
+
+    At a restart with an unchanged approval, no waiting worker's result counts, even when every worker waits: the
+    controller returns to exactly what it did before, and the router uses hosted runners until a worker joins. Without
+    this rule a second restart could stop a pool that survived the first one.
+    For new runner settings, only a waiting Docker worker without its approved daemon is left out, because it cannot
+    join under this approval at all. Any other failure still refuses them: that worker would be lost to the pool.
+
     Leaves such a worker's approved daemon, if it has one, in `bindings`. Returns (decision, workers held out)."""
     before = checked_workers(db)
-    enabled = set(enabled_workers(workers, machines))
-    waiting = set() if before is None else enabled - before
-    if not enabled - waiting:
-        return decision, []  # none was in use: nothing to restore
+    waiting = set() if before is None else set(enabled_workers(workers, machines)) - before
     waiting.discard("controller")  # the scope of the controller's own checks, as in defer_busy_workers
-    held = sorted({row["scope"] for row in blocking(decision) if row["scope"] in waiting}
-                  | {worker for worker in waiting if worker in bindings and bindings[worker] != approved.get(worker)})
+    held = {worker for worker in waiting if (machines.get(worker) or {}).get("kind") != kubernetes.KIND
+            and (worker not in approved or bindings.get(worker, approved[worker]) != approved[worker])}
+    if not update:
+        held |= {row["scope"] for row in blocking(decision) if row["scope"] in waiting}
     for worker in held:
         bindings.pop(worker, None)
         if worker in approved:
             bindings[worker] = approved[worker]
     checks = [dict(check, required=False) if check["scope"] in held and check["status"] != "pass" else check
               for check in decision["checks"]]
-    return dict(decision, checks=checks, ready=readiness.passed(checks)), held
+    return dict(decision, checks=checks, ready=readiness.passed(checks)), sorted(held)
 
 
 def deferred_alert(db, deferred):
@@ -618,7 +642,8 @@ def deferred_alert(db, deferred):
         db.raise_alert(DEFERRED, "controller",
                        f"Live mode runs without {', '.join(deferred)}: busy during the checks, or not passing them yet. "
                        "The controller checks again every few minutes and adds each worker back once it passes. "
-                       "cipool readiness --configured shows what is missing.")
+                       "cipool readiness --configured shows what is missing. If a Docker worker passes there, its "
+                       "daemon is not approved yet: that needs dry run and a new approval.")
 
 
 def checked_workers(db):
