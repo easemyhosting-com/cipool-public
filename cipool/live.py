@@ -124,8 +124,9 @@ def runner_phrase(runner):
 
 
 def waiting_alert(engine):
+    """Open the alert while live with settings waiting, and close it otherwise: dry run offers nothing to approve."""
     db = engine.db
-    if engine.waiting_runner is None:
+    if runner_update(engine) is None:
         db.resolve_alert(RUNNER_WAITING, "controller")
     else:
         db.raise_alert(RUNNER_WAITING, "controller",

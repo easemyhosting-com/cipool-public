@@ -669,7 +669,6 @@ def cmd_serve(e, a):
     bind = resolve_bind(a.bind)
     srv = serve(e, bind, a.port)
     svc = Service(e)
-    live.waiting_alert(e)
 
     def terminate(_signum, _frame):
         raise KeyboardInterrupt
@@ -681,6 +680,7 @@ def cmd_serve(e, a):
             e.last_live_readiness = decision
             print("cipool: live mode refused, continuing in dry run.", file=sys.stderr)
             readiness.print_report(decision, file=sys.stderr)
+        live.waiting_alert(e)
         svc.start()
         print(f"cipool {'LIVE' if e.db.is_live() else 'dry-run'} · dashboard http://{bind}:{a.port}", flush=True)
         srv.serve_forever()

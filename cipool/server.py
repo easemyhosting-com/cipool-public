@@ -683,6 +683,7 @@ def make_handler(engine, web_root=WEB_DIST):
                     body = {"ok": True} if decision["ready"] else {"error": live.BLOCKED, "readiness": decision}
                     return self._send(200 if decision["ready"] else 409, json.dumps(body))
                 err = apply_change(engine.db, kind, d)
+                live.waiting_alert(engine)
                 return self._send(400 if err else 200, json.dumps({"error": err} if err else {"ok": True}))
             outcome = {}
             try:
