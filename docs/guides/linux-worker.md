@@ -115,5 +115,18 @@ Host worker-ci
 | A queued job says "No compatible worker allows this repository" | Every free worker's allow-list excludes the repository. Add it under **Only run** or clear the list. |
 | A queued job says "No compatible worker has enough CPU and memory" | With placement on, the worker's free CPU or available memory is below one runner plus the reserve. See [size a Docker worker](../DOCKER.md#size-a-docker-worker-for-placement). |
 | On a rootless worker whose firewall blocks private addresses, jobs cannot resolve `github.com` | Containers inherit the host's LAN resolver, which the firewall blocks. Set public resolvers for the worker login ([rootless Docker workers](../DOCKER.md#rootless-docker-workers)). |
-| The worker stops answering SSH while two jobs run | It is probably out of memory. With `read_only_root`, workspace files count as memory. Disable the worker and cancel the jobs. Once its runners are gone, set `--slots 1` and return in dry run with fresh readiness and approval: live mode refuses to resume a worker whose slots differ from the approved number ([sizing](../DOCKER.md#size-a-docker-worker-for-placement)). |
+| The worker stops answering SSH while several jobs run | It is probably out of memory. Follow [recover a worker that ran out of memory](#recover-a-worker-that-ran-out-of-memory). |
 | The `docker` column reads `unknown` | The worker has not been probed since it was enabled. Wait for the next dispatch cycle. |
+
+### Recover a worker that ran out of memory
+
+With `read_only_root`, a job's workspace files count as memory, so several large jobs can exhaust the host.
+
+1. Disable the worker (`cipool machine NAME --disable`) and cancel its jobs in GitHub. The other workers stay live.
+2. If SSH does not recover, restart the host.
+3. When the host answers, run `cipool unblock RUNNER` for each runner still reported as stuck, and check that
+   `docker ps` as `cipool` lists no runner.
+4. Set fewer slots with `cipool machine NAME --slots 1` ([sizing](../DOCKER.md#size-a-docker-worker-for-placement)).
+5. Switch to dry run, enable the worker, run `cipool readiness --configured` and give a new
+   [live approval](../REFERENCE.md#live-mode-and-startup). Live mode refuses to resume a disabled worker whose slots
+   differ from the approved number.
