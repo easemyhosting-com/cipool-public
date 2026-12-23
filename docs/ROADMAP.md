@@ -290,10 +290,9 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. Builds and fake-JIT smoke tests passed locally on amd64 and arm64. Publish after the pin lands, repin the deployment, rerun readiness and confirm the approved scope again. A `[runner]` change voids the saved approval by design.
 6. **Phase 1 real-service checks.** The [offline rehearsals](#offline-rehearsals-2026-12-18) cover the local fixture, delayed-write recovery after restart and active drain. Verify the remote fixture and rehearse recovery and Kubernetes drain under owner supervision.
 7. **More Docker workers.** The first amd64 worker joined on 2026-12-23 and ran out of memory with two slots
-   ([evidence](#first-amd64-worker-2026-12-23)). It now runs one. Next: complete a
-   build and a browser job on it. In code, make placement
-   refuse a runner when all active runners at their full memory limit, plus the memory other services use, would not
-   fit; today a running job counts only for what it uses now. Also consider disk-backed workspaces for Docker workers,
+   ([evidence](#first-amd64-worker-2026-12-23)). It now runs one. Next: complete a build and a browser job on it.
+   In code, make placement refuse a runner when all active runners at their full memory limit, plus the memory other
+   services use, would not fit; today a running job counts only for what it uses now. Also consider disk-backed workspaces for Docker workers,
    which Kubernetes workers already have. A macOS worker stays registered with no slots.
 8. **Docker workers in live mode.** A rootless Docker worker ran a real job on 2026-12-21 ([current state](#current-state-2026-12-22)). The full readiness check pulls the exact digest on the verified rootless daemon. Still open for release gate 1: refusal of a replaced or wrong daemon and a context change on a real worker (simulated coverage only), and the [onboarding follow-up](#worker-onboarding-follow-up-2026-12-21).
 9. **Per-job resource classes.** Every pool runner gets the same 3 GiB / 1–1.5 CPU, so a repository's heaviest job
