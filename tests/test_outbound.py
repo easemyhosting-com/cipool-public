@@ -566,6 +566,43 @@ class OverHttp(Base):
                                     sleep=lambda _: None), "expired")
         self.assertEqual(calls, [7200 + wire.FINISH_S + 600])
 
+    def test_the_agent_leaves_when_a_job_will_not_stop(self):
+        clock, stops = [0.0], []
+        runner = SimpleNamespace(ready=False, working=False, stop=lambda: stops.append(clock[0]), give=lambda _: setattr(runner, "working", True) or True)
+        box = wire.BoxKey()
+
+        class Controller:
+            def call(self, _key, op, message):
+                clock[0] += 5
+                if op == "got":
+                    return {"run": True}
+                return {"stop": "l1"} if message["busy"] and runner.working else {"start": "l1", "box": wire.seal(box.public, b"JIT", "s", "l1")}
+        self.assertEqual(agent.work(Controller(), None, box, "s", 7200, runner, say=lambda _: None, clock=lambda: clock[0],
+                                    sleep=lambda _: None), "stuck")
+        self.assertLess(clock[0] - stops[0], agent.STOP_S + 15)
+
+    def test_the_agent_does_not_listen_where_a_foreign_name_server_points(self):
+        answers = ["203.0.113.9", "198.51.100.7"]  # first an outside answer for "runner", then the real container
+
+        class Probe:
+            def __init__(self, *_):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def connect(self, target):
+                self.target = target[0]
+
+            def getsockname(self):
+                return ("198.51.100.2" if self.target.startswith("198.51.100.") else "203.0.113.2", 0)
+        with mock.patch.object(agent.socket, "gethostbyname", side_effect=lambda _: answers.pop(0)), \
+                mock.patch.object(agent.socket, "socket", Probe), mock.patch.object(agent.time, "sleep"):
+            self.assertEqual(agent.jobs_address(), "198.51.100.2")
+
     def test_a_slow_request_is_cut_off(self):
         with mock.patch.object(outbound, "REQUEST_S", 0.5), socket.create_connection(self.server.server_address) as slow:
             slow.settimeout(5)
