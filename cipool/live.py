@@ -496,7 +496,7 @@ def enable(engine, provided, *, saved=None, expected=UNSET, runner=None):
             # matches; it is not placeable until a recheck probes it.
             if worker not in probed and worker in previous and worker not in bindings:
                 bindings[worker] = previous[worker]
-        deferred = []
+        deferred, held = [], []
         if update or saved is not None and saved == stamp(cfg, db.q, previous):
             decision, deferred = defer_busy_workers(db, decision, workers, machines)
             # At a restart the image is a known one. A new one must have run on some worker before it replaces the old.
@@ -506,11 +506,8 @@ def enable(engine, provided, *, saved=None, expected=UNSET, runner=None):
                     "Every worker is busy, so none could check the new settings. The pool keeps running with the "
                     "current ones. Try again when a worker is free.")]), []
         if saved is not None and saved == stamp(cfg, db.q, previous):
-            decision, held = hold_out_waiting_workers(db, decision, workers, machines)
+            decision, held = hold_out_waiting_workers(db, decision, workers, machines, bindings, previous)
             deferred = sorted({*deferred, *held})
-            for worker in held:
-                if worker in previous:
-                    bindings.setdefault(worker, previous[worker])
         if saved is not None and (saved != stamp(cfg, db.q, previous) or (decision["ready"] and previous != bindings)):
             decision = outcome(decision["repositories"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
                 readiness.result("live_intent", "controller", "fail", "saved operator confirmation",
@@ -535,7 +532,9 @@ def enable(engine, provided, *, saved=None, expected=UNSET, runner=None):
                         "Drain tracked runners on the approved Docker daemon before changing it.")])
             if (approved is not None and before is not None and db.get(INTENT) == expected
                     and not engine.draining.is_set() and not unchecked
-                    and before == stamp(cfg, db.q) and readiness.passed(scope_checks(cfg, repos, workers, current))):
+                    and before == stamp(cfg, db.q) and readiness.passed(
+                        check for check in scope_checks(cfg, repos, workers, current)
+                        if not (check["check"] == "worker_admission" and check["scope"] in held))):
                 policies = {name: worker_policy(current[1][name]) for name in workers}
                 # Only workers probed in this decision, not ones enabled while it ran; deferred ones wait for recheck.
                 checked = [w for w in decision.get("probed_workers", ()) if w not in deferred]
@@ -587,15 +586,21 @@ def defer_busy_workers(db, decision, workers, machines):
     return dict(decision, checks=checks, ready=readiness.passed(checks)), deferred
 
 
-def hold_out_waiting_workers(db, decision, workers, machines):
+def hold_out_waiting_workers(db, decision, workers, machines, bindings, approved):
     """On a restart with an unchanged approval, a worker that was already waiting for a passing check (recheck) goes on
-    waiting. Its failed checks do not stop the workers that were in use. Returns (decision, workers held out)."""
+    waiting: neither its failed checks nor a Docker daemon the owner has not approved stop the workers that were in use.
+    Leaves such a worker's approved daemon, if it has one, in `bindings`. Returns (decision, workers held out)."""
     before = checked_workers(db)
     enabled = set(enabled_workers(workers, machines))
     waiting = set() if before is None else enabled - before
     if not enabled - waiting:
         return decision, []  # none was in use: nothing to restore
-    held = sorted({row["scope"] for row in blocking(decision) if row["scope"] in waiting})
+    held = sorted({row["scope"] for row in blocking(decision) if row["scope"] in waiting}
+                  | {worker for worker in waiting if worker in bindings and bindings[worker] != approved.get(worker)})
+    for worker in held:
+        bindings.pop(worker, None)
+        if worker in approved:
+            bindings[worker] = approved[worker]
     checks = [dict(check, required=False) if check["scope"] in held and check["status"] != "pass" else check
               for check in decision["checks"]]
     return dict(decision, checks=checks, ready=readiness.passed(checks)), held
