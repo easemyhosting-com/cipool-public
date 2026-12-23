@@ -4,6 +4,7 @@ import json, ssl, sys, threading, time
 sys.path.insert(0, "/srv")
 from cipool import outbound, workerlink as wire  # noqa: E402
 from cipool.db import DB  # noqa: E402
+from cipool.machines import StopUnconfirmed  # noqa: E402
 
 URL, DIGEST, JIT = "https://controller.test", sys.argv[1], "U1lOVEhFVElDLUpJVA=="
 
@@ -32,19 +33,22 @@ def approve():
         time.sleep(0.1)
 
 
-def job(name, stop=False):
+def job(name, stop=False, config=JIT):
     ended = threading.Event()
     backend = outbound.OutboundBackend(db.one("SELECT * FROM machines"), {
         "image": "test/runner@" + DIGEST, "entrypoint": "/usr/local/bin/cipool-runner", "uid": 1001, "gid": 1001})
     backend.link = link
     started, seen = time.time(), []
-    backend.start(name, "alice/app", JIT, on_output=lambda out: seen.append(out.decode()), on_exit=ended.set,
+    backend.start(name, "alice/app", config, on_output=lambda out: seen.append(out.decode()), on_exit=ended.set,
                   on_failure=lambda code: (seen.append("failed"), ended.set()))
     if stop:
         while db.one("SELECT state FROM outbound_leases WHERE runner=?", (name,))["state"] != "running":
             time.sleep(0.1)
         time.sleep(1)
-        backend.stop(name)
+        try:
+            backend.stop(name)
+        except StopUnconfirmed:
+            pass  # it is being stopped; the lease ends when the worker says so
     ended.wait(60)
     say("job", name=name, seconds=round(time.time() - started, 1), usage=seen)
 
@@ -52,7 +56,9 @@ def job(name, stop=False):
 approve()
 job("cipool-first")
 job("cipool-second")
-job("cipool-stopped", stop=True)
+say("steal")  # the runner is idle now: the best moment for another program to ask for its job
+time.sleep(4)
+job("cipool-stubborn", stop=True, config="U1RVQkJPUk4tSklU")
 link.revoke("laptop")
 say("finished")
 time.sleep(60)

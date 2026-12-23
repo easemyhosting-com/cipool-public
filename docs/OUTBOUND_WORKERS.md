@@ -38,9 +38,14 @@ image is not published yet, so you build it yourself.
       proxy_pass http://127.0.0.1:8789;
       proxy_read_timeout 60s;            # the worker waits up to 25 seconds for a job
       client_max_body_size 8k;
+      proxy_request_buffering on;        # nginx's default: a slow sender waits here, not at the controller
       limit_req zone=worker burst=20;    # limit_req_zone $binary_remote_addr zone=worker:1m rate=5r/s;
     }
     ```
+
+   Behind a CDN, nginx sees the CDN's address, so strangers and your worker would share one limit. For Cloudflare, add
+   `real_ip_header CF-Connecting-IP;` and a `set_real_ip_from` line for each of [Cloudflare's address ranges](https://www.cloudflare.com/ips/).
+   Do not point a tunnel straight at port 8789: the limits above belong in front of it.
 
    Never send any other path to port 8789, and never let `/api/` or `/workers/` skip the sign-in.
 
@@ -82,10 +87,12 @@ Without the dashboard, use `cipool outbound invite NAME --repo OWNER/REPO`, `pen
 ## Every later start
 
 Run `./cipool-worker`, open the page it shows, compare the words, approve, and type the new code. The session lasts
-`session_hours`. A short network failure does not need a new code; a restart does. When the time is up, a running job finishes and
-no new one starts. Press Ctrl-C to stop at once, which ends a running job.
+`session_hours`. A short network failure does not need a new code; a restart does. When the time is up no new job starts, and a running
+one gets up to one more hour before both sides end it. Press Ctrl-C to stop at once, which ends a running job.
 
-**Revoke connection** on the Workers page makes the worker's key useless at once and stops its job.
+**Revoke connection** on the Workers page stops new jobs and new sessions at once and tells the worker to end its job, which it does
+within about 25 seconds when it is connected. A worker that does not obey loses its slot after 15 minutes. What a computer you no
+longer trust does with a job it already has cannot be undone, so also cancel that run on GitHub.
 
 ## What a job can reach
 
@@ -96,6 +103,8 @@ no new one starts. Press Ctrl-C to stop at once, which ends a running job.
 | Any other site, plain HTTP, SSH, DNS for public names | No |
 | The computer itself, its network, other containers, the controller | No |
 | The Docker socket, any folder of the computer, the worker's key | No |
+
+The other way round, programs on the computer cannot ask the agent for a job: it listens only on the network it shares with the runner.
 
 Tools that ignore the `HTTPS_PROXY` setting cannot connect at all. There is no `docker build`, `services:` or `container:`, as on
 every CIPool worker.
@@ -145,10 +154,12 @@ volume: someone who controls the computer can use it during a session you approv
 
 - After 90 seconds of silence the worker is offline and gets no new job.
 - A worker that cannot reach the controller for 10 minutes, sleep included, ends its job itself.
-- After 15 minutes the controller treats the job as over and frees the slot.
+- After 15 minutes the controller treats the job as over and frees the slot. The same applies to a worker that was told to stop and only
+  keeps saying it is busy.
 - A job that was sent but not confirmed is never sent again; GitHub's job stays queued for another runner.
 
 ## Check it yourself
 
 `python3 worker/test/smoke.py RUNNER_IMAGE` runs the shipped containers with a stand-in controller over TLS. A stand-in job tries to reach
-the computer, the network, the internet, a second job and files from the job before it. It takes about 25 seconds.
+the computer, the network, the internet, a second job and files from the job before it. It also tries to
+take a job from outside the containers, and to ignore a stop. It takes about 45 seconds.

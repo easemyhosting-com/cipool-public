@@ -1446,7 +1446,8 @@ class Engine:
             if r["state"] != "stopping" and not (expired or never_seen or idle_out or revoked):
                 continue
             m = self.db.one("SELECT * FROM machines WHERE name=?", (r["machine"],))
-            if not m or not m["online"]:
+            # An outbound worker's leases are kept here, so cleanup does not need it to be connected.
+            if not m or not (m["online"] or m["kind"] == outbound.KIND and self.outbound):
                 if expired:
                     self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (r["name"],))
                     self.db.raise_alert("job-deadline", r["name"],
@@ -2057,6 +2058,9 @@ class Engine:
             self.collect()
             if self.outbound:
                 self.outbound.refresh()
+                # No probe runs for a disconnected worker, so its finished runners are handed to cleanup here.
+                for name in self.outbound.ended():
+                    self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (name,))
             self.reconcile_machines()
             self.workers_checked.set()  # later steps of this tick may fail; worker health is current regardless
             # Persist the window of every client exit seen so far before unblock or reap can act on an expired one.
@@ -2246,7 +2250,8 @@ class Engine:
         # Checked in the delete itself, so a concurrent enable or launch cannot land in between. The cleanup commits with
         # it and does nothing when the worker stays.
         gone = "NOT EXISTS (SELECT 1 FROM machines WHERE name=?)"
-        kinds = ("machine-down", "spawn-failed", "worker-silent", "unidentified-containers", "unidentified-pods")
+        kinds = ("machine-down", "spawn-failed", "worker-silent", "outbound-second-start", "outbound-code",
+                 "unidentified-containers", "unidentified-pods")
         removed, *_ = self.db.atomic([
             ("""DELETE FROM machines WHERE name=? AND enabled=0
                 AND NOT EXISTS (SELECT 1 FROM runners WHERE machine=? AND state!='gone')""", (name, name)),

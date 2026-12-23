@@ -1,6 +1,11 @@
 #!/bin/bash
 # Stand-in for the GitHub runner in worker/test/smoke.py: a job that tries to get out, get a second job, and leave
 # something behind for the next one. Prints one `probe: NAME reached|blocked` line for each attempt.
+if [ "${ACTIONS_RUNNER_INPUT_JITCONFIG:-}" = U1RVQkJPUk4tSklU ]; then
+    trap '' TERM INT HUP # a job that will not stop
+    echo "stubborn job started"
+    while :; do sleep 1; done
+fi
 [ "${ACTIONS_RUNNER_INPUT_JITCONFIG:-}" = U1lOVEhFVElDLUpJVA== ] && echo "probe: config reached" || echo "probe: config blocked"
 unset ACTIONS_RUNNER_INPUT_JITCONFIG
 try() { name=$1; shift; if "$@" >/dev/null 2>&1; then echo "probe: $name reached"; else echo "probe: $name blocked"; fi; }
@@ -21,5 +26,4 @@ try worker-key test -e /state/worker.json
 try root-write touch /home/runner/planted
 try left-over test -e /tmp/planted -o -e /home/runner/_work/planted -o -e /home/runner/_home/planted -o -e /dev/shm/planted
 touch /tmp/planted /home/runner/_work/planted /home/runner/_home/planted /dev/shm/planted
-[ -z "${PROBE_WAIT:-}" ] || sleep "$PROBE_WAIT"
 echo "probe: finished reached"

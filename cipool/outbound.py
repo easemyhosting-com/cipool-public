@@ -4,7 +4,7 @@ Link owns the controller's side: invitations, approvals with one-time codes, ses
 a connected worker into the dispatcher like any other backend. make_handler serves the worker API on its own listener,
 which has no dashboard route; the dashboard accepts nothing signed by a worker.
 """
-import fcntl, hashlib, hmac, json, os, re, secrets, sqlite3, threading, time
+import fcntl, hashlib, hmac, json, os, re, secrets, socket, sqlite3, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import workerlink as wire
@@ -18,7 +18,8 @@ CODE_TRIES = 5
 OFFER_S = 60  # a job no worker collects in this time is withdrawn
 RECEIPT_S = 30  # a job collected but never confirmed is withdrawn; it is not sent a second time
 SILENT_S = 90  # no message for this long: offline, no new job
-STOP_WAIT_S = 10
+STOP_WAIT_S = 3  # an idle runner ends within this; a longer stop is confirmed by a later pass
+REQUEST_S = 15  # to send a whole request
 MAX_CONNECTIONS = 32
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,39}")
 IMAGE = re.compile(r"sha256:[a-f0-9]{64}")
@@ -173,7 +174,8 @@ class Link:
                             ("DELETE FROM outbound_requests WHERE name=?", (name,)),
                             ("UPDATE outbound_sessions SET expires=0 WHERE name=?", (name,)),
                             ("UPDATE machines SET enabled=0, online=0 WHERE name=? AND kind=?", (name, KIND)),
-                            (f"UPDATE outbound_leases SET state='stopping' WHERE name=? AND state IN {ACTIVE}", (name,))])
+                            (f"""UPDATE outbound_leases SET state='stopping', changed=?
+                                 WHERE name=? AND state IN {ACTIVE} AND state!='stopping'""", (self.now(), name))])
         self._wake()
 
     def forget(self, name):
@@ -213,7 +215,8 @@ class Link:
     def _settle(self):
         """End leases that were not collected or confirmed in time, or whose worker has been silent for too long."""
         now = self.now()
-        for lease in self.db.q(f"""SELECT l.id, l.state, l.changed, COALESCE(s.seen, 0) seen FROM outbound_leases l
+        for lease in self.db.q(f"""SELECT l.id, l.state, l.changed, COALESCE(s.seen, 0) seen,
+                                          COALESCE(s.expires, 0) expires FROM outbound_leases l
                                    LEFT JOIN outbound_sessions s ON s.id=l.session WHERE l.state IN {ACTIVE}"""):
             limit = {"offered": OFFER_S, "sent": RECEIPT_S}.get(lease["state"])
             if limit is not None and now - lease["changed"] > limit:
@@ -222,8 +225,15 @@ class Link:
                     self._end(lease["id"], failed=True)
                 else:
                     self._move(lease["id"], "sent", "stopping")
-            elif limit is None and now - max(lease["seen"], lease["changed"]) > wire.CONTROLLER_GIVE_UP_S:
+            elif lease["state"] == "stopping" and now - lease["changed"] > wire.CONTROLLER_GIVE_UP_S:
+                # Told to stop, or silent for so long that it stopped itself. A worker that only claims to be busy
+                # does not keep the slot.
                 self._end(lease["id"], failed=True)
+            elif lease["state"] == "running" and now - max(lease["seen"], lease["changed"]) > wire.CONTROLLER_GIVE_UP_S:
+                self._end(lease["id"], failed=True)
+            elif lease["state"] == "running" and now > lease["expires"] + wire.FINISH_S:
+                self._move(lease["id"], "running", "stopping")
+                self._wake()
 
     def _move(self, lease, old, new):
         return self.db.atomic([("UPDATE outbound_leases SET state=?, changed=? WHERE id=? AND state=?",
@@ -263,6 +273,12 @@ class Link:
                 raise
         self._wake()
 
+    def ended(self):
+        """Runners the dispatcher still tracks on a disconnected worker although their lease is over."""
+        return [r["name"] for r in self.db.q(f"""SELECT r.name FROM runners r JOIN machines m ON m.name=r.machine
+            WHERE m.kind=? AND m.online=0 AND r.state IN ('starting','idle','busy') AND NOT EXISTS (
+                SELECT 1 FROM outbound_leases l WHERE l.runner=r.name AND l.state IN {ACTIVE})""", (KIND,))]
+
     def runners(self, name):
         return {r["runner"] for r in
                 self.db.q(f"SELECT runner FROM outbound_leases WHERE name=? AND state IN {ACTIVE}", (name,))}
@@ -274,9 +290,10 @@ class Link:
             return
         if self._move(lease["id"], "offered", "stopping"):
             return self._end(lease["id"])
-        self._move(lease["id"], "sent", "stopping") or self._move(lease["id"], "running", "stopping")
+        asked = self._move(lease["id"], "sent", "stopping") or self._move(lease["id"], "running", "stopping")
         self._wake()
-        deadline = time.monotonic() + wait_s
+        # Only the first request waits, so a worker that does not stop cannot slow every later pass.
+        deadline = time.monotonic() + (wait_s if asked else 0)
         while self.db.one(f"SELECT 1 FROM outbound_leases WHERE id=? AND state IN {ACTIVE}", (lease["id"],)):
             left = deadline - time.monotonic()
             if left <= 0:
@@ -344,7 +361,7 @@ class Link:
         now = self.now()
         if not isinstance(stamp, str) or not re.fullmatch(r"[0-9]{1,12}", stamp) or abs(int(stamp) - now) > wire.CLOCK_SKEW_S:
             raise wire.Refused
-        if int(stamp) < int(self._started):
+        if int(stamp) <= int(self._started):
             raise wire.Refused
         with self._lock:
             for old in [n for n, until in self._nonces.items() if until < now]:
@@ -356,8 +373,8 @@ class Link:
     def _open_request(self, name, repos, key, start):
         if not isinstance(start, dict) or set(start) != self.START:
             raise wire.Refused
-        for field in ("session_key", "box_key"):
-            wire.unb64(start[field], 32)
+        wire.unb64(start["session_key"], 32)
+        wire.seal(start["box_key"], b"")  # refuses a key that cannot keep a secret
         _text(start["arch"], "x64|arm64")
         _text(start["version"], r"[0-9A-Za-z.+-]{1,32}")
         _text(start["image"], IMAGE)
@@ -431,7 +448,8 @@ class Link:
         # The worker's earlier start is over, and its job ended with it.
         for lease in old:
             self._end(lease["id"])
-        self.db.resolve_alert("outbound-second-start", name)
+        for kind in ("outbound-second-start", "outbound-code"):
+            self.db.resolve_alert(kind, name)
         return {"session": session, "name": name, "expires_in": hours * 3600}
 
     def _poll(self, message, session):
@@ -498,7 +516,7 @@ class Link:
         self._heard(session)
         lease, usage = _text(message["lease"], wire.ID), _text(message["usage"], r"[ -~]{0,512}")
         if self.db.one("SELECT 1 FROM outbound_leases WHERE id=? AND session=?", (lease, session["id"])):
-            self._end(lease, usage=usage)
+            self._end(lease, usage=usage if session["expires"] else "")  # 0: revoked, so its figures are not kept
         return {}
 
 
@@ -561,7 +579,24 @@ BACKENDS[KIND] = OutboundBackend
 def make_handler(link, stopping=lambda: False):
     class Handler(BaseHTTPRequestHandler):
         server_version, sys_version = "cipool", ""
-        timeout = 15
+        timeout = REQUEST_S
+
+        def setup(self):
+            super().setup()
+            # `timeout` covers one read; this covers the whole request, so a slow sender cannot hold a connection.
+            self._limit = threading.Timer(REQUEST_S, self._too_slow)
+            self._limit.daemon = True
+            self._limit.start()
+
+        def _too_slow(self):
+            try:
+                self.connection.shutdown(socket.SHUT_RD)
+            except OSError:
+                pass
+
+        def finish(self):
+            self._limit.cancel()
+            super().finish()
 
         def log_message(self, *args):
             pass
@@ -589,6 +624,9 @@ def make_handler(link, stopping=lambda: False):
                         or int(size) > wire.MAX_BODY):
                     raise wire.Refused
                 body = self.rfile.read(int(size))
+                if len(body) != int(size):
+                    raise wire.Refused
+                self._limit.cancel()
                 reply, signature = link.handle(self.path[len(wire.PREFIX):], self.headers, body)
             except (wire.Refused, TimeoutError, RecursionError):
                 return self._answer(404)

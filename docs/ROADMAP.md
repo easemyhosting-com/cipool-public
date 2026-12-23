@@ -387,7 +387,7 @@ get out. Checked on Docker Engine 29.2 in a Colima VM on arm64.
 
 **Next, in order**
 
-1. An independent security review of the worker API and the job hand-over before any controller exposes it.
+1. A second independent look at the fixes from the first security review (2026-12-23) before any controller exposes the API.
 2. A real job from a private test repository, in dry-run-safe conditions agreed with the owner. Find out which tools ignore the proxy.
 3. Readiness checks for this worker type, so live mode can accept it: image digest, session, and the network probes run from the worker.
 4. Publish the worker image with provenance, so a computer needs no checkout.
