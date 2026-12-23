@@ -317,12 +317,12 @@ def report(cfg, query, *, run=readiness._run, clock=time.time, bindings=None):
                                         probe_worker=True, probe_github=True, egress_targets=targets, run=run,
                                         clock=clock, capture_binding=True)
             merge(evidence["checks"])
-            if state[1][worker].get("kind") != kubernetes.KIND and readiness.passed(evidence["checks"]):
+            if state[1][worker].get("kind") != kubernetes.KIND:
                 binding = evidence.get("docker_binding")
-                if not binding:
+                if not binding and readiness.passed(evidence["checks"]):
                     raise ValueError("Missing Docker identity")
-                if bindings is not None:
-                    bindings[worker] = binding
+                if binding and bindings is not None:
+                    bindings[worker] = binding  # also when a check failed: another daemon explains why a worker waits
             profiles.append(evidence.get("profile", PROFILE))
             probed.append(worker)
         except Exception:
@@ -614,14 +614,18 @@ def hold_out_waiting_workers(db, decision, workers, machines, bindings, approved
     """A worker that waits for a passing check (recheck) receives no runner, so it never decides about live mode.
 
     At a restart with an unchanged approval, no waiting worker's result counts, even when every worker waits: the
-    controller returns to exactly what it did before, and the router uses hosted runners until a worker joins. Without
-    this rule a second restart could stop a pool that survived the first one.
+    controller returns to exactly what it did before, and routing goes on without those workers, which dry run cannot
+    do. Without this rule a second restart could stop a pool that survived the first one. The same goes for a worker
+    the owner disabled while the checks ran.
     For new runner settings, only a waiting Docker worker without its approved daemon is left out, because it cannot
     join under this approval at all. Any other failure still refuses them: that worker would be lost to the pool.
 
     Leaves such a worker's approved daemon, if it has one, in `bindings`. Returns (decision, workers held out)."""
     before = checked_workers(db)
-    waiting = set() if before is None else set(enabled_workers(workers, machines)) - before
+    waiting = set() if before is None else set(workers) - before
+    if not update:
+        waiting |= set(workers) - set(enabled_workers(workers, machines))
+    waiting &= {row["scope"] for row in decision["checks"] if row["required"]}  # was enabled when the checks began
     waiting.discard("controller")  # the scope of the controller's own checks, as in defer_busy_workers
     held = {worker for worker in waiting if (machines.get(worker) or {}).get("kind") != kubernetes.KIND
             and (worker not in approved or bindings.get(worker, approved[worker]) != approved[worker])}

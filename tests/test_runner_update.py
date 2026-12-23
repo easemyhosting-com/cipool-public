@@ -541,6 +541,45 @@ class RunnerUpdate(unittest.TestCase):
         self.assertEqual((e.db.is_live(), e.cfg["runner"]["image"]), (True, NEW))
         self.assertEqual((live.placeable(e.db, WORKER), live.placeable(e.db, "second")), (True, False))
 
+    def test_a_replaced_daemon_that_also_fails_a_check_does_not_block_an_update(self):
+        self.two_docker_workers().db.put(live.CHECKED_WORKERS, json.dumps([WORKER]))
+        e = self.restart(NEW, evidence=PASSING)
+        e.db.put(live.CHECKED_WORKERS, json.dumps([WORKER]))
+        for status, approved in (("fail", False), ("daemon-fail", True)):
+            with patch.object(readiness, "report", side_effect=probe({"second": status})):
+                self.assertEqual(live.approve_runner(e, live.runner_update(e)["confirmation"])["ready"], approved, status)
+        self.assertEqual(live.docker_bindings(e.db), {WORKER: BINDING, "second": BINDING}, "the approved daemon is kept")
+
+    def test_a_waiting_cluster_worker_that_fails_with_the_new_image_refuses_it(self):
+        e, busy = self.with_cluster()
+        e.db.put(live.CHECKED_WORKERS, json.dumps([WORKER]))
+        with patch.object(readiness, "report", side_effect=probe({busy: "fail"})):
+            self.assertFalse(live.approve_runner(e, live.runner_update(e)["confirmation"])["ready"])
+        self.assertEqual((e.db.is_live(), e.cfg["runner"]["image"]), (True, OLD))
+
+    def test_tailscale_counts_only_for_the_worker_that_needs_it(self):
+        self.two_docker_workers()
+        for waiting, live_again in ((True, True), (False, False)):
+            self.e.db.put(live.CHECKED_WORKERS, json.dumps([WORKER] if waiting else [WORKER, "second"]))
+            later = self.boot()
+            with patch.object(readiness, "report", side_effect=probe({"second": "tailscale"})):
+                self.assertEqual((live.startup(later)["ready"], later.db.is_live()), (live_again, live_again))
+
+    def test_a_worker_paused_during_the_restart_checks_does_not_stop_the_pool(self):
+        for in_use in ([WORKER], [WORKER, "second"]):
+            with self.subTest(in_use=in_use):
+                self.setUp()
+                self.two_docker_workers().db.put(live.CHECKED_WORKERS, json.dumps(in_use))
+                evidence = probe({"second": "fail"})
+
+                def report(*args, **kwargs):
+                    self.e.db.x("UPDATE machines SET enabled=0 WHERE name='second'")
+                    return evidence(*args, **kwargs)
+                later = self.boot()
+                with patch.object(readiness, "report", side_effect=report):
+                    self.assertTrue(live.startup(later)["ready"])
+                self.assertEqual([live.placeable(later.db, w) for w in (WORKER, "second")], [True, False])
+
     def test_only_an_unusable_worker_that_passes_does_not_prove_a_new_image(self):
         e = self.two_docker_workers(second_enabled=False)
         e.db.x("UPDATE machines SET enabled=1-enabled")
@@ -571,14 +610,18 @@ class RunnerUpdate(unittest.TestCase):
 
 
 def probe(results):
-    """Readiness evidence per worker: pass, fail, unknown, raise (the probe itself failed) or daemon (another one)."""
+    """Readiness evidence per worker: pass, fail, unknown, raise (the probe itself failed), tailscale (down on the
+    controller) or another daemon, with passing (daemon) or failing checks (daemon-fail)."""
     def report(_cfg, _repo, worker, *_args, **_kwargs):
         status = results.get(worker, "pass")
         if status == "raise":
             raise OSError("probe failed")
-        binding = ["unix:///run/docker.sock", "replacement"] if status == "daemon" else BINDING
-        return {"docker_binding": binding,
-                "checks": [PASS | {"scope": worker, "status": "pass" if status == "daemon" else status}]}
+        binding = ["unix:///run/docker.sock", "replacement"] if status.startswith("daemon") else BINDING
+        shown = {"daemon": "pass", "daemon-fail": "fail", "tailscale": "pass"}.get(status, status)
+        checks = [PASS | {"scope": worker, "status": shown}]
+        if status == "tailscale":
+            checks.append(readiness.tailscale_check(True, lambda *_args, **_kwargs: None, 0, worker))
+        return {"docker_binding": binding, "checks": checks}
     return report
 
 
@@ -599,7 +642,7 @@ class Sequence:
         self.db.x("UPDATE machines SET container_runtime='docker', ever_enabled=1 WHERE kind!='kubernetes'")
         test.cfg["readiness"] = {"repository": REPO, "workers": self.workers, "egress_targets": TARGET_ARGS}
         self.config, self.busy, self.daemons, self.log = OLD, set(), set(), []
-        self.enabled = set(self.workers)
+        self.enabled, self.pausing = set(self.workers), None
         self.approve()
 
     def approve(self):
@@ -621,10 +664,16 @@ class Sequence:
 
         def report(cfg, *rest, **kwargs):
             self.images.add(cfg["runner"]["image"])
+            if self.pausing:  # the owner pauses a worker while the checks run
+                self.db.x("UPDATE machines SET enabled=0 WHERE name=?", (self.pausing,))
             return evidence(cfg, *rest, **kwargs)
         with patch.object(readiness, "report", side_effect=report), \
                 patch.object(readiness, "repository_checks", return_value=[PASS | {"scope": REPO}]):
             return function(*args)
+
+    def result(self, worker):
+        return self.rng.choice(("pass", "fail", "unknown", "raise")
+                               + (("daemon", "daemon-fail", "tailscale") if worker in self.DOCKER else ()))
 
     def passes(self, worker):
         return self.results[worker] == "pass" and (worker in self.CLUSTER or worker in self.daemons)
@@ -644,14 +693,19 @@ class Sequence:
             with patch.object(readiness, "report", side_effect=KeyboardInterrupt), self.t.assertRaises(KeyboardInterrupt):
                 live.startup(self.e)
             self.e = self.t.boot(self.config)
+        probed = set(self.enabled)
+        if len(self.enabled) > 1 and self.rng.random() < 0.2:
+            self.pausing = self.rng.choice(sorted(self.enabled))
+            self.enabled = self.enabled - {self.pausing}
         in_use = self.in_use & self.enabled
         blockers = {w for w in in_use if not self.passes(w) and not self.only_busy(w)}
         decision = self.call(live.startup, self.e)
+        self.pausing = None
         self.t.assertEqual(self.e.db.is_live(), not blockers, (self.log, live.blocking(decision)))
         self.t.assertEqual(self.images, {self.approved}, self.log)
         if not blockers:
-            self.joined({w for w in self.enabled if self.passes(w)})
-        elif all(self.results[w] in ("unknown", "raise") for w in blockers):
+            self.joined({w for w in probed if self.passes(w)})
+        elif all(self.results[w] in ("unknown", "raise", "tailscale") for w in blockers):
             self.t.assertIsNotNone(self.e.live_retry, self.log)
             for worker in blockers:
                 self.results[worker] = "pass"
@@ -670,7 +724,7 @@ class Sequence:
         if waiting is None:
             return
         unusable = {w for w in self.enabled - self.in_use if w in self.DOCKER
-                    and (w not in self.daemons or self.results[w] == "daemon")}
+                    and (w not in self.daemons or self.results[w].startswith("daemon"))}
         rest = self.enabled - unusable
         proven = {w for w in rest if self.passes(w)}
         accepted = bool(proven) and all(self.passes(w) or self.only_busy(w) for w in rest)
@@ -682,14 +736,13 @@ class Sequence:
     def run(self, steps):
         for _ in range(steps):
             step = self.rng.choice(("restart", "restart", "crash", "probe", "probe", "job", "finish", "recheck", "pause",
-                                    "resume", "image", "update"))
+                                    "resume", "image", "update", "dry"))
             worker = self.rng.choice(self.workers)
             self.log.append((step, worker, dict(self.results), sorted(self.in_use), sorted(self.busy)))
             if step in ("restart", "crash"):
                 self.restart(step == "crash")
             elif step == "probe":
-                self.results[worker] = self.rng.choice(("pass", "fail", "unknown", "raise")
-                                                       + (("daemon",) if worker in self.DOCKER else ()))
+                self.results[worker] = self.result(worker)
             elif step == "job" and worker in self.in_use & self.enabled - self.busy:
                 self.busy = self.busy | {worker}
                 self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES(?,?,?,'busy',0)",
@@ -702,14 +755,25 @@ class Sequence:
                 expected = {w for w in self.enabled - self.in_use if self.passes(w)}
                 self.t.assertEqual(set(self.call(live.recheck, self.e)), expected, self.log)
                 self.joined(self.in_use | expected)
-            elif step in ("pause", "resume") and (step == "resume" or self.enabled - {worker}):
-                self.enabled = self.enabled | {worker} if step == "resume" else self.enabled - {worker}
-                self.db.x("UPDATE machines SET enabled=? WHERE name=?", (int(step == "resume"), worker))
+            elif step == "pause" and self.enabled - {worker}:
+                self.enabled = self.enabled - {worker}
+                self.db.x("UPDATE machines SET enabled=0 WHERE name=?", (worker,))
+            elif step == "resume":
+                for worker in sorted(set(self.workers) - self.enabled):  # each may have changed while it was paused
+                    self.results[worker] = self.result(worker)
+                self.enabled = set(self.workers)
+                self.db.x("UPDATE machines SET enabled=1")
             elif step == "image":
                 self.config = self.rng.choice((OLD, NEW))
                 self.restart()
             elif step == "update":
                 self.update()
+            elif step == "dry":
+                live.dry(self.db)
+                self.e = self.t.boot(self.config)
+                self.t.assertIsNone(self.call(live.startup, self.e), self.log)
+                self.t.assertFalse(self.e.db.is_live(), self.log)
+                self.approve()
             self.t.assertTrue(self.e.db.is_live(), self.log)
             self.t.assertEqual({w for w in self.workers if live.placeable(self.e.db, w)}, self.in_use, self.log)
             self.t.assertEqual(self.e.cfg["runner"]["image"], self.approved, self.log)

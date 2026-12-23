@@ -378,7 +378,10 @@ def image_checks(worker, executor, runner, image_ok, clock, endpoint=None):
                  if version else "Inspect a verified runner build with the runner-version label.", checked)
 
 
-def tailscale_check(required, run, now):
+def tailscale_check(required, run, now, worker):
+    """Required only for a worker reached over SSH. It is then that worker's own check, so it never counts against a
+    worker that does not need Tailscale."""
+    scope = worker if required else "controller"
     if not required and not tailscale_configured():
         return result("tailscale_version", "controller", "not_applicable", "Tailscale configuration",
                       "This worker does not use Tailscale inventory and Tailscale is unconfigured.", required=False)
@@ -391,7 +394,7 @@ def tailscale_check(required, run, now):
         status = {}
     version = re.fullmatch(r"(\d+\.\d+\.\d+)(?:[-+][A-Za-z0-9.+-]+)?", str(status.get("Version")))
     connected = status.get("BackendState") == "Running"
-    return result("tailscale_version", "controller", "pass" if version and connected else "unknown",
+    return result("tailscale_version", scope, "pass" if version and connected else "unknown",
                   "local Tailscale daemon status",
                   f"The connected Tailscale daemon reports version {version[1]}." if version and connected else
                   "Check the configured Tailscale socket and confirm the daemon is connected and reports a version.",
@@ -582,7 +585,7 @@ def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, 
         executor = worker_executor(machine, cfg, run)
         checks.extend(worker_checks(worker, machine, executor, runner, image["status"] == "configured", probe_worker,
                                     min_free_gib, clock, egress_targets))
-    checks.append(tailscale_check(machine.get("kind") == "ssh", run, clock()))
+    checks.append(tailscale_check(machine.get("kind") == "ssh", run, clock(), worker))
     report_data = {"profile": profile, "repository": repo_name, "worker": worker, "checked_at": now,
                    "ready": passed(checks), "checks": checks}
     if capture_binding and profile == DOCKER_PROFILE and executor is not None:
