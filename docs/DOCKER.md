@@ -591,7 +591,8 @@ and no language toolchains.
   fails. Use setup actions that download into the tool cache (`actions/setup-node`, `actions/setup-python`, ...).
 - There is no Docker socket, so `container:` jobs, `services:`, Docker container actions and `docker build` fail.
 - Workflows that need more tools need setup steps or a fuller image. A custom image must keep the same entrypoint
-  contract and include `timeout` from coreutils, and each one needs the owner's approval.
+  contract and include `timeout` and an `env` that accepts `--default-signal` (GNU coreutils
+  8.31 or later, not BusyBox); without it the runner never starts. Each one needs the owner's approval.
 
 ## Runner hardening
 

@@ -36,7 +36,20 @@ def read(*parts):
         return file.read()
 
 
-@unittest.skipUnless(shutil.which("timeout"), "needs coreutils timeout, which the runner image has and macOS does not")
+def coreutils_env():
+    """An `env` with --default-signal, which the runner image has. macOS has it only as Homebrew's genv."""
+    for name in ("env", "genv"):
+        path = shutil.which(name)
+        if path and subprocess.run([path, "--default-signal=INT", "true"], capture_output=True).returncode == 0:
+            return path
+    return None
+
+
+ENV = coreutils_env()
+
+
+@unittest.skipUnless(shutil.which("timeout") and ENV,
+                     "needs timeout and env --default-signal from GNU coreutils 8.31+, as in the runner image")
 class Wrapper(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -45,13 +58,16 @@ class Wrapper(unittest.TestCase):
         self.out = os.path.join(self.tmp.name, "out")
         os.makedirs(os.path.join(self.home, "bin"))
         os.makedirs(self.out)
+        self.tools = os.path.join(self.tmp.name, "tools")
+        os.makedirs(self.tools)
+        os.symlink(ENV, os.path.join(self.tools, "env"))
         self.listener = os.path.join(self.home, "bin", "Runner.Listener")
         with open(self.listener, "w", encoding="utf-8") as file:
             file.write(STUB)
         os.chmod(self.listener, 0o755)
 
     def env(self, path=None, **extra):
-        return {"PATH": path or os.environ.get("PATH", "/usr/bin:/bin"),
+        return {"PATH": self.tools + os.pathsep + (path or os.environ.get("PATH", "/usr/bin:/bin")),
                 "CIPOOL_RUNNER_HOME": self.home, "CIPOOL_TEST_OUT": self.out, **extra}
 
     def run_wrapper(self, data, path=None, **extra):
