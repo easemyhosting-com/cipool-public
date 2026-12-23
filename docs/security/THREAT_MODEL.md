@@ -92,7 +92,7 @@ unchanged.
 
 Mitigated when enabled (2026-12-01): runner network egress limits and a read-only root filesystem for runner
 containers are opt-in settings, off by default. Until an operator turns them on, the gap stays as reviewed. See
-[runner hardening](#runner-hardening-opt-in). Still open: the runner image (item 7). Rootless Docker now runs on a real shared worker ([evidence](../ROADMAP.md#first-amd64-worker-2026-12-23)). The dashboard mode report is advisory. Live Docker admission and runner launch independently require rootless operation.
+[runner hardening](#runner-hardening-opt-in). Still open: the runner image (item 7). Rootless Docker now runs on a real shared worker ([evidence](../ROADMAP.md#first-amd64-worker-2026-12-23)). The dashboard mode report is advisory. Live Docker admission and runner launch independently require rootless operation, so a default worker, which uses the system daemon, runs no job in live mode.
 
 ### Recovery after daemon destruction
 
