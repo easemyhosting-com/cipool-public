@@ -184,6 +184,7 @@ group 1, whether `gh run rerun --failed` picks up a changed `CI_RUNNER`, and the
 |---|---|
 | **Go live** is unavailable or refused | Review the next action in Settings or run `cipool readiness --configured` on the controller. Check `[runner]` and `[readiness]` first. |
 | A `spawn-failed` alert names the worker | The launch failed. Common causes: the worker cannot pull the image (no GHCR login), the `network` does not exist on that worker, or an image older than this version under `read_only_root` ("Read-only file system"). |
+| A `spawn-failed` alert names a repository | GitHub refused or failed the repository or runner registration check; the alert shows the HTTP status. CIPool tries again on the next tick, and the alert clears when a runner for that repository starts. If it stays open, check the App's access to the repository. |
 | The job stays queued | The repository is not enabled and verified, its variable was not written, or no compatible worker has a free slot. **Queue** shows the reason. |
 | `sudo apt-get install` fails in a job | Runners use `no-new-privileges`. Use setup actions that install into the tool cache. |
 | `container:` jobs, `services:` or `docker build` fail | Runners have no Docker socket. Keep those jobs hosted. |
