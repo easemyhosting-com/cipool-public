@@ -28,15 +28,25 @@ def rules(text):
     return out
 
 
-def public_address(host):
-    """One address for `host`, or None unless every address it has is a public one."""
+def public_addresses(host):
+    """Every address of `host`; [] unless all of them are public, None when the lookup fails."""
     try:
         found = {info[4][0] for info in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)}
     except (OSError, UnicodeError):
         return None
-    if not found or not all(ipaddress.ip_address(a).is_global and not ipaddress.ip_address(a).is_multicast for a in found):
-        return None
-    return sorted(found)[0]
+    if not all(ipaddress.ip_address(a).is_global and not ipaddress.ip_address(a).is_multicast for a in found):
+        return []
+    return sorted(found)
+
+
+def connect(addresses):
+    """A connection to the first checked address that answers."""
+    for address in addresses[:-1]:
+        try:
+            return socket.create_connection((address, 443), 10)
+        except OSError:
+            pass
+    return socket.create_connection((addresses[-1], 443), 10)
 
 
 def target(request, allowed):
@@ -145,9 +155,13 @@ def serve(client, allowed):
                 request += data
             head, _, early = request.partition(b"\r\n\r\n")
             host = target(head, allowed)
-            # Connect to the address that was checked, so a second lookup cannot return a private one.
-            address = public_address(host) if host else None
-            if not address:
+            # Connect to an address that was checked, so a second lookup cannot return a private one.
+            addresses = public_addresses(host) if host else []
+            if addresses is None:
+                print(f"gateway: could not look up {host}", flush=True)
+                client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                return
+            if not addresses:
                 name = head.split(b"\r\n", 1)[0][:200].decode("ascii", "replace")
                 print(f"gateway: refused {''.join(c for c in name if c.isprintable())}", flush=True)
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
@@ -157,7 +171,12 @@ def serve(client, allowed):
             if named != host:
                 print(f"gateway: refused a connection to {host} that asked for another server", flush=True)
                 return
-            with socket.create_connection((address, 443), 10) as upstream:
+            try:
+                upstream = connect(addresses)
+            except OSError as error:
+                print(f"gateway: could not connect to {host}: {error}", flush=True)
+                return
+            with upstream:
                 client.settimeout(IDLE_S)
                 upstream.settimeout(IDLE_S)
                 upstream.sendall(early)

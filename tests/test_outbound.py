@@ -187,9 +187,26 @@ class Setup(Base):
         self.link.approve(worker.request)
         row = self.db.one("SELECT * FROM outbound_requests")  # what all of them read before any was counted
         wrong = {"request": worker.request, "code": "22222222"}
+        free = []
+
+        def told(*_):
+            locks = [lock for lock in (self.db._operations["mode"], self.link._lock) if lock.acquire(False)]
+            free.append(len(locks) == 2)
+            for lock in locks:
+                lock.release()
+        self.link.notify = told
         with mock.patch.object(outbound, "_hash", return_value=b"other"):
             self.assertEqual([self.link._code(wrong, row)["left"] for _ in range(5)], [4, 3, 2, 1, 0])
-        self.assertEqual((self.alerts, self.link.pending(), self.db.q("SELECT 1 FROM outbound_requests")), (["outbound-code"], [], []))
+        self.assertEqual((free, self.link.pending(), self.db.q("SELECT 1 FROM outbound_requests")), ([True], [], []),
+                         "the owner is told once, with no lock held")
+
+    def test_a_start_that_is_refused_does_not_use_up_the_link(self):
+        worker = Worker(self.link)
+        link = self.invite()
+        worker.start["image"] = ""
+        self.refused(worker.join, link)
+        worker.start["image"] = DIGEST
+        worker.join(link)
 
     def test_a_worker_revoked_while_its_code_is_checked_opens_no_session(self):
         worker = self.connected()
@@ -508,6 +525,30 @@ class Jobs(Base):
             thread.join(5)
         self.assertEqual((settled, answer, self.events), ([None], {}, [("failed", 1)]), "withdrawn, so it is not handed out as well")
 
+    def test_a_receipt_after_the_session_has_ended_does_not_start_the_job(self):
+        worker = self.connected()
+        self.start()
+        lease = worker.poll()["start"]
+        self.db.x("UPDATE outbound_sessions SET expires=?", (self.clock,))
+        self.assertEqual(worker.got(lease), {"run": False})
+
+    def test_usage_is_not_kept_from_a_session_revoked_while_its_report_was_read(self):
+        worker = self.connected()
+        self.start()
+        lease = worker.poll()["start"]
+        worker.got(lease)
+        read = self.db.one("SELECT * FROM outbound_sessions")
+        self.link.revoke("laptop")
+        self.link._done({"lease": lease, "usage": "cipool-usage v=1 cpu_usec=1"}, read)
+        self.assertEqual(self.events, ["exit"])
+
+    def test_an_offer_ended_elsewhere_does_not_stay_in_memory(self):
+        self.connected()
+        self.start()
+        self.db.x("UPDATE outbound_leases SET state='ended'")
+        self.link.refresh()
+        self.assertEqual((self.link._boxes, self.link._calls), ({}, {}))
+
     def test_a_job_whose_receipt_is_lost_never_runs(self):
         worker = self.connected()
         self.start()
@@ -799,31 +840,38 @@ class OverHttp(Base):
                 self.assertRaises(agent.NoAnswer, controller.call, None, "poll", {})
         self.assertEqual(len(started), agent.MAX_SLOW_CALLS)
 
+    def test_the_agent_refuses_a_runner_image_without_a_digest(self):
+        with mock.patch.dict(os.environ, {"CIPOOL_RUNNER_IMAGE": "cipool-runner:latest"}), self.assertRaisesRegex(SystemExit, "digest"):
+            agent.describe(wire.SigningKey(), wire.BoxKey())
+
+    def test_an_answer_from_before_a_long_sleep_is_not_taken(self):
+        controller = agent.Controller(URL, wire.SigningKey().public)
+        wall = iter([1000.0, 1000.0 + agent.CALL_S + 1])  # the computer slept while the call waited
+        with mock.patch.object(controller, "_call", return_value={"start": "x"}), \
+                mock.patch.object(agent.time, "time", lambda: next(wall)):
+            self.assertRaises(agent.NoAnswer, controller.call, None, "poll", {})
+        with mock.patch.object(controller, "_call", return_value={}):
+            self.assertEqual(controller.call(None, "poll", {}), {})
+
     def test_a_connection_from_the_container_that_just_ended_is_not_the_next_runner(self):
         runner = agent.Runner(("127.0.0.1", 0))
         first = socket.create_connection(runner.address)
-        while not runner.ready:
-            time.sleep(0.01)
+        until(lambda: runner.ready)
         runner.give(b"JIT")
         first.close()
-        while runner.working:
-            time.sleep(0.01)
+        until(lambda: not runner.working)
         with socket.create_connection(runner.address) as leftover:
             leftover.settimeout(3)
             self.assertEqual(leftover.recv(10), b"")
         self.assertFalse(runner.ready)
         time.sleep(agent.QUIET_S)
         with socket.create_connection(runner.address):
-            deadline = time.monotonic() + 3
-            while not runner.ready and time.monotonic() < deadline:
-                time.sleep(0.01)
-            self.assertTrue(runner.ready)
+            until(lambda: runner.ready)
 
     def test_an_idle_runner_is_not_told_to_stop(self):
         runner = agent.Runner(("127.0.0.1", 0))
-        with socket.create_connection(runner.address) as connection:
-            while not runner.ready:
-                time.sleep(0.01)
+        with socket.create_connection(runner.address, 3) as connection:
+            until(lambda: runner.ready)
             runner.stop()
             self.assertTrue(runner.give(b"JIT"))
             self.assertFalse(runner.give(b"SECOND"))
@@ -847,7 +895,7 @@ class OverHttp(Base):
 
     def test_strangers_all_get_the_same_answer(self):
         def ask(method, path, body=b"", **headers):
-            with socket.create_connection(self.server.server_address) as connection:
+            with socket.create_connection(self.server.server_address, 5) as connection:
                 lines = [f"{method} {path} HTTP/1.1", "Host: x", f"Content-Length: {len(body)}",
                          *(f"{k.replace('_', '-')}: {v}" for k, v in headers.items())]
                 connection.sendall("\r\n".join(lines).encode() + b"\r\n\r\n" + body)
@@ -861,6 +909,15 @@ class OverHttp(Base):
                    ask("POST", "/worker/v1/hello", json.dumps({"key": "A" * 43, "start": {}}).encode())}
         self.assertEqual(len(answers), 1)
         self.assertTrue(answers.pop().startswith(b"HTTP/1.0 404"))
+
+
+def until(condition, seconds=3):
+    """Wait for `condition`; fail rather than hang when it never holds."""
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out")
+        time.sleep(0.01)
 
 
 def ip(*parts):
@@ -918,9 +975,11 @@ class Gateway(unittest.TestCase):
 
                 def to_upstream(address, timeout):
                     reached.append(address)
+                    if address[0] == "198.51.100.7":
+                        raise OSError("no answer")  # one address of the name is down: the next one is tried
                     return connect(upstream.getsockname(), timeout)
                 job, client = socket.socketpair()
-                with job, mock.patch.object(gateway, "public_address", return_value="203.0.113.9"), \
+                with job, mock.patch.object(gateway, "public_addresses", return_value=["198.51.100.7", "203.0.113.9"]), \
                         mock.patch.object(gateway.socket, "create_connection", to_upstream):
                     thread = threading.Thread(target=gateway.serve, args=(client, gateway.rules(gateway.ALLOW)), daemon=True)
                     thread.start()
@@ -930,14 +989,24 @@ class Gateway(unittest.TestCase):
                     hello = self.hello(sent)
                     job.sendall(hello)
                     if passed:
+                        upstream.settimeout(5)
                         server, _ = upstream.accept()
                         with server:
                             server.settimeout(5)
                             self.assertEqual(server.recv(65536), hello)
                     else:
                         self.assertEqual(job.recv(100), b"")
-                    self.assertEqual(reached, [("203.0.113.9", 443)] if passed else [])
+                    self.assertEqual(reached, [("198.51.100.7", 443), ("203.0.113.9", 443)] if passed else [])
                 thread.join(5)
+
+    def test_a_failed_lookup_is_not_reported_as_a_refusal(self):
+        for addresses, answer in (([], b"403"), (None, b"502")):
+            job, client = socket.socketpair()
+            with self.subTest(answer=answer), job, mock.patch.object(gateway, "public_addresses", return_value=addresses):
+                job.settimeout(5)
+                threading.Thread(target=gateway.serve, args=(client, gateway.rules(gateway.ALLOW)), daemon=True).start()
+                job.sendall(b"CONNECT github.com:443 HTTP/1.1\r\n\r\n")
+                self.assertEqual(job.recv(100)[9:12], answer)
 
     def test_a_long_download_is_not_idle_but_a_quiet_tunnel_ends(self):
         (server, up), (job, client) = socket.socketpair(), socket.socketpair()
@@ -960,11 +1029,14 @@ class Gateway(unittest.TestCase):
             client.close()
 
     def test_a_name_that_points_inside_is_refused(self):
-        for addresses, expected in ((["140.82.112.3"], "140.82.112.3"), ([ip(192, 168, 1, 1)], None), (["127.0.0.1"], None),
-                                    (["169.254.169.254"], None), ([ip(100, 64, 0, 1)], None), (["140.82.112.3", ip(10, 0, 0, 1)], None)):
+        for addresses, expected in ((["140.82.112.4", "140.82.112.3"], ["140.82.112.3", "140.82.112.4"]), ([ip(192, 168, 1, 1)], []),
+                                    (["127.0.0.1"], []), (["169.254.169.254"], []), ([ip(100, 64, 0, 1)], []),
+                                    (["140.82.112.3", ip(10, 0, 0, 1)], [])):
             found = [(None, None, None, None, (a, 443)) for a in addresses]
             with self.subTest(addresses), mock.patch.object(gateway.socket, "getaddrinfo", return_value=found):
-                self.assertEqual(gateway.public_address("github.com"), expected)
+                self.assertEqual(gateway.public_addresses("github.com"), expected)
+        with mock.patch.object(gateway.socket, "getaddrinfo", side_effect=socket.gaierror):
+            self.assertIsNone(gateway.public_addresses("github.com"), "a failed lookup is not a refusal")
 
 
 if __name__ == "__main__":

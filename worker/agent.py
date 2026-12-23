@@ -44,7 +44,7 @@ class Controller:
         if len(self._slow) >= MAX_SLOW_CALLS:
             time.sleep(1)
             raise NoAnswer("too many slow calls")
-        result = []
+        result, began = [], time.time()
 
         def run():
             try:
@@ -57,6 +57,10 @@ class Controller:
         if not result:
             self._slow.append(thread)
             raise NoAnswer("too slow")
+        # The wait above does not count time asleep on Linux. An answer from before a long sleep is out of date: the
+        # controller may have given the job up meanwhile.
+        if time.time() - began > CALL_S:
+            raise NoAnswer("too late")
         if isinstance(result[0], NoAnswer):
             raise result[0]
         return result[0]
@@ -194,6 +198,8 @@ def save(path, state):
 def describe(session_key, box_key):
     """Everything the controller is told about this machine."""
     image = os.environ.get("CIPOOL_RUNNER_IMAGE", "").rpartition("@")[2]
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
+        raise SystemExit("Build the worker image on a runner image pinned by digest, like ghcr.io/OWNER/REPOSITORY-runner@sha256:DIGEST.")
     arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine())
     return {"session_key": session_key.public, "box_key": box_key.public, "arch": arch, "version": VERSION, "image": image}
 
@@ -232,7 +238,10 @@ def connect(url, path=STATE, ask=input, say=print):
         try:
             result = controller.call(key, "code", {"request": answer["request"], "code": ask("Code from that page: ")})
         except NoAnswer:
-            raise SystemExit("The request expired or was declined. Start again.") from None
+            # At the first start the controller may have taken the code and only its answer was lost.
+            raise SystemExit("The request expired or was declined. Start again." + (
+                " If the new link is refused because the name exists, remove that worker on the dashboard first."
+                if state is None else "")) from None
         if "session" in result:
             break
         if result.get("error") == "wrong" and not result.get("left"):

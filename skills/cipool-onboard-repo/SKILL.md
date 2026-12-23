@@ -61,7 +61,7 @@ runs-on: ${{ fromJSON(((github.event_name == 'push' || github.event_name == 'wor
 ```
 
 If the operator wants priority and worker choices to apply to one exact job or PR, use `cipool workflow patch PATH --exact`
-instead. It needs a controller that supports [per-job labels](../../docs/REFERENCE.md#exact-job-targeting); an older one
+instead: it shows the change, and `cipool workflow patch PATH --exact --write` makes it. It needs a controller that supports [per-job labels](../../docs/REFERENCE.md#exact-job-targeting); an older one
 leaves such jobs waiting.
 
 Do not route `pull_request` jobs, including same-repository ones, to the pool: CIPool starts no runner for them, so

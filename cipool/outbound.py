@@ -180,13 +180,6 @@ class Link:
                                  WHERE name=? AND state IN {ACTIVE} AND state!='stopping'""", (self.now(), name))])
         self._wake()
 
-    def forget(self, name):
-        """Drop everything kept for a worker the owner removed."""
-        with self._lock:
-            self.db.atomic([(f"DELETE FROM {table} WHERE name=?", (name,)) for table in
-                            ("outbound_workers", "outbound_requests", "outbound_sessions", "outbound_leases")])
-        self._wake()
-
     def workers(self):
         """{name: seconds left in its session, or 0} for every connected or known outbound worker."""
         return {r["name"]: max(0, int((r["expires"] or 0) - self.now())) for r in self.db.q(
@@ -213,6 +206,11 @@ class Link:
                 if online != m["online"]:
                     self.db.x("UPDATE machines SET online=? WHERE name=?", (online, m["name"]))
             self._settle()
+            # A lease ended by another process, such as a cleanup from the CLI, leaves its configuration here otherwise.
+            active = {r["id"] for r in self.db.q(f"SELECT id FROM outbound_leases WHERE state IN {ACTIVE}")}
+            for lease in set(self._boxes) - active:
+                self._boxes.pop(lease)
+                self._calls.pop(lease, None)
 
     def _forget_expired(self):
         now = self.now()
@@ -386,7 +384,7 @@ class Link:
                 raise wire.Refused
             self._nonces[nonce] = now + 2 * wire.CLOCK_SKEW_S + 1
 
-    def _open_request(self, name, repos, key, start):
+    def _check_start(self, start):
         if not isinstance(start, dict) or set(start) != self.START:
             raise wire.Refused
         wire.unb64(start["session_key"], 32)
@@ -394,6 +392,9 @@ class Link:
         _text(start["arch"], "x64|arm64")
         _text(start["version"], r"[0-9A-Za-z.+-]{1,32}")
         _text(start["image"], IMAGE)
+
+    def _open_request(self, name, repos, key, start):
+        self._check_start(start)
         request = secrets.token_urlsafe(18)
         values = (request, name, repos, key, *(start[f] for f in ("session_key", "box_key", "arch", "version", "image")),
                   self.now() + INVITE_S)
@@ -408,6 +409,7 @@ class Link:
         proof = wire.join_proof(row["secret"], message["key"], start.get("session_key"), start.get("box_key"))
         if not isinstance(message["proof"], str) or not hmac.compare_digest(proof, message["proof"]):
             raise wire.Refused
+        self._check_start(start)  # before the link is used up
         with self._lock:
             # One use: whoever deletes the invitation is the only one to get past it.
             if not self.db.atomic([("DELETE FROM outbound_invites WHERE id=?", (row["id"],))])[0]:
@@ -429,6 +431,13 @@ class Link:
             return {"error": "format"}
         if row["code"] is None:
             return {"error": "waiting"}
+        answer = self._try_code(row, code)
+        if answer.get("left") == 0:  # outside the locks: a slow notifier must not hold up a change of mode
+            self.db.raise_alert("outbound-code", row["name"], f"{row['name']}: too many wrong codes; the "
+                                "connection request was cancelled", self.notify)
+        return answer
+
+    def _try_code(self, row, code):
         with self.db.operation("mode"), self._lock:
             # Count the try before comparing, so parallel guesses cannot share one.
             if not self.db.atomic([("UPDATE outbound_requests SET tries=tries+1 WHERE id=? AND tries<?",
@@ -438,8 +447,6 @@ class Link:
                 left = CODE_TRIES - self.db.one("SELECT tries FROM outbound_requests WHERE id=?", (row["id"],))["tries"]
                 if left <= 0:
                     self.db.x("DELETE FROM outbound_requests WHERE id=?", (row["id"],))
-                    self.db.raise_alert("outbound-code", row["name"], f"{row['name']}: too many wrong codes; the "
-                                        "connection request was cancelled", self.notify)
                 return {"error": "wrong", "left": max(0, left)}
             return self._open_session(row)
 
@@ -538,17 +545,21 @@ class Link:
         lease = _text(message["lease"], wire.ID)
         with self._lock:
             self._heard(session)
-            moved = self.db.atomic([("UPDATE outbound_leases SET state='running', changed=? WHERE id=? AND session=? AND state='sent'",
-                                     (self.now(), lease, session["id"]))])[0]
+            # Not after the session has ended: an expired session starts no new job, however late the receipt arrives.
+            moved = self.db.atomic([("""UPDATE outbound_leases SET state='running', changed=? WHERE id=? AND session=? AND state='sent'
+                                        AND EXISTS (SELECT 1 FROM outbound_sessions WHERE id=? AND expires>?)""",
+                                     (self.now(), lease, session["id"], session["id"], self.now()))])[0]
         return {"run": bool(moved)}
 
     def _done(self, message, session):
         lease, usage = _text(message["lease"], wire.ID), _text(message["usage"], r"[ -~]{0,512}")
-        with self._lock:
+        # "mode" keeps out a revoke from another process between reading the session and ending the lease.
+        with self.db.operation("mode"), self._lock:
             self._heard(session)
             # A new start may end the job of an earlier start of the same worker: only that worker's volume knows the ID.
             if self.db.one("SELECT 1 FROM outbound_leases WHERE id=? AND name=?", (lease, session["name"])):
-                self._end(lease, usage=usage if session["expires"] else "")  # 0: revoked or replaced: not kept
+                current = self.db.one("SELECT expires FROM outbound_sessions WHERE id=?", (session["id"],))
+                self._end(lease, usage=usage if current and current["expires"] else "")  # 0: revoked or replaced: not kept
         return {}
 
 

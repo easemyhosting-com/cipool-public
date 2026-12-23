@@ -198,7 +198,9 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
   const outbound = isOutboundWorker(m);
   // After a revoke the worker is known only by name: it can be removed, not revoked again.
   const known = Object.hasOwn(state.outbound.workers, m.name);
-  const session = known ? state.outbound.workers[m.name] ?? 0 : 0;
+  // Heard from recently, not only within its session: a worker that went quiet is offline although its session runs on.
+  const connected = m.connection === "ready";
+  const session = known && connected ? state.outbound.workers[m.name] ?? 0 : 0;
   const status = outbound ? outboundState(m, session > 0) : machineState(m, state, state.placement_enabled);
   const notes = healthNotes(m, state.now);
   const shortfall = m.enabled && !outbound ? fitShortfall(m) : null;

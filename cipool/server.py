@@ -195,8 +195,8 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=No
     if kind == "machine" and row["kind"] == outbound.KIND:
         if changes.get("slots", 0) > 1:
             return "An outbound worker runs one job at a time."
-        if changes.get("allowed") == "":
-            return "Name at least one repository for an outbound worker."
+        if "allowed" in changes and not all("/" in entry for entry in changes["allowed"].split(",")):
+            return "Name at least one repository for an outbound worker, as OWNER/REPO."
     if kind == "owner" and "allowance_minutes" in changes:
         changes["allowance_pending"] = 0
     if kind == "repo" and restore_hosted:

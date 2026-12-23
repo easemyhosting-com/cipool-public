@@ -2262,17 +2262,19 @@ class Engine:
         gone = "NOT EXISTS (SELECT 1 FROM machines WHERE name=?)"
         kinds = ("machine-down", "spawn-failed", "worker-silent", "outbound-second-start", "outbound-code",
                  "unidentified-containers", "unidentified-pods")
+        # An outbound worker's key goes with it, also while the feature is off, or the key would work again later.
+        forget = [(f"DELETE FROM {table} WHERE name=? AND {gone}", (name, name)) for table in (
+            "outbound_workers", "outbound_requests", "outbound_sessions", "outbound_leases")] if machine["kind"] == outbound.KIND else []
         removed, *_ = self.db.atomic([
             ("""DELETE FROM machines WHERE name=? AND enabled=0
                 AND NOT EXISTS (SELECT 1 FROM runners WHERE machine=? AND state!='gone')""", (name, name)),
             (f"DELETE FROM machine_heartbeats WHERE machine=? AND {gone}", (name, name)),
             (f"""UPDATE alerts SET resolved_at=? WHERE key=? AND resolved_at IS NULL
                  AND kind IN ({",".join("?" * len(kinds))}) AND {gone}""", (self.now(), name, *kinds, name)),
+            *forget,
         ])
         if not removed:
             raise ValueError("Disable the worker and wait for its runners to finish before removing it.")
-        if machine["kind"] == outbound.KIND:  # also while the feature is off, or its key would work again later
-            (self.outbound or outbound.Link(self.db, {}, None, now=self.now)).forget(name)
         self.connection_checks.pop(name, None)
         self.pod_waits.pop(name, None)
         return tailnet_peer(machine)

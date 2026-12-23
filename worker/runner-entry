@@ -15,8 +15,11 @@ done
 exec 4<> <(:)
 # The config goes in on stdin. Only the last line of the output, the usage line, goes back. The job gets none of these
 # descriptors: one kept open by a process it leaves behind would hold back the usage line.
+# Everything that holds the connection is this shell or a fork of it that runs builtins only, so it keeps this shell's
+# protection from tracing; `tail` or `head` would not. A job that could reach the connection could end it while this
+# container lives on, and ask the agent for the next job.
 exec 5< <(printf '%s\n' "$jit")
-exec 6> >(tail -n 1 | head -c 600 >&3)
+exec 6> >(last=; while IFS= read -r -n 600 line || [ -n "$line" ]; do last=$line; done; printf '%s\n' "$last" >&3)
 forwarder=$!
 /usr/local/bin/cipool-runner <&5 >&6 3>&- 4>&- 5<&- 6>&- &
 job=$!
