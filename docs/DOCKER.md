@@ -741,7 +741,8 @@ listener, fake config: simulated). The real runner listener in that build read a
 (no network, no GitHub). On 2026-12-01 the workflow ran on GitHub-hosted Linux: the amd64 and arm64 builds and
 their stub smoke tests passed, and on `main` it published the multi-arch image to GHCR with buildx provenance and
 an SBOM. The artifact attestation step failed ("Feature not available for user-owned private repositories"), so
-the provenance is unsigned. Still never done: pulling the image on a worker and running a real JIT job.
+the provenance is unsigned. Later published images have been pulled on real workers
+and have run real JIT jobs ([current state](ROADMAP.md#current-state-2026-12-23)).
 The controller image built locally for arm64 passed `deploy/docker/smoke.sh`, and the `docker run --network host`
 quick start answered on loopback in a local Docker VM. Not verified yet: the controller image workflow on GitHub-hosted
 runners, and pulling the published image on a real host.
@@ -750,8 +751,9 @@ test with and without the `read_only_root` flags. The real runner listener, star
 `Executor.start` builds for `read_only_root = true`, `tmpfs_size = "512m"` and `network = "none"`, decoded and
 wrote a fake JIT config through the symlinks and produced the same log as with a writable root, up to its failure
 on the fake key. The mounts were `rw,nosuid,nodev` with exec allowed, size 512m, owned by 1001, and the root
-refused writes. Not verified: a real job on a read-only root (checkout, setup actions, caches), rootless Docker's
-tmpfs ownership, and the egress example on a real worker (neither rule set has been applied anywhere).
+refused writes. Real jobs with checkout and setup actions have since passed on a read-only root under
+rootless Docker ([evidence](ROADMAP.md#first-amd64-worker-2026-12-23)). Not verified: caches on that profile, and the egress
+examples as written on a real worker.
 
 ## Project CI runners
 

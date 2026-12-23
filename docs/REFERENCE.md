@@ -753,8 +753,8 @@ variable to check the hosted fallback on a fresh run.
   `stale_node_days` (default 7).
 - By default the Linux worker bootstrap gives `cipool` the `docker` group, which is root-equivalent on that host.
   On hosts that run other services, run it with `CIPOOL_ROOTLESS=1` for a rootless Docker daemon owned by
-  `cipool` instead ([rootless Docker workers](DOCKER.md#rootless-docker-workers)). Rootless mode has only
-  been tested against fake commands; it has not been run on a real host. `cipool machines` shows each worker's Docker mode.
+  `cipool` instead ([rootless Docker workers](DOCKER.md#rootless-docker-workers)). Its bootstrap has run
+  on one real Ubuntu host ([evidence](ROADMAP.md#first-amd64-worker-2026-12-23)); other distributions are simulated only. `cipool machines` shows each worker's Docker mode.
 - The base Kubernetes manifests have no Tailscale sidecar, so the pod only reaches workers its cluster network can
   route to. The opt-in [Tailscale sidecar component](KUBERNETES.md#tailscale-sidecar) adds one; it has been
   rendered and tested but not yet run on a real cluster.
