@@ -180,6 +180,16 @@ class Setup(Base):
         self.clock += outbound.CODE_S
         self.refused(worker.code, code)
 
+    def test_a_request_declined_while_its_code_is_checked_opens_no_session(self):
+        worker = Worker(self.link)
+        worker.join(self.invite())
+        code = self.link.approve(worker.request)["code"]
+        row = self.db.one("SELECT * FROM outbound_requests")
+        self.link.decline(worker.request)
+        self.refused(self.link._open_session, row)
+        self.refused(worker.code, code)
+        self.assertEqual([self.db.q(f"SELECT 1 FROM {t}") for t in ("machines", "outbound_workers", "outbound_sessions")], [[], [], []])
+
     def test_a_code_works_only_for_the_worker_that_was_approved(self):
         worker, other = Worker(self.link), Worker(self.link)
         worker.join(self.invite())
@@ -794,7 +804,7 @@ class OverHttp(Base):
         with self.assertRaisesRegex(SystemExit, "not a connection link"):
             self.connect(self.invite().replace("cipool.example.com", "evil.example.com"))
         invite, secret, _ = wire.read_invitation(self.invite(), URL)
-        with self.assertRaisesRegex(SystemExit, "did not accept"):
+        with self.assertRaisesRegex(SystemExit, "No valid answer"):
             self.connect(wire.invitation(URL, invite, secret, wire.SigningKey().public))
         self.assertFalse(os.path.exists(self.state))
 
@@ -829,7 +839,7 @@ class Gateway(unittest.TestCase):
                      "productionresultssa12.blob.core.windows.net"):
             self.assertEqual(ok(name), name)
         for name in ("example.com", "evilgithub.com", "github.com.evil.com", "x.github.com", "127.0.0.1", ip(192, 168, 1, 1), "localhost",
-                     "host.docker.internal", "agent", "mine.blob.core.windows.net", "productionresultssa.evil.blob.core.windows.net",
+                     "host.docker.internal", "agent", "mine.blob.core.windows.net", "productionresultssa99999.blob.core.windows.net", "productionresultssa.evil.blob.core.windows.net",
                      "[::1]", "", "github.com" + chr(64) + "evil.com"):
             self.assertIsNone(ok(name), name)
         self.assertIsNone(ok("github.com", 22))
@@ -891,6 +901,26 @@ class Gateway(unittest.TestCase):
                         self.assertEqual(job.recv(100), b"")
                     self.assertEqual(reached, [("203.0.113.9", 443)] if passed else [])
                 thread.join(5)
+
+    def test_a_long_download_is_not_idle_but_a_quiet_tunnel_ends(self):
+        (server, up), (job, client) = socket.socketpair(), socket.socketpair()
+        with server, job, mock.patch.object(gateway, "IDLE_S", 0.4):
+            for side in (up, client):
+                side.settimeout(0.4)
+            active = [time.monotonic()]
+            threads = [threading.Thread(target=gateway.copy, args=(a, b, active), daemon=True) for a, b in ((up, client), (client, up))]
+            for thread in threads:
+                thread.start()
+            job.settimeout(3)
+            for _ in range(12):  # 1.2 s of data one way, silence the other way
+                server.sendall(b"x")
+                self.assertEqual(job.recv(1), b"x")
+                time.sleep(0.1)
+            self.assertEqual(job.recv(1), b"", "closed once both ways are quiet")
+            for thread in threads:
+                thread.join(3)
+            up.close()
+            client.close()
 
     def test_a_name_that_points_inside_is_refused(self):
         for addresses, expected in ((["140.82.112.3"], "140.82.112.3"), ([ip(192, 168, 1, 1)], None), (["127.0.0.1"], None),

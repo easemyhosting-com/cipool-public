@@ -440,7 +440,10 @@ class Link:
     def _open_session(self, row):
         now, session = self.now(), secrets.token_urlsafe(18)
         name, hours = row["name"], self.cfg["session_hours"]
-        writes = [("DELETE FROM outbound_requests WHERE id=?", (row["id"],))]
+        # The owner may have declined it, or revoked the worker, from another process since the row was read.
+        if not self.db.atomic([("DELETE FROM outbound_requests WHERE id=?", (row["id"],))])[0]:
+            raise wire.Refused
+        writes = []
         if row["repos"] is not None:
             writes += [("INSERT INTO outbound_workers VALUES(?,?,?)", (name, row["key"], now)),
                        ("""INSERT INTO machines(name,kind,host,arch,slots,class,allowed,enabled)

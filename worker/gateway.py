@@ -18,12 +18,12 @@ ALLOW = """github.com api.github.com codeload.github.com ghcr.io .actions.github
 
 
 def rules(text):
-    """Allowed names: `host`, `.suffix` for every name under it, or `prefix*rest` where * stands for digits."""
+    """Allowed names: `host`, `.suffix` for every name under it, or `prefix*rest` where * stands for one to three digits."""
     out = []
     for item in text.lower().replace(",", " ").split():
         if not re.fullmatch(r"\.?[a-z0-9-]+\*?(\.[a-z0-9-]+)+", item):
             raise SystemExit(f"gateway: not a host name: {item}")
-        pattern = re.escape(item).replace(r"\*", "[0-9]+")
+        pattern = re.escape(item).replace(r"\*", "[0-9]{1,3}")
         out.append(re.compile(r"[a-z0-9.-]+" + pattern if item.startswith(".") else pattern))
     return out
 
@@ -112,12 +112,20 @@ def read_hello(client, data):
     return name, data
 
 
-def copy(source, sink):
-    try:
-        while data := source.recv(65536):
+def copy(source, sink, active):
+    """Pass data one way. `active` holds the time of the last data in either direction: a long download is not idle."""
+    while True:
+        try:
+            data = source.recv(65536)
+            if not data:
+                break
             sink.sendall(data)
-    except OSError:
-        pass
+            active[0] = time.monotonic()
+        except TimeoutError:
+            if time.monotonic() - active[0] >= IDLE_S:
+                break
+        except OSError:
+            break
     for side in (source, sink):
         try:
             side.shutdown(socket.SHUT_RDWR)
@@ -153,9 +161,10 @@ def serve(client, allowed):
                 client.settimeout(IDLE_S)
                 upstream.settimeout(IDLE_S)
                 upstream.sendall(early)
-                back = threading.Thread(target=copy, args=(upstream, client), daemon=True)
+                active = [time.monotonic()]
+                back = threading.Thread(target=copy, args=(upstream, client, active), daemon=True)
                 back.start()
-                copy(client, upstream)
+                copy(client, upstream, active)
                 back.join()
         except OSError:
             pass

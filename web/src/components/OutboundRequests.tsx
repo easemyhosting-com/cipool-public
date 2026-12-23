@@ -61,6 +61,7 @@ export function OutboundRequests({ requests, connectId, action }: {
       setCopiedId(issuedCode.id);
       setCopyNote(null);
     } catch {
+      setCopiedId(null);
       setCopyNote("Select the code and copy it by hand.");
     }
   }
