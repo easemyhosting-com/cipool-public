@@ -230,7 +230,9 @@ class Wrapper(unittest.TestCase):
                         os.remove(os.path.join(self.out, name))
                 process = subprocess.Popen(["sh", WRAPPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                            stderr=subprocess.DEVNULL,
-                                           env=self.env(CIPOOL_CGROUP_DIR=self.cgroup(**self.COUNTERS)))
+                                           env=self.env(CIPOOL_CGROUP_DIR=self.cgroup(**self.COUNTERS)),
+                                           # sh cannot trap a signal it inherits as ignored, as background jobs do.
+                                           preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
                 self.addCleanup(process.kill)
                 process.stdin.write(FAKE_JIT.encode() + b"\n")
                 process.stdin.flush()
