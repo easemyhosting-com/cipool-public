@@ -97,7 +97,7 @@ class ReadinessTests(unittest.TestCase):
                     "ssh_host_key", "disk", "image_cached", "image_version", "tailscale_version"}
         self.assertEqual({key for key, row in rows.items() if row["status"] == "pass"}, verified)
         self.assertEqual({rows[key]["checked_at"] for key in verified}, {NOW})
-        self.assertEqual({rows[key]["scope"] for key in verified}, {REPO, WORKER, "controller"})
+        self.assertEqual({rows[key]["scope"] for key in verified}, {REPO, WORKER})
         self.assertEqual(rows["gh_fallback"]["status"], "configured")
         self.assertFalse(rows["gh_fallback"]["required"])
         self.assertIn("2.338.2", rows["image_version"]["reason"])
@@ -533,10 +533,10 @@ class ReadinessTests(unittest.TestCase):
         for output in ("invalid json", "[]", '{"Version":"1.2.3","BackendState":"Stopped"}',
                        '{"Version":"unknown","BackendState":"Running"}'):
             with self.subTest(output=output):
-                result = readiness.tailscale_check(True, lambda *args, **kw: process(output), NOW)
+                result = readiness.tailscale_check(True, lambda *args, **kw: process(output), NOW, "worker")
                 self.assertEqual(result["status"], "unknown")
         with patch("cipool.readiness.tailscale_configured", return_value=True):
-            result = readiness.tailscale_check(False, fake_runner, NOW)
+            result = readiness.tailscale_check(False, fake_runner, NOW, "worker")
             self.assertEqual(result["status"], "pass")
             self.assertFalse(result["required"])
 
