@@ -30,7 +30,7 @@ class _LaunchFailureQueued(Exception):
 
 from .preview import RoutingPreview
 from .usage import settings as usage_settings, validate_settings as validate_usage_settings
-from . import bootstrap, capacity, demo_lab, health, kubernetes, measure, queue_rules, recommend, selfstats, telemetry, usage
+from . import bootstrap, capacity, demo_lab, health, kubernetes, measure, outbound, queue_rules, recommend, selfstats, telemetry, usage
 
 try:
     import tomllib
@@ -50,6 +50,7 @@ DEFAULTS = {
     "health": {},
     "ssh_hosts": {},
     "kubernetes_workers": {},
+    "outbound_workers": outbound.DEFAULTS,
     "stale_node_days": 7,
     # Tailscale tags that mark a discovered peer as a CIPool worker. Empty admits any Linux or macOS peer.
     "tailscale_worker_tags": [],
@@ -137,6 +138,8 @@ def backend_summary(machine):
         kind_type = "docker_local"
     elif kind in ("ssh", "static-ssh", "manual"):
         kind_type = "docker_ssh"
+    elif kind == outbound.KIND:
+        kind_type = "outbound"
     else:
         kind_type = "unknown"
     return {"type": kind_type, "namespace": namespace if isinstance(namespace, str) else None,
@@ -294,6 +297,11 @@ class Engine:
         # Runners whose launch failed before the gate opened (a database error) and whose never-launched mark could not
         # be written yet: the next dispatch retries the mark before it counts coverage.
         self._never_launched_retry = set()
+        self.outbound = None
+        if outbound.settings(self.cfg)["url"]:
+            home = None if db.path == ":memory:" else os.path.dirname(db.path)
+            key = outbound.load_key(os.path.join(home, "outbound-workers.key")) if home else outbound.wire.SigningKey()
+            self.outbound = outbound.Link(db, self.cfg, key, now=lambda: self.now(), notify=self.notify)
         self.routing_preview = RoutingPreview(self)
         self._ensure_launch_columns()
 
@@ -791,6 +799,8 @@ class Engine:
         executor = executor_for(machine, runner_cfg, self.run)
         if isinstance(executor, Executor):
             executor.docker_binding = live.worker_binding(self.db, machine["name"], launching=launching)
+        elif isinstance(executor, outbound.OutboundBackend):
+            executor.link = self.outbound
         return executor
 
     def reconcile_machines(self):
@@ -2045,6 +2055,8 @@ class Engine:
                 if inventory:
                     self._sync_inventory()
             self.collect()
+            if self.outbound:
+                self.outbound.refresh()
             self.reconcile_machines()
             self.workers_checked.set()  # later steps of this tick may fail; worker health is current regardless
             # Persist the window of every client exit seen so far before unblock or reap can act on an expired one.
@@ -2170,6 +2182,8 @@ class Engine:
             if not runtime and self.db.one("SELECT 1 FROM runners WHERE machine=? AND state!='gone'", (name,)):
                 probe_machine = machine | {"container_runtime": "docker"}
             executor = executor_for(probe_machine, self.cfg["runner"], self.run)
+            if isinstance(executor, outbound.OutboundBackend):
+                executor.link = self.outbound
             status = executor.check_connection()
             if status == "ready" and isinstance(executor, Executor):
                 updated = self.db.x("""UPDATE machines SET container_runtime=?
@@ -2239,6 +2253,8 @@ class Engine:
         ])
         if not removed:
             raise ValueError("Disable the worker and wait for its runners to finish before removing it.")
+        if machine["kind"] == outbound.KIND and self.outbound:
+            self.outbound.forget(name)
         self.connection_checks.pop(name, None)
         self.pod_waits.pop(name, None)
         return tailnet_peer(machine)

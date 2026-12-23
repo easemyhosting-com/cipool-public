@@ -1,0 +1,66 @@
+# CIPool outbound worker (docs/OUTBOUND_WORKERS.md). Start it with ./cipool-worker, not with `docker compose up`.
+# No container here gets the Docker socket, a folder of this computer, a published port or a login of its user.
+name: cipool-worker
+
+x-hardened: &hardened
+  image: ${CIPOOL_WORKER_IMAGE:?set it to the worker image, pinned by digest}
+  user: "1001:1001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging: {driver: local, options: {max-size: 1m, max-file: "2"}}
+
+services:
+  agent:
+    <<: *hardened
+    entrypoint: [python3, -u, /usr/local/lib/cipool-worker/agent.py]
+    environment: {CIPOOL_URL: "${CIPOOL_URL:?set it to your controller, like https://cipool.example.com}"}
+    networks: [jobs, internet]
+    volumes: [state:/state]
+    mem_limit: 128m
+    pids_limit: 64
+
+  gateway:
+    <<: *hardened
+    entrypoint: [python3, -I, -u, /usr/local/lib/cipool-worker/gateway.py]
+    environment: {CIPOOL_ALLOW: "${CIPOOL_ALLOW:-}"}
+    networks: [jobs, internet]
+    restart: unless-stopped
+    mem_limit: 256m
+    pids_limit: 600
+
+  runner:
+    <<: *hardened
+    entrypoint: [/usr/local/bin/cipool-worker-runner]
+    environment:
+      HOME: /home/runner/_home
+      https_proxy: http://gateway:3128
+      HTTPS_PROXY: http://gateway:3128
+      http_proxy: http://gateway:3128
+      HTTP_PROXY: http://gateway:3128
+      NODE_USE_ENV_PROXY: "1"
+    networks: [jobs]
+    restart: always
+    stop_grace_period: 25s
+    cpus: ${CIPOOL_CPUS:-2}
+    mem_limit: ${CIPOOL_MEMORY:-4g}
+    memswap_limit: ${CIPOOL_MEMORY:-4g}
+    pids_limit: 1024
+    tmpfs:
+      - /tmp:rw,exec,nosuid,nodev,size=${CIPOOL_SCRATCH:-2g},mode=1777
+      - /home/runner/_work:rw,exec,nosuid,nodev,size=${CIPOOL_SCRATCH:-2g},uid=1001,gid=1001,mode=0700
+      - /home/runner/_diag:rw,nosuid,nodev,size=64m,uid=1001,gid=1001,mode=0700
+      - /home/runner/_home:rw,exec,nosuid,nodev,size=${CIPOOL_SCRATCH:-2g},uid=1001,gid=1001,mode=0700
+      - /home/runner/.cipool:rw,nosuid,nodev,size=1m,uid=1001,gid=1001,mode=0700
+
+networks:
+  # No route anywhere, and no address of the host on it (Docker Engine 28 or later).
+  jobs:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
+  internet: {}
+
+volumes:
+  state: {}

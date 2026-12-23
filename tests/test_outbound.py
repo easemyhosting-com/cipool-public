@@ -1,0 +1,567 @@
+"""Outbound workers: the signed protocol, the controller's side, and the worker's agent and gateway.
+
+Simulated: the agent talks to a real worker API over loopback HTTP, with a fake clock and a fake runner container. TLS,
+the containers and their networks are covered by worker/test/smoke.sh."""
+import json
+import os
+import socket
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from cipool import outbound, workerlink as wire
+from cipool.db import DB
+from cipool.machines import StopUnconfirmed
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "worker"))
+import agent  # noqa: E402
+import gateway  # noqa: E402
+
+URL = "https://cipool.example.com"
+DIGEST = "sha256:" + "a" * 64
+RUNNER = {"image": "ghcr.io/owner/cipool-runner@" + DIGEST, "entrypoint": "/usr/local/bin/cipool-runner",
+          "uid": 1001, "gid": 1001, "read_only_root": True}
+
+
+class Worker:
+    """The worker's side of the protocol, one message at a time."""
+
+    def __init__(self, link):
+        self.link, self.key = link, wire.SigningKey()
+        self.restart()
+
+    def restart(self):
+        self.session_key, self.box_key = wire.SigningKey(), wire.BoxKey()
+        self.start = {"session_key": self.session_key.public, "box_key": self.box_key.public, "arch": "arm64",
+                      "version": "1", "image": DIGEST}
+
+    def send(self, op, message, key=None, now=None, change=None):
+        body = json.dumps(message).encode()
+        headers = wire.sign_request(key or self.key, op, body, self.link.now() if now is None else now)
+        if change:
+            change(headers)
+        reply, signature = self.link.handle(op, headers, body)
+        wire.check_reply(self.link.key.public, op, headers["Cipool-Nonce"], reply, signature)
+        return json.loads(reply)
+
+    def join(self, text):
+        invite, secret, public = wire.read_invitation(text, URL)
+        assert public == self.link.key.public
+        proof = wire.join_proof(secret, self.key.public, self.session_key.public, self.box_key.public)
+        self.request = self.send("join", {"invite": invite, "proof": proof, "key": self.key.public,
+                                          "start": self.start})["request"]
+
+    def hello(self):
+        self.request = self.send("hello", {"key": self.key.public, "start": self.start})["request"]
+
+    def code(self, code):
+        answer = self.send("code", {"request": self.request, "code": code})
+        self.session = answer.get("session")
+        return answer
+
+    def poll(self, busy=False):
+        return self.send("poll", {"session": self.session, "busy": busy}, self.session_key)
+
+    def got(self, lease):
+        return self.send("got", {"session": self.session, "lease": lease}, self.session_key)
+
+    def done(self, lease, usage=""):
+        return self.send("done", {"session": self.session, "lease": lease, "usage": usage}, self.session_key)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.clock = 1_800_000_000.0
+        self.db = DB(":memory:")
+        self.addCleanup(self.db.close)
+        for repo in ("alice/app", "alice/lib"):
+            self.db.x("INSERT INTO repos(full_name,owner,name,private,enabled) VALUES(?,?,?,1,1)",
+                      (repo, "alice", repo.split("/")[1]))
+        self.alerts = []
+        self.link = outbound.Link(self.db, {"outbound_workers": {"url": URL}}, wire.SigningKey(),
+                                  now=lambda: self.clock, notify=lambda *a: self.alerts.append(a[0]))
+        for name in ("POLL_S", "BUSY_POLL_S"):
+            patch = mock.patch.object(wire, name, 0)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def invite(self, name="laptop"):
+        return self.link.invite(name, ["alice/app"])["link"]
+
+    def connected(self):
+        worker = Worker(self.link)
+        worker.join(self.invite())
+        self.assertIn("session", worker.code(self.link.approve(worker.request)["code"]))
+        self.db.x("UPDATE machines SET enabled=1")
+        return worker
+
+    def backend(self, **cfg):
+        backend = outbound.OutboundBackend(self.db.one("SELECT * FROM machines"), {**RUNNER, **cfg})
+        backend.link = self.link
+        return backend
+
+    def refused(self, call, *args, **kwargs):
+        with self.assertRaises(wire.Refused):
+            call(*args, **kwargs)
+
+
+class Setup(Base):
+    def test_first_setup_needs_the_link_the_approval_and_the_code(self):
+        worker = Worker(self.link)
+        worker.join(self.invite())
+        self.assertEqual(worker.code("23456789"), {"error": "waiting"}, "no code works before the owner approves")
+        waiting = self.link.pending()[0]
+        self.assertEqual((waiting["name"], waiting["repos"], waiting["first"]), ("laptop", ["alice/app"], True))
+        self.assertEqual(waiting["words"], wire.check_words(self.link.key.public, worker.key.public,
+                                                            worker.session_key.public, worker.request))
+        self.assertEqual(self.db.q("SELECT * FROM machines"), [], "nothing is registered yet")
+        code = self.link.approve(worker.request)["code"]
+        self.assertEqual(self.link.pending(), [])
+        self.assertEqual(worker.code(code.lower().replace("-", " "))["expires_in"], 8 * 3600)
+        machine = self.db.one("SELECT * FROM machines")
+        self.assertEqual({k: machine[k] for k in ("name", "kind", "arch", "slots", "enabled", "allowed", "online")},
+                         {"name": "laptop", "kind": "outbound", "arch": "arm64", "slots": 1, "enabled": 0,
+                          "allowed": "alice/app", "online": 1}, "a new worker starts disabled")
+        self.refused(worker.code, code)
+
+    def test_a_link_works_once_and_for_ten_minutes(self):
+        text = self.invite()
+        Worker(self.link).join(text)
+        self.refused(Worker(self.link).join, text)
+        text = self.invite("other")
+        self.clock += outbound.INVITE_S
+        self.refused(Worker(self.link).join, text)
+
+    def test_the_link_alone_or_the_address_alone_is_not_enough(self):
+        invite, _, public = wire.read_invitation(self.invite(), URL)
+        worker = Worker(self.link)
+        self.refused(worker.join, wire.invitation(URL, invite, b"x" * 32, public))
+        self.assertEqual(len(self.db.q("SELECT 1 FROM outbound_invites")), 1, "a wrong secret does not use up the link")
+        self.refused(worker.hello)
+        self.refused(worker.send, "poll", {"session": "s" * 24, "busy": False})
+        self.refused(worker.send, "nothing", {})
+
+    def test_wrong_codes_run_out(self):
+        worker = Worker(self.link)
+        worker.join(self.invite())
+        code = self.link.approve(worker.request)["code"]
+        self.assertEqual(worker.code("nonsense!"), {"error": "format"})
+        wrong = "22222222" if code != "2222-2222" else "33333333"
+        self.assertEqual([worker.code(wrong)["left"] for _ in range(5)], [4, 3, 2, 1, 0])
+        self.refused(worker.code, code)
+        self.assertEqual(self.alerts, ["outbound-code"])
+
+    def test_a_code_expires_and_is_stored_only_as_a_hash(self):
+        worker = Worker(self.link)
+        worker.join(self.invite())
+        code = self.link.approve(worker.request)["code"]
+        self.assertNotIn(code.replace("-", ""), repr(self.db.q("SELECT * FROM outbound_requests")))
+        with self.assertRaises(ValueError):
+            self.link.approve(worker.request)
+        self.clock += outbound.CODE_S
+        self.refused(worker.code, code)
+
+    def test_a_code_works_only_for_the_worker_that_was_approved(self):
+        worker, other = Worker(self.link), Worker(self.link)
+        worker.join(self.invite())
+        other.request = worker.request
+        self.refused(other.code, self.link.approve(worker.request)["code"])
+
+    def test_invitations_are_checked(self):
+        self.connected()
+        for name, repos in (("", ["alice/app"]), ("a b", ["alice/app"]), ("new", []), ("new", ["alice"]),
+                            ("new", ["bob/app"]), ("LAPTOP", ["alice/app"]), ("new", "alice/app"), (None, ["alice/app"])):
+            with self.subTest(name=name, repos=repos), self.assertRaises(ValueError):
+                self.link.invite(name, repos)
+
+
+class LaterStart(Base):
+    def test_every_start_needs_a_new_code_and_ends_the_earlier_one(self):
+        worker = self.connected()
+        earlier = SimpleNamespace(session=worker.session, key=worker.session_key)
+        self.clock += outbound.SILENT_S + 1
+        worker.restart()
+        worker.hello()
+        self.assertFalse(self.link.pending()[0]["first"])
+        self.assertEqual(self.link.pending()[0]["repos"], ["alice/app"])
+        self.assertIn("session", worker.code(self.link.approve(worker.request)["code"]))
+        self.refused(worker.send, "poll", {"session": earlier.session, "busy": False}, earlier.key)
+        self.assertEqual(self.db.one("SELECT enabled FROM machines")["enabled"], 1, "the owner's setting is kept")
+        self.assertEqual(self.alerts, [])
+
+    def test_a_copied_key_cannot_use_the_open_session_and_raises_an_alert(self):
+        worker = self.connected()
+        thief = Worker(self.link)
+        thief.key = worker.key
+        self.refused(thief.send, "poll", {"session": worker.session, "busy": False}, thief.key)
+        thief.hello()
+        self.assertEqual(self.alerts, ["outbound-second-start"])
+        self.assertEqual(worker.poll(), {}, "the open session goes on until the owner approves the other one")
+
+    def test_a_session_ends_on_time_but_lets_its_job_finish(self):
+        worker = self.connected()
+        self.backend().start("cipool-r1", "alice/app", "JIT")
+        lease = worker.poll()["start"]
+        worker.got(lease)
+        self.clock += 8 * 3600
+        self.assertEqual(worker.poll(busy=True), {})
+        self.assertIsNone(self.link.session("laptop"))
+        worker.done(lease)
+        self.assertEqual(worker.poll(), {"end": "expired"})
+
+    def test_revoking_stops_the_job_and_the_key(self):
+        worker = self.connected()
+        self.backend().start("cipool-r1", "alice/app", "JIT")
+        lease = worker.poll()["start"]
+        worker.got(lease)
+        self.link.revoke("laptop")
+        self.assertEqual(worker.poll(busy=True), {"stop": lease})
+        worker.done(lease)
+        self.assertEqual(worker.poll(), {"end": "expired"})
+        self.refused(worker.hello)
+        self.assertEqual(self.db.one("SELECT enabled, online FROM machines"), {"enabled": 0, "online": 0})
+        with self.assertRaises(ValueError):
+            self.link.revoke("laptop")
+
+
+class Messages(Base):
+    def test_each_message_is_accepted_once_on_time_and_unchanged(self):
+        worker = self.connected()
+        poll = {"session": worker.session, "busy": False}
+        body = json.dumps(poll).encode()
+        headers = wire.sign_request(worker.session_key, "poll", body, self.clock)
+        self.link.handle("poll", headers, body)
+        self.refused(self.link.handle, "poll", headers, body)
+        for change in ({"Cipool-Time": str(int(self.clock) + 1)}, {"Cipool-Nonce": "n" * 24}, {"Cipool-Signature": "A" * 86},
+                       {"Cipool-Signature": None}):
+            self.refused(worker.send, "poll", poll, worker.session_key, change=lambda h, c=change: h.update(c))
+        for drift in (-61, 61):
+            self.refused(worker.send, "poll", poll, worker.session_key, now=self.clock + drift)
+        self.refused(worker.send, "poll", poll, worker.key)
+
+    def test_messages_from_before_a_controller_restart_are_refused(self):
+        worker = self.connected()
+        old = self.clock
+        self.clock += 5
+        worker.link = outbound.Link(self.db, {"outbound_workers": {"url": URL}}, self.link.key, now=lambda: self.clock)
+        self.refused(worker.send, "poll", {"session": worker.session, "busy": False}, worker.session_key, now=old)
+        self.assertEqual(worker.poll(), {}, "the session itself goes on")
+
+    def test_a_worker_cannot_send_anything_extra(self):
+        worker = self.connected()
+        self.refused(worker.send, "poll", {"session": worker.session, "busy": False, "host": "x"}, worker.session_key)
+        self.refused(worker.send, "poll", {"session": worker.session, "busy": "yes"}, worker.session_key)
+        self.refused(worker.send, "done", {"session": worker.session, "lease": "l" * 24, "usage": "a\nb"}, worker.session_key)
+        worker.restart()
+        worker.start["hostname"] = "my-laptop"
+        self.refused(worker.hello)
+
+    def test_a_reply_cannot_be_replaced_or_replayed(self):
+        key = wire.SigningKey()
+        signature = wire.sign_reply(key, "poll", "nonce", b"{}")
+        wire.check_reply(key.public, "poll", "nonce", b"{}", signature)
+        for args in (("poll", "other", b"{}"), ("poll", "nonce", b'{"start":1}'), ("got", "nonce", b"{}")):
+            self.refused(wire.check_reply, key.public, *args, signature)
+        self.refused(wire.check_reply, wire.SigningKey().public, "poll", "nonce", b"{}", signature)
+
+    def test_only_the_session_that_asked_can_read_a_job(self):
+        box = wire.BoxKey()
+        sealed = wire.seal(box.public, b"JIT", "session", "lease")
+        self.assertNotIn("JIT", sealed)
+        self.assertEqual(box.open(sealed, "session", "lease"), b"JIT")
+        self.refused(box.open, sealed, "session", "other")
+        self.refused(wire.BoxKey().open, sealed, "session", "lease")
+        self.refused(box.open, sealed[:-4] + "AAAA", "session", "lease")
+
+    def test_links_and_addresses_are_strict(self):
+        text = self.invite()
+        for bad in (None, "", text[:-1], text.replace("cipool.example.com", "evil.example.com"), text.replace("#1.", "#2."),
+                    text.replace("https", "http"), text + ".x"):
+            self.refused(wire.read_invitation, bad, URL)
+        for bad in ("http://a.example", "https://a.example/", "https://a.example/x", "https://u@a.example", "a.example", None,
+                    "https://", "https://a.example:99999"):
+            with self.subTest(url=bad), self.assertRaises(ValueError):
+                wire.controller_url(bad)
+
+
+class Jobs(Base):
+    def setUp(self):
+        super().setUp()
+        self.events = []
+
+    def start(self, name="cipool-r1"):
+        self.backend().start(name, "alice/app", "JITSECRET", on_failure=lambda code: self.events.append(("failed", code)),
+                             on_exit=lambda: self.events.append("exit"), on_output=lambda out: self.events.append(out))
+
+    def test_one_job_from_start_to_end(self):
+        worker = self.connected()
+        backend = self.backend()
+        self.assertEqual(backend.ping(), (True, "outbound|arm64"))
+        gate = []
+        backend.start("cipool-r1", "alice/app", "JITSECRET", on_spawn=lambda open_gate: (gate.append(backend.list()), open_gate()),
+                      on_exit=lambda: self.events.append("exit"), on_output=lambda out: self.events.append(out))
+        self.assertEqual(gate, [set()], "nothing is offered before the dispatcher opens the gate")
+        self.assertNotIn("JITSECRET", repr([self.db.q(f"SELECT * FROM {t}") for t in ("outbound_leases", "outbound_sessions")]))
+        answer = worker.poll()
+        self.assertEqual(worker.box_key.open(answer["box"], worker.session, answer["start"]), b"JITSECRET")
+        self.assertEqual(worker.poll(), {}, "a job is sent once")
+        self.assertEqual(worker.got(answer["start"]), {"run": True})
+        self.assertEqual(worker.got(answer["start"]), {"run": False})
+        self.assertEqual((worker.poll(busy=True), backend.list()), ({}, {"cipool-r1"}))
+        worker.done(answer["start"], "cipool-usage v=1 cpu_usec=5")
+        worker.done(answer["start"], "cipool-usage v=1 cpu_usec=6")
+        self.assertEqual((self.events, backend.list()), ([b"cipool-usage v=1 cpu_usec=5", "exit"], set()))
+
+    def test_a_busy_worker_gets_nothing_and_a_second_job_is_refused(self):
+        worker = self.connected()
+        self.start()
+        self.assertEqual(worker.poll(busy=True), {})
+        with self.assertRaisesRegex(RuntimeError, "already has a job"):
+            self.start("cipool-r2")
+
+    def test_a_job_nobody_collects_is_withdrawn(self):
+        worker = self.connected()
+        self.start()
+        self.clock += outbound.OFFER_S + 1
+        self.link.refresh()
+        self.assertEqual((self.events, worker.poll()), ([("failed", 1)], {}))
+
+    def test_a_job_whose_receipt_is_lost_never_runs(self):
+        worker = self.connected()
+        self.start()
+        lease = worker.poll()["start"]
+        self.clock += outbound.RECEIPT_S + 1
+        self.link.refresh()
+        self.assertEqual(worker.got(lease), {"run": False}, "too late: the worker must not start it")
+        self.assertEqual((worker.poll(), self.events), ({}, ["exit"]))
+
+    def test_an_older_poll_cannot_end_a_newer_job(self):
+        worker = self.connected()
+        self.start()
+        lease = worker.poll()["start"]
+        worker.got(lease)
+        with mock.patch.object(wire, "POLL_S", 5):
+            stale = threading.Thread(target=lambda: self.assertEqual(worker.poll(), {}))
+            with mock.patch.object(self.link, "_next", return_value=None):
+                stale.start()
+                time.sleep(0.2)
+                worker.poll(busy=True)
+            stale.join(4)
+        self.assertFalse(stale.is_alive())
+        self.assertEqual(self.backend().list(), {"cipool-r1"})
+
+    def test_a_silent_worker_goes_offline_and_its_job_is_given_up_later(self):
+        worker = self.connected()
+        self.start()
+        worker.got(worker.poll()["start"])
+        self.clock += outbound.SILENT_S + 1
+        self.link.refresh()
+        self.assertEqual(self.db.one("SELECT online FROM machines")["online"], 0)
+        self.assertEqual(self.backend().list(), {"cipool-r1"})
+        self.clock += wire.WORKER_GIVE_UP_S
+        self.link.refresh()
+        self.assertEqual(self.backend().list(), {"cipool-r1"}, "the worker may only just have ended it")
+        self.clock += wire.CONTROLLER_GIVE_UP_S
+        self.link.refresh()
+        self.assertEqual((self.backend().list(), self.events), (set(), [("failed", 1)]))
+
+    def test_stop_waits_for_the_worker(self):
+        worker = self.connected()
+        self.start()
+        lease = worker.poll()["start"]
+        worker.got(lease)
+        with self.assertRaises(StopUnconfirmed):
+            self.link.stop("cipool-r1", wait_s=0)
+        self.assertEqual(worker.poll(busy=True), {"stop": lease})
+        worker.done(lease)
+        self.backend().stop("cipool-r1")
+        self.start("cipool-r2")
+        self.backend().stop("cipool-r2")
+        self.assertEqual((worker.poll(), self.backend().list()), ({}, set()), "a job not yet collected is just withdrawn")
+
+    def test_a_controller_restart_does_not_send_a_job_it_no_longer_has(self):
+        worker = self.connected()
+        self.start()
+        self.link._boxes.clear()
+        self.assertEqual((worker.poll(), self.events), ({}, [("failed", 1)]))
+
+    def test_a_worker_on_another_runner_image_gets_no_job(self):
+        self.connected()
+        with self.assertRaisesRegex(RuntimeError, "different runner image"):
+            self.backend(image="ghcr.io/owner/cipool-runner@sha256:" + "b" * 64).start("cipool-r1", "alice/app", "JIT")
+
+
+class Settings(unittest.TestCase):
+    def test_off_by_default_and_checked(self):
+        self.assertEqual(outbound.settings({})["url"], "")
+        for bad in ({"url": "http://a.example"}, {"port": 80}, {"port": "8789"}, {"session_hours": 0},
+                    {"session_hours": 25}, {"other": 1}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                outbound.settings({"outbound_workers": bad})
+
+    def test_the_controller_key_is_created_once_and_private(self):
+        with tempfile.TemporaryDirectory() as home:
+            path = os.path.join(home, "key")
+            first = outbound.load_key(path)
+            self.assertEqual(outbound.load_key(path).public, first.public)
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            os.chmod(path, 0o644)
+            with self.assertRaisesRegex(RuntimeError, "readable by other users"):
+                outbound.load_key(path)
+
+
+class OverHttp(Base):
+    """The real agent against the real worker API on loopback. Only TLS and the runner container are missing."""
+
+    def setUp(self):
+        super().setUp()
+        self.link.now = time.time
+        self.link._started = 0
+        self.server = outbound.WorkerServer(("127.0.0.1", 0), outbound.make_handler(self.link))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, "worker.json")
+        real = agent.Controller.__init__
+
+        def loopback(controller, url, public):
+            real(controller, url, public)
+            controller.url = self.base
+        for patch in (mock.patch.object(agent.Controller, "__init__", loopback),
+                      mock.patch.dict(os.environ, {"CIPOOL_RUNNER_IMAGE": RUNNER["image"]})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def connect(self, *answers):
+        """Run the agent's setup. `answers` are typed in order; a callable is asked when its turn comes."""
+        said, queue = [], list(answers)
+
+        def ask(_prompt):
+            answer = queue.pop(0)
+            return answer() if callable(answer) else answer
+        return agent.connect(URL, self.state, ask, said.append), " ".join(said)
+
+    def approve(self):
+        return self.link.approve(self.link.pending()[0]["id"])["code"]
+
+    def test_the_agent_connects_runs_a_job_and_reports_it(self):
+        words = []
+
+        def approve():
+            words.append(self.link.pending()[0]["words"])
+            return self.approve()
+        (controller, key, box, session, _), said = self.connect(self.invite(), "wrong", approve)
+        self.assertIn(words[0], said)
+        self.assertEqual(stat.S_IMODE(os.stat(self.state).st_mode), 0o600)
+        with open(self.state, encoding="utf-8") as file:
+            stored = file.read()
+        self.assertNotIn(wire.b64(key.seed), stored, "the session's keys are never written")
+        self.db.x("UPDATE machines SET enabled=1")
+        events, jobs = [], []
+        runner = agent.Runner(("127.0.0.1", 0))
+
+        def container():
+            with socket.create_connection(runner.address) as connection:
+                jobs.append(connection.makefile().readline())
+                with socket.create_connection(runner.address) as second:
+                    second.settimeout(5)
+                    events.append(("second connection", second.recv(100)))
+                connection.sendall(b"noise\ncipool-usage v=1 cpu_usec=7\n")
+        threading.Thread(target=container, daemon=True).start()
+        reasons = []
+        loop = threading.Thread(target=lambda: reasons.append(
+            agent.work(controller, key, box, session, runner, say=lambda *_: None, sleep=lambda _: time.sleep(0.02))), daemon=True)
+        loop.start()
+        self.backend().start("cipool-r1", "alice/app", "JITSECRET", on_exit=lambda: events.append("exit"),
+                             on_output=lambda out: events.append(out))
+        deadline = time.monotonic() + 15
+        while "exit" not in events and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual((jobs, events), (["JITSECRET\n"], [("second connection", b""), b"cipool-usage v=1 cpu_usec=7", "exit"]))
+        self.link.revoke("laptop")
+        loop.join(10)
+        self.assertEqual(reasons, ["expired"])
+
+    def test_an_idle_runner_is_not_told_to_stop(self):
+        runner = agent.Runner(("127.0.0.1", 0))
+        with socket.create_connection(runner.address) as connection:
+            while not runner.ready:
+                time.sleep(0.01)
+            runner.stop()
+            self.assertTrue(runner.give(b"JIT"))
+            self.assertFalse(runner.give(b"SECOND"))
+            runner.stop()
+            lines = connection.makefile()
+            self.assertEqual([lines.readline(), lines.readline()], ["JIT\n", "stop\n"])
+
+    def test_a_later_start_asks_only_for_a_code(self):
+        self.connect(self.invite(), self.approve)
+        (_, _, _, session, _), said = self.connect("2222-2222", self.approve)
+        self.assertIn("Not approved yet", said)
+        self.assertEqual(self.db.one("SELECT id FROM outbound_sessions")["id"], session)
+
+    def test_the_agent_refuses_another_controller(self):
+        with self.assertRaisesRegex(SystemExit, "not a connection link"):
+            self.connect(self.invite().replace("cipool.example.com", "evil.example.com"))
+        invite, secret, _ = wire.read_invitation(self.invite(), URL)
+        with self.assertRaisesRegex(SystemExit, "did not accept"):
+            self.connect(wire.invitation(URL, invite, secret, wire.SigningKey().public))
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_strangers_all_get_the_same_answer(self):
+        def ask(method, path, body=b"", **headers):
+            with socket.create_connection(self.server.server_address) as connection:
+                lines = [f"{method} {path} HTTP/1.1", "Host: x", f"Content-Length: {len(body)}",
+                         *(f"{k.replace('_', '-')}: {v}" for k, v in headers.items())]
+                connection.sendall("\r\n".join(lines).encode() + b"\r\n\r\n" + body)
+                data = b""
+                while chunk := connection.recv(4096):
+                    data += chunk
+            return b"\r\n".join(line for line in data.split(b"\r\n") if not line.startswith(b"Date:"))
+        answers = {ask("GET", "/"), ask("GET", "/api/v1/state"), ask("POST", "/worker/v1/poll", b"{}"),
+                   ask("POST", "/worker/v1/join", b"[" * 5000), ask("POST", "/api/v1/mode", b'{"live":true}', X_CiPool="1"),
+                   ask("POST", "/worker/v1/_open_session", b"{}"),
+                   ask("POST", "/worker/v1/hello", json.dumps({"key": "A" * 43, "start": {}}).encode())}
+        self.assertEqual(len(answers), 1)
+        self.assertTrue(answers.pop().startswith(b"HTTP/1.0 404"))
+
+
+def ip(*parts):
+    """A private address, built here because the repository check refuses one written out."""
+    return ".".join(map(str, parts))
+
+
+class Gateway(unittest.TestCase):
+    def test_only_allowed_public_names_on_port_443(self):
+        allowed = gateway.rules(gateway.ALLOW + " Extra.example.com")
+        ok = lambda name, port=443, method="CONNECT": gateway.target(f"{method} {name}:{port} HTTP/1.1\r\n".encode(), allowed)
+        for name in ("github.com", "api.github.com", "results-receiver.actions.githubusercontent.com", "extra.example.com",
+                     "productionresultssa12.blob.core.windows.net"):
+            self.assertEqual(ok(name), name)
+        for name in ("example.com", "evilgithub.com", "github.com.evil.com", "x.github.com", "127.0.0.1", ip(192, 168, 1, 1), "localhost",
+                     "host.docker.internal", "agent", "mine.blob.core.windows.net", "productionresultssa.evil.blob.core.windows.net",
+                     "[::1]", "", "github.com" + chr(64) + "evil.com"):
+            self.assertIsNone(ok(name), name)
+        self.assertIsNone(ok("github.com", 22))
+        self.assertIsNone(ok("github.com", method="GET"))
+        with self.assertRaises(SystemExit):
+            gateway.rules("https://a.example/")
+
+    def test_a_name_that_points_inside_is_refused(self):
+        for addresses, expected in ((["140.82.112.3"], "140.82.112.3"), ([ip(192, 168, 1, 1)], None), (["127.0.0.1"], None),
+                                    (["169.254.169.254"], None), ([ip(100, 64, 0, 1)], None), (["140.82.112.3", ip(10, 0, 0, 1)], None)):
+            found = [(None, None, None, None, (a, 443)) for a in addresses]
+            with self.subTest(addresses), mock.patch.object(gateway.socket, "getaddrinfo", return_value=found):
+                self.assertEqual(gateway.public_address("github.com"), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

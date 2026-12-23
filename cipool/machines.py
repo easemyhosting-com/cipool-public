@@ -459,7 +459,7 @@ def sync_machines(db, run=_run, self_worker=None, stale_after_s=0):
         if not n["name"] or n["name"] in seen or n["host"].casefold() in static_hosts:
             continue
         old = db.one("SELECT node_id,host,kind FROM machines WHERE name=?", (n["name"],))
-        if old and (old["kind"] in ("static-ssh", "manual", "kubernetes") or (old["node_id"] or old["host"]) not in (n["node_id"], n["host"])):
+        if old and (old["kind"] in ("static-ssh", "manual", "kubernetes", "outbound") or (old["node_id"] or old["host"]) not in (n["node_id"], n["host"])):
             continue
         seen.add(n["name"])
         kind = "local" if n["self"] else "ssh"
@@ -471,7 +471,7 @@ def sync_machines(db, run=_run, self_worker=None, stale_after_s=0):
                   online=excluded.online, last_seen=CASE WHEN excluded.online=1 THEN excluded.last_seen ELSE machines.last_seen END""",
              (n["name"], kind, n["host"], n["os"], 1 if n["online"] else 0, now, n["node_id"],
               json.dumps(n.get("tags") or [])))
-    for m in db.q("SELECT name FROM machines WHERE kind NOT IN ('manual','static-ssh','kubernetes') AND online=1"):
+    for m in db.q("SELECT name FROM machines WHERE kind NOT IN ('manual','static-ssh','kubernetes','outbound') AND online=1"):
         if m["name"] not in seen:
             db.x("UPDATE machines SET online=0 WHERE name=? AND (last_seen IS NULL OR last_seen<=?)", (m["name"], now))
     if me is not None:  # Never prune when Tailscale could not be read: an outage is not a removal.

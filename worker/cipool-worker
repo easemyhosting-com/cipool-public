@@ -1,0 +1,18 @@
+#!/bin/sh
+# Start this computer as a CIPool worker until you press Ctrl-C or the session ends (docs/OUTBOUND_WORKERS.md).
+# Put CIPOOL_URL and CIPOOL_WORKER_IMAGE in a file named .env beside this script.
+set -eu
+cd "$(dirname "$0")"
+version=$(docker version --format '{{.Server.Version}}') || { echo "Start Docker first." >&2; exit 1; }
+if [ "${version%%.*}" -lt 28 ]; then
+    echo "Docker Engine 28 or later is needed: older versions cannot keep jobs off this computer. You have $version." >&2
+    exit 1
+fi
+# A container escape would reach whatever Docker's own VM can see, so say what to turn off. Only Docker Desktop tells.
+case $(docker info --format '{{.OperatingSystem}}') in
+    "Docker Desktop") echo "Docker Desktop: remove every folder under Settings > Resources > File sharing before running jobs." ;;
+esac
+trap 'docker compose down --timeout 25 >/dev/null 2>&1 || true' EXIT
+trap 'exit 130' INT TERM
+docker compose up --detach --quiet-pull gateway runner >/dev/null
+docker compose run --rm --no-deps --use-aliases agent

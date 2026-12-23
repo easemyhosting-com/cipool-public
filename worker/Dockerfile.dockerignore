@@ -1,0 +1,6 @@
+# Only what worker/Dockerfile copies.
+**
+!cipool/workerlink.py
+!worker/agent.py
+!worker/gateway.py
+!worker/runner-entry

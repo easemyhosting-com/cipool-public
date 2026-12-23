@@ -3,6 +3,7 @@ import ipaddress, json, os, sqlite3, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+from . import outbound
 from .appauth import DashboardOnboarding
 from .machines import parse_allow_list, parse_extra_labels, valid_ssh_user
 from .router import FENCED, MANUAL_RESTORE, _atomic, record_manual_recovery
@@ -380,6 +381,9 @@ def make_handler(engine, web_root=WEB_DIST):
             state["live_confirmation"] = live.confirmation(engine.cfg)
             state["live_readiness"] = engine.last_live_readiness
             state["runner_update"] = live.runner_update(engine)
+            state["outbound"] = ({"enabled": True, "requests": engine.outbound.pending(),
+                                  "workers": engine.outbound.workers()} if engine.outbound else
+                                 {"enabled": False, "requests": [], "workers": {}})
             state["auth"]["billing_setup"] = onboarding.billing_status() if onboarding else {}
             return state
 
@@ -545,6 +549,19 @@ def make_handler(engine, web_root=WEB_DIST):
                 return 400 if isinstance(error, ValueError) else 502, json.dumps({"error": str(error)})
             return 200, json.dumps(result)
 
+        def _outbound(self, action, d):
+            """Owner actions for outbound workers. The worker's own messages never reach this server."""
+            fields = {"invite": {"name", "repos"}, "revoke": {"name"}}.get(action, {"request"})
+            if not engine.outbound:
+                return self._send(409, '{"error":"Outbound workers are off. Set url in [outbound_workers]."}')
+            if set(d) != fields or not all(isinstance(d[f], str) for f in fields - {"repos"}):
+                return self._send(400, '{"error":"unexpected fields"}')
+            try:
+                result = getattr(engine.outbound, action)(*(d[f] for f in sorted(fields)))
+            except ValueError as error:
+                return self._send(409, json.dumps({"error": str(error)}))
+            self._send(200, json.dumps({"ok": True, **(result or {})}))
+
         def do_POST(self):
             telemetry.observe(self, "POST", self._do_POST)
 
@@ -572,6 +589,8 @@ def make_handler(engine, web_root=WEB_DIST):
                       "check-machine", "remove-machine", "add-worker", "github-app", "github-billing", "tailscale-connect",
                       "repo-confirm-hosted", "routing-setting", "runner-update"}
             prefix, _, kind = self.path.rpartition("/")
+            if prefix == "/api/v1/outbound" and kind in ("invite", "approve", "decline", "revoke"):
+                return self._outbound(kind, d)
             if self.path != "/api/v1/router-preview" and (prefix not in ("/api", "/api/v1") or kind not in routes):
                 return self._send(404, '{"error":"not found"}')
             if kind in ("add-worker", "github-app", "github-billing"):
@@ -708,6 +727,14 @@ class DashboardServer(ThreadingHTTPServer):
         if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
             return
         super().handle_error(request, client_address)
+
+
+def serve_workers(engine, bind):
+    """The worker API on its own port, or None when outbound workers are off. It has no dashboard route."""
+    if not engine.outbound:
+        return None
+    return outbound.WorkerServer((resolve_bind(bind), engine.outbound.cfg["port"]),
+                                 outbound.make_handler(engine.outbound, engine.draining.is_set))
 
 
 def serve(engine, bind, port):

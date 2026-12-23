@@ -1,0 +1,250 @@
+"""The outbound worker's agent: connects to one controller, asks for work, and hands each job to the runner container.
+
+It holds the worker's key. It cannot start containers and has no access to Docker or to files on the host."""
+import json, os, platform, re, socket, sys, threading, time, urllib.error, urllib.request
+
+try:
+    import workerlink as wire
+except ImportError:  # in the repository's tests
+    from cipool import workerlink as wire
+
+VERSION = "1"
+STATE = "/state/worker.json"
+RUNNER_PORT = 8701
+USAGE = re.compile(rb"cipool-usage [ -~]{1,480}")
+
+
+class NoAnswer(Exception):
+    """The controller could not be reached, or something other than it answered."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+class Controller:
+    """Signed calls to one address. Every reply must carry the signature of the controller named in the setup link."""
+
+    def __init__(self, url, public):
+        self.url, self.public = wire.controller_url(url), public
+        self._open = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open
+
+    def call(self, key, op, message):
+        body = json.dumps(message).encode()
+        headers = wire.sign_request(key, op, body, time.time())
+        # Some proxies refuse Python's default User-Agent.
+        request = urllib.request.Request(self.url + wire.PREFIX + op, data=body, method="POST", headers={
+            **headers, "Content-Type": "application/json", "User-Agent": "cipool-worker"})
+        try:
+            with self._open(request, timeout=wire.POLL_S + 15) as answer:
+                reply, signature = answer.read(4 * wire.MAX_BODY), answer.headers.get("Cipool-Signature")
+            wire.check_reply(self.public, op, headers["Cipool-Nonce"], reply, signature)
+            return json.loads(reply)
+        except (OSError, ValueError, wire.Refused, urllib.error.URLError) as error:
+            raise NoAnswer(type(error).__name__) from None
+
+
+class Runner:
+    """The runner container's connection. One connection is one container life and gets at most one job."""
+
+    def __init__(self, address=("0.0.0.0", RUNNER_PORT)):
+        self._lock = threading.Lock()
+        self._connection, self._given, self._last = None, False, b""
+        self._server = socket.create_server(address, backlog=4)
+        self.address = self._server.getsockname()
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    @property
+    def ready(self):
+        with self._lock:
+            return self._connection is not None and not self._given
+
+    @property
+    def working(self):
+        with self._lock:
+            return self._connection is not None and self._given
+
+    def _accept(self):
+        while True:
+            connection, _ = self._server.accept()
+            with self._lock:
+                taken = self._connection is not None
+                if not taken:
+                    self._connection, self._given = connection, False
+            if taken:
+                connection.close()  # a job asking for another job
+                continue
+            threading.Thread(target=self._read, args=(connection,), daemon=True).start()
+
+    def _read(self, connection):
+        kept = b""
+        try:
+            while data := connection.recv(4096):
+                kept = (kept + data)[-1024:]
+        except OSError:
+            pass
+        found = USAGE.findall(kept)
+        with self._lock:
+            self._last = found[-1] if found and self._given else b""
+            # A job may have queued a connection of its own. Its container is ending, so drop what is waiting; the next
+            # container connects again.
+            time.sleep(0.5)
+            self._server.settimeout(0)
+            try:
+                while True:
+                    self._server.accept()[0].close()
+            except OSError:
+                pass
+            self._server.settimeout(None)
+            self._connection = None
+        connection.close()
+
+    def give(self, configuration):
+        with self._lock:
+            if self._connection is None or self._given:
+                return False
+            self._given, self._last = True, b""
+            try:
+                self._connection.sendall(configuration + b"\n")
+            except OSError:
+                pass  # the reader sees the connection end
+            return True
+
+    def stop(self):
+        """End the job, if there is one. An idle runner would take this line for a job."""
+        with self._lock:
+            if self._connection is not None and self._given:
+                try:
+                    self._connection.sendall(b"stop\n")
+                except OSError:
+                    pass
+
+    def usage(self):
+        with self._lock:
+            return self._last.decode("ascii")
+
+
+def load(path):
+    try:
+        with open(path, encoding="utf-8") as file:
+            return json.load(file)
+    except FileNotFoundError:
+        return None
+
+
+def save(path, state):
+    temporary = path + ".new"
+    with os.fdopen(os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), "w", encoding="utf-8") as file:
+        json.dump(state, file)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(temporary, path)
+
+
+def describe(session_key, box_key):
+    """Everything the controller is told about this machine."""
+    image = os.environ.get("CIPOOL_RUNNER_IMAGE", "").rpartition("@")[2]
+    arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(platform.machine())
+    return {"session_key": session_key.public, "box_key": box_key.public, "arch": arch, "version": VERSION, "image": image}
+
+
+def connect(url, path=STATE, ask=input, say=print):
+    """First setup or a later start, up to an open session. Returns (controller, session key, box key, session, seconds)."""
+    state = load(path)
+    session_key, box_key = wire.SigningKey(), wire.BoxKey()  # new for every start, and never written to disk
+    start = describe(session_key, box_key)
+    if state is None:
+        say("This worker is not connected yet. On your controller open Workers, choose New worker connection, and "
+            "copy the link.")
+        try:
+            invite, secret, public = wire.read_invitation(ask("Paste the link: "), url)
+        except wire.Refused:
+            raise SystemExit(f"That is not a connection link for {url}. Copy the whole link.") from None
+        key, controller = wire.SigningKey(), Controller(url, public)
+        proof = wire.join_proof(secret, key.public, session_key.public, box_key.public)
+        op, message = "join", {"invite": invite, "proof": proof, "key": key.public, "start": start}
+    else:
+        if state["url"] != url:
+            raise SystemExit(f"This worker belongs to {state['url']}. Remove its volume to connect it to another one.")
+        key, public = wire.SigningKey(wire.unb64(state["key"], 32)), state["controller"]
+        controller = Controller(url, public)
+        op, message = "hello", {"key": key.public, "start": start}
+    try:
+        answer = controller.call(key, op, message)
+    except NoAnswer:
+        raise SystemExit("The controller did not accept this. The link may have expired or been used, this worker may "
+                         "have been revoked, or the clock may be wrong.") from None
+    say(f"\nOpen this page and sign in:\n  {answer['approve']}\n\nApprove only if it shows these words:\n  "
+        f"{wire.check_words(public, key.public, session_key.public, answer['request'])}\n")
+    while True:
+        try:
+            result = controller.call(key, "code", {"request": answer["request"], "code": ask("Code from that page: ")})
+        except NoAnswer:
+            raise SystemExit("The request expired or was declined. Start again.") from None
+        if "session" in result:
+            break
+        if result.get("error") == "wrong" and not result.get("left"):
+            raise SystemExit("Too many wrong codes. Start again.")
+        say({"waiting": "Not approved yet. Approve it on that page first.",
+             "format": "A code has 8 letters and digits, like 7KQ4-MW9R."}.get(result.get("error"), "Wrong code."))
+    if state is None:
+        save(path, {"url": url, "controller": public, "key": wire.b64(key.seed), "name": result["name"]})
+    say(f"Connected as {result['name']} for up to {result['expires_in'] // 3600} hours. Press Ctrl-C to stop.")
+    return controller, session_key, box_key, result["session"], result["expires_in"]
+
+
+def work(controller, key, box_key, session, runner, say=print, clock=time.time, sleep=time.sleep):
+    """Ask for jobs until the controller ends the session. Returns the reason."""
+    lease, heard, wait = None, clock(), 1
+    while True:
+        if lease and not runner.working:
+            say("Job ended.")
+            try:
+                controller.call(key, "done", {"session": session, "lease": lease, "usage": runner.usage()})
+            except NoAnswer:
+                pass  # the next poll says the runner is free, which ends the job there too
+            lease = None
+        # Wall time, so time asleep counts: past this the controller may give the job up, so end it here first.
+        if lease and clock() - heard > wire.WORKER_GIVE_UP_S:
+            say("The controller has been out of reach for too long. Ending the job.")
+            runner.stop()
+        try:
+            answer = controller.call(key, "poll", {"session": session, "busy": not runner.ready})
+            heard, wait = clock(), 1
+        except NoAnswer:
+            sleep(wait)
+            wait = min(wait * 2, 30)
+            continue
+        if "end" in answer:
+            runner.stop()
+            return answer["end"]
+        if "stop" in answer:
+            runner.stop()
+            sleep(1)
+        elif "start" in answer and lease is None:
+            try:
+                configuration = box_key.open(answer["box"], session, answer["start"])
+                if controller.call(key, "got", {"session": session, "lease": answer["start"]}).get("run") is True:
+                    if runner.give(configuration):
+                        say("Job started.")
+                        lease = answer["start"]
+            except (NoAnswer, wire.Refused):
+                pass  # never run: the controller withdraws it
+
+
+def main():
+    url = wire.controller_url(os.environ.get("CIPOOL_URL", ""))
+    runner = Runner()
+    reason = work(*connect(url)[:4], runner)
+    print({"expired": "This session has ended. Start the worker again for a new code.",
+           "replaced": "This worker was started somewhere else."}.get(reason, "The session has ended."))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyboardInterrupt, EOFError):
+        print("\nStopped.")
+    except ValueError as error:
+        sys.exit(f"CIPOOL_URL: {error}")

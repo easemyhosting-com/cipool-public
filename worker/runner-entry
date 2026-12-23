@@ -1,0 +1,17 @@
+#!/bin/bash
+# The outbound worker's runner container: one job per container life, received from the agent over one held connection.
+# Compose restarts the container after each job; its root is read-only and its tmpfs mounts start empty.
+set -u
+# The agent starts last, and only takes a connection while no other runner has one.
+until { exec 3<>/dev/tcp/agent/8701; } 2>/dev/null; do sleep 2; done
+IFS= read -r jit <&3 || exit 0
+# Descriptor 3 stays out of the job: only this script and the watcher below hold it. The config goes in on stdin.
+# Only the last line of its output, the usage line, goes back. (3>&- comes last: the output's own process needs 3.)
+/usr/local/bin/cipool-runner < <(printf '%s\n' "$jit") > >(tail -n 1 | head -c 600 >&3) 3>&- &
+job=$!
+unset jit
+# A line from the agent, or the end of the connection, means stop: the owner stopped the worker or the job was cancelled.
+(IFS= read -r _ <&3; kill -TERM "$job" 2>/dev/null; sleep 20; kill -KILL "$job" 2>/dev/null) &
+wait "$job"
+# Let the last line through before the container, and every process a job left in it, ends.
+sleep 0.5

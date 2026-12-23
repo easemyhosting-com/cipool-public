@@ -1,12 +1,12 @@
 """cipool command line. Reads/writes the same SQLite file the service uses."""
-import argparse, json, os, signal, sqlite3, sys, time
+import argparse, json, os, signal, sqlite3, sys, threading, time
 
 from . import access as acc, live, maint, observations, readiness
 from .appauth import AppAuth, run_manifest_flow
 from .db import DB
 from .engine import Engine, Service, load_config
 from .github import GHError
-from .server import apply_change, resolve_bind, serve
+from .server import apply_change, resolve_bind, serve, serve_workers
 from .machines import validate_runner_config
 
 
@@ -671,6 +671,8 @@ def cmd_settings(e, a):
 def cmd_serve(e, a):
     bind = resolve_bind(a.bind)
     srv = serve(e, bind, a.port)
+    workers = serve_workers(e, bind)
+    worker_api = workers and threading.Thread(target=workers.serve_forever, name="worker-api", daemon=True)
     svc = Service(e)
 
     def terminate(_signum, _frame):
@@ -685,6 +687,8 @@ def cmd_serve(e, a):
             readiness.print_report(decision, file=sys.stderr)
         live.waiting_alert(e)
         svc.start()
+        if worker_api:
+            worker_api.start()
         print(f"cipool {'LIVE' if e.db.is_live() else 'dry-run'} · dashboard http://{bind}:{a.port}", flush=True)
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -699,8 +703,35 @@ def cmd_serve(e, a):
         except KeyboardInterrupt:
             print("cipool: stop signal repeated; exiting without waiting", file=sys.stderr, flush=True)
         finally:
+            if workers:
+                if worker_api.is_alive():
+                    workers.shutdown()
+                workers.server_close()
             srv.server_close()
             signal.signal(signal.SIGTERM, previous)
+
+
+def cmd_outbound(e, a):
+    link = e.outbound
+    if not link:
+        sys.exit("error: outbound workers are off; set url in [outbound_workers]")
+    try:
+        if a.action == "invite":
+            r = link.invite(a.name, a.repo)
+            print(f"{r['link']}\n\nPaste this link into the worker within {r['expires_in'] // 60} minutes. It works once.")
+        elif a.action == "pending":
+            _table([{**r, "repos": ", ".join(r["repos"])} for r in link.pending()], ["id", "name", "words", "arch", "repos"])
+        elif a.action == "approve":
+            r = link.approve(a.name)
+            print(f"{r['code']}\n\nType this code into the worker within {r['expires_in'] // 60} minutes.")
+        elif a.action == "decline":
+            link.decline(a.name)
+            print("ok")
+        else:
+            link.revoke(a.name)
+            print("ok")
+    except ValueError as error:
+        sys.exit(f"error: {error}")
 
 
 def cmd_worker(e, a):
@@ -815,6 +846,12 @@ def main(argv=None):
     wk.add_argument("--from", dest="allow_from", help="CIDRs the controller key may connect from; 'any' for no limit "
                     "(default: tailnet ranges when this controller is on Tailscale)")
     wk.set_defaults(fn=cmd_worker)
+    ob = sub.add_parser("outbound", help="connect a worker that only makes outbound HTTPS calls")
+    ob.add_argument("action", choices=["invite", "pending", "approve", "decline", "revoke"])
+    ob.add_argument("name", nargs="?", help="worker name; for approve and decline, the request ID")
+    ob.add_argument("--repo", action="append", default=[], metavar="OWNER/REPO",
+                    help="a repository the new worker may run (repeatable, for invite)")
+    ob.set_defaults(fn=cmd_outbound)
     hl = sub.add_parser("health", help="worker heartbeats and stuck runners (read only)")
     hl.set_defaults(fn=cmd_health)
     ub = sub.add_parser("unblock", help="remove a stuck runner's container and deregister it")
