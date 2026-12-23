@@ -134,15 +134,25 @@ class Store(unittest.TestCase):
         self.assertEqual(len(self.rows()), 1)
 
     def test_figures_do_not_change_placement(self):
-        plans = []
-        for output in (b"", LINE):
+        """Two workers have room for the next job, so a planner that looked at the figures could choose differently."""
+        big = LINE.replace(b"memory_peak=3006477107", b"memory_peak=1")
+        choices = []
+        for on_m2, on_m3 in ((b"", b""), (LINE, big), (big, LINE)):
             self.setUp()
-            self.report(output)
-            self.sh.containers.clear()
+            for name in ("m2", "m3"):
+                add_machine(self.db, name, slots=2)
+            for machine, output in (("m2", on_m2), ("m3", on_m3)):
+                if output:
+                    self.db.x("INSERT INTO runner_measurements(runner,repo,machine,arch,workspace,ended_at,memory_peak,oom_kills)"
+                              " VALUES(?,'alice/app',?,'x64','disk',?,?,3)",
+                              ("past-" + machine, machine, NOW - 60, measure.parse(output)["memory_peak"]))
+            self.report(on_m2)
             queue_job(self.g, "alice/app", 2)
             self.e.tick()
-            plans.append([(p["job_id"], p["action"], p["machine"], p["reason"]) for p in self.e.last_plan])
-        self.assertEqual(plans[0], plans[1])
+            spawned = [p["machine"] for p in self.e.last_plan if p["action"] == "spawn"]
+            self.assertEqual(len(spawned), 1, self.e.last_plan)
+            choices += spawned
+        self.assertEqual(len(set(choices)), 1, choices)
 
 
 class Workspace(unittest.TestCase):
