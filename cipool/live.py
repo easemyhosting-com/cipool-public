@@ -6,7 +6,7 @@ import time
 from uuid import uuid4
 
 from . import egress, kubernetes, readiness
-from .machines import NAME_RE, machine_allows
+from .machines import NAME_RE, machine_allows, validate_runner_config
 
 PROFILE = "rootless-linux-docker"
 INTENT = "live_intent"
@@ -20,6 +20,10 @@ CHECKED_WORKERS = "live_checked_workers"
 # The listed workers verified at least once under the current approval (JSON list). A restart may defer only these.
 # Unlike CHECKED_WORKERS, a deferral does not remove a worker, so repeated restarts before it rejoins stay eligible.
 VERIFIED_WORKERS = "live_verified_workers"
+# The [runner] settings the saved approval covers (JSON). When the configuration brings different ones, the controller
+# keeps working with these until the owner approves the new ones (hold_approved_runner).
+RUNNER = "live_runner"
+RUNNER_WAITING = "runner-update-waiting"
 DEFERRED = "live-deferred-workers"
 BLOCKED = "Live mode refused. Review the readiness checks."
 RETRY = "Run cipool readiness --configured on the controller, then retry."
@@ -68,6 +72,76 @@ def confirmation(cfg):
     except ValueError:
         return None
     return f"GO LIVE {' '.join(repos)} {' '.join(workers)}"
+
+
+def saved_intent(db):
+    """The approval in force, or the one a refused startup is still retrying. None in dry run."""
+    intent = db.get(INTENT) if db.get("apply") == "1" else pending_approval(db)
+    return intent if intent and intent.startswith("approved:") else None
+
+
+def hold_approved_runner(engine):
+    """Keep the approved [runner] settings in use when the configuration has different ones and nothing else that the
+    approval covers has changed. A new runner image then waits for the owner instead of ending live mode.
+
+    The saved settings are used only if they, with today's configuration, give exactly the approved fingerprint, so a
+    changed or damaged copy is never used."""
+    cfg, db = engine.cfg, engine.db
+    engine.waiting_runner = None
+    try:
+        intent, held = saved_intent(db), json.loads(db.get(RUNNER) or "null")
+        if intent is None or not isinstance(held, dict) or held == cfg["runner"]:
+            return
+        bindings = docker_bindings(db)
+        if stamp(cfg, db.q, bindings) == intent or stamp({**cfg, "runner": held}, db.q, bindings) != intent:
+            return
+        validate_runner_config(held)
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+        return
+    use_runner(engine, held, waiting=cfg["runner"])
+
+
+def use_runner(engine, runner, waiting=None):
+    engine.waiting_runner = waiting
+    engine.cfg["runner"] = runner  # one assignment: every reader sees the old settings or the new ones, never a mix
+    engine.live_blocker = None
+
+
+def runner_update(engine):
+    """What the owner sees about waiting [runner] settings, or None."""
+    waiting = engine.waiting_runner
+    if waiting is None or not engine.db.is_live():  # in dry run, going live covers the new settings
+        return None
+    current = engine.cfg["runner"]
+    return {"changes": [{"key": key, "current": str(current.get(key, "")), "new": str(waiting.get(key, ""))}
+                        for key in sorted({*current, *waiting}) if current.get(key) != waiting.get(key)],
+            "confirmation": runner_phrase(waiting)}
+
+
+def runner_phrase(runner):
+    """Names the exact settings, so a phrase typed for one update never approves a later one."""
+    return "USE RUNNER " + sha256(json.dumps(runner, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def waiting_alert(engine):
+    db = engine.db
+    if engine.waiting_runner is None:
+        db.resolve_alert(RUNNER_WAITING, "controller")
+    else:
+        db.raise_alert(RUNNER_WAITING, "controller",
+                       "New [runner] settings wait for the owner's approval. The pool keeps running with the approved "
+                       "ones. Approve the new ones in Settings, or with cipool mode runner.", engine.notify)
+
+
+def in_force(engine):
+    """active() for a running controller, which also takes up runner settings approved from another process (the CLI)."""
+    if active(engine.cfg, engine.db):
+        return True
+    waiting = engine.waiting_runner
+    if waiting is None or not active({**engine.cfg, "runner": waiting}, engine.db):
+        return False
+    use_runner(engine, waiting)
+    return True
 
 
 def inventory(query, repos, workers):
@@ -341,7 +415,7 @@ def can_resume(cfg, db, machine):
         return False
 
 
-def save(db, live, intent, checked=(), bindings=None, policies=None, workers=None, verified=None):
+def save(db, live, intent, checked=(), bindings=None, policies=None, workers=None, verified=None, runner=None):
     """workers: the listed workers checked for this live session. Parking or dry mode leaves the last session's list,
     so a restart can tell which workers that approval verified."""
     names = json.dumps(sorted({repo.casefold() for repo in checked}))
@@ -351,6 +425,8 @@ def save(db, live, intent, checked=(), bindings=None, policies=None, workers=Non
     if verified is not None:
         values.append((VERIFIED_WORKERS, json.dumps(sorted(set(verified)))))
     values.append((WORKER_POLICIES, json.dumps(policies or {})))
+    if runner is not None:
+        values.append((RUNNER, json.dumps(runner)))
     if bindings is not None:
         values.append((DOCKER, json.dumps(bindings)))
     db.atomic([("INSERT INTO settings(key,value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -364,10 +440,26 @@ def dry(db):
         clear_pending(db)
 
 
-def enable(engine, provided, *, saved=None, expected=UNSET):
+def approve_runner(engine, provided):
+    """While live, check the waiting [runner] settings and switch to them. The pool runs on the approved ones until every
+    check has passed, and keeps running on them if one fails. Runners already started finish on the old image."""
+    if engine.waiting_runner is None or not engine.db.is_live():
+        return outcome(None, (), [readiness.result("runner_update", "controller", "fail", "controller configuration",
+                                                    "No runner settings wait for approval.")])
+    return enable(engine, provided, runner=engine.waiting_runner)
+
+
+def enable(engine, provided, *, saved=None, expected=UNSET, runner=None):
     db = engine.db
     cfg = engine.cfg
     phrase = confirmation(cfg)
+    update = runner is not None
+    if update:
+        phrase = phrase and runner_phrase(runner)
+    elif saved is None and engine.waiting_runner is not None and db.get("apply") != "1":
+        runner = engine.waiting_runner  # a new approval from dry run covers the configuration as it is now
+    if runner is not None:
+        cfg = {**cfg, "runner": runner}
     if phrase is None:
         return report(cfg, db.q)
     if saved is None and provided != phrase:
@@ -389,7 +481,7 @@ def enable(engine, provided, *, saved=None, expected=UNSET):
             if worker not in probed and worker in previous and worker not in bindings:
                 bindings[worker] = previous[worker]
         deferred = []
-        if saved is not None and saved == stamp(cfg, db.q, previous):
+        if update or saved is not None and saved == stamp(cfg, db.q, previous):
             decision, deferred = defer_busy_workers(db, decision, workers, machines)
         if saved is not None and (saved != stamp(cfg, db.q, previous) or (decision["ready"] and previous != bindings)):
             decision = outcome(decision["repositories"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
@@ -421,9 +513,13 @@ def enable(engine, provided, *, saved=None, expected=UNSET):
                 checked = [w for w in decision.get("probed_workers", ()) if w not in deferred]
                 # A fresh approval starts over. A restored one keeps what its approval verified; an approval saved
                 # before this was recorded checked every listed worker.
-                earlier = set() if saved is None else verified_workers(db)
+                earlier = set() if saved is None and not update else verified_workers(db)
                 verified = set(checked) | (set(workers) if earlier is None else earlier)
-                save(db, True, approved, decision["checked_repositories"], bindings, policies, checked, verified)
+                save(db, True, approved, decision["checked_repositories"], bindings, policies, checked, verified,
+                     cfg["runner"])
+                if runner is not None:
+                    use_runner(engine, runner)
+                waiting_alert(engine)
                 clear_pending(db)
                 db.resolve_alert(PARKED, "controller")
                 db.resolve_alert(REFUSED, "controller")

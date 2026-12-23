@@ -358,6 +358,11 @@ export const FleetStateSchema = z.object({
   live_blocker: text,
   live_confirmation: z.string().nullable().default(null),
   live_readiness: LiveReadinessSchema.nullable().default(null),
+  /** New [runner] settings that wait for approval while the pool keeps running with the approved ones. */
+  runner_update: z.object({
+    changes: z.array(z.object({ key: z.string(), current: z.string(), new: z.string() })),
+    confirmation: z.string().min(1),
+  }).nullable().default(null),
   plan_checked_at: time,
   fleet_labels: z.array(z.string()).default([]),
   decisions: z.array(DecisionSchema).default([]),

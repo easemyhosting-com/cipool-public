@@ -289,7 +289,15 @@ def cmd_owner(e, a):
 
 
 def cmd_mode(e, a):
-    decision = live.enable(e, a.confirm_live)
+    if a.value == "runner":
+        update = live.runner_update(e)
+        if update is None:
+            sys.exit("no runner settings wait for approval")
+        if a.confirm_live is None:
+            _table(update["changes"], ["key", "current", "new"])
+            print(f"\nWith the owner's approval: cipool mode runner --confirm-live '{update['confirmation']}'")
+            return
+    decision = live.approve_runner(e, a.confirm_live) if a.value == "runner" else live.enable(e, a.confirm_live)
     if not decision["ready"]:
         readiness.print_report(decision, file=sys.stderr)
         sys.exit(1)
@@ -661,6 +669,7 @@ def cmd_serve(e, a):
     bind = resolve_bind(a.bind)
     srv = serve(e, bind, a.port)
     svc = Service(e)
+    live.waiting_alert(e)
 
     def terminate(_signum, _frame):
         raise KeyboardInterrupt
@@ -770,7 +779,7 @@ def main(argv=None):
     o.add_argument("--allowance", type=int); o.add_argument("--reserve", type=int); o.add_argument("--hysteresis", type=int)
     o.add_argument("--enable", action="store_true"); o.add_argument("--disable", action="store_true"); o.set_defaults(fn=cmd_owner)
     md = sub.add_parser("mode", help="live or dry")
-    md.add_argument("value", choices=["live", "dry"])
+    md.add_argument("value", choices=["live", "dry", "runner"], help="runner: show or approve new [runner] settings")
     md.add_argument("--confirm-live", metavar="PHRASE", help="type GO LIVE OWNER/REPO WORKER with owner approval")
     md.set_defaults(fn=cmd_mode)
     ap = sub.add_parser("app", help="GitHub App: create, install, status"); ap.add_argument("action", choices=["create", "install", "status"])
@@ -844,7 +853,8 @@ def main(argv=None):
         print("ok")
         return
     e = Engine(db, cfg=load_config(a.config))
-    db.live_guard = lambda: live.active(e.cfg, db)
+    live.hold_approved_runner(e)
+    db.live_guard = lambda: live.in_force(e)
     a.fn(e, a)
 
 

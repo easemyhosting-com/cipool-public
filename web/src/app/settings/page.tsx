@@ -74,6 +74,65 @@ function ReadinessScopeHint() {
   );
 }
 
+function FailedChecks({ report }: { report: NonNullable<FleetState["live_readiness"]> }) {
+  return (
+    <ul className="space-y-2" aria-label="Failed or unknown readiness checks">
+      {report.checks.filter((check) => check.status === "fail" || check.status === "unknown").map((check) => (
+        <li key={`${check.check} ${check.scope}`}>
+          <span className="font-mono">{check.check}</span> ({check.scope}, {check.status}). {check.reason}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** New [runner] settings from the configuration. The pool keeps running with the approved ones until these are approved. */
+function RunnerUpdate({ update, action }: { update: NonNullable<FleetState["runner_update"]>; action: Action }) {
+  const [typed, setTyped] = useState("");
+  const [failed, setFailed] = useState<FleetState["live_readiness"]>(null);
+  const busy = action.pending !== null;
+  return (
+    <form aria-label="New runner settings" className="flex flex-col gap-3 rounded-xl border border-line bg-surface p-4"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (busy || typed !== update.confirmation) return;
+        setFailed(null);
+        void action.run("runner-update", "New runner settings approved. The next jobs use them.", async () => {
+          try {
+            return await api.approveRunner(typed);
+          } catch (error) {
+            setFailed(liveReadinessError(error));
+            throw error;
+          }
+        }, false);
+      }}>
+      <div className="flex flex-col gap-1">
+        <h3 className="text-[15px] font-semibold">New runner settings wait for your approval</h3>
+        <p className="text-[13px] leading-5">The pool is running normally with the settings you approved before. Nothing changes until you approve these.</p>
+      </div>
+      <dl className="flex flex-col gap-2.5">
+        {update.changes.map((change) => (
+          <div key={change.key} className="flex flex-col gap-0.5 text-[13px]">
+            <dt className="font-semibold"><code className="font-mono">{change.key}</code></dt>
+            <dd className="font-mono text-xs break-all text-slate">Now: {change.current || "not set"}</dd>
+            <dd className="font-mono text-xs break-all">New: {change.new || "not set"}</dd>
+          </div>
+        ))}
+      </dl>
+      <label className="flex flex-col gap-1 text-[13px]">
+        <span>Type <code className="font-mono">{update.confirmation}</code> to approve</span>
+        <input className={INPUT} value={typed} onChange={(event) => setTyped(event.target.value)} disabled={busy} autoComplete="off" spellCheck={false} />
+      </label>
+      <div>
+        <Button type="submit" variant="primary" disabled={busy || typed !== update.confirmation}>
+          {action.pending === "runner-update" ? "Checking workers…" : "Approve"}
+        </Button>
+      </div>
+      {failed ? <div className="text-[13px]"><FailedChecks report={failed} /></div> : null}
+    </form>
+  );
+}
+
 function Mode({ data, action }: { data: FleetState; action: Action }) {
   const [confirming, setConfirming] = useState(false);
   const [typed, setTyped] = useState("");
@@ -118,6 +177,7 @@ function Mode({ data, action }: { data: FleetState; action: Action }) {
   if (data.live) {
     return (
       <div className="flex flex-col gap-3">
+        {data.runner_update ? <RunnerUpdate key={data.runner_update.confirmation} update={data.runner_update} action={action} /> : null}
         <p className="text-[13px] leading-5">
           The controller writes <code className="font-mono">CI_RUNNER</code> on GitHub and starts runner containers.
           Switching to dry run stops new writes and launches; running jobs finish.
@@ -177,13 +237,7 @@ function Mode({ data, action }: { data: FleetState; action: Action }) {
           {refused && (!refused.repository || !refused.worker) && <ReadinessScopeHint />}
           <p className="font-semibold">Readiness checks{readiness.repository && readiness.worker
             ? ` for ${readiness.repository} on ${readiness.worker}` : ""}</p>
-          <ul className="space-y-2" aria-label="Failed or unknown readiness checks">
-            {readiness.checks.filter((check) => check.status === "fail" || check.status === "unknown").map((check) => (
-              <li key={check.check}>
-                <span className="font-mono">{check.check}</span> ({check.scope}, {check.status}). {check.reason}
-              </li>
-            ))}
-          </ul>
+          <FailedChecks report={readiness} />
         </div>
       )}
     </div>
