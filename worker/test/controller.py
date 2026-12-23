@@ -21,6 +21,7 @@ tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls.load_cert_chain("/srv/cert.pem", "/srv/key.pem")
 server.socket = tls.wrap_socket(server.socket, server_side=True)
 threading.Thread(target=server.serve_forever, daemon=True).start()
+time.sleep(1.1)  # messages signed in the second the controller started are refused (Link._fresh)
 say("link", link=link.invite("laptop", ["alice/app"])["link"])
 
 
