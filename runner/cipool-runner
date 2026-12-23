@@ -2,8 +2,9 @@
 # cipool-runner: entrypoint of the CIPool runner image.
 #
 # The controller starts the container with `docker run -i ... --entrypoint /usr/local/bin/cipool-runner` and writes
-# the runner's just-in-time (JIT) config to stdin as one line. This script reads that line, checks it, and execs the
-# runner listener with the config in ACTIONS_RUNNER_INPUT_JITCONFIG.
+# the runner's just-in-time (JIT) config to stdin as one line. This script reads that line, checks it, and runs the
+# runner listener with the config in ACTIONS_RUNNER_INPUT_JITCONFIG. When the listener ends, it prints one line with the
+# container's own CPU and memory counters and exits with the listener's status.
 #
 # Why an environment variable of this process and not an argument:
 # - argv of every process is world-readable on the worker host (/proc/<pid>/cmdline, `ps`), so the config is never
@@ -19,8 +20,9 @@
 # the same uid and root (not by other users). Job steps run as the same uid inside this container. See
 # docs/security/THREAT_MODEL.md.
 #
-# The listener is exec'd directly instead of through run.sh: run.sh and run-helper.sh are bash processes that would
-# stay alive for the whole job with the config in their environ. The cost is that the runner's in-place self-update
+# The listener is started directly instead of through run.sh: run.sh and run-helper.sh are bash processes that would
+# stay alive for the whole job with the config in their environ. This script also stays alive, but sets the variable
+# only in the child that becomes the listener, so its own environ never holds the config. The cost is that the runner's in-place self-update
 # and restart loop (exit code 2/3/4 handling in run-helper.sh) is not used; the container exits instead, and the
 # image is rebuilt when GitHub releases a new runner.
 #
@@ -83,9 +85,67 @@ state=$RUNNER_HOME/.cipool
 { printf '{}' > "$state/.runner" && printf '{}' > "$state/.credentials" && printf '' > "$state/.credentials_rsaparams"; } \
     2>/dev/null || fail "runner state directory $state is not writable"
 
+# Print `cipool-usage v=1 NAME=NUMBER ...` from this container's cgroup v2 counters (docs/DOCKER.md#measured-use).
+# A counter that cannot be read is left out, never printed as 0. A limit of 0 means no limit. Only shell builtins are
+# used, so this works in a container that is at its memory or process limit.
+usage_report() {
+    dir=${CIPOOL_CGROUP_DIR:-}
+    if [ -z "$dir" ]; then
+        while IFS=: read -r id controllers path; do
+            if [ "$id:$controllers" = 0: ]; then dir=/sys/fs/cgroup${path%/}; fi
+        done < /proc/self/cgroup
+    fi
+    # Absent on cgroup v1 and in the host's root cgroup, whose counters would describe the whole machine.
+    [ -n "$dir" ] && [ -r "$dir/cgroup.type" ] || return 0
+    report='cipool-usage v=1'
+    add() {
+        case $2 in ''|*[!0123456789]*) ;; *) report="$report $1=$2" ;; esac
+    }
+    # The value of KEY in a file of `KEY VALUE` lines.
+    keyed() {
+        while read -r key value; do
+            if [ "$key" = "$2" ]; then printf %s "$value"; return 0; fi
+        done < "$dir/$1"
+    }
+    value=''; read -r value < "$dir/memory.peak"; add memory_peak "$value"
+    value=''; read -r value < "$dir/memory.max"; [ "$value" != max ] || value=0; add memory_limit "$value"
+    add memory_shmem "$(keyed memory.stat shmem)"
+    add oom_kills "$(keyed memory.events oom_kill)"
+    add cpu_usec "$(keyed cpu.stat usage_usec)"
+    add throttled_usec "$(keyed cpu.stat throttled_usec)"
+    quota='' period=''; read -r quota period < "$dir/cpu.max"
+    case $quota:$period in
+        max:*) add cpu_limit_milli 0 ;;
+        *[!0123456789:]*|:*|*:|*:0) ;;
+        *) add cpu_limit_milli "$((quota * 1000 / period))" ;;
+    esac
+    printf '%s\n' "$report"
+}
+
 cd "$RUNNER_HOME"
-ACTIONS_RUNNER_INPUT_JITCONFIG=$line
-export ACTIONS_RUNNER_INPUT_JITCONFIG
+# stdin is closed for the runner: it needs no more input from the controller. Its output goes to stderr, so stdout
+# carries only the usage line. The subshell becomes the listener; the config is never in this shell's environment.
+(
+    ACTIONS_RUNNER_INPUT_JITCONFIG=$line
+    export ACTIONS_RUNNER_INPUT_JITCONFIG
+    unset line
+    exec "$listener" run </dev/null >&2
+) &
+listener_pid=$!
+# As PID 1 this shell gets the runtime's stop signal, so pass it on. A background child of sh ignores SIGINT, so both
+# arrive as SIGTERM, which the listener handles as a shutdown.
+signalled=0
+trap 'signalled=1; kill -TERM "$listener_pid" 2>/dev/null || true' TERM INT
 unset line
-# stdin is closed for the runner: it needs no more input from the controller.
-exec "$listener" run </dev/null
+code=''
+while :; do
+    signalled=0
+    waited=0
+    wait "$listener_pid" || waited=$?
+    # A signal interrupts wait with its own status: wait again. 127 then means the listener was already collected.
+    if [ "$waited" != 127 ] || [ -z "$code" ]; then code=$waited; fi
+    [ "$signalled" = 1 ] || break
+done
+# Never let the report change the job's exit status.
+(set +e; usage_report) 2>/dev/null || true
+exit "$code"

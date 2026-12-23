@@ -3,7 +3,7 @@
 Executors never put secrets on a command line: the JIT config goes in through stdin
 to the runner entrypoint, so it never shows up in `ps` locally or remotely.
 """
-import json, os, re, shlex, shutil, signal, socket, subprocess, threading, time
+import json, os, re, selectors, shlex, shutil, signal, socket, subprocess, threading, time
 
 from .capacity import PROBE, parse_sample
 
@@ -717,8 +717,38 @@ LAUNCH_GATE = ("sh", "-c", 'IFS= read -r gate && [ "$gate" = go ] && exec "$@"; 
 GATE_OPEN = b"go\n"
 
 
-def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None, on_exit=None):
+# What is kept of a runner's stdout: enough for the usage line (measure.py), whatever a job writes before it.
+OUTPUT_TAIL_BYTES = 4096
+# How long to keep reading after the client has exited, in case another process still holds its stdout open.
+OUTPUT_DRAIN_S = 5
+
+
+def _read_tail(stream, exited, on_output):
+    """Read `stream` to its end and pass its last OUTPUT_TAIL_BYTES to `on_output`.
+
+    Reading never pauses while the client runs, so a runner cannot block on a full pipe. It stops OUTPUT_DRAIN_S after
+    `exited` is set even if the stream is still open."""
+    tail, deadline = b"", None
+    with stream, selectors.DefaultSelector() as selector:
+        selector.register(stream, selectors.EVENT_READ)
+        while deadline is None or time.monotonic() < deadline:
+            if deadline is None and exited.is_set():
+                deadline = time.monotonic() + OUTPUT_DRAIN_S
+            if selector.select(OUTPUT_DRAIN_S if deadline is None else max(0, deadline - time.monotonic())):
+                chunk = os.read(stream.fileno(), 65536)
+                if not chunk:
+                    break
+                tail = (tail + chunk)[-OUTPUT_TAIL_BYTES:]
+    on_output(tail)
+
+
+def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None, on_exit=None,
+                    on_output=None):
     """Run a launch command with `input` on its stdin and leave it attached while the runner works.
+
+    on_output: called once, on its own thread, with the last bytes the client wrote to stdout, after it has closed
+    stdout or exited. A job can write there, so the bytes are untrusted. Without it stdout is discarded. It plays no
+    part in the launch: nothing waits for it, and the pending mark and exit reports do not depend on it.
 
     on_exit: called when the client has exited after it was let through the gate, without a failure for on_failure, so
     the caller can record when it ended. With no arguments for a clean exit (status 0). With `reaped=True` (and
@@ -748,17 +778,19 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
         return
 
     # Keep the attached client (docker, kubectl, and any SSH connection) alive
-    # while the job runs. Never capture the runner's output or place its input in argv.
+    # while the job runs. Never place its input in argv, and keep no more of its output than on_output's bounded tail.
     if name is not None:
         _mark_pending(name, 1)
     released = False
     gate_opened = False
+    exited = threading.Event()
 
     process = None
 
     def release():
         # The pending mark ends only when the client has exited. Releasing it exactly once is enough.
         nonlocal released
+        exited.set()
         with _PENDING_LOCK:
             if name is not None and not released:
                 released = True
@@ -784,7 +816,8 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
     try:
         # Its own session, so a forced stop can signal the launch command and every process it started.
         process = subprocess.Popen([*LAUNCH_GATE, *args], stdin=subprocess.PIPE, start_new_session=True,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                   stdout=subprocess.DEVNULL if on_output is None else subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL)
     except BaseException:
         release()
         raise
@@ -795,6 +828,9 @@ def attached_launch(run, args, input, on_failure=None, name=None, refusal_exit=N
             if not released:
                 _LAUNCH_CLIENTS.setdefault(name, []).append(process)
     try:
+        if on_output is not None:
+            # Before the gate opens: a launch whose output could not be read must not start.
+            threading.Thread(target=_read_tail, args=(process.stdout, exited, on_output), daemon=True).start()
         try:
             with process.stdin:
                 if on_spawn is not None:
@@ -923,11 +959,15 @@ class WorkerBackend:
         """Names of the CIPool runners present on the worker. Raises RuntimeError if it cannot tell."""
         raise NotImplementedError
 
-    def start(self, name, repo, jit, on_failure=None, on_spawn=None, on_exit=None):
+    def start(self, name, repo, jit, on_failure=None, on_spawn=None, on_exit=None, on_output=None):
         """Start one ephemeral runner called `name` for `repo`, passing `jit` over stdin only.
 
-        on_spawn, on_exit: see attached_launch."""
+        on_spawn, on_exit, on_output: see attached_launch."""
         raise NotImplementedError
+
+    def workspace(self):
+        """Where a runner's workspace lives: "memory" (counted in its memory use) or "disk"."""
+        return "memory" if self.cfg.get("read_only_root") else "disk"
 
     def stop(self, name):
         """Remove runner `name`. Raises RuntimeError if it is still present afterwards."""
@@ -1047,7 +1087,7 @@ class Executor(WorkerBackend):
             raise RuntimeError("Container list failed")
         return {x for x in r.stdout.split() if x}
 
-    def start(self, name, repo, jit, on_failure=None, on_spawn=None, on_exit=None):
+    def start(self, name, repo, jit, on_failure=None, on_spawn=None, on_exit=None, on_output=None):
         if not NAME_RE.match(name):
             raise ValueError("bad runner name")
         c = self.cfg
@@ -1084,11 +1124,12 @@ class Executor(WorkerBackend):
             cmd = with_lifetime_watchdog(self.engine, name, cmd, lifetime, late_create_s=self.late_create_s)
             refusal = NO_BOUND_EXIT
         self._launch(self._bound_command(cmd), input=jit + "\n", on_failure=on_failure, name=name, refusal_exit=refusal, on_spawn=on_spawn,
-                     on_exit=on_exit)
+                     on_exit=on_exit, on_output=on_output)
 
-    def _launch(self, cmd, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None, on_exit=None):
+    def _launch(self, cmd, input, on_failure=None, name=None, refusal_exit=None, on_spawn=None, on_exit=None,
+                on_output=None):
         attached_launch(self.run, self._command(cmd), input, on_failure=on_failure, name=name,
-                        refusal_exit=refusal_exit, on_spawn=on_spawn, on_exit=on_exit)
+                        refusal_exit=refusal_exit, on_spawn=on_spawn, on_exit=on_exit, on_output=on_output)
 
     def stop(self, name):
         if NAME_RE.match(name):

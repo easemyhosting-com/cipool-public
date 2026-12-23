@@ -30,7 +30,7 @@ class _LaunchFailureQueued(Exception):
 
 from .preview import RoutingPreview
 from .usage import settings as usage_settings, validate_settings as validate_usage_settings
-from . import bootstrap, capacity, demo_lab, health, kubernetes, recommend, selfstats, telemetry, usage
+from . import bootstrap, capacity, demo_lab, health, kubernetes, measure, recommend, selfstats, telemetry, usage
 
 try:
     import tomllib
@@ -275,6 +275,8 @@ class Engine:
         self.launch_failures = queue.SimpleQueue()
         # Set when a runner's client exits cleanly (its job is over), so the next tick frees and refills the slot early.
         self.runner_exited = threading.Event()
+        # Figures finished runners reported (measure.parse), waiting for the tick to store them.
+        self._measurements = deque()
         self.helper_cpu_s = 0.0  # CPU used by tick helper threads, which the tick thread's own clock does not see
         self._helper_cpu_lock = threading.Lock()
         # Repository polls run side by side and each reads its runs side by side; this bounds their GitHub calls together.
@@ -1207,13 +1209,20 @@ class Engine:
                 if not reaped:
                     self.runner_exited.set()
 
+            def measured(output):
+                figures = measure.parse(output)
+                if figures:
+                    self._measurements.append({"runner": name, "repo": repo, "machine": m["name"],
+                                               "arch": m["arch"] or "", "workspace": executor.workspace(),
+                                               "ended_at": self.now(), **figures})
+
             # Each exit event carries the client's exit time, which anchors the controller's launch window. A failure
             # also says whether the launch's own preflight refused before starting anything; a clean exit (code 0) is
             # reported only for its time and is not a failure.
             executor.start(name, repo, jit,
                            on_failure=lambda code, refused=False: self.launch_failures.put(
                                (name, m["name"], code, self.now(), refused)),
-                           on_spawn=record_then_recheck, on_exit=client_exited)
+                           on_spawn=record_then_recheck, on_exit=client_exited, on_output=measured)
             # The local client exiting does not prove the remote launch finished: keep the reservation for
             # a bounded window and let cleanup confirm absence on a later runtime read. A client that has already
             # exited queued its exit first, and that exit opens the window from its own time; extending from now
@@ -1262,6 +1271,15 @@ class Engine:
             else:
                 self._mark_never_launched(name)
             raise
+
+    def _record_measurements(self):
+        """Store what finished runners reported. An entry leaves the queue only once written, so a database error
+        retries it on the next tick. A runner that reported nothing gets no row: missing, never zero."""
+        while self._measurements:
+            row = self._measurements[0]
+            self.db.x(f"INSERT OR REPLACE INTO runner_measurements({','.join(row)}) VALUES({','.join('?' * len(row))})",
+                      tuple(row.values()))
+            self._measurements.popleft()
 
     def _set_launch_outcome(self, name, outcome):
         self.db.x(*self._launch_outcome_write(name, outcome))
@@ -1930,6 +1948,7 @@ class Engine:
             self.dispatch(apply, may_write)
             self.check_stuck()
             self.settle_replaced_jobs()
+            self._record_measurements()  # last: placement never waits for it or depends on it
 
     def stats(self, days=7):
         """Queue and run time per repo and runner type (hosted vs pool) over the last `days`."""

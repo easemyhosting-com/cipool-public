@@ -316,12 +316,13 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    each change measured against the same figures.
 12. **Contributor tooling.** The `uv` pilot is complete. The [Ruff and Pyright pilot](#contributor-tooling-and-release-operations) checks `cipool/bootstrap.py`, `cipool/capacity.py` and `cipool/preview.py`. Expand coverage one module at a time.
 13. **Measure each job's CPU and memory, then place by size** (HW-09). Job times are already recorded for hosted and pool
-   runs; CPU and memory are not. Record them first, then let small jobs use workers that cannot fit a standard runner.
+   runs. Recording CPU and memory is built, and starts once a runner image and controller from this version are deployed.
+   Next, show the figures, then let small jobs use workers that cannot fit a standard runner.
    See [job sizing from measured use](#job-sizing-from-measured-use).
 
 ### Job sizing from measured use
 
-Researched 2026-12-23; nothing here is built. Today every Docker runner reserves the same CPU and memory. With placement
+Researched 2026-12-23. Step 1 is built but not deployed; steps 2 to 4 are not built. Today every Docker runner reserves the same CPU and memory. With placement
 on and a 3 GiB runner size, a worker with 1.5 GiB to spare takes no job, even one that needs 300 MiB. Kubernetes workers
 use slots and fixed pod requests instead.
 
@@ -331,7 +332,7 @@ use slots and fixed pod requests instead.
 | --- | --- | --- |
 | Run and queue time | Recorded. `cipool compare` shows the medians per job | Recorded. `cipool recommend` shows them per worker; `compare` combines all pool workers |
 | CPU and memory limit | Published: [2 CPUs and 8 GB](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) for a standard Linux runner on a private repository | Known from `[runner]`, `[placement]` or the Kubernetes worker's limits |
-| Peak memory, CPU use | GitHub's [Actions metrics](https://docs.github.com/en/actions/concepts/metrics) describe run time, queue time, failures and minutes, not CPU or memory. Measuring needs a step inside the workflow | Not recorded, but readable from the runner's own cgroup |
+| Peak memory, CPU use | GitHub's [Actions metrics](https://docs.github.com/en/actions/concepts/metrics) describe run time, queue time, failures and minutes, not CPU or memory. Measuring needs a step inside the workflow | Recorded from the runner's own cgroup once step 1 is deployed |
 
 The [cgroup v2 counters](https://docs.kernel.org/admin-guide/cgroup-v2.html) that matter are `memory.peak`, `memory.stat`,
 `memory.events` (`oom_kill`) and `cpu.stat` (CPU time and time throttled by the limit). One job read this way on a real
@@ -341,20 +342,16 @@ disk-backed workspace and more CPU would probably help that job more than a high
 
 **Steps, each useful without the next**
 
-1. **Record.** Read the runner's counters when the job ends, then store worker, architecture, limits, workspace type, peak
-   memory, workspace share, CPU time, throttled time and OOM kills with the job. The open design choice is how the
-   figures reach the controller, because nothing carries them today: the image replaces its entrypoint with the
-   listener, so no process is left to report, and the controller discards the launch's output. Compare two ways:
-   - *The runner prints one bounded line at the end.* It works on both backends, but needs a small parent process in the
-     image, and the controller must read that output. A line is lost if the controller restarts mid-job. A job could
-     forge it, so treat it as advice and never as a security input. GitHub's
-     [job-completed hook](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts)
-     could take the reading, but it writes to the job's log on GitHub, not to the controller.
-   - *The controller samples Docker workers during its probe.* It needs no image change and a job cannot forge it, but it
-     can miss the end of a job. It does not cover Kubernetes, where the credential cannot run commands in a pod or read
-     metrics.
-
-   A runner killed outright may report nothing. Record that as missing, never as zero.
+1. **Record (built 2026-12-23, not deployed).** The runner prints one bounded line when its job ends, and the controller
+   stores the figures with the worker, architecture and workspace type ([measured use](DOCKER.md#measured-use)).
+   The alternative was for the controller to sample Docker workers during its probe. That needs no new image and a job
+   cannot forge it, but it misses the end of a job, adds load to every probe and cannot cover Kubernetes, where the
+   credential cannot run commands in a pod or read metrics. The printed line can be lost (a killed runner, a controller
+   restart) or forged by a job, so a missing line is stored as missing and the figures are advice only.
+   *Checked in local Docker (arm64, cgroup v2) with a stand-in listener:* a normal exit, a read-only root, a stop signal, a
+   force-killed container (nothing recorded) and an out-of-memory kill (counted). The real listener was only started
+   with an invalid config. *Still to verify:* a real job on a rootless Docker worker over SSH, and one on Kubernetes,
+   where `kubectl` may miss output written just before a pod ends.
 2. **Show.** Put the per-worker times from `recommend`, split by architecture, next to the hosted median. Add median and 95th percentile
    memory and CPU, the sample count, and whether the job was limited by CPU, memory or neither.
 3. **Recommend.** Suggest a small, standard or large class per job from its 95th percentile peak plus a margin. Require
@@ -369,9 +366,9 @@ disk-backed workspace and more CPU would probably help that job more than a high
 **Hosted measurements are optional.** An opt-in workflow step could report the same counters from a hosted runner. A
 job's first pool runs give the same answer for pool sizing without editing workflows, so start there.
 
-**Before building:** `memory.peak` includes reclaimable page cache, so it can overstate need; compare it with sampled
-process and workspace memory. Decide how long to keep samples. A new runner image or `[runner]` change voids the live
-approval, so ship step 1 with another runner release. This work supplies the evidence for per-job resource classes
+**Before using the figures:** `memory.peak` includes reclaimable page cache, so it can overstate need; compare it with sampled
+process and workspace memory. Samples are kept as long as the job history. A new runner image or `[runner]` change voids
+the live approval, so ship step 1 with another runner release. This work supplies the evidence for per-job resource classes
 (item 9) and the routing contract RTE-06, and does not replace the placement fix in item 7.
 
 **Done when:** a month of real pool jobs has recorded peaks, one small job runs on a worker that could not fit a

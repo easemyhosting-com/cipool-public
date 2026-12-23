@@ -65,7 +65,7 @@ class DetachedBackend:
     def __init__(self):
         self.starts = []
 
-    def start(self, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None):
+    def start(self, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None, on_output=None):
         self.starts.append(name)
 
 
@@ -612,7 +612,7 @@ class LaunchMarkers(unittest.TestCase):
         self.e.collect()
 
         class ExitsThenReturnsLate:
-            def start(backend, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None):
+            def start(backend, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None, on_output=None):
                 on_exit()  # the client exits cleanly at NOW
                 self.e.now = lambda: NOW + 10  # start() returns 10 s later
         with mock.patch("cipool.engine.executor_for", return_value=ExitsThenReturnsLate()):
@@ -628,7 +628,7 @@ class LaunchMarkers(unittest.TestCase):
         self.e.collect()
 
         class ExitsWhileStillMarkedPending:
-            def start(backend, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None):
+            def start(backend, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None, on_output=None):
                 self.e.now = lambda: NOW + 105
                 on_exit()
                 self.e.now = lambda: NOW + 120
@@ -1463,7 +1463,7 @@ class LaunchClientIdentity(unittest.TestCase):
         command = command or f": > {shlex.quote(test.marker)}; exec sleep 60"
 
         class Client:
-            def start(self, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None):
+            def start(self, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None, on_output=None):
                 test.names.append(name)
                 end_client_on_cleanup(test, name)
                 # on_exit is passed only when the engine supplies one.
@@ -1914,7 +1914,7 @@ class ForcedUnblockAcrossProcesses(unittest.TestCase):
         test = self
 
         class HungClient:
-            def start(self, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None):
+            def start(self, name, _repo, _jit, on_failure=None, on_spawn=None, on_exit=None, on_output=None):
                 names.append(name)
                 end_client_on_cleanup(test, name)  # before the client exists, so a failing dispatch still ends it
                 machines.attached_launch(machines._run, ["sleep", "60"], "", on_failure=on_failure, name=name,

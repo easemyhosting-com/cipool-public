@@ -338,6 +338,11 @@ contents and its stdin bootstrap are inside the model. See [Runner image](../DOC
   `/proc/<pid>/cmdline` and `ps` on the worker) or in the container definition (`docker inspect`). The runner removes
   the variable from its environment block before starting job processes (`src/Runner.Listener/CommandSettings.cs`
   in `actions/runner`), and masks the value in its log.
+- **Usage line.** `cipool-runner` stays alive as the listener's parent and prints the container's CPU and memory
+  counters when it ends ([measured use](../DOCKER.md#measured-use)). Its environment never holds the config. Job code
+  runs as the same UID and can write to that stream, so the figures can be forged. The controller keeps only the last
+  4 KiB, accepts one strict format of names and whole numbers, and uses the figures for no placement, admission or
+  security decision. The rest of the output is dropped and never logged.
 - **Residual exposure.** The kernel keeps the listener's exec-time environment in `/proc/<pid>/environ`; it is
   readable by the same UID and root, not by other users. Job steps run as that UID in the same container, and the
   listener writes the decoded config (`.runner`, `.credentials`, `.credentials_rsaparams`) under `/home/runner`
@@ -461,7 +466,7 @@ Security properties
 | Only private, non-archived, verified repos get pool runners | Enforced at enable time, in the demand query and at spawn | Public-repo PR code runs on operator machines | `cipool/server.py:75-78`; `cipool/engine.py:124,271-277`; `cipool/github.py:218-225` called at `cipool/engine.py:372` \[code\] |
 | Fork or foreign PR jobs are never dispatched | Only push/workflow\_dispatch events whose head repo equals the repo are trusted. Jobs from partial run data (no 'event') keep their stored flag | Untrusted PR code runs on the pool | `cipool/engine.py:131-146` is\_fork; `cipool/engine.py:274` \[code\] |
 | Live dispatch requires a digest-pinned image, a non-root UID/GID and the fixed entrypoint | Checked before mode live, on serve, and on each spawn | Unverified or root image receives JIT credentials | `cipool/machines.py:19-26`; `cipool/server.py:198-199`; `cipool/engine.py:371` \[code\] |
-| JIT config never appears in argv, env or logs | Passed on stdin; output is discarded | JIT token leaks via ps or logs | `cipool/machines.py:174-218`, with --log-driver none and stdout/stderr DEVNULL \[code\] |
+| JIT config never appears in argv, env or logs | Passed on stdin; output is discarded except the runner's usage line, read from a 4 KiB tail | JIT token leaks via ps or logs | `cipool/machines.py:174-218`, with --log-driver none and stderr DEVNULL \[code\] |
 | Containers are hardened | No host mounts, no privileged mode. Runs with --cap-drop ALL, no-new-privileges, a pids limit and optional CPU/memory limits | Container escape or host access from workflow code | `cipool/machines.py:181-188` \[code\]. The default seccomp profile applies, but there is no read-only rootfs or network isolation. |
 | Shell injection into the docker/ssh command is prevented | Name regex, shlex.quote on all parts, ssh user and host regexes, and `--` before the target | Command execution on the control or worker host | `cipool/machines.py:174-190,232-243` \[code\] |
 | SSH host keys are verified | StrictHostKeyChecking=yes | Man-in-the-middle capture of the JIT payload | `cipool/machines.py:239-242` \[code\] |
@@ -497,7 +502,7 @@ Top risks
 3.  **Local-process access to the dashboard (no auth)** · by design · Dashboard + JSON API. Any local process can set the headers and flip live mode or enable repos. Both live mode and enabling require valid runner config and a private repo (`cipool/server.py:75-78,198-199`). In K8s the namespace is shared only with the pod's own containers.
 4.  **Browser CSRF / DNS rebinding against loopback dashboard** · defended · Dashboard + JSON API. `cipool/server.py:117-126,148-152` Host, Origin and a custom header. Port 80 relaxation at line 122 only matters if the bind port is 80.
 5.  **Command injection into docker/ssh** · defended · Machine executors. `cipool/machines.py:174-190,232-243` regexes, shlex.quote and `--`. Residual: `extra_labels` aren't in the command, and the label values go only to the GitHub API.
-6.  **JIT payload and token exposure** · defended · Machine executors. stdin only, DEVNULL output, log-driver none (`cipool/machines.py:193-218`). Tokens are not persisted in DB per the docs \[doc\]. Gaps: the PAT file in `CIPOOL_TOKEN_DIR` is plaintext; `gh auth token` is a fallback.
+6.  **JIT payload and token exposure** · defended · Machine executors. stdin only, stderr to DEVNULL, only the usage line read from stdout, log-driver none (`cipool/machines.py:193-218`). Tokens are not persisted in DB per the docs \[doc\]. Gaps: the PAT file in `CIPOOL_TOKEN_DIR` is plaintext; `gh auth token` is a fallback.
 7.  **Runner image/bootstrap trust** · partly addressed · Machine executors. The controller validates only the digest format, non-root UID/GID and the entrypoint string (`cipool/machines.py:19-26`). The default image is now built here (`runner/`) and keeps the JIT out of argv and `docker inspect`; residual exposure to the job's own UID is described under [runner image supply chain](#runner-image-supply-chain-and-jit-exposure). Not yet verified on a real worker.
 8.  **Malicious/odd tailnet data into SSH targets** · defended · Machine executors. New nodes are disabled with 0 slots (`cipool/machines.py:99-122`). Host is regex-validated at execute time (`cipool/machines.py:236`). StrictHostKeyChecking=yes.
 

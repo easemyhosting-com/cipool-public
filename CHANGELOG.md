@@ -26,6 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- The controller records each pool runner's peak memory, in-memory files, CPU time, throttled time, OOM kills and limits in the new `runner_measurements` table ([measured use](docs/DOCKER.md#measured-use)). The runner prints them when its job ends, so this needs a runner image built from this version; older images keep working and record nothing. A runner that is killed has no figures, never zeros. Nothing shows the figures yet, and they do not affect placement.
 - The Workers page says why a Kubernetes runner pod is not running yet: the scheduler's reason, for example `1 Insufficient cpu`, or a container that cannot start, for example `ImagePullBackOff`. It comes from the pod list CIPool already reads, so it needs no extra access.
 - **Remove** on the Workers page and `cipool machine NAME --remove` forget a disabled worker that has no active runners and is no longer named in the configuration. Before, a worker could only be disabled.
 - `priority_class` for `[kubernetes_workers]` sets the `priorityClassName` of runner pods. With the opt-in component `deploy/kubernetes-worker/components/priority`, other workloads can evict runners on a full node, which fails the evicted job. The `k8s_admission` readiness check fails when the class does not exist. Unset by default; upgrading does not void a saved live approval.

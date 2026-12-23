@@ -143,7 +143,8 @@ flowchart LR
   pod's own node, which needs host-level rules ([runner egress](KUBERNETES.md#runner-egress)).
 - **Runner image.** Built from `runner/` by the `runner-image` workflow and published to the owner's GHCR namespace:
   GitHub's official runner image plus `/usr/local/bin/cipool-runner`, which passes the config to the runner in an
-  environment variable of its own process. Workers pull it by digest ([details](DOCKER.md#runner-image)).
+  environment variable of the runner's own process and reports the container's CPU and memory use when the job ends
+  ([measured use](DOCKER.md#measured-use)). Workers pull it by digest ([details](DOCKER.md#runner-image)).
 - **Controller image.** Built from the root `Dockerfile` by the `controller-image` workflow and published to the
   same GHCR namespace. Compose can run it by digest instead of building locally
   ([details](DOCKER.md#published-image)). CI publishes with the workflow's `GITHUB_TOKEN`, scoped to

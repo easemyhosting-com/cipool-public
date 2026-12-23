@@ -444,14 +444,16 @@ and writes the just-in-time config to its stdin as one line. `cipool-runner`:
    longer than 64 KiB, or contains anything but base64 characters, so whitespace, a carriage return or a second
    token is rejected. It also exits when no complete line arrives within 180 seconds (`CIPOOL_JIT_WAIT_S`), for example
    because the controller stopped after creating the container, so an unused runner does not keep the worker's slot;
-3. sets `ACTIONS_RUNNER_INPUT_JITCONFIG` in its own environment and replaces itself with
-   `bin/Runner.Listener run`, with stdin closed.
+3. starts `bin/Runner.Listener run` as a child, with stdin closed and `ACTIONS_RUNNER_INPUT_JITCONFIG` set only in
+   that child's environment;
+4. passes a stop signal on to the listener, waits for it, prints one line with the container's
+   [CPU and memory use](#measured-use), and exits with the listener's status.
 
 The runner reads any command-line option from an `ACTIONS_RUNNER_INPUT_<OPTION>` variable and removes it from its
 environment before it starts job processes (`src/Runner.Listener/CommandSettings.cs` in `actions/runner`). The
 config never appears in a process's arguments (which any user on the worker can read with `ps`) or in the container
 definition (`docker inspect`), as it would with `--jitconfig` or `docker run -e`. The wrapper starts the listener
-directly instead of through `run.sh`, so no long-lived shell keeps the config in its environment; the cost is that
+directly instead of through `run.sh`, and stays alive itself without the config in its environment; the cost is that
 the runner's restart-after-self-update loop is not used, and the container exits instead (rebuild the image to update).
 
 What is still exposed, and to whom:
@@ -465,6 +467,35 @@ What is still exposed, and to whom:
   deletes it with the container. The config registers one ephemeral runner for one job and is worthless after that
   job.
 - Root on the worker can read everything above; the worker is trusted.
+
+### Measured use
+
+When the listener ends, `cipool-runner` reads the container's own cgroup v2 counters and prints one line to stdout. The
+listener's own output goes to stderr. The controller keeps the last 4 KiB of stdout in memory, reads the line and stores
+the figures in the `runner_measurements` table, one row per runner:
+
+| Column | Meaning |
+| --- | --- |
+| `runner`, `repo`, `machine`, `arch`, `ended_at` | Which runner, where it ran and when it ended. `runner` matches `runner_name` in `jobs` |
+| `workspace` | `memory` when the workspace is in memory (`read_only_root`, unless a Kubernetes worker sets `scratch_medium = "disk"`), otherwise `disk` |
+| `memory_limit`, `cpu_limit_milli` | Limits in bytes and thousandths of a CPU. 0 means no limit |
+| `memory_peak` | Highest memory use in bytes, including page cache the kernel could have reclaimed. Needs Linux 5.19 or later |
+| `memory_shmem` | In-memory files when the job ended, in bytes: an in-memory workspace, `/tmp` and shared memory |
+| `cpu_usec`, `throttled_usec` | CPU time used, and time held back by the CPU limit, in microseconds |
+| `oom_kills` | Processes the kernel killed at the memory limit |
+
+Only recording exists today: no page or command shows the figures, and nothing uses them to place jobs. They are kept as
+long as the job history. To read them, run this against the controller's database:
+
+```sql
+SELECT j.repo, j.job_name, m.machine, m.memory_peak / 1048576 AS peak_mib, m.cpu_usec / 1000000 AS cpu_s
+FROM jobs j JOIN runner_measurements m ON m.runner = j.runner_name AND m.repo = j.repo;
+```
+
+A figure the runner could not read is `NULL`, and a runner that reported nothing has no row; neither is ever stored as
+zero. That happens when the whole container is killed, when the controller restarts or loses its connection to the
+runner before the job ends, on cgroup v1, and with a runner image built before this feature. A job can write to the same
+stream and forge a line, so treat the figures as sizing advice, never as a security input.
 
 ### Build, publish and pin
 
@@ -538,7 +569,7 @@ sh runner/test/smoke.sh cipool-runner:smoke
 The `smoke` target swaps the runner listener for `runner/test/stub-listener.sh`. The smoke test starts it with the
 controller's flags, a fake config on stdin and no network, and checks that the config arrived in
 `ACTIONS_RUNNER_INPUT_JITCONFIG`, is in no process's arguments, is not in `docker inspect` or the host's `ps`, that
-the process is uid 1001, that bad input fails closed, and that a runner whose stdin stays silent exits by itself. It runs the valid case twice: with the default flags and
+the process is uid 1001, that the usage line is correct, that a stop signal reaches the listener, that bad input fails closed, and that a runner whose stdin stays silent exits by itself. It runs the valid case twice: with the default flags and
 with the [`read_only_root`](#read-only-root-filesystem) flags, where it also checks that the root is read-only and the
 state files, `/tmp`, `_work`, `_diag` and `HOME` are writable. It needs no GitHub token.
 
