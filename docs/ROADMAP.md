@@ -1,6 +1,6 @@
 # CIPool roadmap
 
-Public source baseline `dfd7f18`, checked 2026-12-22. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2026-12-22) and [Next work](#next-work-in-priority-order) first.
+Public source baseline `04e88b1`, checked 2026-12-23. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2026-12-22) and [Next work](#next-work-in-priority-order) first.
 
 **Commit IDs.** On 2026-12-15 `main`'s history was rewritten to remove personal addresses from commit metadata; file contents are unchanged. IDs cited here that were on `main` have been updated to the rewritten commits. IDs from review rounds on feature branches (for example `11e1a59`, `752216c`, `29b4be0`) were never on `main`; they no longer resolve and are kept only as labels for those rounds.
 
@@ -62,7 +62,8 @@ pod or container, deleted when the job ends. Routing is pool-first through the a
 fallback when no worker is online. Merged and deployed by 2026-12-15: #41 (`pool_without_worker`), #43 (runner image
 package), #44 (Kubernetes readiness profile, several workers), #45 (egress gate), #46 (several repositories, fair slot
 sharing, onboarding skill), #47 (live retry after a restart refused for unknown checks), #48 (`cipool compare`, usage
-ledger fix), #50 (runner 2.339.0).
+ledger fix), #50 (runner 2.339.0). Since then an amd64 rootless Docker worker was added, now paused, and the operator
+disabled one Kubernetes worker ([details](#first-amd64-worker-2026-12-23)).
 
 | Evidence | Level |
 | --- | --- |
@@ -106,6 +107,30 @@ Kubernetes workers rejoined after a fresh check. Whether a runner was busy at th
 
 Measured on the two Kubernetes workers up to 2026-12-15: pool jobs ran 3.4-10.5x longer than the same jobs on hosted
 runners (1 to 1.5 CPU per pod, single-threaded test settings). The operator accepts slower jobs for the hosted minutes saved.
+
+### First amd64 worker (2026-12-23)
+
+An amd64 Ubuntu 26.04 host that also runs other services joined as an `opportunistic` rootless Docker worker with two
+slots, in the same rollout as `04e88b1`. All of this was observed on real services:
+
+- The rootless bootstrap converted the host from the `docker` group. Every required readiness check passed, and the
+  owner gave a new live approval.
+- **Two slots were too many.** The 7 GiB host was given two slots and a 512 MiB reserve. Two heavy jobs (a Next.js build
+  and a test shard) started while they were still small, then grew. Their in-memory workspaces reached about 4 GiB, the
+  host swapped, and it stopped answering SSH and the controller. The jobs were cancelled, and the host was restarted.
+  The controller stayed live and kept its other workers.
+- **One job ran to the end:** a dependency scan, which
+  correctly reported a known advisory. Builds and tests on amd64 are still unverified. The pooled workflows contain no
+  fixed CPU architecture.
+- Two setup gaps showed up before live use. A Tailscale SSH worker needs the worker tag before a tagged controller can
+  log in, as [documented](guides/tailscale.md#workers-that-run-tailscale-ssh). A firewall that blocks private addresses
+  also blocked the LAN resolver, so jobs could not resolve GitHub until the worker used
+  [public resolvers](DOCKER.md#rootless-docker-workers).
+- The operator had disabled the Kubernetes worker on the controller's overloaded node; it stays disabled.
+
+Earlier that day two jobs of a pooled repository were killed (exit 137) at the 3 GiB limit on the arm64 rootless worker.
+With a read-only root, rootless Docker counts workspace files as job memory, so a large checkout leaves less for the
+build. See per-job resource classes under [Next work](#next-work-in-priority-order).
 
 ### Worker onboarding follow-up (2026-12-21)
 
@@ -262,9 +287,11 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    access restrictions and capacity requirements.
 5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. Builds and fake-JIT smoke tests passed locally on amd64 and arm64. Publish after the pin lands, repin the deployment, rerun readiness and confirm the approved scope again. A `[runner]` change voids the saved approval by design.
 6. **Phase 1 real-service checks.** The [offline rehearsals](#offline-rehearsals-2026-12-18) cover the local fixture, delayed-write recovery after restart and active drain. Verify the remote fixture and rehearse recovery and Kubernetes drain under owner supervision.
-7. **More Docker workers.** Planned: one amd64 Linux host as an `opportunistic` worker, after rootless setup, a pinned host
-   key, readiness and a new live approval. It would be the first amd64 worker, so check that pooled workflows do not
-   assume arm64. A macOS worker stays registered with no slots.
+7. **More Docker workers.** The first amd64 worker joined on 2026-12-23 and ran out of memory with two slots
+   ([evidence](#first-amd64-worker-2026-12-23)). Next: complete real jobs on it with one slot. In code, make placement
+   refuse a runner when all active runners at their full memory limit, plus the memory other services use, would not
+   fit; today a running job counts only for what it uses now. Also consider disk-backed workspaces for Docker workers,
+   which Kubernetes workers already have. A macOS worker stays registered with no slots.
 8. **Docker workers in live mode.** A rootless Docker worker ran a real job on 2026-12-21 ([current state](#current-state-2026-12-22)). The full readiness check pulls the exact digest on the verified rootless daemon. Still open for release gate 1: refusal of a replaced or wrong daemon and a context change on a real worker (simulated coverage only), and the [onboarding follow-up](#worker-onboarding-follow-up-2026-12-21).
 9. **Per-job resource classes.** Every pool runner gets the same 3 GiB / 1–1.5 CPU, so a repository's heaviest job
    (for example a Next.js build with its TypeScript pass, Postgres and Playwright in one job) can be killed by the pod

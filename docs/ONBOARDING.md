@@ -229,8 +229,8 @@ Guides: [Linux worker](guides/linux-worker.md), [macOS worker](guides/macos-work
      packages, cgroup v2, systemd, and a 65536-ID range for `cipool` in `/etc/subuid` and `/etc/subgid`; the
      script checks all of these first and changes nothing if one is missing. See
      [rootless Docker workers](DOCKER.md#rootless-docker-workers). The `docker` column in `cip machines` reads `unknown` until the worker is enabled and probed; after the
-     first probe, check that it reads `rootless`. Rootless mode has not been tried on a real host
-     yet.
+     first probe, check that it reads `rootless`. Rootless mode has been set up on one real
+     amd64 host ([evidence](ROADMAP.md#first-amd64-worker-2026-12-23)).
    - On macOS, the script creates a separate colima VM for the `cipool` user. Prefer Linux workers.
 3. Pin the host key. Save the scan from inside the controller and print its fingerprint:
 

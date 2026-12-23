@@ -260,6 +260,11 @@ reserve protects the host's other services, so lower it only as far as they can 
 `memory_mib_per_runner` instead lowers every runner's memory cap, which large builds may not fit. Without placement, a
 busy host can run out of memory: the kernel then kills jobs, and GitHub reports the runner as having lost communication.
 
+Placement checks memory only when it starts a runner. A job that is still small then can grow to its full limit later,
+so several slots can together use more memory than the host has. Set slots so that every runner at its memory limit,
+plus the host's other services, fits in physical memory: a 7 GiB host that runs other services fits one 3 GiB runner.
+Do not count swap: on a real worker, two 3 GiB jobs pushed the host into swap until it stopped answering SSH.
+
 ### Rootless Docker workers
 
 On a Linux host that runs other services, run the bootstrap with `sudo CIPOOL_ROOTLESS=1 sh cipool-worker.sh`.
@@ -295,6 +300,10 @@ What rootless mode changes:
   slower than the system bridge for large downloads. Runner containers publish no ports, so rootlesskit's port
   driver does not matter. Containers cannot reach the host's loopback services. ICMP `ping` inside jobs needs
   `net.ipv4.ping_group_range` to include the worker's IDs.
+- **DNS.** On a host that uses `systemd-resolved`, containers get the upstream resolver, often the LAN router. If you
+  block private addresses for the `cipool` login, every lookup in a job then fails although the image pull works. As
+  `cipool`, set `{"dns": ["1.1.1.1", "1.0.0.1"]}` (or other public resolvers) in `~/.config/docker/daemon.json` and
+  run `systemctl --user restart docker` while the worker is drained.
 - **Storage.** Images and containers live under `~cipool/.local/share/docker`, separate from the system daemon,
   so the runner image is pulled again (`cipool maintain --apply` pulls into the rootless store). `overlay2` needs
   kernel 5.11 or later (or a distribution backport); older kernels need `fuse-overlayfs`, otherwise Docker falls
