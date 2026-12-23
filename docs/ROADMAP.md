@@ -317,13 +317,13 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    each change measured against the same figures.
 12. **Contributor tooling.** The `uv` pilot is complete. The [Ruff and Pyright pilot](#contributor-tooling-and-release-operations) checks `cipool/bootstrap.py`, `cipool/capacity.py` and `cipool/preview.py`. Expand coverage one module at a time.
 13. **Measure each job's CPU and memory, then place by size** (HW-09). Job times are already recorded for hosted and pool
-   runs. Recording CPU and memory is built, and starts once a runner image and controller from this version are deployed.
+   runs. Recording CPU and memory is built, and starts once the published runner image is approved on the deployed controller.
    Next, show the figures, then let small jobs use workers that cannot fit a standard runner.
    See [job sizing from measured use](#job-sizing-from-measured-use).
 
 ### Job sizing from measured use
 
-Researched 2026-12-23. Step 1 is built but not deployed; steps 2 to 4 are not built. Today every Docker runner reserves the same CPU and memory. With placement
+Researched 2026-12-23. Step 1 is built and partly deployed; steps 2 to 4 are not built. Today every Docker runner reserves the same CPU and memory. With placement
 on and a 3 GiB runner size, a worker with 1.5 GiB to spare takes no job, even one that needs 300 MiB. Kubernetes workers
 use slots and fixed pod requests instead.
 
@@ -333,7 +333,7 @@ use slots and fixed pod requests instead.
 | --- | --- | --- |
 | Run and queue time | Recorded. `cipool compare` shows the medians per job | Recorded. `cipool recommend` shows them per worker; `compare` combines all pool workers |
 | CPU and memory limit | Published: [2 CPUs and 8 GB](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) for a standard Linux runner on a private repository | Known from `[runner]`, `[placement]` or the Kubernetes worker's limits |
-| Peak memory, CPU use | GitHub's [Actions metrics](https://docs.github.com/en/actions/concepts/metrics) describe run time, queue time, failures and minutes, not CPU or memory. Measuring needs a step inside the workflow | Recorded from the runner's own cgroup once step 1 is deployed |
+| Peak memory, CPU use | GitHub's [Actions metrics](https://docs.github.com/en/actions/concepts/metrics) describe run time, queue time, failures and minutes, not CPU or memory. Measuring needs a step inside the workflow | Recorded from the runner's own cgroup once the new runner image is in use |
 
 The [cgroup v2 counters](https://docs.kernel.org/admin-guide/cgroup-v2.html) that matter are `memory.peak`, `memory.stat`,
 `memory.events` (`oom_kill`) and `cpu.stat` (CPU time and time throttled by the limit). One job read this way on a real
@@ -343,7 +343,7 @@ disk-backed workspace and more CPU would probably help that job more than a high
 
 **Steps, each useful without the next**
 
-1. **Record (built 2026-12-23, not deployed).** The runner prints one bounded line when its job ends, and the controller
+1. **Record (built 2026-12-23).** The controller part is deployed. The runner image is published but not in use yet, so no real job is recorded. The runner prints one bounded line when its job ends, and the controller
    stores the figures with the worker, architecture and workspace type ([measured use](DOCKER.md#measured-use)).
    The alternative was for the controller to sample Docker workers during its probe. That needs no new image and a job
    cannot forge it, but it misses the end of a job, adds load to every probe and cannot cover Kubernetes, where the
