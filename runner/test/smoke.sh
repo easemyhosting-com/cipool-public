@@ -85,6 +85,7 @@ if grep -q '^stub: info root is read-only' "$out"; then pass "read-only: root is
 extra=
 
 # The runtime's stop signal reaches the listener through the wrapper, which still reports and keeps the exit status.
+: > "$out" # the wait below must not match the previous run's output
 run_runner "$user" < "$work/valid" > "$work/stdout" 2> "$out" &
 pid=$!
 for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do

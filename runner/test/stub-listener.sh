@@ -22,6 +22,12 @@ if [ "$(id -u)" = 1001 ]; then ok "runs as the image's runner uid 1001"; else ba
 if [ "$(readlink /proc/self/fd/0)" = /dev/null ]; then ok "stdin is /dev/null"; else bad "stdin is /dev/null"; fi
 if [ "$PPID" = 1 ]; then ok "the listener is a direct child of the wrapper"; else
     bad "the listener is a direct child of the wrapper"; fi
+ignored=
+while read -r key value; do
+    if [ "$key" = SigIgn: ]; then ignored=$value; fi
+done < /proc/$$/status
+if [ -n "$ignored" ] && [ $((0x$ignored & 6)) -eq 0 ]; then ok "SIGINT and SIGQUIT are not ignored"; else
+    bad "SIGINT and SIGQUIT are not ignored"; fi
 if cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' '\n' | grep -q "$NEEDLE"; then
     bad "no process argv contains the config"; else ok "no process argv contains the config"; fi
 found=0

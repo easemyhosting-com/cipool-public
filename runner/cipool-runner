@@ -129,11 +129,13 @@ cd "$RUNNER_HOME"
     ACTIONS_RUNNER_INPUT_JITCONFIG=$line
     export ACTIONS_RUNNER_INPUT_JITCONFIG
     unset line
-    exec "$listener" run </dev/null >&2
+    # sh starts a background child with SIGINT and SIGQUIT ignored, which every job process would inherit: cancelling
+    # a job starts with SIGINT. sh cannot undo that itself, so env does before it becomes the listener.
+    exec env --default-signal=INT,QUIT "$listener" run </dev/null >&2
 ) &
 listener_pid=$!
-# As PID 1 this shell gets the runtime's stop signal, so pass it on. A background child of sh ignores SIGINT, so both
-# arrive as SIGTERM, which the listener handles as a shutdown. One is enough: later signals are ignored.
+# As PID 1 this shell gets the runtime's stop signal, so pass it on. Both arrive as SIGTERM, which the listener handles
+# as a shutdown. One is enough: later signals are ignored.
 signalled=0
 trap 'trap "" TERM INT; signalled=1; kill -TERM "$listener_pid" 2>/dev/null || true' TERM INT
 unset line
