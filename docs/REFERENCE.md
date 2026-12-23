@@ -328,9 +328,10 @@ repository must be enabled. Enabling a repository that is not listed voids the a
 A new runner image, or any other `[runner]` change, does not stop the pool. The approval covers exact settings, so after the restart the
 controller keeps starting jobs with the settings you approved, raises `runner-update-waiting`, and shows the new ones under **Settings →
 Controller mode**. Type the phrase shown there to approve them, or run `cipool mode runner` and then
-`cipool mode runner --confirm-live 'USE RUNNER ...'`. CIPool runs the readiness checks with the new settings first. If one fails, nothing
-changes. Jobs already running finish on the old image; a Kubernetes worker that is busy during the checks joins again once its own check
-passes, within about five minutes.
+`cipool mode runner --confirm-live 'USE RUNNER ...'`. CIPool runs the readiness checks with the new settings first. If one fails, or
+every worker is busy, nothing changes. Jobs already running finish on the old image. A Kubernetes worker that is busy during the checks gets
+no new job until its own check has passed, usually within about five minutes; if it cannot use the new image, it stays out and
+`live-deferred-workers` stays open.
 
 - To drop the update, put the approved settings back in the configuration.
 - Switching to dry run and then live approves the configuration as it is then, new settings included.

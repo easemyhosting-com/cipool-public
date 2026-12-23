@@ -102,8 +102,8 @@ def hold_approved_runner(engine):
 
 
 def use_runner(engine, runner, waiting=None):
-    engine.waiting_runner = waiting
     engine.cfg["runner"] = runner  # one assignment: every reader sees the old settings or the new ones, never a mix
+    engine.waiting_runner = waiting
     engine.live_blocker = None
 
 
@@ -135,13 +135,20 @@ def waiting_alert(engine):
 
 
 def in_force(engine):
-    """active() for a running controller, which also takes up runner settings approved from another process (the CLI)."""
-    if active(engine.cfg, engine.db):
+    """active() for a running controller. When its own settings are not the approved ones, it takes up the saved approved
+    settings, if they give the approved fingerprint: another process (the CLI) or thread has just approved them."""
+    db, cfg = engine.db, engine.cfg
+    if active(cfg, db):
         return True
-    waiting = engine.waiting_runner
-    if waiting is None or not active({**engine.cfg, "runner": waiting}, engine.db):
+    try:
+        approved = json.loads(db.get(RUNNER) or "null")
+        if not isinstance(approved, dict) or not active({**cfg, "runner": approved}, db):
+            return False
+        validate_runner_config(approved)
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
         return False
-    use_runner(engine, waiting)
+    waiting = engine.waiting_runner
+    use_runner(engine, approved, waiting if waiting != approved else None)
     return True
 
 
@@ -442,12 +449,14 @@ def dry(db):
 
 
 def approve_runner(engine, provided):
-    """While live, check the waiting [runner] settings and switch to them. The pool runs on the approved ones until every
-    check has passed, and keeps running on them if one fails. Runners already started finish on the old image."""
+    """While live, check the waiting [runner] settings and switch to them. The pool runs on the approved ones until the
+    checks have passed on at least one worker, and keeps running on them if one fails. A busy Kubernetes worker gets no
+    new runner until its own check passes (recheck). Runners already started finish on the old image."""
+    intent = engine.db.get(INTENT)  # read first: a switch to dry run from here on wins over this approval
     if engine.waiting_runner is None or not engine.db.is_live():
         return outcome(None, (), [readiness.result("runner_update", "controller", "fail", "controller configuration",
                                                     "No runner settings wait for approval.")])
-    return enable(engine, provided, runner=engine.waiting_runner)
+    return enable(engine, provided, expected=intent, runner=engine.waiting_runner)
 
 
 def enable(engine, provided, *, saved=None, expected=UNSET, runner=None):
@@ -484,6 +493,12 @@ def enable(engine, provided, *, saved=None, expected=UNSET, runner=None):
         deferred = []
         if update or saved is not None and saved == stamp(cfg, db.q, previous):
             decision, deferred = defer_busy_workers(db, decision, workers, machines)
+            # At a restart the image is a known one. A new one must have run on some worker before it replaces the old.
+            if update and deferred and not set(enabled_workers(workers, machines)) - set(deferred):
+                decision, deferred = dict(decision, ready=False, checks=[*decision["checks"], readiness.result(
+                    "runner_update", "controller", "unknown", "tracked runners",
+                    "Every worker is busy, so none could check the new settings. The pool keeps running with the "
+                    "current ones. Try again when a worker is free.")]), []
         if saved is not None and (saved != stamp(cfg, db.q, previous) or (decision["ready"] and previous != bindings)):
             decision = outcome(decision["repositories"], decision["workers"], profiles=(decision["profile"],), checks=decision["checks"] + [
                 readiness.result("live_intent", "controller", "fail", "saved operator confirmation",

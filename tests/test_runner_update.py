@@ -198,19 +198,82 @@ class RunnerUpdate(unittest.TestCase):
         started = [" ".join(c) for c in self.shell.cmds if "docker run" in " ".join(c)]
         self.assertIn(NEW, started[1])
 
-    def test_a_busy_cluster_worker_joins_later_instead_of_blocking_the_update(self):
+    def with_cluster(self, second=True):
+        """Approve a scope with a Kubernetes worker, alone or beside the Docker one, then restart with a new image."""
         db = self.e.db
         live.dry(db)
-        db.x("UPDATE machines SET kind='kubernetes'")
-        self.assertTrue(self.check(live.enable, self.e, PHRASE)["ready"])
+        if second:
+            add_machine(db, "cluster", kind="kubernetes")
+            self.cfg["readiness"] = {"repository": REPO, "workers": [WORKER, "cluster"], "egress_targets": TARGET_ARGS}
+        else:
+            db.x("UPDATE machines SET kind='kubernetes'")
+        self.e = self.boot()
+        self.assertTrue(self.check(live.enable, self.e, live.confirmation(self.e.cfg))["ready"])
         e = self.restart(NEW)
-        e.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('cipool-x',?,?,'busy',0)", (WORKER, REPO))
-        busy = {"docker_binding": None, "checks": [UNKNOWN]}  # its probe pod cannot start while the job holds the quota
-        self.assertTrue(self.check(live.approve_runner, e, live.runner_update(e)["confirmation"], evidence=busy)["ready"])
-        self.assertEqual((e.db.is_live(), e.cfg["runner"]["image"], live.placeable(e.db, WORKER)), (True, NEW, False))
-        self.assertEqual(self.check(live.recheck, e, evidence=busy), [], "still busy")
-        self.assertEqual((self.check(live.recheck, e), self.probed), ([WORKER], [NEW]))
-        self.assertTrue(live.placeable(e.db, WORKER))
+        busy = "cluster" if second else WORKER
+        e.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('cipool-x',?,?,'busy',0)", (busy, REPO))
+        return e, busy
+
+    @staticmethod
+    def evidence(busy, status):
+        """Readiness evidence per worker: the busy one's probe pod cannot start while its job holds the quota."""
+        def report(cfg, _repo, worker, *_args, **_kwargs):
+            check = PASS | {"scope": worker, "status": status if worker == busy else "pass"}
+            return {"docker_binding": BINDING, "checks": [check]}
+        return report
+
+    def test_a_busy_cluster_worker_joins_later_instead_of_blocking_the_update(self):
+        e, busy = self.with_cluster()
+        with patch.object(readiness, "report", side_effect=self.evidence(busy, "unknown")):
+            self.assertTrue(live.approve_runner(e, live.runner_update(e)["confirmation"])["ready"])
+            self.assertEqual((e.db.is_live(), e.cfg["runner"]["image"]), (True, NEW))
+            self.assertEqual((live.placeable(e.db, WORKER), live.placeable(e.db, busy)), (True, False))
+            self.assertEqual(live.recheck(e), [], "still busy")
+        with patch.object(readiness, "report", side_effect=self.evidence(busy, "pass")):
+            self.assertEqual(live.recheck(e), [busy])
+        self.assertTrue(live.placeable(e.db, busy))
+
+    def test_an_image_no_worker_could_check_is_not_approved(self):
+        e, busy = self.with_cluster(second=False)
+        with patch.object(readiness, "report", side_effect=self.evidence(busy, "unknown")):
+            decision = live.approve_runner(e, live.runner_update(e)["confirmation"])
+        self.assertFalse(decision["ready"])
+        self.assertIn("Every worker is busy", decision["checks"][-1]["reason"])
+        self.assertEqual((e.db.is_live(), e.cfg["runner"]["image"], live.placeable(e.db, busy)), (True, OLD, True))
+
+    def test_approving_with_the_cli_before_the_controller_restarts_keeps_the_pool_live(self):
+        for earlier in (OLD, NEW[:-1] + "2"):  # the service knows no update, or an earlier one
+            with self.subTest(earlier=earlier):
+                self.setUp()
+                service, command = self.restart(earlier), self.boot(NEW)
+                self.assertTrue(self.check(live.approve_runner, command, live.runner_update(command)["confirmation"])["ready"])
+                self.assertTrue(service.db.is_live())
+                self.assertEqual(service.cfg["runner"]["image"], NEW)
+
+    def test_a_reader_in_the_middle_of_a_switch_sees_live_mode(self):
+        e = self.restart(NEW)
+        phrase, real, seen = live.runner_update(e)["confirmation"], live.use_runner, []
+
+        def use_runner(engine, *args, **kwargs):
+            if not seen:  # the approval is saved, and this process has not taken the settings up yet
+                seen.append(None)
+                seen.append(engine.db.is_live())
+            real(engine, *args, **kwargs)
+        with patch.object(live, "use_runner", use_runner):
+            self.assertTrue(self.check(live.approve_runner, e, phrase)["ready"])
+        self.assertEqual((seen[1], e.cfg["runner"]["image"], e.waiting_runner), (True, NEW, None))
+
+    def test_dry_run_chosen_during_an_approval_wins(self):
+        e = self.restart(NEW)
+        phrase = live.runner_update(e)["confirmation"]
+        real = live.enable
+
+        def enable(*args, **kwargs):
+            live.dry(e.db)
+            return real(*args, **kwargs)
+        with patch.object(live, "enable", enable):
+            self.assertFalse(self.check(live.approve_runner, e, phrase)["ready"])
+        self.assertFalse(e.db.is_live())
 
     def test_a_check_with_the_old_settings_does_not_admit_a_worker_to_the_new_ones(self):
         e = self.restart(NEW)

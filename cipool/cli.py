@@ -780,7 +780,7 @@ def main(argv=None):
     o.add_argument("--enable", action="store_true"); o.add_argument("--disable", action="store_true"); o.set_defaults(fn=cmd_owner)
     md = sub.add_parser("mode", help="live or dry")
     md.add_argument("value", choices=["live", "dry", "runner"], help="runner: show or approve new [runner] settings")
-    md.add_argument("--confirm-live", metavar="PHRASE", help="type GO LIVE OWNER/REPO WORKER with owner approval")
+    md.add_argument("--confirm-live", metavar="PHRASE", help="with owner approval: GO LIVE OWNER/REPO WORKER, or USE RUNNER HASH as shown by mode runner")
     md.set_defaults(fn=cmd_mode)
     ap = sub.add_parser("app", help="GitHub App: create, install, status"); ap.add_argument("action", choices=["create", "install", "status"])
     ap.add_argument("--org", help="create the App under an organisation instead of your user"); ap.add_argument("--app-name", default="cipool")
