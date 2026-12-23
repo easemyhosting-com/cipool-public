@@ -114,7 +114,8 @@ runners (1 to 1.5 CPU per pod, single-threaded test settings). The operator acce
 An amd64 Ubuntu 26.04 host that also runs other services joined as an `opportunistic` rootless Docker worker with two
 slots, in the same rollout as `04e88b1`. All of this was observed on real services:
 
-- The rootless bootstrap converted the host from the `docker` group. Every required readiness check passed, and the
+- The rootless bootstrap converted the host from the `docker` group. Afterwards the system daemon's socket answered the
+  `cipool` login with "permission denied". Every required readiness check passed, and the
   owner gave a new live approval.
 - **Two slots were too many.** The 7 GiB host was given two slots and a 512 MiB reserve. Two heavy jobs (a Next.js build
   and a test shard) started while they were still small, then grew. Their in-memory workspaces reached about 4 GiB, the

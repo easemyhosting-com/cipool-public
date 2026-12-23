@@ -263,7 +263,8 @@ busy host can run out of memory: the kernel then kills jobs, and GitHub reports 
 Placement checks memory only when it starts a runner. It checks the memory available at that moment, and
 separately each active runner's full limit against the host's total memory, both less the reserve. It does not add the
 future growth of running jobs to what other services use, so together they can need more memory than the host has. Set slots so that every runner at its memory limit,
-plus the host's other services, fits in physical memory: a 7 GiB host that runs other services fits one 3 GiB runner.
+plus the host's other services, fits in physical memory. For example, a 7 GiB host whose services use 2 GiB
+fits one 3 GiB runner with a 1 GiB reserve, not two.
 Do not count swap: on a real worker, two 3 GiB jobs pushed the host into swap until it stopped answering SSH.
 
 ### Rootless Docker workers
