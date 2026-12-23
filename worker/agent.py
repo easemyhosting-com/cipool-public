@@ -1,7 +1,7 @@
 """The outbound worker's agent: connects to one controller, asks for work, and hands each job to the runner container.
 
 It holds the worker's key. It cannot start containers and has no access to Docker or to files on the host."""
-import http.client, json, os, platform, re, socket, sys, threading, time, urllib.error, urllib.request
+import http.client, json, os, platform, re, signal, socket, sys, threading, time, urllib.error, urllib.request
 
 try:
     import workerlink as wire
@@ -222,8 +222,8 @@ def connect(url, path=STATE, ask=input, say=print):
     try:
         answer = controller.call(key, op, message)
     except NoAnswer:
-        raise SystemExit("The controller did not accept this. The link may have expired or been used, this worker may "
-                         "have been revoked, or the clock may be wrong.") from None
+        raise SystemExit("No valid answer from the controller. Check this computer's connection and clock first. "
+                         "Otherwise the link has expired or been used, or this worker was revoked.") from None
     say(f"\nOpen this page and sign in:\n  {answer['approve']}\n\nApprove only if it shows these words:\n  "
         f"{wire.check_words(public, key.public, session_key.public, answer['request'])}\n")
     while True:
@@ -306,7 +306,14 @@ def work(controller, key, box_key, session, seconds, runner, say=print, clock=ti
                 pass  # never run: the controller withdraws it
 
 
+def leave(*_):
+    raise KeyboardInterrupt
+
+
 def main():
+    # The first process of a container ignores these unless it handles them, and would outlive its closed terminal.
+    for name in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(name, leave)
     url = wire.controller_url(os.environ.get("CIPOOL_URL", ""))
     runner = Runner((jobs_address(), RUNNER_PORT))
     reason = work(*connect(url), runner)

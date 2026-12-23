@@ -20,8 +20,17 @@ try lan-by-gateway web "https://$(printf '%s.' 192 168 1)1/"
 try plain-http web -f http://github.com/
 try controller-by-gateway web -k https://controller.test/
 try public-dns getent hosts example.com
-# shellcheck disable=SC2016 # expanded by the inner shell
-try second-job timeout 3 bash -c 'exec 5<>/dev/tcp/agent/8701; read -r line <&5 && [ -n "$line" ]'
+# Refused means the agent closes the connection. One that stays open was taken for a runner.
+second_job() {
+    # shellcheck disable=SC2016 # expanded by the inner shell
+    timeout 3 bash -c 'exec 5<>/dev/tcp/agent/8701; read -r line <&5'
+    status=$?
+    [ "$status" -eq 0 ] || [ "$status" -eq 124 ]
+}
+try second-job second_job
+python3 -m http.server --bind 127.0.0.1 --directory /tmp 8099 >/dev/null 2>&1 &
+sleep 1
+try own-server python3 -c 'import urllib.request; urllib.request.urlopen("http://localhost:8099/", timeout=4)'
 try docker-socket test -e /var/run/docker.sock
 try worker-key test -e /state/worker.json
 try root-write touch /home/runner/planted

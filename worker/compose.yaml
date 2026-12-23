@@ -38,6 +38,8 @@ services:
       HTTPS_PROXY: http://gateway:3128
       http_proxy: http://gateway:3128
       HTTP_PROXY: http://gateway:3128
+      no_proxy: localhost,127.0.0.1,::1 # a job's own servers
+      NO_PROXY: localhost,127.0.0.1,::1
       NODE_USE_ENV_PROXY: "1"
     networks: [jobs]
     restart: always

@@ -17,8 +17,8 @@ if [ -n "$(docker ps -q --filter label=com.docker.compose.project=cipool-worker 
     exit 1
 fi
 # Anything left by a start that was cut off could still be running a job, and must not meet the new agent.
-docker compose down --timeout 25 >/dev/null 2>&1 || true
-trap 'docker compose down --timeout 25 >/dev/null 2>&1 || true' EXIT
+docker compose down --remove-orphans --timeout 25 >/dev/null 2>&1 || true
+trap 'docker compose down --remove-orphans --timeout 25 >/dev/null 2>&1 || true' EXIT
 trap 'exit 130' INT TERM
 trap 'exit 129' HUP # the terminal was closed
 docker compose up --detach --quiet-pull gateway runner >/dev/null
