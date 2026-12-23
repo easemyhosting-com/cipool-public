@@ -15,7 +15,9 @@ done
 exec 4<> <(:)
 # The config goes in on stdin. Only the last line of the output, the usage line, goes back. The job gets none of these
 # descriptors: one kept open by a process it leaves behind would hold back the usage line.
-exec 5< <(printf '%s\n' "$jit") 6> >(tail -n 1 | head -c 600 >&3)
+exec 5< <(printf '%s\n' "$jit")
+exec 6> >(tail -n 1 | head -c 600 >&3)
+forwarder=$!
 /usr/local/bin/cipool-runner <&5 >&6 3>&- 4>&- 5<&- 6>&- &
 job=$!
 exec 5<&- 6>&-
@@ -37,5 +39,10 @@ while kill -0 "$job" 2>/dev/null; do
         left=20
     fi
 done
-# Let the last line through before the container ends.
-read -r -t 0.5 _ <&4
+# Let the usage line through before the container ends, but do not wait for it for ever.
+tries=0
+while [ "$tries" -lt 50 ] && kill -0 "$forwarder" 2>/dev/null; do
+    tries=$((tries + 1))
+    read -r -t 0.1 _ <&4
+done
+exit 0

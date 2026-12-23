@@ -247,7 +247,7 @@ def connect(url, path=STATE, ask=input, say=print):
 
 def work(controller, key, box_key, session, seconds, runner, say=print, clock=time.time, sleep=time.sleep, last_job=LAST_JOB):
     """Ask for jobs until the session ends. Returns the reason."""
-    lease, heard, wait = None, clock(), 1
+    lease, heard, wait, polls = None, clock(), 1, 0
     # The start script removed the containers of any earlier start, so the job they ran is over. Saying so frees the slot
     # at once; without it the controller waits until it can be sure.
     earlier = load(last_job)
@@ -283,7 +283,8 @@ def work(controller, key, box_key, session, seconds, runner, say=print, clock=ti
                 controller.call(key, "done", {"session": session, "lease": earlier["lease"], "usage": ""})
                 save(last_job, {})
                 earlier = None
-            answer = controller.call(key, "poll", {"session": session, "busy": not runner.ready})
+            polls += 1
+            answer = controller.call(key, "poll", {"session": session, "busy": not runner.ready, "seq": polls})
             heard, wait = clock(), 1
         except NoAnswer:
             sleep(wait)
