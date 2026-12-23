@@ -605,13 +605,14 @@ def recheck(engine):
     """While live, probe enabled listed workers that are not yet placeable (held back at a restart, or enabled after
     the approval). A worker joins only when its own checks pass for the approved identity; nothing else changes.
     Returns the names that joined."""
-    db, cfg = engine.db, engine.cfg
-    if not db.is_live():
-        return []
-    names = checked_workers(db)
+    db = engine.db
+    # One consistent picture: an approval of new runner settings changes the approval and the settings under this lock.
+    with db.operation("mode"):
+        if not db.is_live():
+            return []
+        cfg, intent, names = dict(engine.cfg), db.get(INTENT), checked_workers(db)
     if names is None:
         return []
-    intent = db.get(INTENT)
     repos, workers = scope(cfg)
     stored, machines, _, _ = inventory(db.q, repos, workers)
     pending = [w for w in enabled_workers(workers, machines) if w not in names]

@@ -212,6 +212,22 @@ class RunnerUpdate(unittest.TestCase):
         self.assertEqual((self.check(live.recheck, e), self.probed), ([WORKER], [NEW]))
         self.assertTrue(live.placeable(e.db, WORKER))
 
+    def test_a_check_with_the_old_settings_does_not_admit_a_worker_to_the_new_ones(self):
+        e = self.restart(NEW)
+        e.db.put(live.CHECKED_WORKERS, "[]")  # held back, as a busy cluster worker is after a restart
+        phrase = live.runner_update(e)["confirmation"]
+        probed = []
+
+        def report(cfg, *_args, **_kwargs):
+            probed.append(cfg["runner"]["image"])
+            if len(probed) == 1:  # the owner approves while the old settings are being checked
+                live.approve_runner(e, phrase)
+                e.db.put(live.CHECKED_WORKERS, "[]")
+            return PASSING
+        with patch.object(readiness, "report", side_effect=report):
+            self.assertEqual((live.recheck(e), probed, e.cfg["runner"]["image"]), ([], [OLD, NEW], NEW))
+            self.assertEqual((live.recheck(e), probed[-1]), ([WORKER], NEW))
+
 
 if __name__ == "__main__":
     unittest.main()
