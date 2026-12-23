@@ -447,6 +447,24 @@ class Dispatcher(unittest.TestCase):
         self.assertLessEqual(self.db.one("SELECT MAX(backoff_until) b FROM machines")["b"] or 0, NOW,
                              "a rate-limit wait is not a machine failure")
 
+    def test_github_error_alert_clears_when_the_repository_launches_again(self):
+        queue_job(self.g, "alice/hi", 1)
+        self.e.collect()
+        fake, failing = self.g, [True]
+
+        def transport(method, url, headers, body):
+            if failing and "generate-jitconfig" in url:
+                return 500, {}, b"{}"
+            return fake(method, url, headers, body)
+        self.e.gh.transport = transport
+        self.assertEqual(self.e.dispatch(apply=True)[0]["reason"], "repo or registration check failed (HTTP 500)")
+        opened = "SELECT key FROM alerts WHERE kind='spawn-failed' AND resolved_at IS NULL"
+        self.assertEqual(self.db.q(opened), [{"key": "alice/hi"}])
+        failing.clear()
+        self.db.x("DELETE FROM runners")  # the failed attempt's slot has been released
+        self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "spawn")
+        self.assertEqual(self.db.q(opened), [])
+
     def test_live_rate_limit_from_registration_waits_and_releases_the_slot(self):
         queue_job(self.g, "alice/hi", 1)
         self.e.collect()

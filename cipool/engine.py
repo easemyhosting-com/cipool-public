@@ -1103,6 +1103,7 @@ class Engine:
                         try:
                             if self._spawn(m, j["owner"], repo, can_apply, j["github_id"]):
                                 self.db.resolve_alert("spawn-failed", m["name"])
+                                self.db.resolve_alert("spawn-failed", repo)  # raised below for a GitHub error
                             else:
                                 item.update(action="wait", reason="admission changed before runner launch")
                         except RateLimited:
