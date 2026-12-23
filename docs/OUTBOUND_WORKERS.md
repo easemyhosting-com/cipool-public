@@ -89,7 +89,7 @@ Without the dashboard, use `cipool outbound invite NAME --repo OWNER/REPO`, `pen
 Run `./cipool-worker`, open the page it shows, compare the words, approve, and type the new code. The session lasts
 `session_hours`. A short network failure does not need a new code; a restart does. When the time is up no new job starts, and a running
 one gets up to one more hour before both sides end it. Press Ctrl-C to stop at once, which ends a running job. If you
-stop during a job and start again, the worker gets its next job after about 15 minutes, once the controller is sure the first one is over.
+stop during a job and start again, the new start reports that job over, and the worker can take the next one.
 
 **Revoke connection** on the Workers page stops new jobs and new sessions at once and tells the worker to end its job, which it does
 within about 25 seconds when it is connected. A worker that does not obey loses its slot after 15 minutes. What a computer you no
@@ -126,7 +126,7 @@ shared with it. That is why file sharing must be off.
 | Start | Public keys, processor type, worker version, runner image digest |
 | Ask for work | Session ID, busy or free |
 | Job received | Session and lease ID |
-| Job ended | Session and lease ID, and the job's [CPU and memory line](DOCKER.md#measured-use) |
+| Job ended, or cut off by the last stop | Session and lease ID, and the job's [CPU and memory line](DOCKER.md#measured-use) |
 
 The controller refuses a message with any other field. The worker never sends the computer's name, users, files, processes, local
 addresses or job logs. The controller and any proxy in front of it see its public IP address.
