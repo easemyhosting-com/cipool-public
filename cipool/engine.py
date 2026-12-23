@@ -2678,6 +2678,7 @@ class Service:
         from . import live
         while not self.stop_ev.wait(self.e.cfg.get("live_retry_s", DEFAULTS["live_retry_s"])):
             try:
+                live.waiting_alert(self.e)  # the mode may have been changed from the CLI
                 joined = live.recheck(self.e)
             except Exception as error:  # a recheck must never end the service; the next one tries again
                 print(f"cipool: live recheck failed: {type(error).__name__}", file=sys.stderr, flush=True)

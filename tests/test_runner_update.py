@@ -152,10 +152,18 @@ class RunnerUpdate(unittest.TestCase):
         self.assertEqual((crashed.db.is_live(), crashed.cfg["runner"]["image"]), (True, OLD))
         self.assertTrue(self.check(live.retry, e, *e.live_retry))
 
+    def test_the_alert_follows_live_mode(self):
+        e = self.restart(NEW, evidence={"docker_binding": BINDING, "checks": [UNKNOWN]})
+        self.assertNotIn("runner-update-waiting", self.alerts(e), "refused for now, so the pool is not running")
+        self.assertTrue(self.check(live.retry, e, *e.live_retry))
+        self.assertEqual(self.alerts(e), ["runner-update-waiting"])
+
     def test_dry_run_and_then_live_uses_the_new_settings(self):
         e = self.restart(NEW)
         live.dry(e.db)
         self.assertIsNone(live.runner_update(e))
+        live.waiting_alert(e)
+        self.assertEqual(self.alerts(e), [], "dry run offers nothing to approve")
         self.assertTrue(self.check(live.enable, e, PHRASE)["ready"])
         self.assertEqual((e.db.is_live(), e.cfg["runner"]["image"], self.probed, self.alerts(e)), (True, NEW, [NEW], []))
 
