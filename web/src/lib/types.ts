@@ -164,6 +164,7 @@ export const MachineSchema = z.object({
   cpu_cores: z.number().nullable(),
   cpu_load: z.number().nullable(),
   ram_available_mib: z.number().nullable(),
+  ram_total_mib: time,
   capacity_checked_at: z.number().nullable(),
   kind: z.string().default("ssh"),
   ssh_user: text,
@@ -217,6 +218,18 @@ export const RepoSchema = z.object({
   recovery_status: z.string().nullish().transform((value) => value ?? ""),
   github_id: z.number().int().nullish().transform((value) => value ?? null),
 });
+export const RuleScopeSchema = z.enum(["owner", "repo", "branch", "job"]);
+/** The worker an operator chose for a job, and the level the choice was made at. */
+export const PlacementSchema = z.object({ machine: z.string(), mode: z.enum(["prefer", "only"]), scope: RuleScopeSchema });
+/** A choice for a profile, repository or branch. It stays until undone, also while nothing is queued. */
+export const QueueRuleSchema = z.object({
+  scope: RuleScopeSchema,
+  target: z.string(),
+  branch: z.string(),
+  prioritized: flag,
+  machine: z.string(),
+  machine_mode: z.enum(["", "prefer", "only"]),
+});
 export const JobSchema = z.object({
   id: z.number().int(),
   repo: z.string(),
@@ -236,6 +249,11 @@ export const JobSchema = z.object({
   // Absent on controllers older than this field, and null until the next poll of the job's run.
   head_branch: z.string().nullish().transform((v) => v ?? ""),
   pr_number: z.number().int().positive().nullish().transform((v) => v ?? null),
+  // Absent on controllers older than grouped priorities.
+  owner: text,
+  boost_scope: z.union([RuleScopeSchema, z.literal("")]).default(""),
+  placement: PlacementSchema.nullish().transform((v) => v ?? null),
+  exact: z.boolean().default(false),
 });
 export const PlanRowSchema = z.object({
   job_id: z.number().int(),
@@ -332,6 +350,7 @@ export const FleetStateSchema = z.object({
   worker_tags: z.array(z.string()).default([]),
   queue: z.array(JobSchema),
   unmonitored_queue: z.array(JobSchema).default([]),
+  queue_rules: z.array(QueueRuleSchema).default([]),
   plan: z.array(PlanRowSchema),
   alerts: z.array(AlertSchema),
   freshness_s: z.number(),
@@ -464,6 +483,7 @@ export const ComparisonSchema = z.object({
     job: z.string(),
     hosted: ComparisonSideSchema,
     pool: ComparisonSideSchema,
+    workers: z.array(z.object({ worker: z.string(), timed_runs: z.number().int(), run_p50_seconds: z.number() })).default([]),
     saving_basis: z.enum(["hosted median", "pool time"]).nullable(),
     saved_minutes: z.number(),
     saved_usd: z.number(),
@@ -499,6 +519,10 @@ export type Machine = z.infer<typeof MachineSchema>;
 export type Repo = z.infer<typeof RepoSchema>;
 export type StuckRunner = z.infer<typeof StuckRunnerSchema>;
 export type Job = z.infer<typeof JobSchema>;
+export type RuleScope = z.infer<typeof RuleScopeSchema>;
+export type Placement = z.infer<typeof PlacementSchema>;
+export type QueueRule = z.infer<typeof QueueRuleSchema>;
+export type Comparison = z.infer<typeof ComparisonSchema>;
 export type PlanRow = z.infer<typeof PlanRowSchema>;
 export type Alert = z.infer<typeof AlertSchema>;
 export type FleetState = z.infer<typeof FleetStateSchema>;

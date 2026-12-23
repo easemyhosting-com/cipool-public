@@ -144,7 +144,7 @@ class TwoWorkersOneSlotEach(unittest.TestCase):
 
 class FairOrder(unittest.TestCase):
     def job(self, repo, priority=5, prioritized=0):
-        return {"repo": repo, "priority": priority, "prioritized": prioritized}
+        return {"repo": repo, "priority": priority, "boost": 4 * prioritized}
 
     def test_interleaves_repositories_within_a_tier_and_keeps_tiers(self):
         jobs = [self.job("x", prioritized=1), self.job("a", 9), self.job("a"), self.job("a"), self.job("b")]

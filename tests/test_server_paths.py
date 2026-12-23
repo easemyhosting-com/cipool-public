@@ -548,6 +548,21 @@ class Writes(Base):
         self.assertEqual(self.post("/api/v1/repo", {"full_name": "alice/api", "restore_hosted": True}),
                          (200, {"ok": True}))
 
+    def test_queue_rule_validates_its_body_and_reports_refusals(self):
+        for body in ({"scope": "repo"}, {"scope": "repo", "target": "x", "extra": 1},
+                     {"scope": "repo", "target": "x", "prioritized": 1}):
+            self.assertEqual(self.post("/api/v1/queue-rule", body)[0], 400, body)
+        for body in ({"scope": "owner", "target": "nobody", "prioritized": True}, {"scope": ["repo"], "target": "x", "mode": "any"},
+                     {"scope": "repo", "target": "x", "branch": None, "mode": "any"},
+                     {"scope": "repo", "target": "x", "mode": ["only"]}):
+            status, reply = self.post("/api/v1/queue-rule", body)
+            self.assertEqual(status, 409, body)
+            self.assertTrue(reply["error"])
+        with patch.object(self.e, "set_queue_rule") as rule:
+            body = {"scope": "branch", "target": "a/b", "branch": "fix", "mode": "only", "machine": "w1"}
+            self.assertEqual(self.post("/api/v1/queue-rule", body), (200, {"ok": True}))
+        rule.assert_called_once_with("branch", "a/b", "fix", prioritized=None, mode="only", machine="w1")
+
     def test_priority(self):
         self.assertEqual(self.post("/api/priority", {"id": "1", "prioritized": True})[0], 400)
         self.assertEqual(self.post("/api/priority", {"id": 1, "prioritized": 1})[0], 400)

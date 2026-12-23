@@ -93,13 +93,20 @@ def seed(e, g, large):
         queue_job(g, repo, 1000 + i, created=now - (12 - i % 12) * 60)
         g.jobs_[1000 + i][0].update(name=("Release", "Browser suite", "Unit tests")[i % 3],
                                    html_url=f"https://github.com/{repo}/actions/runs/{1000 + i}")
+        # alice/web gives each job its own label (see maint.EXACT_CONTRACT). Every repository has a PR branch and main.
+        if repo == "alice/web":
+            g.jobs_[1000 + i][0]["labels"].append(f"cipool-job-{1000 + i}-test-0")
+        number = 40 + active_repos.index(repo)
+        g.runs_[repo][-1].update({"head_branch": "main"} if i // len(active_repos) % 2 else {
+            "head_branch": f"feature/{repo.split('/')[1]}-update",
+            "pull_requests": [{"number": number, "base": {"repo": {"url": f"https://api.github.com/repos/{repo}"}}}]})
     e.collect()
     for i, (repo, job) in enumerate((("alice/api", "Integration tests"), ("alice/web", "Build")), 1):
         runner = f"cipool-fixture-{i}"
         db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,seen_at)
                  VALUES(?,'ci-host',?,'busy',?,?)""", (runner, repo, now - 45, now))
-        db.x("""INSERT INTO jobs(id,repo,job_name,status,runner_name,labels,created_at,started_at)
-                 VALUES(?,?,?,'in_progress',?,'["self-hosted","fleet"]',?,?)""",
+        db.x("""INSERT INTO jobs(id,repo,workflow,head_branch,job_name,status,runner_name,labels,created_at,started_at)
+                 VALUES(?,?,'CI','main',?,'in_progress',?,'["self-hosted","fleet"]',?,?)""",
              (i, repo, job, runner, now - 120, now - 40))
     db.x("""INSERT INTO decisions(ts,owner,repo,target,reason,applied)
              VALUES(?,'alice','alice/api','fleet','Allowance reached the reserve',1)""", (now - 210,))
@@ -120,6 +127,7 @@ def seed(e, g, large):
              (name, now - 20))
     db.x("""UPDATE machines SET health_override='{"stale_heartbeat_s": 900}' WHERE name='laptop'""")
     seed_job_history(db, now)
+    seed_run_times(db, now)
     e.dispatch()
 
 
@@ -141,6 +149,32 @@ def seed_job_history(db, now):
             completed = start + (now - start) * i / (len(durations) + 1)
             db.x("""INSERT INTO usage_jobs(job_id,run_id,run_attempt,owner,repo,kind,minutes,completed_at,workflow,job_name)
                     VALUES(?,?,1,?,?,?,?,?,?,?)""", (job_id, job_id, owner, repo, kind, minutes, completed, workflow, job))
+
+
+def seed_run_times(db, now):
+    """Timed runs of the queued jobs on GitHub and on two workers, from before this month (the Queue shows 90 days)."""
+    before = usage.month_start(now) - 86400
+    job_id = 7000
+    for repo, job, hosted, workers in (
+        ("alice/api", "Release", (240, 260, 250), {"ci-host": (330, 350), "build-node": (460,)}),
+        ("alice/api", "Integration tests", (400, 420), {"ci-host": (480, 500)}),
+        ("alice/web", "Browser suite", (660, 700), {"ci-host": (520, 540), "build-node": (900,)}),
+        ("alice/web", "Build", (120,), {"ci-host": (30,)}),
+    ):
+        for kind, machine, seconds in [("linux", "", s) for s in hosted] + [
+                ("pool", name, s) for name, runs in workers.items() for s in runs]:
+            job_id += 1
+            db.x("""INSERT INTO usage_jobs(job_id,run_id,run_attempt,owner,repo,kind,minutes,completed_at,workflow,job_name,
+                                           timing_runner,run_seconds,queue_seconds) VALUES(?,?,1,?,?,?,?,?,?,?,?,?,20)""",
+                 (job_id, job_id, repo.split("/")[0], repo, kind, -(-seconds // 60), before, "CI", job,
+                  "self_hosted" if machine else "hosted", seconds))
+            if machine:
+                runner = f"cipool-timed-{job_id}"
+                db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES(?,?,?,'gone',?)",
+                     (runner, machine, repo, before - seconds))
+                db.x("""INSERT INTO jobs(id,repo,job_name,status,runner_name,labels,created_at,completed_at)
+                        VALUES(?,?,?,'completed',?,'["self-hosted","fleet"]',?,?)""",
+                     (job_id, repo, job, runner, before - seconds - 20, before))
 
 
 def main():

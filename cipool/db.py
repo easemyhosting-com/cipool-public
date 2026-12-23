@@ -55,6 +55,10 @@ CREATE TABLE IF NOT EXISTS jobs(
   status TEXT, conclusion TEXT, runner_name TEXT, is_fork INTEGER DEFAULT 0,
   created_at REAL, started_at REAL, completed_at REAL, html_url TEXT, seen_at REAL, priority_until REAL,
   head_branch TEXT, pr_number INTEGER);
+CREATE TABLE IF NOT EXISTS queue_rules(
+  scope TEXT NOT NULL, target TEXT NOT NULL, branch TEXT NOT NULL DEFAULT '',
+  prioritized INTEGER NOT NULL DEFAULT 0, machine TEXT NOT NULL DEFAULT '', machine_mode TEXT NOT NULL DEFAULT '',
+  updated_at REAL NOT NULL, PRIMARY KEY(scope, target, branch));
 CREATE TABLE IF NOT EXISTS runners(
   name TEXT PRIMARY KEY, machine TEXT, repo TEXT, runner_id INTEGER, state TEXT,
   spawned_at REAL, seen_at REAL, ended_at REAL, labels TEXT, job_started_at REAL, deadline_at REAL);

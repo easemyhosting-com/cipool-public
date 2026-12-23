@@ -30,7 +30,7 @@ class _LaunchFailureQueued(Exception):
 
 from .preview import RoutingPreview
 from .usage import settings as usage_settings, validate_settings as validate_usage_settings
-from . import bootstrap, capacity, demo_lab, health, kubernetes, measure, recommend, selfstats, telemetry, usage
+from . import bootstrap, capacity, demo_lab, health, kubernetes, measure, queue_rules, recommend, selfstats, telemetry, usage
 
 try:
     import tomllib
@@ -144,13 +144,14 @@ def backend_summary(machine):
 
 
 def fair_order(jobs, active_by_repo):
-    """Queued jobs in dispatch order: a prioritized job, then a higher repository priority, wins first. Within one tier,
+    """Queued jobs in dispatch order: the most specific boost (job, branch, repository, profile), then a higher
+    repository priority, wins first. Within one tier,
     the next job comes from the repository with the fewest tracked runners at that moment, oldest job first, so a
     burst from one repository cannot hold every slot while another repository waits. active_by_repo is read as the
     caller updates it during the pass. jobs is in demand() order."""
     tiers = {}
     for position, job in enumerate(jobs):
-        tiers.setdefault((job["prioritized"], job["priority"]), {}).setdefault(job["repo"], deque()).append(
+        tiers.setdefault((job["boost"], job["priority"]), {}).setdefault(job["repo"], deque()).append(
             (position, job))
     for heads in tiers.values():
         # Each repository's queue is already oldest first, so only the repositories' heads compete.
@@ -991,15 +992,17 @@ class Engine:
                             WHERE j.status='queued' AND j.is_fork=0 AND r.enabled=1 AND r.private=1
                               AND r.archived=0 AND r.accessible=1 AND r.workflow_verified=1 AND o.enabled=1 AND o.token_ok=1
                               AND r.jobs_checked_at>=? AND j.seen_at>=r.jobs_poll_started_at
-                            ORDER BY prioritized DESC, r.priority DESC, j.created_at ASC, j.id ASC""",
+                            ORDER BY j.id""",
                          (self.now(), self.now() - max(30, self.cfg["loop_interval_s"] * 3)))
+        rules = queue_rules.load(self.db)
         out = []
         for j in rows:
             labels = set(json.loads(j["labels"] or "[]"))
             if need <= labels:
                 j["label_set"] = labels
-                out.append(j)
-        return out
+                j["exact"] = queue_rules.exact_label(labels, j["run_id"])
+                out.append(queue_rules.resolve(j, rules))
+        return sorted(out, key=queue_rules.order)
 
     def prioritize(self, job_id, enabled):
         if not any(job["id"] == job_id for job in self.demand()):
@@ -1007,6 +1010,90 @@ class Engine:
         changed = self.db.x("""UPDATE jobs SET priority_until=? WHERE id=? AND status='queued'""",
                             (self.now() + 3600 if enabled else None, job_id))
         return None if changed else "The job is no longer queued"
+
+    def set_queue_rule(self, scope, target, branch="", *, prioritized=None, mode=None, machine=None):
+        """Store one choice for a profile, repository, branch or job (see queue_rules). Raises ValueError with the reason.
+
+        Pass prioritized (bool), or mode ("any", "prefer" or "only") with the machine for the last two. Undoing a
+        choice is always allowed, also for a target that has left the inventory."""
+        if scope not in queue_rules.SCOPES:
+            raise ValueError("Choose a profile, repository, branch or job.")
+        if (prioritized is None) == (mode is None):
+            raise ValueError("Change either the priority or the worker.")
+        if mode is not None and mode not in queue_rules.MODES:
+            raise ValueError("Choose any, prefer or only.")
+        if scope == "job":
+            if type(target) is not int:
+                raise ValueError("Expected a job ID.")
+            if prioritized is not None:
+                error = self.prioritize(target, prioritized)
+                if error:
+                    raise ValueError(error)
+                return
+        elif not isinstance(target, str) or not target:
+            raise ValueError("Expected a profile or repository name.")
+        if (scope == "branch") != bool(branch) or not isinstance(branch, str) or len(branch) > 255:
+            raise ValueError("Expected a branch name for a branch only.")
+        if prioritized or mode in ("prefer", "only"):
+            known = {
+                "job": lambda: any(j["id"] == target for j in self.demand()),
+                "owner": lambda: self.db.one("SELECT 1 FROM owners WHERE login=?", (target,)),
+                "repo": lambda: self.db.one("SELECT 1 FROM repos WHERE full_name=?", (target,)),
+                "branch": lambda: self.db.one("SELECT 1 FROM jobs WHERE repo=? AND head_branch=?", (target, branch)),
+            }[scope]()
+            if not known:
+                raise ValueError("Only fresh, eligible pool requests can be placed." if scope == "job"
+                                 else f"CIPool does not know this {'profile' if scope == 'owner' else scope}.")
+        if prioritized is not None:
+            columns, values = ("prioritized",), (int(prioritized),)
+        else:
+            if mode == "any":
+                machine = ""
+            elif not isinstance(machine, str) or not self.db.one("SELECT 1 FROM machines WHERE name=?", (machine,)):
+                raise ValueError("Choose a registered worker.")
+            else:
+                self._refuse_untagged(machine)
+            columns, values = ("machine", "machine_mode"), (machine, "" if mode == "any" else mode)
+        self.db.atomic([
+            (f"""INSERT INTO queue_rules(scope,target,branch,updated_at,{",".join(columns)})
+                 VALUES(?,?,?,?,{",".join("?" * len(columns))}) ON CONFLICT(scope,target,branch) DO UPDATE SET
+                 updated_at=excluded.updated_at,{",".join(f"{c}=excluded.{c}" for c in columns)}""",
+             (scope, str(target), branch, self.now(), *values)),
+            ("DELETE FROM queue_rules WHERE prioritized=0 AND machine=''", ()),
+            ("""DELETE FROM queue_rules WHERE scope='job'
+                AND target NOT IN (SELECT CAST(id AS TEXT) FROM jobs WHERE status='queued')""", ()),
+        ])
+
+    def _place(self, machines, job):
+        """The worker for a queued job: the operator's choice first, then any compatible one unless it is the only one."""
+        labels, repo, choice = job["label_set"] - {job["exact"]}, job["repo"], job["placement"]
+        if choice:
+            name = choice["machine"]
+            m, reason = self._choose_machine([m for m in machines if m["name"] == name], labels, repo)
+            if m is not None:
+                return m, ""
+            if choice["mode"] == "only":
+                return None, f"Waiting for {name} only. {reason}"
+        return self._choose_machine(machines, labels, repo)
+
+    @staticmethod
+    def _covering_runner(job, runners, reserved_labels, reserved_machines):
+        """The starting or idle runner that can take this job, or None when it still needs one.
+
+        A runner started for another waiting job's own label is left to that job. So is a runner on a worker that a
+        waiting job insists on, unless nothing else fits. A job that insists on a worker is covered only there. One
+        with its own label is covered by its runner wherever that is, because GitHub gives it to no other job."""
+        usable = []
+        for runner in runners:
+            labels = set(json.loads(runner["labels"] or "[]"))
+            if job["label_set"] <= labels and (job["exact"] or not labels & reserved_labels):
+                usable.append(runner)
+        choice = job["placement"]
+        if choice and not job["exact"]:
+            there = [r for r in usable if r["machine"] == choice["machine"]]
+            if there or choice["mode"] == "only":
+                return there[0] if there else None
+        return min(usable, key=lambda r: r["machine"] in reserved_machines, default=None)
 
     def _choose_machine(self, machines, labels, repo):
         compatible = [m for m in machines if labels <= m["labels"]]
@@ -1080,19 +1167,24 @@ class Engine:
         active_by_repo = {r["repo"]: r["c"] for r in self.db.q(
             "SELECT repo, COUNT(*) c FROM runners WHERE state!='gone' GROUP BY repo")}
         plan = []
-        for j in fair_order(self.demand(), active_by_repo):
+        demand = self.demand()
+        reserved_labels = {j["exact"] for j in demand if j["exact"]}
+        reserved_machines = {}
+        for j in demand:
+            if j["placement"] and j["placement"]["mode"] == "only" and not j["exact"]:
+                reserved_machines.setdefault(j["repo"], set()).add(j["placement"]["machine"])
+        for j in fair_order(demand, active_by_repo):
             repo = j["repo"]
             item = {"job_id": j["id"], "repo": repo, "job": j["job_name"], "priority": j["priority"], "action": "", "machine": "", "reason": ""}
             matches = covered.get(repo, [])
-            match = next((runner for runner in matches
-                          if j["label_set"] <= set(json.loads(runner["labels"] or "[]"))), None)
+            match = self._covering_runner(j, matches, reserved_labels, reserved_machines.get(repo, set()))
             if match:
                 matches.remove(match)
                 item.update(action="covered", reason="a runner for this repo is already starting, stopping, or idle")
             elif j["max_slots"] and active_by_repo.get(repo, 0) >= j["max_slots"]:
                 item.update(action="wait", reason=f"repo cap of {j['max_slots']} slots reached")
             else:
-                m, reason = self._choose_machine(machines, j["label_set"], repo)
+                m, reason = self._place(machines, j)
                 if m is None:
                     item.update(action="wait", reason=reason)
                 else:
@@ -1103,7 +1195,7 @@ class Engine:
                     active_by_repo[repo] = active_by_repo.get(repo, 0) + 1
                     if apply and (can_apply is None or can_apply()):
                         try:
-                            if self._spawn(m, j["owner"], repo, can_apply, j["github_id"]):
+                            if self._spawn(m, j["owner"], repo, can_apply, j["github_id"], j["exact"]):
                                 self.db.resolve_alert("spawn-failed", m["name"])
                                 self.db.resolve_alert("spawn-failed", repo)  # raised below for a GitHub error
                             else:
@@ -1127,7 +1219,7 @@ class Engine:
         self.plan_checked_at = self.now()
         return plan
 
-    def _spawn(self, m, owner, repo, can_apply=None, github_id=None):
+    def _spawn(self, m, owner, repo, can_apply=None, github_id=None, exact=None):
         validate_runner_config(self.cfg["runner"])
         self.gh.require_private_repo(owner, repo, github_id)
 
@@ -1157,7 +1249,7 @@ class Engine:
         if not current or not worker_tagged(current, self.worker_tags) or not machine_allows(current, repo):
             return False
         name = re.sub(r"[^a-z0-9-]", "", f"cipool-{m['name'].lower()}")[:40] + "-" + secrets.token_hex(8)
-        labels = machine_labels(m)
+        labels = machine_labels(m) + ([exact] if exact else [])
         reserved = self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels)
             SELECT ?,name,?,'starting',?,? FROM machines
             WHERE name=? AND enabled=1 AND slots>(
@@ -1310,7 +1402,9 @@ class Engine:
         """Retry cleanup while keeping the slot reserved until both sides are confirmed."""
         if not apply:
             return
-        queued_repos = {j["repo"] for j in self.demand()}
+        waiting = {}
+        for j in self.demand():
+            waiting.setdefault(j["repo"], []).append(j["label_set"])
         rows = self.db.q("""SELECT r.*, m.allowed, m.enabled AS worker_enabled FROM runners r LEFT JOIN machines m ON m.name=r.machine
                             WHERE r.state IN ('starting','idle','busy','stopping')""")
         for r in rows:
@@ -1319,7 +1413,9 @@ class Engine:
             age = self.now() - r["spawned_at"]
             expired = r["deadline_at"] is not None and self.now() >= r["deadline_at"]
             never_seen = not r["seen_at"] and age > self.cfg["spawn_grace_s"] * 2
-            idle_out = r["state"] == "idle" and age > self.cfg["idle_timeout_s"] and r["repo"] not in queued_repos
+            # A runner started for one job's own label may outlive that job. Other queued jobs keep it only if it fits them.
+            idle_out = (r["state"] == "idle" and age > self.cfg["idle_timeout_s"]
+                        and not any(labels <= set(json.loads(r["labels"] or "[]")) for labels in waiting.get(r["repo"], [])))
             # Drain unassigned runners even with queued demand. Cleanup rechecks GitHub
             # and preserves a runner that picked up a job since reconciliation.
             revoked = (r["state"] in ("starting", "idle") and
@@ -2017,9 +2113,12 @@ class Engine:
         args, where = (start, now), ""
         if owner is not None:
             where, args = " AND u.owner=?", args + (owner,)
-        rows = self.db.q(f"""SELECT u.repo, u.workflow, u.job_name, u.kind, u.minutes, u.run_seconds, u.queue_seconds
+        rows = self.db.q(f"""SELECT u.repo, u.workflow, u.job_name, u.kind, u.minutes, u.run_seconds, u.queue_seconds,
+                                    runner.machine
                              FROM usage_jobs u JOIN repos r ON r.full_name=u.repo AND r.owner=u.owner
                                   AND r.private=1 AND r.accessible=1
+                             LEFT JOIN jobs j ON j.id=u.job_id AND j.repo=u.repo AND u.kind='pool'
+                             LEFT JOIN runners runner ON runner.name=j.runner_name AND runner.repo=u.repo
                              WHERE u.completed_at>=? AND u.completed_at<=?{where}""", args)
         return recommend.compare(rows, usage.rates(usage_settings(self.cfg)), window={
             "start": start, "end": now, "days": opts["lookback_days"],
@@ -2124,6 +2223,9 @@ class Engine:
             (f"DELETE FROM machine_heartbeats WHERE machine=? AND {gone}", (name, name)),
             (f"""UPDATE alerts SET resolved_at=? WHERE key=? AND resolved_at IS NULL
                  AND kind IN ({",".join("?" * len(kinds))}) AND {gone}""", (self.now(), name, *kinds, name)),
+            # Jobs told to use only this worker would otherwise wait for it forever.
+            (f"UPDATE queue_rules SET machine='',machine_mode='' WHERE machine=? AND {gone}", (name, name)),
+            ("DELETE FROM queue_rules WHERE prioritized=0 AND machine=''", ()),
         ])
         if not removed:
             raise ValueError("Disable the worker and wait for its runners to finish before removing it.")
@@ -2200,10 +2302,13 @@ class Engine:
             m["stuck_runners"] = [x for x in report["stuck_runners"] if x["machine"] == m["name"]]
         jobs = self.db.q("""SELECT j.id, j.repo, j.job_name, j.workflow, j.status, j.labels, j.created_at, j.started_at, j.html_url,
                                    j.runner_name, j.is_fork, j.head_branch, j.pr_number, r.priority, j.priority_until,
+                                   j.run_id, r.owner,
                                    COALESCE(j.priority_until>?,0) AS prioritized
                             FROM jobs j LEFT JOIN repos r ON r.full_name=j.repo
                             WHERE j.status IN ('queued','in_progress')
-                            ORDER BY prioritized DESC,r.priority DESC,j.created_at,j.id""", (now,))
+                            ORDER BY j.id""", (now,))
+        rules = queue_rules.load(self.db)
+        jobs = sorted((queue_rules.resolve(j, rules) for j in jobs), key=queue_rules.order)
         demand = {job["id"] for job in self.demand()}
         fleet = set(self.cfg["fleet_labels"])
         # Collection continues during drain while a runner is tracked. Keep records outside
@@ -2213,14 +2318,16 @@ class Engine:
         for job in jobs:
             in_scope = job["repo"] in monitored
             (queue if in_scope else unmonitored).append(job)
-            job["pool"] = fleet <= set(json.loads(job["labels"] or "[]"))
+            labels = set(json.loads(job["labels"] or "[]"))
+            job["pool"] = fleet <= labels
+            job["exact"] = queue_rules.exact_label(labels, job.pop("run_id")) is not None
             job["can_prioritize"] = in_scope and job["id"] in demand
         # Preserve the dispatcher's fair-share ordering within each priority tier.
         # A boost or undo takes effect in the display even before the next dispatch.
         if self.plan_checked_at is not None and now - self.plan_checked_at <= max(30, self.cfg["loop_interval_s"] * 3):
             rank = {item["job_id"]: i for i, item in enumerate(self.last_plan)}
             eligible = sorted((j for j in queue if j["can_prioritize"]),
-                              key=lambda j: (-j["prioritized"], -j["priority"], rank.get(j["id"], len(rank))))
+                              key=lambda j: (-j["boost"], -j["priority"], rank.get(j["id"], len(rank))))
             ordered = iter(eligible)
             queue = [next(ordered) if j["can_prioritize"] else j for j in queue]
         done = self.db.q("""SELECT repo, job_name, conclusion, created_at, started_at, completed_at, runner_name, html_url
@@ -2267,6 +2374,8 @@ class Engine:
                                FROM repos r LEFT JOIN managed_variables v ON v.repo=r.full_name
                                ORDER BY r.enabled DESC, r.priority DESC, r.full_name"""),
             "machines": machines, "queue": queue, "unmonitored_queue": unmonitored,
+            "queue_rules": sorted((r for r in rules.values() if r["scope"] != "job"),
+                                  key=lambda r: (r["target"], r["branch"])),
             "recent": done, "plan": self.last_plan,
             "plan_checked_at": self.plan_checked_at,
             "freshness_s": max(30, self.cfg["loop_interval_s"] * 3),

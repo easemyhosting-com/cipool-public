@@ -6,6 +6,12 @@ from .machines import Executor, executor_for, validate_runner_config
 
 CONTRACT = "${{ fromJSON((contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '%s') }}"
 
+# The same contract plus a label only this job asks for, so CIPool can start a runner that no other job can take. It names
+# the run, the job and the matrix copy. github.job is not available in runs-on, so the job ID is written out.
+EXACT_CONTRACT = ("${{ fromJSON((contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name) && "
+                  "startsWith(vars.CI_RUNNER, '[') && format('[\"{0}\",\"cipool-job-{1}-%s-{2}\"]', "
+                  "join(fromJSON(vars.CI_RUNNER), '\",\"'), github.run_id, strategy.job-index)) || '%s') }}")
+
 
 # --- maintenance ---------------------------------------------------------------
 def maintain(db, cfg, run, apply=False, machine=None):
@@ -58,6 +64,10 @@ def maintain(db, cfg, run, apply=False, machine=None):
 RUNS_ON = re.compile(r"^(\s*runs-on:\s*)(.*?)\s*$")
 
 
+KEY = re.compile(r"^( *)([A-Za-z_][A-Za-z0-9_-]*):(?:\s|$)")
+STANDARD = re.compile(re.escape(CONTRACT).replace("%s", '"(ubuntu-[a-z0-9.]+)"'))
+
+
 def classify(line):
     m = RUNS_ON.match(line)
     if not m:
@@ -79,15 +89,36 @@ def lint(text):
     return rows
 
 
-def patch(text):
-    """Replace plain `runs-on: ubuntu-*` with the routing contract. Returns (new_text, changed_line_numbers)."""
+def patch(text, exact=False):
+    """Replace plain `runs-on: ubuntu-*` with the routing contract. Returns (new_text, changed_line_numbers).
+
+    exact uses EXACT_CONTRACT, and also upgrades lines that already hold the standard contract. A runs-on line whose
+    job ID cannot be read is left alone."""
     out, changed = [], []
+    parents = []  # (indent, key) of the mappings around the current line
     for i, line in enumerate(text.splitlines(), 1):
-        if classify(line) == "hosted-linux":
-            m = RUNS_ON.match(line)
+        key = KEY.match(line)
+        if key:
+            indent = len(key.group(1))
+            parents = [p for p in parents if p[0] < indent]
+        kind = classify(line)
+        m = RUNS_ON.match(line)
+        runner = None
+        if kind == "hosted-linux":
             runner = m.group(2).strip().strip("'\"")
+        elif kind == "routed" and exact:
+            standard = STANDARD.fullmatch(m.group(2))
+            runner = standard and standard.group(1)
+        if runner and exact:
+            job = parents[1][1] if len(parents) == 2 and parents[0] == (0, "jobs") else None
+            if job:
+                line = m.group(1) + EXACT_CONTRACT % (job, json.dumps(runner))
+                changed.append(i)
+        elif runner:
             line = m.group(1) + CONTRACT % json.dumps(runner)
             changed.append(i)
+        if key:
+            parents.append((indent, key.group(2)))
         out.append(line)
     return "\n".join(out) + ("\n" if text.endswith("\n") else ""), changed
 

@@ -1,15 +1,20 @@
 "use client";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Button } from "@/components/Button";
 import { FeedbackLine, INPUT, ModeNote, PAGE, useAction } from "@/components/Operations";
 import { Banner, PageHeader } from "@/components/PageHeader";
 import { api } from "@/lib/api";
+import { RunningTable, WaitingTable, type RuleChange } from "@/components/QueueTable";
 import { githubUrl, hostedJobs, matchesJob, pullRequestUrl, runnerHosts, runningPoolJobs } from "@/lib/operations";
-import { age, queuedPoolJobs, waitReason } from "@/lib/overview";
+import { queuedPoolJobs } from "@/lib/overview";
+import { groupJobs, indexTimes, type QueueGroup, type RuleTarget } from "@/lib/queue";
 import type { Job } from "@/lib/types";
 import { usePoll } from "@/lib/usePoll";
 
-const PAGE_SIZE = 25;
+/** Longer queues start with their PRs collapsed. */
+const EXPANDED_JOBS = 25;
+const TIMING_DAYS = 90;
+const EXACT_GUIDE = "https://github.com/easemyhosting-com/cipool-public/blob/main/docs/REFERENCE.md#exact-job-targeting";
 
 const LINK = "font-medium text-ink underline underline-offset-2";
 
@@ -53,7 +58,10 @@ export default function QueuePage() {
   const { data, error, loading, refresh } = usePoll(api.state);
   const action = useAction(data?.live ?? false, refresh);
   const [query, setQuery] = useState("");
-  const [limit, setLimit] = useState(PAGE_SIZE);
+  // Finished-job times change slowly; the queue itself keeps its own faster poll.
+  const comparison = usePoll(() => api.comparison(TIMING_DAYS), 60000);
+  const times = useMemo(() => indexTimes(comparison.data), [comparison.data]);
+  const [toggled, setToggled] = useState<Record<string, boolean>>({});
 
   const now = data?.now ?? 0;
   const planFresh = data?.plan_checked_at != null && now - data.plan_checked_at <= data.freshness_s;
@@ -63,17 +71,44 @@ export default function QueuePage() {
   const unmonitored = data ? data.unmonitored_queue.filter((j) => matchesJob(j, query)) : [];
   const hosts = data ? runnerHosts(data.machines) : new Map<string, string>();
 
+  const longQueue = waiting.length + running.length > EXPANDED_JOBS;
+  const isOpen = (group: QueueGroup) => query.trim() !== "" || (toggled[group.key] ?? !(longQueue && group.level === 2));
+  const setAll = (open: boolean) => {
+    const keys = (groups: QueueGroup[]): string[] => groups.flatMap((g) => [g.key, ...keys(g.groups)]);
+    setToggled(Object.fromEntries(keys(groupJobs([...waiting, ...running])).map((key) => [key, open])));
+  };
+
+  const shared = { state: data!, times, isOpen, onToggle: (g: QueueGroup) => setToggled((t) => ({ ...t, [g.key]: !isOpen(g) })) };
+
+  function changeRule(rule: RuleTarget, name: string, change: RuleChange) {
+    const key = `${rule.scope}:${rule.target}:${rule.branch ?? ""}`;
+    if ("prioritized" in change && rule.scope === "job") {
+      void action.run(key, change.prioritized ? "Prioritized runner provisioning for up to one hour." : "Priority restored.",
+        () => api.prioritize(Number(rule.target), change.prioritized));
+      return;
+    }
+    const done = "prioritized" in change
+      ? change.prioritized ? `${name} goes first until you undo it.` : "Priority restored."
+      : change.mode === "any" ? `${name} can use any worker.`
+        : change.mode === "only" ? `${name} waits for ${change.machine}.` : `${name} uses ${change.machine} first.`;
+    void action.run(key, done, () => api.setQueueRule(rule, change));
+  }
+
   return (
     <div className={PAGE}>
       <PageHeader
         title="Queue"
-        description="Prioritize requests the next compatible slot for a repository without interrupting running jobs. GitHub chooses the matching job."
+        description="Choose what gets the next free slot, and on which worker. Running jobs are never interrupted."
         actions={
+          <>
           <label className="flex w-full flex-col gap-1 sm:w-64">
             <span className="sr-only">Search jobs</span>
             <input type="search" value={query} placeholder="Search jobs, PR or branch" className={`${INPUT} font-sans`}
-              onChange={(e) => { setQuery(e.target.value); setLimit(PAGE_SIZE); }} />
+              onChange={(e) => setQuery(e.target.value)} />
           </label>
+          <Button onClick={() => setAll(true)}>Expand all</Button>
+          <Button onClick={() => setAll(false)}>Collapse all</Button>
+          </>
         }
       />
       {data ? <ModeNote live={data.live} blocker={data.live_blocker} /> : null}
@@ -83,59 +118,52 @@ export default function QueuePage() {
 
       {data ? (
         <>
+          {comparison.error && !comparison.data ? <Banner tone="info">Typical run times are unavailable: {comparison.error}</Banner> : null}
           <Section id="waiting" title="Waiting for the pool" note={`${waiting.length} ${query ? "matching" : "queued"}`}>
             {waiting.length ? (
-              <ol>
-                {waiting.slice(0, limit).map((j) => (
-                  <li key={j.id} className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-line py-3">
-                    <span className="w-24 shrink-0 font-mono text-xs">
-                      {j.prioritized ? "Prioritized" : `Priority ${j.priority ?? "?"}`}
-                      {j.prioritized && j.priority_until != null && j.priority_until > now ? (
-                        <span className="block text-slate">{Math.ceil((j.priority_until - now) / 60)} min left</span>
-                      ) : null}
-                    </span>
-                    <span className="min-w-0 flex-1 basis-48"><JobTitle job={j} /></span>
-                    <span className="min-w-0 flex-1 basis-48 text-xs text-slate">
-                      {planFresh ? waitReason(j, data.plan) : "Waiting for a fresh dispatch plan"}
-                    </span>
-                    <span className="tabular w-20 shrink-0 font-mono text-xs" title="Time waiting">{age(now - j.created_at)} waiting</span>
-                    {j.can_prioritize ? (
-                      <Button size="sm" disabled={action.pending !== null} aria-label={`${j.prioritized ? "Undo priority for" : "Prioritize"} ${j.repo} ${j.job_name} (job ${j.id})`}
-                        onClick={() => void action.run(`priority:${j.id}`,
-                          j.prioritized ? "Priority restored." : "Prioritized runner provisioning for up to one hour.",
-                          () => api.prioritize(j.id, !j.prioritized))}>
-                        {j.prioritized ? "Undo priority" : "Prioritize"}
-                      </Button>
-                    ) : null}
-                  </li>
-                ))}
-              </ol>
+              <WaitingTable {...shared} jobs={waiting} planFresh={planFresh} busy={action.pending !== null} onRule={changeRule} />
             ) : (
               <p className={EMPTY}>{query ? "No queued pool jobs match your search." : "No jobs waiting for the pool."}</p>
             )}
-            {waiting.length > limit ? (
-              <Button size="sm" className="mt-3 self-start" onClick={() => setLimit((n) => n + PAGE_SIZE)}>
-                Show {Math.min(PAGE_SIZE, waiting.length - limit)} more
-              </Button>
+            {waiting.length ? (
+              <p className="max-w-[76ch] pt-3 text-xs leading-[18px] text-slate">
+                The most specific choice wins: job, PR, repository, then profile. <span className="font-semibold">Exact</span> repositories
+                reserve each job&apos;s runner for that job. With <span className="font-semibold">Best effort</span>, GitHub may give the
+                runner to another matching job in the same repository.{" "}
+                <a href={EXACT_GUIDE} target="_blank" rel="noopener noreferrer" className={LINK}>Make a repository exact</a>
+              </p>
+            ) : null}
+            {data.queue_rules.length ? (
+              <details className="mt-3 rounded-xl bg-fog px-4 py-3">
+                <summary className="cursor-pointer text-[13px] font-medium">Saved choices ({data.queue_rules.length})</summary>
+                <p className="pt-2 text-sm">These stay until you undo them and apply to later jobs too.</p>
+                <ul className="pt-2">
+                  {data.queue_rules.map((r) => {
+                    const name = r.branch ? `${r.target} ${r.branch}` : r.target;
+                    const rule = { scope: r.scope, target: r.target, ...(r.branch ? { branch: r.branch } : {}) };
+                    return (
+                      <li key={`${r.scope}:${name}`} className="flex flex-wrap items-center gap-2 border-t border-line py-2">
+                        <span className="min-w-0 flex-1 basis-48 truncate text-sm font-semibold">{name}</span>
+                        {r.prioritized ? (
+                          <Button size="sm" disabled={action.pending !== null} aria-label={`Undo saved priority for ${name}`}
+                            onClick={() => changeRule(rule, name, { prioritized: false })}>Undo priority</Button>
+                        ) : null}
+                        {r.machine ? (
+                          <Button size="sm" disabled={action.pending !== null} aria-label={`Undo saved worker ${r.machine} for ${name}`}
+                            onClick={() => changeRule(rule, name, { mode: "any" })}>
+                            Undo {r.machine_mode === "only" ? "only" : "prefer"} {r.machine}
+                          </Button>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </details>
             ) : null}
           </Section>
 
           <Section id="running" title="Running on the pool" note={`${running.length} running`}>
-            {running.length ? (
-              <ul>
-                {running.map((j) => (
-                  <li key={j.id} className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line py-3">
-                    <span className="min-w-0 flex-1 basis-48"><JobTitle job={j} /></span>
-                    <span className="flex-1 basis-40 text-[13px]">
-                      {hosts.get(j.runner_name) ? <>on <span className="font-semibold">{hosts.get(j.runner_name)}</span></> : <span className="text-warn">Untracked runner</span>}
-                    </span>
-                    <span className="tabular w-24 shrink-0 font-mono text-xs">
-                      {j.started_at ? `${age(now - j.started_at)} running` : `${age(now - j.created_at)} old`}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            ) : <p className={EMPTY}>Nothing is running on the pool.</p>}
+            {running.length ? <RunningTable {...shared} jobs={running} hosts={hosts} /> : <p className={EMPTY}>Nothing is running on the pool.</p>}
           </Section>
 
           {unmonitored.length ? (

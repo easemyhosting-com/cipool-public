@@ -567,7 +567,7 @@ def make_handler(engine, web_root=WEB_DIST):
                 return self._send(503, '{"error":"controller is stopping"}')
             if self.path == "/api/v1/collaborator-invitations":
                 return self._collaborator_invitation(d)
-            routes = {"repo", "machine", "owner", "mode", "discover", "router", "alert-resolve", "priority",
+            routes = {"repo", "machine", "owner", "mode", "discover", "router", "alert-resolve", "priority", "queue-rule",
                       "check-machine", "remove-machine", "add-worker", "github-app", "github-billing", "tailscale-connect",
                       "repo-confirm-hosted", "routing-setting"}
             prefix, _, kind = self.path.rpartition("/")
@@ -652,6 +652,17 @@ def make_handler(engine, web_root=WEB_DIST):
                     return self._send(400, '{"error":"expected a job id and priority state"}')
                 err = engine.prioritize(d["id"], d["prioritized"])
                 return self._send(409 if err else 200, json.dumps({"error": err} if err else {"ok": True}))
+            if kind == "queue-rule":
+                # One priority or worker choice for a profile, repository, branch or job (cipool.queue_rules).
+                fields = {"scope", "target", "branch", "prioritized", "mode", "machine"}
+                if not {"scope", "target"} <= set(d) <= fields or type(d.get("prioritized")) not in (bool, type(None)):
+                    return self._send(400, '{"error":"expected a scope, a target and one change"}')
+                try:
+                    engine.set_queue_rule(d["scope"], d["target"], d.get("branch", ""), prioritized=d.get("prioritized"),
+                                          mode=d.get("mode"), machine=d.get("machine"))
+                except ValueError as error:
+                    return self._send(409, json.dumps({"error": str(error)}))
+                return self._send(200, '{"ok":true}')
             if kind == "alert-resolve":
                 if type(d.get("id")) is not int:
                     return self._send(400, '{"error":"invalid alert id"}')

@@ -9,7 +9,7 @@ Use the running version's [dashboard journeys](../../../docs/USER_JOURNEYS.md#da
 | Workers | Inspect the detected container runtime, backend, heartbeat, used slots and runner state. Prepare the worker separately. Register and check saves a disabled worker and probes it. Enable after a successful check and explicit admission. Drain pauses new placement, then verify the next plan skips the worker. Resume restores eligibility. |
 | Repositories | Review GitHub access and workflow attestation before enablement. Edit priority and caps as requested. Reread each affected row. |
 | Accounts | Inspect billing source and remaining usage. Authorize billing per personal account, or edit allowance, reserve and hysteresis. Keep unknown usage distinct from zero. |
-| Queue | Inspect placement and wait reasons. Prioritize an eligible job or undo priority. Verify its updated queue state. |
+| Queue | Inspect placement and wait reasons. Jobs are grouped by profile, repository and PR. Prioritize any level, or prefer or require a worker for it, and undo either. Check Saved choices for ones that outlive the queue. Verify its updated queue state. |
 | Activity | Inspect alerts, timings and decisions. Preview routing reads usage and can record local results without writing GitHub variables. Wait for it to finish before starting another. Verify alert resolution in the resolved list. |
 | Overview and Recommendations | Read fleet state, minutes and suggested candidates. Recommendations are advisory. |
 | Settings | Read mode, health settings, labels and placement. Use the CLI for health-setting writes. Follow the approved canary or rollback procedure for mode changes. |

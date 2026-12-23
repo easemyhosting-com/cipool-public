@@ -43,7 +43,7 @@ F20–F25 remain conditional. New adapters and reporting integrations must prese
 - **Controller and routing:** one Python controller with SQLite and polling. An operator-owned GitHub App with installation tokens and per-account billing sign-in. JIT runners with the config passed on stdin. Repository-level `CI_RUNNER` routing with reserve, hysteresis and month rollover. A usage ledger and recommendations.
 - **Workers:** Docker and Podman, local or over SSH, and Kubernetes namespace workers. A worker bootstrap with a dedicated `cipool` login and opt-in rootless mode. Tailscale discovery.
 - **Dashboard:** loopback-only, with Host/Origin/header checks and an optional oauth2-proxy.
-- **Admission and dispatch:** private-only admission, with visibility and GitHub ID rechecked at discovery, before each spawn and before each variable write. Exclusion of fork and untrusted events. Atomic slot reservation. Worker allow-lists, priority, boost and drain.
+- **Admission and dispatch:** private-only admission, with visibility and GitHub ID rechecked at discovery, before each spawn and before each variable write. Exclusion of fork and untrusted events. Atomic slot reservation. Worker allow-lists, priority per profile, repository, pull request and job, worker choices, per-job runner labels and drain.
 - **Hardening:** a digest-pinned, non-root runner image. A Kubernetes admission policy that blocks token, Secret and ServiceAccount use. Opt-in read-only root and egress NetworkPolicy. An in-process watchdog for hung loops. The `cipool workflow lint/patch` routing helper.
 - **Project:** CI with every action SHA-pinned, CodeQL, dependency review and Dependabot.
 

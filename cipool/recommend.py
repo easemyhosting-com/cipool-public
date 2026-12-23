@@ -169,7 +169,8 @@ def recommend(rows, opts, rates_usd, *, window=None, owners=()):
 def compare(rows, rates_usd, *, window=None):
     """Per job, how long it ran on standard GitHub-hosted Linux and on the pool, and what the pool saved.
 
-    rows are usage_jobs rows (kind, minutes, run_seconds, queue_seconds, repo, workflow, job_name). A pool run is worth
+    rows are usage_jobs rows (kind, minutes, run_seconds, queue_seconds, repo, workflow, job_name, and the pool worker as
+    machine when its runner record is known; workers holds the median run time on each). A pool run is worth
     what the same job costs hosted: its hosted median run time, rounded up to whole minutes as GitHub bills, at the
     Linux rate. Without hosted runs of that job in the window, the pool run's own billed minutes stand in; that
     overstates the saving when the pool is slower, and the row says so (saving_basis "pool time"). Rows with no
@@ -185,7 +186,7 @@ def compare(rows, rates_usd, *, window=None):
         if kind not in ("pool", "linux"):
             continue  # a pool job replaces a standard Linux hosted job (the workflow contract)
         key = (row["repo"], row["workflow"] or "", row["job_name"] or "")
-        sides = groups.setdefault(key, {"hosted": side(), "pool": side(), "unrun": 0})
+        sides = groups.setdefault(key, {"hosted": side(), "pool": side(), "unrun": 0, "workers": {}})
         if not row["minutes"] and row["run_seconds"] is None:
             # Skipped, never-assigned or untimable: no runner time to compare or price.
             sides["unrun"] += 1
@@ -195,6 +196,8 @@ def compare(rows, rates_usd, *, window=None):
         s["minutes"] += row["minutes"] or 0
         if row["run_seconds"] is not None:
             s["run"].append(row["run_seconds"])
+            if kind == "pool" and row.get("machine"):
+                sides["workers"].setdefault(row["machine"], []).append(row["run_seconds"])
         if row["queue_seconds"] is not None:
             s["queue"].append(row["queue_seconds"])
 
@@ -227,7 +230,9 @@ def compare(rows, rates_usd, *, window=None):
         jobs.append({"repo": repo, "workflow": workflow, "job": job, "hosted": hosted, "pool": pool,
                      "slowdown": round(pool_p50 / hosted_p50, 1) if hosted_p50 and pool_p50 is not None else None,
                      "saved_minutes": saved_minutes, "saved_usd": saved_usd, "saving_basis": basis if pool["runs"] else None,
-                     "extra_run_minutes": extra, "unrun_jobs": sides["unrun"]})
+                     "extra_run_minutes": extra, "unrun_jobs": sides["unrun"],
+                     "workers": [{"worker": name, "timed_runs": len(runs), "run_p50_seconds": percentile(runs, 50)}
+                                 for name, runs in sorted(sides["workers"].items())]})
         totals["pool_runs"] += pool["runs"]
         totals["hosted_runs"] += hosted["runs"]
         totals["saved_minutes"] += saved_minutes

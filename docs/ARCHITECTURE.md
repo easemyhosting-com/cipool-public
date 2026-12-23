@@ -300,6 +300,10 @@ sequenceDiagram
 - **Enforced in code:**
   - private repositories only;
   - fork and untrusted events are never dispatched;
+  - operator choices (`queue_rules` in SQLite, `cipool/queue_rules.py`) order jobs and prefer or require a worker. They
+    never bypass admission, allow-lists, slots or headroom;
+  - a job with [its own label](REFERENCE.md#exact-job-targeting) gets a runner registered with that label, which no other
+    job asks for;
   - the dashboard binds to loopback and checks `Host`, `Origin` and an `X-CiPool` header on writes; remote access
     is only through the sign-in proxy;
   - JIT configs are passed on stdin only;

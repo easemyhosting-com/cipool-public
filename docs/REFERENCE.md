@@ -107,11 +107,13 @@ Everything in the dashboard is also in the CLI:
 | `readiness --configured` | Evaluate the configured live profile with the same required checks as a live request |
 | `queue` | Show monitored jobs with priority, PR number or branch, runner and job link, then last known states for unmonitored jobs |
 | `prioritize JOB_ID [--undo]` | Move a queued pool request up the provisioning order for up to an hour |
+| `prioritize --profile X \| --repo O/R [--branch B] [--undo]` | Put every job of an account, repository or PR branch first until undone |
+| `place JOB_ID \| --profile X \| --repo O/R [--branch B]` with `--prefer W`, `--only W` or `--any` | Prefer or require one worker for those jobs, or undo that choice |
 | `mode live\|dry` | Global safety switch |
 | `app create\|install\|status` | GitHub App (see [GitHub App setup](GITHUB_APP.md)) |
 | `auth login OWNER\|status\|check` | Billing sign-in for personal accounts, token checks (status codes only) |
 | `access list\|plan\|apply [--grant OWNER/REPO=ROLE ...]` | Preview and confirm optional collaborator invitations |
-| `workflow lint\|patch FILE [--write]` | Add the `CI_RUNNER` contract to workflows |
+| `workflow lint\|patch FILE [--exact] [--write]` | Add the `CI_RUNNER` contract to workflows. `--exact` also gives each job its own label ([exact job targeting](#exact-job-targeting)) |
 | `maintain [--apply]` | Disk report; pull runner image and prune |
 | `stats [--days N]` | Queue and run times, hosted vs pool, for jobs a runner ran (cancelled, skipped and never-assigned jobs are left out) |
 | `compare [--owner X] [--days N] [--all]` | Per job: hosted runs and median run time, pool runs and median run time, how much slower the pool is, and the hosted minutes and USD the pool saved (default: this month to date) |
@@ -381,7 +383,7 @@ See [rollback](guides/rollback-and-drain.md#roll-back-a-repository) for restorin
    ledger saw at least half of the real usage, and the usage alert says so. Accounts whose owners won't do the read-only
    sign-in can use `usage_mode = estimate`: routing uses the ledger plus a safety margin (25% by default) and never calls the
    billing endpoint. The ledger also reports minutes that ran on the pool and the hosted cost they avoided.
-3. **Dispatcher** (every 15 s, and about 5 s after a runner exits): poll repositories and their runs (at most eight GitHub reads at a time) and probe workers (up to eight at a time), then for each queued job asking for `fleet`, ordered by a temporary boost (`prioritize`), then repo priority,
+3. **Dispatcher** (every 15 s, and about 5 s after a runner exits): poll repositories and their runs (at most eight GitHub reads at a time) and probe workers (up to eight at a time), then for each queued job asking for `fleet`, ordered by the most specific [priority choice](#priority-and-worker-choices) (job, PR branch, repository, profile), then repo priority,
    then, within one priority, the repository with the fewest tracked runners at that point of the pass, oldest job first (so one
    repository's burst cannot hold every slot while another waits; `--max-slots` caps a repository outright), pick a compatible machine with a free
    slot and sufficient recent CPU/RAM headroom (always-on first), mint a just-in-time runner for that repo and start an ephemeral container there. Local machines use
@@ -523,7 +525,7 @@ action and is refused in dry run.
 The dashboard opens at `/`: Overview, Queue, Workers, Repositories, Accounts, Activity, Recommendations, Get
 started, Integrations and Settings. Workers covers drain and resume, connection checks, slots, class, allow-list and
 adding a worker, and shows how each worker runs jobs (Docker on the controller host, Docker over SSH, or Kubernetes
-with its namespace, where headroom is not measured); Queue covers prioritizing a job; Repositories covers enabling a repository and its priority and
+with its namespace, where headroom is not measured); Queue groups waiting and running jobs by profile, repository and PR, and covers priority and worker choices at each level; Repositories covers enabling a repository and its priority and
 caps; Accounts covers each account's usage, allowance, reserve and hysteresis and the usage sign-in; Activity covers
 alerts (with resolve), routing decisions, router previews, worker health, finished jobs and timings; Recommendations
 shows, per account, the jobs to move to the pool, keep hosted, already pooled or with too few runs, with minutes and
@@ -631,12 +633,48 @@ Workers and Queue show active work, current host readings, and why requests are 
 Accounts group discovered repos by owner. Activity shows applied routing changes, dry-run previews, open alerts,
 and timings.
 
-Use **Prioritize** or `cipool prioritize JOB_ID` to move a queued request up for up to one hour. Use
-**Undo priority** or `cipool prioritize JOB_ID --undo` to restore normal ordering. GitHub assigns matching
-jobs to the runners that cipool provisions. A boost gives the repository first consideration for the next
-compatible slot after cleanup, subject to repository caps and other boosts. Running jobs keep their slots.
-The queue uses the latest fresh dispatch order within each priority tier. A boost cannot select one of several
-jobs with identical labels in a repository. Hosted jobs and pull request events cannot be boosted.
+### Priority and worker choices
+
+Queue groups waiting and running pool jobs by profile (GitHub account), repository, branch and job. A branch is shown
+as its pull request when GitHub links one. Each waiting row has two controls:
+
+- **Prioritize** puts its jobs ahead of the rest. The most specific choice wins: job, then PR, repository and profile.
+  Within one level, repository priority and fair sharing decide as before. A job's priority ends after one hour. The
+  others stay until undone, so later jobs inherit them.
+- **Worker** picks a worker for its jobs. **Prefer** uses it first and falls back to another when it has no room. **Only**
+  waits for it, even while others are free. The most specific choice wins here too. Labels, allow-lists, slots and
+  headroom still apply. Removing a worker also removes the choices that name it.
+
+Running jobs keep their slots and their worker. A choice never interrupts them. **Saved choices** lists every profile,
+repository and branch choice, also when nothing is queued, so it can be undone. Hosted jobs and pull request events
+are not dispatched to the pool, so choices do not affect them. The CLI equivalents are `cipool prioritize` and `cipool place`.
+
+**Typical time** compares the median run time on GitHub-hosted Linux and on the pool over the last 90 days, from the same
+data as `cipool compare`. A group compares only its jobs timed on both sides. The worker list shows the job's median
+on each worker that has run it.
+
+### Exact job targeting
+
+GitHub gives a runner to any queued job in the repository whose labels it matches. With the standard contract every pooled
+job asks for the same labels. Priority and worker choices then decide which repository gets the next runner and where it
+starts, but another matching job of that repository may take it. Queue marks such a repository **Best effort**.
+
+To reserve each runner for its job, give every pooled job its own label:
+
+```yaml
+runs-on: ${{ fromJSON((contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && format('["{0}","cipool-job-{1}-test-{2}"]', join(fromJSON(vars.CI_RUNNER), '","'), github.run_id, strategy.job-index)) || '"ubuntu-latest"') }}
+```
+
+Replace `test` with the job's ID, or run `cipool workflow patch FILE --exact`, which fills it in and also upgrades lines
+that use the standard contract. The label names the run, the job and the matrix copy. Queue shows **Exact** when every waiting pool
+job of a repository has one.
+
+- **Update CIPool first.** An older controller does not know the label and leaves these jobs waiting. Before rolling back
+  to one, restore the standard contract.
+- Change every pooled job in the repository. A job without its own label can still take a runner reserved for another;
+  CIPool then starts a new runner for that job.
+- A reserved runner whose job was cancelled is removed after `idle_timeout_s` unless another waiting job fits it.
+- Hosted routing does not change: without a pool value in `CI_RUNNER`, the job uses the hosted fallback.
 
 The default admission budget is 1 CPU and 1 GiB per runner, with 0.25 CPU and 512 MiB kept available on
 the host. Adjust the `[placement]` settings for your workflows. Enabled placement applies the same CPU
@@ -760,7 +798,7 @@ variable to check the hosted fallback on a fresh run.
 - The base Kubernetes manifests have no Tailscale sidecar, so the pod only reaches workers its cluster network can
   route to. The opt-in [Tailscale sidecar component](KUBERNETES.md#tailscale-sidecar) adds one; it has been
   rendered and tested but not yet run on a real cluster.
-- GitHub gives an available runner a matching job. cipool prioritizes runner provisioning for a repo, so another matching job in that repo can take the runner.
+- GitHub gives an available runner a matching job. cipool prioritizes runner provisioning, so another matching job in that repo can take the runner unless its jobs use [their own labels](#exact-job-targeting).
 - Stopping the controller drains for up to `stop_grace_s` seconds ([stopping](DOCKER.md#stopping)). A GitHub or
   Docker request already sent when the stop began can still complete afterwards, including a `CI_RUNNER` write.
 
