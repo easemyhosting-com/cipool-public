@@ -7,10 +7,10 @@ from .machines import Executor, executor_for, validate_runner_config
 CONTRACT = "${{ fromJSON((contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '%s') }}"
 
 # The same contract plus a label only this job asks for, so CIPool can start a runner that no other job can take. It names
-# the run, the job and the matrix copy. github.job is not available in runs-on, so the job ID is written out.
+# the run, its attempt, the job and the matrix copy. github.job is not available in runs-on, so the job ID is written out.
 EXACT_CONTRACT = ("${{ fromJSON((contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name) && "
-                  "startsWith(vars.CI_RUNNER, '[') && format('[\"{0}\",\"cipool-job-{1}-%s-{2}\"]', "
-                  "join(fromJSON(vars.CI_RUNNER), '\",\"'), github.run_id, strategy.job-index)) || '%s') }}")
+                  "startsWith(vars.CI_RUNNER, '[') && format('[\"{0}\",\"cipool-job-{1}-{2}-%s-{3}\"]', "
+                  "join(fromJSON(vars.CI_RUNNER), '\",\"'), github.run_id, github.run_attempt, strategy.job-index)) || '%s') }}")
 
 
 # --- maintenance ---------------------------------------------------------------
@@ -66,7 +66,11 @@ RUNS_ON = re.compile(r"^(\s*runs-on:\s*)(.*?)\s*$")
 
 KEY = re.compile(r"""^( *)(["']?)([^\s"':#-][^"':#]*?)\2 *:(?:\s|$)""")
 JOB_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,99}")  # longer ones would not fit queue_rules.EXACT_LABEL
-STANDARD = re.compile(re.escape(CONTRACT).replace("%s", '"(ubuntu-[a-z0-9.]+)"'))
+# The standard contract, also with the event test written as two comparisons, as the onboarding skill does.
+STANDARD = re.compile(re.escape(CONTRACT).replace("%s", '"(ubuntu-[a-z0-9.]+)"').replace(
+    re.escape("contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name)"),
+    "(?:" + re.escape("contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name)") + "|"
+    + re.escape("(github.event_name == 'push' || github.event_name == 'workflow_dispatch')") + ")"))
 
 
 def classify(line):

@@ -11,7 +11,7 @@ jobs:
   test:
     runs-on: ${{ fromJSON((contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '"ubuntu-latest"') }}
     # To reserve each runner for its own job (CIPool must support per-job labels first), use this line instead:
-    # runs-on: ${{ fromJSON((contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && format('["{0}","cipool-job-{1}-test-{2}"]', join(fromJSON(vars.CI_RUNNER), '","'), github.run_id, strategy.job-index)) || '"ubuntu-latest"') }}
+    # runs-on: ${{ fromJSON((contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && format('["{0}","cipool-job-{1}-{2}-test-{3}"]', join(fromJSON(vars.CI_RUNNER), '","'), github.run_id, github.run_attempt, strategy.job-index)) || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v4
       - run: echo "replace with your build and test steps"

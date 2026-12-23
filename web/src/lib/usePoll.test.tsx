@@ -61,6 +61,15 @@ describe("usePoll", () => {
     expect(result.current.error).toBeNull();
   });
 
+  it("ignores an older request that answers after a newer one", async () => {
+    const answers: ((value: string) => void)[] = [];
+    const { result } = renderHook(() => usePoll(() => new Promise<string>((resolve) => answers.push(resolve)), 60000));
+    act(() => { void result.current.refresh(); });
+    await act(async () => answers[1]!("new"));
+    await act(async () => answers[0]!("old"));
+    expect(result.current.data).toBe("new");
+  });
+
   it("stops polling after unmount", async () => {
     vi.useFakeTimers();
     const load = vi.fn(async () => 1);

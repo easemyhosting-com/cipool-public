@@ -1055,19 +1055,21 @@ class Engine:
             else:
                 self._refuse_untagged(machine)
             columns, values = ("machine", "machine_mode"), (machine, "" if mode == "any" else mode)
-        # The worker is checked again in the write: one removed since then would leave its jobs waiting for it forever.
+        # The worker is checked again in the write: one removed or untagged since then would leave its jobs waiting for it.
         chosen = machine or None
+        guard, guard_args = worker_tag_guard(self.worker_tags)
         saved, *_ = self.db.atomic([
             (f"""INSERT INTO queue_rules(scope,target,branch,updated_at,{",".join(columns)})
                  SELECT ?,?,?,?,{",".join("?" * len(columns))}
-                 WHERE ? IS NULL OR EXISTS(SELECT 1 FROM machines WHERE name=?) ON CONFLICT(scope,target,branch) DO UPDATE SET
+                 WHERE ? IS NULL OR EXISTS(SELECT 1 FROM machines WHERE name=?{guard}) ON CONFLICT(scope,target,branch) DO UPDATE SET
                  updated_at=excluded.updated_at,{",".join(f"{c}=excluded.{c}" for c in columns)}""",
-             (scope, str(target), branch, self.now(), *values, chosen, chosen)),
+             (scope, str(target), branch, self.now(), *values, chosen, chosen, *guard_args)),
             ("DELETE FROM queue_rules WHERE prioritized=0 AND machine=''", ()),
             ("""DELETE FROM queue_rules WHERE scope='job'
                 AND target NOT IN (SELECT CAST(id AS TEXT) FROM jobs WHERE status='queued')""", ()),
         ])
         if not saved:
+            self._refuse_untagged(machine)
             raise ValueError("Choose a registered worker.")
 
     def _place(self, machines, job):

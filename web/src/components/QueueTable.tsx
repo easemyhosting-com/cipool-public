@@ -173,20 +173,18 @@ function WaitingRow({ p, level, rule, title, name, times, speed, oldest, own, in
 }
 
 function WaitingGroup({ p, group, boost, placement }: {
-  p: WaitingProps; group: QueueGroup; boost: RuleScope | ""; placement: Placement | null;
+  p: WaitingProps & { bestEffort: Set<string> }; group: QueueGroup; boost: RuleScope | ""; placement: Placement | null;
 }) {
   const open = p.isOpen(group);
   const saved = findRule(p.state.queue_rules, group.rule);
   const ownPlacement = saved?.machine && saved.machine_mode ? { machine: saved.machine, mode: saved.machine_mode, scope: saved.scope } : null;
   const nextBoost = saved?.prioritized ? group.rule!.scope : boost;
   const title = group.rule?.scope === "repo" ? String(group.rule.target) : group.level === 2 ? `${group.jobs[0]!.repo} ${group.name}` : group.name;
-  // Every waiting job counts, also those a search hides.
-  const exact = queuedPoolJobs(p.state).every((j) => j.exact || j.repo !== group.jobs[0]!.repo);
   return (
     <>
       <WaitingRow p={p} level={group.level} rule={group.rule} title={title} action={title}
         name={<GroupName group={group} open={open} onToggle={() => p.onToggle(group)}
-          extra={group.level === 1 ? <> · {exact ? "Exact" : "Best effort"}</> : null} />}
+          extra={group.level === 1 ? <> · {p.bestEffort.has(group.jobs[0]!.repo) ? "Best effort" : "Exact"}</> : null} />}
         speed={<Speed jobs={group.jobs} times={p.times} />}
         oldest={Math.min(...group.jobs.map((j) => j.created_at))}
         own={{ prioritized: Boolean(saved?.prioritized), placement: ownPlacement }}
@@ -219,10 +217,12 @@ function WaitingJob({ p, job, parent }: { p: WaitingProps; job: Job; parent: Pla
   );
 }
 
-export function WaitingTable(p: WaitingProps & { jobs: Job[] }) {
+export function WaitingTable({ jobs, ...props }: WaitingProps & { jobs: Job[] }) {
+  // Every waiting job counts, also those a search hides.
+  const p = { ...props, bestEffort: new Set(queuedPoolJobs(props.state).filter((j) => !j.exact).map((j) => j.repo)) };
   return (
     <Table label="Jobs waiting for the pool" className={WAITING} columns={["Profile, repository, PR, job", "Typical time", "Waiting", "Worker", "Priority"]}>
-      {groupJobs(p.jobs).map((g) => <WaitingGroup key={g.key} p={p} group={g} boost="" placement={null} />)}
+      {groupJobs(jobs).map((g) => <WaitingGroup key={g.key} p={p} group={g} boost="" placement={null} />)}
     </Table>
   );
 }

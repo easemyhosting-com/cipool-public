@@ -31,7 +31,9 @@ export function WorkerChoice({ id, title, own, inherited, state, times, disabled
 
   function pickMode(next: Mode) {
     setDraft(next === "any" || own ? null : next);
-    if (own) onChoose(next === "any" ? { mode: "any" } : { mode: next, machine: own.machine });
+    // Undoing is always sent: another tab or the CLI may have saved a choice this page does not show yet.
+    if (next === "any") onChoose({ mode: "any" });
+    else if (own) onChoose({ mode: next, machine: own.machine });
   }
 
   return (

@@ -6,7 +6,7 @@ inherit them. They only change the order and placement of new runners. Running j
 admission, allow-lists, labels, slots and headroom still apply.
 
 GitHub assigns a queued job to any runner of the repository whose labels include the job's. A job that asks for its own
-label (`cipool-job-<run ID>-<job>`, see maint.EXACT_CONTRACT) can only be taken by the runner started for it.
+label (`cipool-job-<run ID>-<attempt>-<job>-<matrix index>`, see maint.EXACT_CONTRACT) can only be taken by the runner started for it.
 """
 import re
 
