@@ -136,9 +136,24 @@ class QueueRules(unittest.TestCase):
 
     def test_a_worker_removed_during_the_change_is_not_chosen(self):
         self.db.x("UPDATE machines SET enabled=0 WHERE name='small'")
-        with mock.patch.object(self.e, "_refuse_untagged", self.e.remove_worker):
+        with mock.patch.object(self.e, "_refuse_untagged", autospec=True) as check:
+            check.side_effect = lambda name: self.e.remove_worker(name) if check.call_count == 1 else None
             with self.assertRaisesRegex(ValueError, "registered worker"):
                 self.rule("repo", "alice/app", mode="only", machine="small")
+        self.assertEqual(self.db.q("SELECT * FROM queue_rules"), [])
+
+    def test_a_worker_untagged_during_the_change_is_not_chosen(self):
+        self.e.worker_tags = ("tag:ci",)
+        self.db.x("UPDATE machines SET kind='ssh', node_id='n1', tags='[\"tag:ci\"]' WHERE name='small'")
+        real, calls = self.e._refuse_untagged, []
+
+        def check(name):
+            real(name)
+            if not calls:
+                self.db.x("UPDATE machines SET tags='[]' WHERE name=?", (name,))
+            calls.append(name)
+        with mock.patch.object(self.e, "_refuse_untagged", check), self.assertRaisesRegex(ValueError, "Tag small"):
+            self.rule("repo", "alice/app", mode="only", machine="small")
         self.assertEqual(self.db.q("SELECT * FROM queue_rules"), [])
 
     def test_a_pruned_worker_drops_its_choices(self):
@@ -279,16 +294,17 @@ jobs:
         """What GitHub's format, join and fromJSON make of the pool branch of the expression."""
         template = re.search(r"format\('(.*?)', join", line).group(1)
         joined = '","'.join(json.loads(ci_runner))
-        return json.loads(template.replace("{0}", joined).replace("{1}", str(run_id)).replace("{2}", str(index)))
+        return json.loads(template.replace("{0}", joined).replace("{1}", str(run_id)).replace("{2}", "3")
+                          .replace("{3}", str(index)))
 
     def test_patch_names_each_job_and_the_controller_accepts_the_label(self):
         text, changed = maint.patch(self.WORKFLOW, exact=True)
         self.assertEqual(changed, [7, 13])
         lines = text.splitlines()
         labels = self.evaluate(lines[6], '["self-hosted","fleet"]', 77, 1)
-        self.assertEqual(labels, ["self-hosted", "fleet", "cipool-job-77-unit_tests-1"])
-        self.assertEqual(queue_rules.exact_label(labels, 77), "cipool-job-77-unit_tests-1")
-        self.assertIn("cipool-job-{1}-lint-{2}", lines[12])
+        self.assertEqual(labels, ["self-hosted", "fleet", "cipool-job-77-3-unit_tests-1"])
+        self.assertEqual(queue_rules.exact_label(labels, 77), "cipool-job-77-3-unit_tests-1")
+        self.assertIn("cipool-job-{1}-{2}-lint-{3}", lines[12])
         self.assertIn("""|| '"ubuntu-24.04"')""", lines[12])
         self.assertEqual([r["kind"] for r in maint.lint(text)], ["routed", "other", "routed"])
         self.assertEqual(maint.patch(text, exact=True)[1], [], "idempotent")
@@ -300,7 +316,7 @@ jobs:
                 patched, changed = maint.patch(text, exact=True)
                 self.assertEqual(changed, [3, 7] if job else [3])
                 if job:
-                    self.assertIn("cipool-job-{1}-test-{2}", patched.splitlines()[6])
+                    self.assertIn("cipool-job-{1}-{2}-test-{3}", patched.splitlines()[6])
 
     def test_every_patched_job_id_gets_a_label_the_controller_accepts(self):
         for length, patched in ((100, True), (101, False)):
@@ -314,6 +330,11 @@ jobs:
         standard, _ = maint.patch(self.WORKFLOW)
         self.assertNotIn("cipool-job", standard)
         self.assertEqual(maint.patch(standard, exact=True)[0], maint.patch(self.WORKFLOW, exact=True)[0])
+        with open(os.path.join(os.path.dirname(__file__), "..", "skills", "cipool-onboard-repo", "SKILL.md")) as guide:
+            line = next(x for x in guide if x.startswith("runs-on:"))
+        text, changed = maint.patch("jobs:\n  test:\n    " + line, exact=True)
+        self.assertEqual(changed, [3])
+        self.assertIn("""|| '"ubuntu-24.04"')""", text)
 
 
 class WorkerTimes(unittest.TestCase):
