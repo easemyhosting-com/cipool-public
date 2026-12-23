@@ -54,7 +54,7 @@ function Table({ label, className, columns, children }: { label: string; classNa
 }
 
 function GroupName({ group, open, onToggle, extra }: { group: QueueGroup; open: boolean; onToggle: () => void; extra?: ReactNode }) {
-  const pr = group.level === 2 ? pullRequestUrl(group.jobs.find((j) => j.pr_number) ?? group.jobs[0]!) : null;
+  const pr = pullRequestUrl({ repo: group.jobs[0]!.repo, pr_number: group.pr });
   return (
     <span role="rowheader" className={`${NAME} ${INDENT[group.level]} flex items-center gap-3`}>
       <button type="button" aria-expanded={open} onClick={onToggle} className="flex min-w-0 items-center gap-2 text-left">
