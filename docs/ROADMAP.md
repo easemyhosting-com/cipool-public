@@ -1,6 +1,6 @@
 # CIPool roadmap
 
-Public source baseline `04e88b1`, checked 2026-12-23. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2026-12-22) and [Next work](#next-work-in-priority-order) first.
+Public source baseline `04e88b1`, checked 2026-12-23. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2026-12-23) and [Next work](#next-work-in-priority-order) first.
 
 **Commit IDs.** On 2026-12-15 `main`'s history was rewritten to remove personal addresses from commit metadata; file contents are unchanged. IDs cited here that were on `main` have been updated to the rewritten commits. IDs from review rounds on feature branches (for example `11e1a59`, `752216c`, `29b4be0`) were never on `main`; they no longer resolve and are kept only as labels for those rounds.
 
@@ -53,16 +53,17 @@ This plan is for one trusted operator running CIPool on their own authorized pri
 
 Start and verify in dry run. Dry mode makes no routing writes or runner launches. Keep workers and repositories explicitly admitted, trusted private workflows only, hosted fallback and drain. Bind the dashboard to loopback and require authentication for remote access. Live use requires explicit owner approval and the verified digest-pinned non-root runner image with JIT on stdin. Keep the self-hosted controller independently operable and distinguish simulated, source-checked and real-service evidence. [Contributor instructions](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b/AGENTS.md)
 
-## Current state (2026-12-22)
+## Current state (2026-12-23)
 
 One operator runs CIPool **live** with four connected accounts, two of which each route one private repository. Three
-workers are enabled with one slot each: two Kubernetes namespace workers (single-node K3s clusters, arm64, 2 vCPU each,
-`kubernetes-namespace` profile) and one rootless Docker worker. Each queued pool job gets one JIT runner
+workers are enabled with one slot each: one Kubernetes namespace worker (single-node K3s cluster, arm64, 2 vCPU,
+`kubernetes-namespace` profile) and two rootless Docker workers (arm64 and amd64). A second Kubernetes worker, on the
+controller's own node, is registered and switched off by the operator to limit that node's load. Each queued pool job gets one JIT runner
 pod or container, deleted when the job ends. Routing is pool-first through the account reserve; GitHub-hosted runners are the
 fallback when no worker is online. Merged and deployed by 2026-12-15: #41 (`pool_without_worker`), #43 (runner image
 package), #44 (Kubernetes readiness profile, several workers), #45 (egress gate), #46 (several repositories, fair slot
 sharing, onboarding skill), #47 (live retry after a restart refused for unknown checks), #48 (`cipool compare`, usage
-ledger fix), #50 (runner 2.339.0). Since then an amd64 rootless Docker worker was added with one slot
+ledger fix), #50 (runner 2.339.0). Since then an amd64 rootless Docker worker was added with two slots, now one
 ([details](#first-amd64-worker-2026-12-23)).
 
 | Evidence | Level |
@@ -119,7 +120,8 @@ slots, in the same rollout as `04e88b1`. All of this was observed on real servic
   and a test shard) started while they were still small, then grew. Their in-memory workspaces reached about 4 GiB, the
   host swapped, and it stopped answering SSH and the controller. The jobs were cancelled, and the host was restarted.
   The controller stayed live and kept its other workers.
-- **One slot works so far.** After the restart the worker rejoined live mode with one slot and the default reserve, and a
+- **One slot works so far.** After the restart the worker rejoined live mode with one slot and the deployment's 1 GiB
+  reserve, and a
   lint and typecheck job (under 6 minutes) and a test shard with its own Postgres (under 15 minutes) both passed. A
   dependency scan had also run to the end earlier. Next.js builds and browser jobs on amd64 are still unverified. The
   pooled workflows contain no fixed CPU architecture.
@@ -296,7 +298,7 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    services use, would not fit. Today it compares those limits with the host's total memory less the reserve, and
    separately checks the memory available now, so a job that grows later can take memory other services already use.
    Also consider disk-backed workspaces for Docker workers, which Kubernetes workers already have. A macOS worker stays registered with no slots.
-8. **Docker workers in live mode.** A rootless Docker worker ran a real job on 2026-12-21 ([current state](#current-state-2026-12-22)). The full readiness check pulls the exact digest on the verified rootless daemon. Still open for release gate 1: refusal of a replaced or wrong daemon and a context change on a real worker (simulated coverage only), and the [onboarding follow-up](#worker-onboarding-follow-up-2026-12-21).
+8. **Docker workers in live mode.** A rootless Docker worker ran a real job on 2026-12-21 ([current state](#current-state-2026-12-23)). The full readiness check pulls the exact digest on the verified rootless daemon. Still open for release gate 1: refusal of a replaced or wrong daemon and a context change on a real worker (simulated coverage only), and the [onboarding follow-up](#worker-onboarding-follow-up-2026-12-21).
 9. **Per-job resource classes.** Every pool runner gets the same 3 GiB / 1–1.5 CPU, so a repository's heaviest job
    (for example a Next.js build with its TypeScript pass, Postgres and Playwright in one job) can be killed by the pod
    or host memory limit. Let a repository or job label request a larger class, and place it only on workers that
