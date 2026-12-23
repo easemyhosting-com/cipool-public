@@ -1,0 +1,154 @@
+# Outbound workers
+
+Use a computer as a worker when the controller cannot connect to it: no SSH, no Tailscale, no open port. The worker makes
+outbound HTTPS calls to the controller and runs one job at a time in a container. It suits a laptop you lend to the pool
+for a few hours.
+
+SSH and Kubernetes workers are unchanged. The feature is off until you set `url`.
+
+**Status:** built and tested with a stand-in controller and stand-in jobs in local Docker. It has not run a real GitHub job,
+and [live mode](REFERENCE.md#live-mode-and-startup) refuses this worker type until it has its own readiness checks. The worker
+image is not published yet, so you build it yourself.
+
+## Before you lend a computer
+
+- **You need the permission of whoever owns or manages it.** A job runs your repository's code on that computer and network. An
+  employer's laptop usually has rules about this.
+- **Whoever controls that computer can see everything the job sees:** the repository's code, and any secret the job uses. The
+  containers protect the computer from the job, not the job from the computer. On a friend's laptop, choose only repositories you
+  would let that friend read, whose jobs use no important secrets.
+- **Run trusted workflows only,** as with every worker.
+
+## Set up the controller
+
+1. Add this to `config.toml` and restart the controller:
+
+    ```toml
+    [outbound_workers]
+    url = "https://cipool.example.com"   # the address workers use; https only
+    port = 8789                          # loopback port of the worker API
+    session_hours = 8                    # 1-24; each start needs a new code
+    ```
+
+2. Send `/worker/v1/` on that address to port 8789, **past** your sign-in proxy. These calls carry the worker's signature, not a
+   browser login. Send everything else to the sign-in proxy as before. For example, in nginx, in front of the sign-in proxy:
+
+    ```nginx
+    location /worker/v1/ {
+      proxy_pass http://127.0.0.1:8789;
+      proxy_read_timeout 60s;            # the worker waits up to 25 seconds for a job
+      client_max_body_size 8k;
+      limit_req zone=worker burst=20;    # limit_req_zone $binary_remote_addr zone=worker:1m rate=5r/s;
+    }
+    ```
+
+   Never send any other path to port 8789, and never let `/api/` or `/workers/` skip the sign-in.
+
+The controller creates its own key in `outbound-workers.key` beside its database. Back it up with the database. If it is lost,
+every outbound worker must be connected again.
+
+## Set up the worker
+
+The computer needs Docker Engine 28 or later, and Docker Compose. With Docker Desktop, first remove every folder under
+**Settings > Resources > File sharing**.
+
+1. Build the worker image from a checkout, on the runner image your controller uses (`[runner] image`):
+
+    ```sh
+    docker build -f worker/Dockerfile --build-arg RUNNER_IMAGE=ghcr.io/OWNER/REPOSITORY-runner@sha256:DIGEST -t cipool-worker:local .
+    ```
+
+2. Copy `worker/compose.yaml` and `worker/cipool-worker` into a folder, and create `.env` beside them:
+
+    ```sh
+    CIPOOL_URL=https://cipool.example.com
+    CIPOOL_WORKER_IMAGE=cipool-worker:local
+    ```
+
+    Optional settings: `CIPOOL_CPUS` (2), `CIPOOL_MEMORY` (4g), `CIPOOL_SCRATCH` (2g for each writable folder, counted in the
+    memory), and `CIPOOL_ALLOW` for [more hosts](#what-a-job-can-reach).
+
+## Connect it the first time
+
+1. On the dashboard's **Workers** page, choose to connect a computer without SSH. Name it and pick its repositories. You get a link
+   that works once, for 10 minutes.
+2. On the computer, run `./cipool-worker` and paste the link.
+3. The worker shows a page address and four words. Open the page and sign in. **Approve only if it shows the same four words.**
+4. The page shows a code. Type it into the worker within 5 minutes. After 5 wrong tries the request is cancelled.
+5. The worker is registered but disabled. Enable it on the **Workers** page.
+
+Without the dashboard, use `cipool outbound invite NAME --repo OWNER/REPO`, `pending`, `approve REQUEST` and `revoke NAME`.
+
+## Every later start
+
+Run `./cipool-worker`, open the page it shows, compare the words, approve, and type the new code. The session lasts
+`session_hours`. A short network failure does not need a new code; a restart does. When the time is up, a running job finishes and
+no new one starts. Press Ctrl-C to stop at once, which ends a running job.
+
+**Revoke connection** on the Workers page makes the worker's key useless at once and stops its job.
+
+## What a job can reach
+
+| Destination | Reachable |
+| --- | --- |
+| GitHub, its package and artifact hosts, npm, PyPI and nodejs.org, on port 443 | Yes, through the worker's gateway |
+| Hosts you add in `CIPOOL_ALLOW`, such as `registry.example.com` or `.example.com` | Yes, if every address is public |
+| Any other site, plain HTTP, SSH, DNS for public names | No |
+| The computer itself, its network, other containers, the controller | No |
+| The Docker socket, any folder of the computer, the worker's key | No |
+
+Tools that ignore the `HTTPS_PROXY` setting cannot connect at all. There is no `docker build`, `services:` or `container:`, as on
+every CIPool worker.
+
+The agent and gateway containers can use the network normally. Only the runner container, where jobs run, is closed in. Each job gets
+a fresh container life: its root is read-only and its writable folders are in memory and start empty.
+
+**The limit of a container.** A flaw in Docker or the Linux kernel could let a job into Docker's virtual machine, which sees any folder
+shared with it. That is why file sharing must be off.
+
+## What the worker sends
+
+| Message | Contents |
+| --- | --- |
+| Start | Public keys, processor type, worker version, runner image digest |
+| Ask for work | Session ID, busy or free |
+| Job received | Session and lease ID |
+| Job ended | Session and lease ID, and the job's [CPU and memory line](DOCKER.md#measured-use) |
+
+The controller refuses a message with any other field. The worker never sends the computer's name, users, files, processes, local
+addresses or job logs. The controller and any proxy in front of it see its public IP address.
+
+The controller can answer only: start this one runner, stop it, or the session has ended. No message carries a command, image, path
+or setting.
+
+## How the connection is protected
+
+| Check | Stops |
+| --- | --- |
+| Only the signed-in owner can create a link. It works once, for 10 minutes | Strangers asking to join |
+| The link carries the controller's public key. Its secret is proven, not sent | A false controller, or a stolen address |
+| Four words worked out from the keys each side sees | Someone replacing a key on the way |
+| A code shown only after sign-in and typed at the computer | Approving somebody else's device by mistake |
+| Every request is signed by the worker and every reply by the controller, tied to that request | Changed, forged or repeated messages. There is no token to steal |
+| Session keys are made at each start and kept in memory | A copy of the stored key joining an open session |
+| A new approval and code at each start | A copy of the stored key being enough |
+| The runner configuration is encrypted for that session and sent once | A proxy that ends TLS, such as a CDN, reading it |
+
+Requests that do not verify all get the same "not found" answer. The controller raises an alert when a second copy asks to connect while
+one is connected (`outbound-second-start`) and when codes run out (`outbound-code`). If you did not start the second copy, decline it
+and revoke the worker.
+
+A proxy that ends TLS for your **dashboard** can act as you there, so it is trusted in any setup. The worker's key is a file in a Docker
+volume: someone who controls the computer can use it during a session you approved.
+
+## When the connection drops
+
+- After 90 seconds of silence the worker is offline and gets no new job.
+- A worker that cannot reach the controller for 10 minutes, sleep included, ends its job itself.
+- After 15 minutes the controller treats the job as over and frees the slot.
+- A job that was sent but not confirmed is never sent again; GitHub's job stays queued for another runner.
+
+## Check it yourself
+
+`python3 worker/test/smoke.py RUNNER_IMAGE` runs the shipped containers with a stand-in controller over TLS. A stand-in job tries to reach
+the computer, the network, the internet, a second job and files from the job before it. It takes about 25 seconds.

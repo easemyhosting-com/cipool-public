@@ -379,6 +379,21 @@ process and workspace memory. Samples are kept as long as the job history. A new
 **Done when:** a month of real pool jobs has recorded peaks, one small job runs on a worker that could not fit a
 standard runner, and no job is OOM-killed because of its class.
 
+### Outbound workers (HW-08)
+
+Built 2026-12-23, off by default: [outbound workers](OUTBOUND_WORKERS.md). Unit tests cover the protocol, leases, expiry, replay, revocation and
+dispatch with a fake GitHub. A container test runs the shipped containers with a stand-in controller over TLS and a stand-in job that tries to
+get out. Checked on Docker Engine 29.2 in a Colima VM on arm64.
+
+**Next, in order**
+
+1. An independent security review of the worker API and the job hand-over before any controller exposes it.
+2. A real job from a private test repository, in dry-run-safe conditions agreed with the owner. Find out which tools ignore the proxy.
+3. Readiness checks for this worker type, so live mode can accept it: image digest, session, and the network probes run from the worker.
+4. Publish the worker image with provenance, so a computer needs no checkout.
+5. Check Docker Desktop on macOS and Windows, and an amd64 computer.
+6. Consider a passkey for the approval step, so an open browser session is not enough.
+
 ### Queue reporting during offboarding
 
 The current snapshot separates unfinished records outside the collector's scope into

@@ -95,8 +95,8 @@ Check [provider eligibility and costs](RELEASING.md#choosing-low-cost-capacity) 
 **Epics:** F18, F02
 
 ### J-05 · Add a laptop or home machine (Worker maintainer)
-Bootstrap it as an *opportunistic* worker with few slots. Set its schedule: nights, only when idle, on AC power, below a temperature. When it sleeps, it is skipped. A machine behind NAT with no tailnet enrolls through an outbound agent (later).
-**Today:** *Partial.* The opportunistic class and online state work. Schedules and the agent are planned.
+Bootstrap it as an *opportunistic* worker with few slots. Set its schedule: nights, only when idle, on AC power, below a temperature. When it sleeps, it is skipped. A machine the controller cannot reach connects as an [outbound worker](OUTBOUND_WORKERS.md).
+**Today:** *Partial.* The opportunistic class and online state work. The outbound worker is built and tested with stand-in jobs, and live mode refuses it for now. Schedules are planned.
 **Complete when:** a worker outside its window takes no new jobs and finishes the one it is running.
 **Epics:** F18, F21
 

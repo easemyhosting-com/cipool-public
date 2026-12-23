@@ -284,6 +284,27 @@ node's pod log files. Never run with a real job.
   pattern before use; the repository label is sanitised to a label value. Config fields are validated strictly at
   start, and the stored settings are validated again before every use.
 
+### Outbound workers (opt-in)
+
+Added 2026-12-23 with the feature, by its author; not yet reviewed independently. Design and user guide:
+[outbound workers](../OUTBOUND_WORKERS.md). Code: `cipool/workerlink.py`, `cipool/outbound.py`, `worker/`.
+
+- **New public surface.** `/worker/v1/` must skip the sign-in proxy. It runs on its own loopback listener with no dashboard route, at most
+  32 connections, 8 KiB bodies and a 15-second read limit. Messages that do not verify get one identical answer. Rate limits by address
+  belong in the proxy in front, because the controller sees only the proxy's address.
+- **Identity.** Ed25519 signatures on every request and reply, over the operation, a time (60 seconds either way), a nonce accepted once and
+  a hash of the body. Messages from before the controller started are refused, because the record of nonces is in memory. A session uses
+  keys that exist only in the agent's memory.
+- **Approval.** Joining needs an unexpired one-time link, the owner's approval behind the sign-in, and a code of 8 characters from 27 (about
+  38 bits), 5 minutes and 5 tries. The code is stored as a salted hash. The link's secret is stored until it is used or expires.
+- **Runner configuration.** Encrypted to the session key (X25519, HKDF, ChaCha20-Poly1305), bound to the session and lease, held in memory and
+  sent once.
+- **Isolation of the computer.** Jobs run non-root, without capabilities, on an internal Docker network with no host address. The gateway checks
+  names against a list and refuses a name unless every address is public, then connects to the address it checked.
+- **Residual risk.** The computer's owner can read a job's code and secrets and can falsify its results. A container escape reaches Docker's
+  virtual machine. Allowed hosts, GitHub included, can receive data from a job. A compromised controller can send any job, within the
+  same limits. A TLS-ending proxy in front of the dashboard can act as the owner.
+
 ### Runner hardening (opt-in)
 
 Added 2026-12-01 for the review's two remaining valid-hardening items. Both are off by default; with them off,

@@ -19,6 +19,7 @@ Every guide starts with a **Verified on** note that says how far that path has b
 | [Tailscale setup](tailscale.md) | Reaching workers over a tailnet | Real services, dry run (Compose sidecar); Kubernetes sidecar rendered only |
 | [GitHub App and billing](github-app-and-billing.md) | Connecting personal accounts and organizations | Real services, dry run (personal); simulated (organizations) |
 | [Add a Linux worker](linux-worker.md) | Lending a Linux machine to the pool | Real services, dry run (default mode); live jobs on real hosts (rootless); bootstrap run on one |
+| [Outbound worker without SSH](../OUTBOUND_WORKERS.md) | Lending a computer the controller cannot reach | Stand-in jobs in local Docker |
 | [Add a macOS worker](macos-worker.md) | Lending a Mac to the pool | Checked against code |
 | [Kubernetes namespace as a worker](kubernetes-namespace-worker.md) | Running jobs as pods in a cluster | Throwaway local cluster; never a real job |
 | [Going live](going-live.md) | The owner-approved canary | Never run |

@@ -71,6 +71,16 @@ flowchart LR
   gate -. "Local or strict SSH worker connection" .-> login
   login -. "Opt-in egress check" .-> probe
   probe -. "TCP and TLS on the runner network" .-> fw
+  subgraph lent [Computer without SSH, optional]
+    agent[Agent<br/>holds the worker key]
+    ojob[One-job runner container<br/>no route except the gateway]
+    ogate{{Gateway<br/>allowed public hosts, port 443}}
+  end
+  agent -- "signed HTTPS: ask for work, report the end" --> wapi[Worker API<br/>own loopback port, behind your HTTPS proxy]
+  wapi --> loops
+  agent -- "one job per container life" --> ojob
+  ojob --> ogate
+  ogate -- "outbound HTTPS" --> actions
   loops -- "kubectl run --stdin, get, delete<br/>(namespace credential)" --> kapi
   kapi --> pod
   pod -- "outbound HTTPS (direct when no policy)" --> actions
@@ -136,6 +146,10 @@ flowchart LR
     read_only_root`), and an operator-created Docker network (`[runner] network`) that host firewall rules can
     limit ([runner hardening](DOCKER.md#runner-hardening)). CIPool creates neither the network nor the rules;
     without them, runners connect out directly.
+- **Outbound workers** (opt-in, tested with stand-in jobs only, refused in live mode). A computer the controller cannot reach
+  runs three containers: an agent that holds its key and calls the controller, a gateway that lets jobs reach only
+  allowed public hosts, and a runner that gets one job per container life. None has the Docker socket. The controller serves the
+  worker API on its own loopback port, separate from the dashboard ([details](OUTBOUND_WORKERS.md)).
 - **Kubernetes workers** (verified with private ARM64 canary jobs on two K3s clusters). A namespace declared in
   `[kubernetes_workers.<name>]` is one worker: one pod per job, started with `kubectl` and a namespace-scoped
   credential. See [Worker backends](#worker-backends). The opt-in `components/egress` NetworkPolicy limits runner
@@ -253,6 +267,7 @@ backend from the machine's kind and refuses a kind it does not know.
 |---|---|---|---|
 | `local` | The controller host | `LocalExecutor` | `docker run -i --rm` |
 | `ssh`, `static-ssh`, `manual` | Tailnet peer, `[ssh_hosts]`, dashboard | `SSHExecutor` | `docker run -i --rm` over SSH as `cipool` |
+| `outbound` | Connected with a one-time link | `OutboundBackend` (`cipool/outbound.py`) | A lease the worker collects over HTTPS and runs in its own container |
 | `kubernetes` | `[kubernetes_workers.<name>]` | `KubernetesBackend` (`cipool/kubernetes.py`) | `kubectl run --stdin` in the configured namespace |
 
 - **Kubernetes backend.** Each job is a pod with `restartPolicy: Never`, labels `cipool=1`, `cipool.worker` and a
@@ -295,6 +310,9 @@ sequenceDiagram
 - **Workstation CLI.** The local client forwards arguments to the CLI installed on the controller using existing
   OpenSSH or Kubernetes exec credentials. The installed CLI executes in the controller environment and uses its
   state. Access is governed by the operator's existing host or cluster permissions.
+- **Outbound workers (opt-in):** the worker API accepts only signed messages with fixed fields. Neither side can send the other a
+  command: a worker cannot change anything on the controller except its own session and lease, and the controller can only start or stop
+  one runner. Whoever controls the worker's computer can read the jobs it runs.
 - **Untrusted input:** everything from the GitHub API (labels, names, events, billing JSON), workflow code in
   enabled repositories, tailnet peer names and hosts, and browser requests to the dashboard.
 - **Enforced in code:**

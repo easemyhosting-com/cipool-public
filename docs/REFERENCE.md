@@ -440,6 +440,7 @@ credential instead of falling back to another source; `cipool auth status` shows
 | Token files | `~/.config/cipool/tokens/` (0600) |
 | systemd | `cipool.service`, `cipool-maintain.service`, `cipool-maintain.timer` |
 | Runner containers | `cipool-<machine>-<id>`, label `cipool=1` |
+| Outbound worker connections | `outbound_*` tables in the database; the controller's key is `outbound-workers.key` beside it ([guide](OUTBOUND_WORKERS.md)) |
 | CPU and memory each runner used | `runner_measurements` table in the database, one row per runner that reported ([measured use](DOCKER.md#measured-use)) |
 | Heartbeat history | `machine_heartbeats` table in the database, one row per worker per dispatch cycle |
 | Health settings | `settings` table (`cipool settings`), per-worker overrides in `machines.health_override` |
