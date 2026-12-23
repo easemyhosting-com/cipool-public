@@ -353,7 +353,7 @@ Keep the scope and runner configuration identical in the CLI and running control
 
 `cipool serve --live --confirm-live 'GO LIVE OWNER/CANARY WORKER'` requests fresh live approval at startup.
 Ordinary startup rechecks the saved approval and its scope before the service loops start. With missing
-approval, an unavailable probe or any failed required check, it starts dry, logs the report and opens a
+approval, an unavailable probe or any failed required check on a worker that was in use, it starts dry, logs the report and opens a
 `live-refused` alert that names the blocking checks, so the reason survives a container restart. When every
 blocking check is `unknown` (could not be evaluated: for example, a runner pod still holds the namespace's pod quota,
 so the probe pod cannot start, or GitHub is briefly unreachable), the service retries the saved approval every
@@ -362,15 +362,17 @@ it passes. A restart before then resumes the retry. It stops retrying, and the a
 check fails outright or the scope or runner configuration no longer matches the approval; any mode the operator
 chooses also ends it. `cipool serve --live` asks for fresh approval and is not retried.
 
-Two restart cases no longer park the controller. A listed worker that is disabled is treated like a disabled listed
+Three restart cases do not park the controller. A listed worker that is disabled is treated like a disabled listed
 repository: it is reported `not_applicable`, is not probed and starts no runner, and the approval stays valid for the
 other workers (at least one listed worker must be enabled). For an unchanged saved approval, a Kubernetes worker whose
 own tracked runner still holds its pod quota, and whose only blocking checks are therefore `unknown`, is deferred:
 live mode returns at once for the rest of the scope, a `live-deferred-workers` alert names the worker, and it gets no
 new runner. While live, the service re-probes every `live_retry_s` seconds any enabled listed worker that is not yet
 placeable, whether deferred at a restart or enabled after the approval. A worker joins placement only when its own
-checks pass, and for a Docker worker only when it reports the approved daemon. A failed check, an unknown check on
-another worker or at controller level, a Docker worker, or a fresh operator approval is never deferred. Dry run does not reap tracked runners; if runners remain, startup
+checks pass, and for a Docker worker only when it reports the approved daemon. For a worker
+that was in use, a failed check is never deferred, nor is an unknown check on a Docker worker. An unknown check at controller level and a
+fresh operator approval are never deferred either. The third case is a worker that was already waiting before the restart: it goes on
+waiting, whatever its own checks, daemon or settings show, and the workers that were in use return to live mode. Dry run does not reap tracked runners; if runners remain, startup
 also opens a `live-parked-runners` alert ([manual cleanup](guides/rollback-and-drain.md#switch-back-to-dry-run)),
 and both alerts close when live mode returns. Restarting while a Kubernetes runner pod is busy
 defers only that worker. Restart or upgrade with no Docker container running, so the Docker checks can run at once.

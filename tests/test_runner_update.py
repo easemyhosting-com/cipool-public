@@ -275,6 +275,59 @@ class RunnerUpdate(unittest.TestCase):
                 with patch.object(readiness, "report", side_effect=self.evidence(WORKER, "fail")):
                     self.assertFalse(live.startup(later)["ready"], "a worker in use that fails still stops live mode")
 
+    def two_docker_workers(self, second_enabled=True):
+        """A live scope with a second Docker worker that the owner paused, or had paused when approving."""
+        db = self.e.db
+        live.dry(db)
+        add_machine(db, "second", enabled=int(second_enabled))
+        db.x("UPDATE machines SET container_runtime='docker', ever_enabled=1")
+        self.cfg["readiness"] = {"repository": REPO, "workers": [WORKER, "second"], "egress_targets": TARGET_ARGS}
+        self.e = self.boot()
+        self.assertTrue(self.check(live.enable, self.e, live.confirmation(self.e.cfg))["ready"])
+        return self.e
+
+    def restarts_live_without_second(self, evidence=None):
+        for _ in range(2):
+            later = self.boot()
+            with patch.object(readiness, "report", side_effect=evidence or self.evidence(None, "pass")):
+                decision = live.startup(later)
+            self.assertTrue(decision["ready"], [c for c in decision["checks"] if c["status"] != "pass"])
+            self.assertEqual((later.db.is_live(), live.placeable(later.db, WORKER), live.placeable(later.db, "second")),
+                             (True, True, False))
+            self.assertIn("live-deferred-workers", self.alerts(later))
+
+    def test_a_docker_worker_without_an_approved_daemon_does_not_stop_the_others_at_a_restart(self):
+        e = self.two_docker_workers(second_enabled=False)
+        e.db.x("UPDATE machines SET enabled=1 WHERE name='second'")  # resumed while live
+        self.assertEqual(self.check(live.recheck, e), [])
+        self.restarts_live_without_second()
+
+    def test_a_replaced_daemon_on_a_waiting_worker_does_not_stop_the_others_at_a_restart(self):
+        e = self.two_docker_workers()
+        e.db.put(live.CHECKED_WORKERS, json.dumps([WORKER]))
+        normal = self.evidence(None, "pass")
+
+        def replaced(cfg, repo, worker, *args, **kwargs):
+            found = normal(cfg, repo, worker)
+            return found | {"docker_binding": ["unix:///run/docker.sock", "replacement"]} if worker == "second" else found
+        self.restarts_live_without_second(replaced)
+        self.assertEqual(live.docker_bindings(self.e.db), {WORKER: BINDING, "second": BINDING}, "the approved daemon is kept")
+
+    def test_a_waiting_worker_that_may_not_run_the_repository_does_not_stop_the_others(self):
+        e = self.two_docker_workers()
+        e.db.put(live.CHECKED_WORKERS, json.dumps([WORKER]))
+        e.db.x("UPDATE machines SET allowed='bob/other' WHERE name='second'")
+        self.restarts_live_without_second()
+        e.db.x("UPDATE machines SET allowed='bob/other' WHERE name=?", (WORKER,))
+        self.assertFalse(self.restart().db.is_live(), "the same setting on a worker in use still stops live mode")
+
+    def test_a_replaced_daemon_on_a_worker_in_use_still_stops_live_mode(self):
+        self.two_docker_workers()
+        later = self.boot()
+        with patch.object(readiness, "report", return_value={"docker_binding": ["unix:///run/docker.sock", "x"], "checks": [PASS]}):
+            self.assertFalse(live.startup(later)["ready"])
+        self.assertFalse(later.db.is_live())
+
     def test_no_alert_after_an_approval_made_elsewhere(self):
         service, command = self.restart(NEW), self.boot(NEW)
         service.db.x("UPDATE alerts SET resolved_at=1")
