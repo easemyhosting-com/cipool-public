@@ -58,6 +58,10 @@ CREATE TABLE IF NOT EXISTS jobs(
 CREATE TABLE IF NOT EXISTS runners(
   name TEXT PRIMARY KEY, machine TEXT, repo TEXT, runner_id INTEGER, state TEXT,
   spawned_at REAL, seen_at REAL, ended_at REAL, labels TEXT, job_started_at REAL, deadline_at REAL);
+CREATE TABLE IF NOT EXISTS runner_measurements(
+  runner TEXT PRIMARY KEY, repo TEXT NOT NULL, machine TEXT NOT NULL, arch TEXT NOT NULL, workspace TEXT NOT NULL,
+  ended_at REAL NOT NULL, memory_limit INTEGER, memory_peak INTEGER, memory_shmem INTEGER, oom_kills INTEGER,
+  cpu_limit_milli INTEGER, cpu_usec INTEGER, throttled_usec INTEGER);
 CREATE TABLE IF NOT EXISTS decisions(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, owner TEXT, repo TEXT, target TEXT, reason TEXT,
   allowance REAL, used REAL, reserve REAL, remaining REAL, applied INTEGER DEFAULT 0);

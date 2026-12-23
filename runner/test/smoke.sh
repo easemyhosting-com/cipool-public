@@ -7,7 +7,7 @@
 # Starts the image the way cipool/machines.py Executor.start does (same flags, JIT config on stdin), once as by
 # default and once with the [runner] read_only_root flags, then checks: the stub got the config via ACTIONS_RUNNER_INPUT_JITCONFIG,
 # no /proc/*/cmdline in the container and no host `ps` line holds it, `docker inspect` does not show it, the process
-# is non-root, and bad input or none in time fails closed before the listener starts. Simulated: no real runner or GitHub involved.
+# is non-root, the wrapper reports the container's counters on stdout and passes a stop signal on, and bad input or none in time fails closed before the listener starts. Simulated: no real runner or GitHub involved.
 set -eu
 image=${1:?usage: smoke.sh SMOKE_IMAGE}
 FAKE_JIT=Q0lQT09MLVNNT0tFLUZBS0UtSklULUNPTkZJRy1OT1QtQS1TRUNSRVQ=
@@ -30,7 +30,7 @@ extra=
 run_runner() {
     # shellcheck disable=SC2086 # $extra is a list of flags
     docker run -i --rm --name "$name" --network none \
-        --user "$1" --pids-limit 1024 --security-opt no-new-privileges --cap-drop ALL --log-driver none \
+        --user "$1" --memory 512m --cpus 1.5 --pids-limit 1024 --security-opt no-new-privileges --cap-drop ALL --log-driver none \
         $extra --entrypoint /usr/local/bin/cipool-runner "$image"
 }
 
@@ -45,7 +45,7 @@ RO_FLAGS="--read-only --env HOME=/home/runner/_home --tmpfs /tmp:$scratch,mode=1
 printf '%s\n' "$FAKE_JIT" > "$work/valid"
 valid_run() {
     label=$1
-    run_runner "$user" < "$work/valid" > "$out" 2>&1 &
+    run_runner "$user" < "$work/valid" > "$work/stdout" 2> "$out" &
     pid=$!
     seen=0
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
@@ -65,6 +65,18 @@ valid_run() {
     if grep -q '^stub: FAIL' "$out"; then fail "$label: stub checks"
     elif grep -q '^stub: ok' "$out"; then pass "$label: stub checks"
     else fail "$label: no stub output on the attached stream"; fi
+    sed 's/^/    /' "$work/stdout"
+    check_usage "$label"
+}
+# stdout must hold the usage line and nothing else, with the limits set above and non-zero use (cgroup v2, Linux 5.19+).
+check_usage() {
+    if [ "$(wc -l < "$work/stdout")" -eq 1 ] \
+        && grep -Eq '^cipool-usage v=1( [a-z_]+=[0-9]+)+$' "$work/stdout" \
+        && grep -Eq ' memory_peak=[1-9]' "$work/stdout" && grep -q ' memory_limit=536870912' "$work/stdout" \
+        && grep -q ' memory_shmem=' "$work/stdout" && grep -q ' oom_kills=0' "$work/stdout" \
+        && grep -Eq ' cpu_usec=[1-9]' "$work/stdout" && grep -q ' throttled_usec=' "$work/stdout" \
+        && grep -q ' cpu_limit_milli=1500' "$work/stdout"
+    then pass "$1: stdout is one usage line"; else fail "$1: stdout is one usage line"; fi
 }
 valid_run default
 if grep -q '^stub: info root is writable' "$out"; then pass "default: root is writable"; else
@@ -74,6 +86,20 @@ valid_run read-only
 if grep -q '^stub: info root is read-only' "$out"; then pass "read-only: root is read-only"; else
     fail "read-only: root is read-only"; fi
 extra=
+
+# The runtime's stop signal reaches the listener through the wrapper, which still reports and keeps the exit status.
+run_runner "$user" < "$work/valid" > "$work/stdout" 2> "$out" &
+pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    if grep -q '^stub: info' "$out"; then break; fi
+    sleep 0.2
+done
+docker kill --signal TERM "$name" >/dev/null 2>&1 || true
+code=0
+wait "$pid" || code=$?
+if [ "$code" = 143 ]; then pass "stop signal: the listener got it"; else
+    fail "stop signal: the listener got it (exit $code)"; fi
+check_usage "stop signal"
 
 # 2. Bad input must fail closed: exit 64, listener never started, input never echoed.
 expect_reject() {

@@ -20,13 +20,15 @@ if [ "$#" -eq 1 ] && [ "$1" = run ]; then ok "argv is exactly: run"; else bad "a
 if [ "$(id -u)" != 0 ] && [ "$(id -g)" != 0 ]; then ok "runs as non-root"; else bad "runs as non-root"; fi
 if [ "$(id -u)" = 1001 ]; then ok "runs as the image's runner uid 1001"; else bad "runs as the image's runner uid 1001"; fi
 if [ "$(readlink /proc/self/fd/0)" = /dev/null ]; then ok "stdin is /dev/null"; else bad "stdin is /dev/null"; fi
-if [ "$$" = 1 ]; then ok "the listener replaced the wrapper (PID 1)"; else bad "the listener replaced the wrapper (PID 1)"; fi
+if [ "$PPID" = 1 ]; then ok "the listener is a direct child of the wrapper"; else
+    bad "the listener is a direct child of the wrapper"; fi
 if cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' '\n' | grep -q "$NEEDLE"; then
     bad "no process argv contains the config"; else ok "no process argv contains the config"; fi
 found=0
 for e in /proc/[0-9]*/environ; do
-    # PID 1 is this listener: the kernel keeps its exec-time environment (documented residual exposure).
-    [ "$e" = /proc/1/environ ] && continue
+    # The kernel keeps this listener's exec-time environment (documented residual exposure). The wrapper, PID 1, is
+    # checked: its environment must not hold the config.
+    [ "$e" = "/proc/$$/environ" ] && continue
     if tr '\0' '\n' < "$e" 2>/dev/null | grep -q "$NEEDLE"; then found=1; fi
 done
 if [ "$found" = 0 ]; then ok "no other process environ holds the config"; else

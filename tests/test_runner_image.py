@@ -7,11 +7,14 @@ same rules against the built image.
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 
+from cipool import measure
 from cipool.machines import validate_runner_config
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
@@ -177,6 +180,68 @@ class Wrapper(unittest.TestCase):
         if os.access(state, os.W_OK):
             self.skipTest("running as a user that ignores directory permissions")
         self.assert_rejected(FAKE_JIT.encode() + b"\n", "is not writable")
+
+    def cgroup(self, **files):
+        path = tempfile.mkdtemp(dir=self.tmp.name)
+        for name, content in {"cgroup.type": "domain\n", **files}.items():
+            with open(os.path.join(path, name.replace("_", ".", 1)), "w", encoding="utf-8") as file:
+                file.write(content)
+        return path
+
+    COUNTERS = {"memory_peak": "3006477107\n", "memory_max": "3221225472\n",
+                "memory_stat": "anon 10\nshmem 1932735283\nshmem_thp 5\n",
+                "memory_events": "low 0\noom 3\noom_kill 2\noom_group_kill 0\n",
+                "cpu_stat": "usage_usec 155000000\nuser_usec 1\nthrottled_usec 289000000\n",
+                "cpu_max": "150000 100000\n"}
+
+    def usage(self, listener="", **files):
+        with open(self.listener, "w", encoding="utf-8") as file:
+            file.write(STUB + listener)
+        return self.run_wrapper(FAKE_JIT.encode() + b"\n", CIPOOL_CGROUP_DIR=self.cgroup(**files))
+
+    def test_reports_the_counters_after_the_listener_ends_and_keeps_its_status(self):
+        result = self.usage("echo listener-output; exit 7\n", **self.COUNTERS)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, b"cipool-usage v=1 memory_peak=3006477107 memory_limit=3221225472 "
+                         b"memory_shmem=1932735283 oom_kills=2 cpu_usec=155000000 throttled_usec=289000000 "
+                         b"cpu_limit_milli=1500\n", "stdout holds only the report")
+        self.assertIn(b"listener-output", result.stderr)
+        self.assertEqual(measure.parse(result.stdout)["memory_peak"], 3006477107)
+
+    def test_leaves_out_what_it_cannot_read_and_reports_no_limit_as_zero(self):
+        result = self.usage(memory_max="max\n", cpu_max="max 100000\n", memory_peak="", cpu_stat="usage_usec x\n")
+        self.assertEqual((result.returncode, result.stdout),
+                         (0, b"cipool-usage v=1 memory_limit=0 cpu_limit_milli=0\n"))
+
+    def test_reports_nothing_without_a_container_cgroup(self):
+        path = self.cgroup(**self.COUNTERS)
+        os.remove(os.path.join(path, "cgroup.type"))
+        result = self.run_wrapper(FAKE_JIT.encode() + b"\n", CIPOOL_CGROUP_DIR=path)
+        self.assertEqual((result.returncode, result.stdout), (0, b""))
+
+    def test_passes_a_stop_signal_on_and_still_reports(self):
+        with open(self.listener, "w", encoding="utf-8") as file:
+            file.write(STUB + "trap 'echo stopped > \"$out/stopped\"; exit 5' TERM\n"
+                              "touch \"$out/ready\"\nwhile :; do sleep 0.1; done\n")
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum):
+                for name in ("ready", "stopped"):
+                    if os.path.exists(os.path.join(self.out, name)):
+                        os.remove(os.path.join(self.out, name))
+                process = subprocess.Popen(["sh", WRAPPER], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=subprocess.DEVNULL,
+                                           env=self.env(CIPOOL_CGROUP_DIR=self.cgroup(**self.COUNTERS)))
+                self.addCleanup(process.kill)
+                process.stdin.write(FAKE_JIT.encode() + b"\n")
+                process.stdin.flush()
+                deadline = time.monotonic() + 10
+                while not os.path.exists(os.path.join(self.out, "ready")) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                process.send_signal(signum)
+                stdout, _ = process.communicate(timeout=15)
+                self.assertEqual(process.returncode, 5, "the listener's own status")
+                self.assertEqual(self.output("stopped"), "stopped\n")
+                self.assertTrue(measure.parse(stdout))
 
     def test_never_puts_the_config_in_argv_or_uses_sudo(self):
         script = read("runner", "cipool-runner")
