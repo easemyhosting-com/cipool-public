@@ -2199,6 +2199,9 @@ class Engine:
         return result
 
     def machine_connection(self, machine):
+        if machine["kind"] == outbound.KIND:  # its open session is the check
+            connected = self.outbound is not None and self.outbound.session(machine["name"]) is not None
+            return {"status": "ready" if connected else "unreachable", "checked_at": self.now(), "container_runtime": ""}
         stored = self.connection_checks.get(machine["name"])
         if stored and stored[:2] == (machine["host"], machine["ssh_user"]) and self.machine_admissible(machine):
             result = stored[2]

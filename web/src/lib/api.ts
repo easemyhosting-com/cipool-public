@@ -14,6 +14,8 @@ import {
   LiveReadinessSchema,
   OkSchema,
   OnboardingSchema,
+  OutboundApproveSchema,
+  OutboundInviteSchema,
   RecommendationsSchema,
   RepoSaveSchema,
   TailscaleConnectSchema,
@@ -184,4 +186,11 @@ export const api = {
   startBilling: (owner: string) => post("github-billing", { owner }, BillingStartSchema),
   startApp: ({ owner, name, organization, visibility }: { owner: string; name: string; organization: boolean; visibility?: "private" | "public" }) =>
     post("github-app", { owner, name, organization, visibility }, AppStartSchema),
+  /** A one-time link for a computer the controller cannot reach. The link is shown once and never stored. */
+  outboundInvite: (name: string, repos: string[]) => post("outbound/invite", { name, repos }, OutboundInviteSchema),
+  /** Approves a waiting request only after the owner compares the four words. The code is returned once. */
+  outboundApprove: (request: string) => post("outbound/approve", { request }, OutboundApproveSchema),
+  outboundDecline: (request: string) => post("outbound/decline", { request }, OkSchema),
+  /** Ends the worker's job; it must be connected again with a new link. */
+  outboundRevoke: (name: string) => post("outbound/revoke", { name }, OkSchema),
 };

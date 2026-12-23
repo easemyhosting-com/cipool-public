@@ -2,12 +2,15 @@
 import { Plus, RefreshCw } from "lucide-react";
 import { useCallback, useState } from "react";
 import { WorkerSetup } from "@/components/WorkerSetup";
+import { OutboundConnect } from "@/components/OutboundConnect";
+import { OutboundRequests } from "@/components/OutboundRequests";
 import { Button } from "@/components/Button";
 import { Fact, FeedbackLine, INPUT, isValidNumber, ModeNote, NumberField, PAGE, useAction } from "@/components/Operations";
 import { Banner, PageHeader } from "@/components/PageHeader";
 import { StatusPill } from "@/components/StatusPill";
 import { api, type MachineChanges } from "@/lib/api";
 import { allowList, dockerModeLabel, fitShortfall, healthNotes, machineState, platformLabel, TAG_GUIDE, workerBackend } from "@/lib/operations";
+import { isOutboundWorker, outboundRepos, outboundState, sessionLabel } from "@/lib/outbound";
 import { age, headroom } from "@/lib/overview";
 import { plural, workerConnection } from "@/lib/status";
 import type { FleetState, Machine } from "@/lib/types";
@@ -92,6 +95,31 @@ function reserveValid(value: string, unit: "cpu" | "memory"): boolean {
   return v.endsWith("%") ? n <= 90 : unit === "cpu" ? n <= 64 : n <= 1048576;
 }
 
+/** The one setting that applies to an outbound worker: which repositories it may run. */
+function OutboundSettings({ m, action }: { m: Machine; action: Action }) {
+  const [allowed, setAllowed] = useState(m.allowed);
+  const next = allowed.trim();
+  return (
+    <form className="flex flex-col gap-3 border-t border-line pt-3"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (next && next !== m.allowed) void action.run(`settings:${m.name}`, `Saved settings for ${m.name}.`, () => api.setMachine(m.name, { allowed: next }));
+      }}>
+      <label className="flex min-w-0 flex-col gap-1">
+        <span className="text-xs font-medium">Only run</span>
+        <input value={allowed} onChange={(e) => setAllowed(e.target.value)} maxLength={4000} spellCheck={false} autoComplete="off"
+          aria-invalid={!next} className={INPUT} />
+        <span className={`text-[11px] ${next ? "text-slate" : "text-warn"}`}>Repositories as owner/repo, comma separated. At least one.</span>
+      </label>
+      <div>
+        <Button type="submit" variant="primary" size="sm" disabled={!next || next === m.allowed || action.pending !== null}>
+          {action.pending === `settings:${m.name}` ? "Saving…" : "Save settings"}
+        </Button>
+      </div>
+    </form>
+  );
+}
+
 function Settings({ m, action, placement }: { m: Machine; action: Action; placement: FleetState["placement"] }) {
   const [slots, setSlots] = useState(String(m.slots));
   const [cls, setCls] = useState(m.class);
@@ -166,14 +194,20 @@ function Settings({ m, action, placement }: { m: Machine; action: Action; placem
 function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action: Action }) {
   const id = `worker-${m.name}`;
   const focusLinkedWorker = useLinkedFocus(id);
-  const status = machineState(m, state, state.placement_enabled);
+  // An outbound worker has no SSH login, container engine, probe or CPU reading: its session is its connection.
+  const outbound = isOutboundWorker(m);
+  const session = state.outbound.workers[m.name] ?? 0;
+  const status = outbound ? outboundState(m, session > 0) : machineState(m, state, state.placement_enabled);
+  // After a revoke the worker is known only by name: it can be removed, not revoked again.
+  const known = m.name in state.outbound.workers;
   const notes = healthNotes(m, state.now);
-  const shortfall = m.enabled ? fitShortfall(m) : null;
+  const shortfall = m.enabled && !outbound ? fitShortfall(m) : null;
   const allowedTo = allowList(m.allowed);
   const busy = action.pending !== null;
   const check = m.connection ? workerConnection(m.connection, m.kind, m.container_runtime) : null;
 
   const [removing, setRemoving] = useState(false);
+  const [revoking, setRevoking] = useState(false);
   const discovered = m.node_id !== "" && (m.kind === "ssh" || m.kind === "local");
   // A worker the configuration names would be registered again. An untouched device would only return from discovery.
   const configured = m.in_inventory && (m.kind === "static-ssh" || m.kind === "kubernetes");
@@ -182,11 +216,20 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
 
   const admission = m.enabled
     ? { label: "Drain", text: `Draining ${m.name}: new runner launches paused. Running jobs finish.` }
-    : m.slots > 0 && m.in_inventory
-      ? m.ever_enabled
-        ? { label: "Resume", text: `${m.name} resumed.` }
-        : check?.ok ? { label: "Enable worker", text: `${m.name} enabled.` } : null
-      : null;
+    : outbound
+      ? !known ? null
+        : m.ever_enabled ? { label: "Resume", text: `${m.name} resumed.` }
+        : { label: "Enable worker", text: `${m.name} enabled.` }
+      : m.slots > 0 && m.in_inventory
+        ? m.ever_enabled
+          ? { label: "Resume", text: `${m.name} resumed.` }
+          : check?.ok ? { label: "Enable worker", text: `${m.name} enabled.` } : null
+        : null;
+
+  async function revoke() {
+    if (await action.run(`revoke:${m.name}`, `${m.name} disconnected. It must connect again with a new link.`,
+      () => api.outboundRevoke(m.name))) setRevoking(false);
+  }
 
   return (
     <li id={id} ref={focusLinkedWorker} tabIndex={-1} className="flex scroll-mt-5 flex-col gap-3 border-t border-line py-4">
@@ -202,20 +245,24 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
       <dl className="grid grid-cols-2 gap-x-6 gap-y-2.5 sm:grid-cols-4">
         <Fact term="Class">{CLASS_LABEL[m.class]}</Fact>
         <Fact term="Platform">{m.kind === "kubernetes" ? platformLabel({ os: "linux", arch: m.arch }) : platformLabel(m)}</Fact>
-        {m.kind === "kubernetes" ? (
+        {outbound ? null : m.kind === "kubernetes" ? (
           <Fact term="Runs as">One pod per job</Fact>
         ) : (
           <Fact term="Runtime">{dockerModeLabel(m.docker_mode, m.container_runtime)}</Fact>
         )}
-        <Fact term="Headroom">{headroom(m, state.now, state.freshness_s)}</Fact>
+        {outbound ? null : <Fact term="Headroom">{headroom(m, state.now, state.freshness_s)}</Fact>}
         <Fact term="Runs">{allowedTo.length ? `Only ${allowedTo.join(", ")}` : "All accounts and repositories"}</Fact>
         <Fact term="Heartbeat">
           {m.heartbeat ? `${m.heartbeat.ok ? "OK" : "Failed"} · ${age(state.now - m.heartbeat.ts)} ago` : "None recorded"}
         </Fact>
         <Fact term="Connection">
-          {check ? <span className={check.ok ? "text-ok" : "text-warn"}>{check.ok ? "Passed. " : "Failed. "}{check.message}</span> : "Not checked since the controller started"}
+          {outbound ? (
+            <span className={session > 0 ? "text-ok" : "text-slate"}>{sessionLabel(session)}</span>
+          ) : check ? (
+            <span className={check.ok ? "text-ok" : "text-warn"}>{check.ok ? "Passed. " : "Failed. "}{check.message}</span>
+          ) : "Not checked since the controller started"}
         </Fact>
-        {m.ssh_user ? <Fact term="Login"><span className="font-mono">{m.ssh_user}</span></Fact> : null}
+        {m.ssh_user && !outbound ? <Fact term="Login"><span className="font-mono">{m.ssh_user}</span></Fact> : null}
       </dl>
 
       {shortfall ? (
@@ -249,20 +296,32 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
             Enable with 1 slot
           </Button>
         ) : null}
-        {m.in_inventory ? (
+        {m.in_inventory && !outbound ? (
           <Button size="sm" disabled={busy} aria-label={`Check connection to ${m.name}`}
             onClick={() => void action.run(`check:${m.name}`, (r) => `${m.name}: ${workerConnection(r.connection, m.kind, r.container_runtime || m.container_runtime).message}`,
               () => api.checkMachine(m.name), false)}>
             {action.pending === `check:${m.name}` ? "Checking…" : "Check connection"}
           </Button>
         ) : null}
-        {!m.enabled && !admission && m.connection !== "ready" && m.in_inventory ? (
+        {!m.enabled && !admission && m.connection !== "ready" && m.in_inventory && !outbound ? (
           <span className="text-xs text-slate">Check the connection, then enable it.</span>
         ) : null}
         {removable && !removing ? (
           <Button size="sm" disabled={busy} aria-label={`Remove ${m.name}`} onClick={() => setRemoving(true)}>Remove</Button>
         ) : null}
+        {outbound && known && !revoking ? (
+          <Button size="sm" disabled={busy} aria-label={`Revoke connection to ${m.name}`} onClick={() => setRevoking(true)}>Revoke connection</Button>
+        ) : null}
       </div>
+      {outbound && known && revoking ? (
+        <div role="group" aria-label={`Confirm revoking ${m.name}`} className="flex flex-wrap items-center gap-2 rounded-lg bg-warn-wash px-3 py-2 text-[13px] text-warn">
+          <p className="basis-full">
+            This ends {m.name}&apos;s current job and disconnects it. It must be connected again with a new link from this page.
+          </p>
+          <Button size="sm" disabled={busy} onClick={() => void revoke()}>Revoke connection</Button>
+          <Button size="sm" autoFocus disabled={busy} onClick={() => setRevoking(false)}>Keep</Button>
+        </div>
+      ) : null}
       {removable && removing ? (
         <div role="group" aria-label={`Confirm removing ${m.name}`} className="flex flex-wrap items-center gap-2 rounded-lg bg-warn-wash px-3 py-2 text-[13px] text-warn">
           <p className="basis-full">
@@ -282,6 +341,11 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
           Slots, class and architecture come from <code className="font-mono text-xs">[kubernetes_workers.{m.name}]</code> in
           config.toml. Headroom is not measured: the cluster places each pod within the requests and limits set there.
         </p>
+      ) : outbound ? (
+        <details className="group">
+          <summary className="w-fit cursor-pointer rounded-md text-[13px] font-medium">Worker settings</summary>
+          <OutboundSettings key={m.allowed} m={m} action={action} />
+        </details>
       ) : m.in_inventory ? (
         <details className="group">
           <summary className="w-fit cursor-pointer rounded-md text-[13px] font-medium">Worker settings</summary>
@@ -300,6 +364,9 @@ export default function WorkersPage() {
   const [tailscaleResult, setTailscaleResult] = useState<Awaited<ReturnType<typeof api.connectTailscale>> | null>(null);
   const [tailscaleError, setTailscaleError] = useState<string | null>(null);
   const [registeredOnly, setRegisteredOnly] = useState(true);
+  // From the link's ?connect=ID, read after mount on the client: the page is prerendered without a URL.
+  const [connectId] = useState<string | null>(() =>
+    typeof window === "undefined" ? null : new URLSearchParams(window.location.search).get("connect"));
   const workerTags = data?.worker_tags ?? [];
   const tailnetPeers = data?.machines.filter((m) => m.node_id !== "" && m.tagged) ?? [];
   const onlineTailnetPeers = tailnetPeers.filter((m) => m.online).length;
@@ -343,6 +410,7 @@ export default function WorkersPage() {
         }
       />
       {data ? <ModeNote live={data.live} blocker={data.live_blocker} /> : null}
+      {data ? <OutboundRequests requests={data.outbound.requests} connectId={connectId} action={action} /> : null}
       {data ? (
         <section aria-labelledby="tailscale-title" className="flex flex-col gap-2.5 rounded-[10px] bg-fog px-4 py-3.5">
           <div className="flex flex-wrap items-center gap-2.5">
@@ -411,6 +479,11 @@ export default function WorkersPage() {
       {adding ? (
         <section id="add-worker" aria-label="New worker" className="max-w-[720px] rounded-xl border border-line p-4">
           <WorkerSetup onDone={() => { setAdding(false); void refresh(); }} />
+          {data ? (
+            <div className="mt-5 border-t border-line pt-4">
+              <OutboundConnect enabled={data.outbound.enabled} repos={outboundRepos(data.repos)} />
+            </div>
+          ) : null}
         </section>
       ) : null}
       {data && workerTags.length && untagged.length ? (

@@ -21,6 +21,7 @@ export function machineState(m: Machine, s: Pick<FleetState, "now" | "freshness_
   if (!m.enabled && m.runners.length) return { label: "Draining", tone: "warn" };
   if (!m.in_inventory) return { label: "Removed from inventory", tone: "neutral" };
   if (!m.enabled) return { label: "Paused", tone: "neutral" };
+  if (!m.online && m.kind === "outbound") return { label: "Not connected", tone: "neutral" }; // lent for a while: not a fault
   if (!m.online) return { label: "Offline", tone: "warn" };
   if (m.backoff_until > s.now) return { label: "Backing off", tone: "warn" };
   if (m.slots === 0) return { label: "Zero slots", tone: "neutral" };
@@ -31,6 +32,7 @@ export function machineState(m: Machine, s: Pick<FleetState, "now" | "freshness_
 }
 
 const BACKENDS: Record<string, string> = {
+  outbound: "Outbound · connects to CIPool",
   local: "Docker on this host",
   ssh: "Docker over SSH · Tailscale peer",
   "static-ssh": "Docker over SSH · private inventory",
@@ -81,8 +83,9 @@ export function fitShortfall(m: Machine): string | null {
 
 export function healthNotes(m: Machine, now: number): string[] {
   const notes: string[] = [];
-  if (m.silent && m.enabled) notes.push("No successful heartbeat recently");
-  if (m.failed_probes_1h) notes.push(`${m.failed_probes_1h} failed ${m.failed_probes_1h === 1 ? "probe" : "probes"} in the last hour`);
+  const lent = m.kind === "outbound"; // off whenever its owner likes: silence is not a fault
+  if (m.silent && m.enabled && !lent) notes.push("No successful heartbeat recently");
+  if (m.failed_probes_1h && !lent) notes.push(`${m.failed_probes_1h} failed ${m.failed_probes_1h === 1 ? "probe" : "probes"} in the last hour`);
   if (m.backoff_until > now) notes.push(`${m.detail || "Backing off"} · retry in ${Math.ceil((m.backoff_until - now) / 60)}m`);
   return notes;
 }

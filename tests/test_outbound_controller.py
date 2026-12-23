@@ -169,6 +169,13 @@ class Dashboard(Controller):
         self.assertEqual(self.ask("/api/v1/outbound/forget", {"name": "x"})[0], 404)
         self.assertEqual(self.ask("/api/v1/outbound/revoke", {"name": "x"}, Origin="https://evil.example.com")[0], 403)
 
+    def test_the_owner_changes_its_repositories_but_not_to_all_or_to_more_jobs(self):
+        self.connect()
+        for change, status in (({"allowed": ""}, 400), ({"slots": 2}, 400), ({"allowed": "alice/other"}, 200), ({"enabled": True}, 200)):
+            self.assertEqual(self.ask("/api/v1/machine", {"name": "laptop", **change})[0], status, change)
+        self.assertEqual(self.db.one("SELECT allowed, slots, enabled FROM machines WHERE name='laptop'"),
+                         {"allowed": "alice/other", "slots": 1, "enabled": 1})
+
     def test_the_dashboard_does_not_answer_worker_messages(self):
         self.assertEqual(self.ask("/worker/v1/poll", {"session": "s" * 24, "busy": False})[0], 404)
 
