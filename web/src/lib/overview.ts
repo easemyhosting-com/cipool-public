@@ -29,6 +29,7 @@ export function measuresHeadroom(m: Pick<Machine, "kind" | "backend">): boolean 
 }
 
 export function headroom(m: Machine, now: number, freshness: number): string {
+  if (m.kind === "outbound") return "Not measured · one job at a time";
   if (!measuresHeadroom(m)) return "Not measured · the cluster schedules pods";
   if (m.capacity_checked_at === null || now - m.capacity_checked_at > freshness) return "No fresh reading";
   const parts: string[] = [];

@@ -147,7 +147,7 @@ export const StuckRunnerSchema = z.object({
 export const HeartbeatSchema = z.object({ ts: z.number(), ok: flag, detail: text });
 /** How a worker runs jobs (engine.backend_summary). Older controllers send the stored config string or nothing. */
 export const BackendSchema = z.object({
-  type: z.enum(["docker_local", "docker_ssh", "kubernetes", "unknown"]).catch("unknown"),
+  type: z.enum(["docker_local", "docker_ssh", "kubernetes", "outbound", "unknown"]).catch("unknown"),
   namespace: z.string().nullish().transform((v) => v ?? null),
   measures_headroom: z.boolean().default(true),
 });
@@ -339,6 +339,23 @@ export const LiveReadinessSchema = z.object({
   })),
 });
 
+/** A worker that only makes outbound HTTPS calls (cipool/outbound.py). Older controllers omit the block. */
+export const OutboundRequestSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  first: z.boolean(),
+  arch: z.string(),
+  repos: z.array(z.string()),
+  words: z.string(),
+  expires_in: z.number(),
+});
+export const OutboundSchema = z.object({
+  enabled: z.boolean().default(false),
+  requests: z.array(OutboundRequestSchema).default([]),
+  /** Seconds left in each connected worker's session; 0 when it is not connected. */
+  workers: z.record(z.string(), z.number()).default({}),
+}).default({ enabled: false, requests: [], workers: {} });
+
 export const FleetStateSchema = z.object({
   now: z.number(),
   live: z.boolean(),
@@ -380,9 +397,14 @@ export const FleetStateSchema = z.object({
   usage_ledger_enabled: z.boolean().default(false),
   main_account: text,
   auth: AuthSchema.default({ configured: false, slug: "", owners: {}, billing_setup: {} }),
+  outbound: OutboundSchema,
 });
 
 export const OkSchema = z.object({ ok: z.literal(true) });
+/** POST /api/v1/outbound/invite: a one-time link, shown once. */
+export const OutboundInviteSchema = z.object({ ok: z.literal(true), link: z.string().min(1), expires_in: z.number() });
+/** POST /api/v1/outbound/approve: the one-time code, shown once. */
+export const OutboundApproveSchema = z.object({ ok: z.literal(true), code: z.string().min(1), expires_in: z.number() });
 /** A repository save. A disable-and-restore that could not queue automatic recovery reports the manual steps. */
 export const RepoSaveSchema = z.object({
   ok: z.literal(true),
@@ -539,3 +561,5 @@ export type Verdict = z.infer<typeof VerdictSchema>;
 export type Recommendation = z.infer<typeof RecommendationSchema>;
 export type Recommendations = z.infer<typeof RecommendationsSchema>;
 export type SignIn = z.infer<typeof SignInSchema>;
+export type OutboundRequest = z.infer<typeof OutboundRequestSchema>;
+export type Outbound = z.infer<typeof OutboundSchema>;

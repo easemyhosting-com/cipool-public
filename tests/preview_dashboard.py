@@ -1,5 +1,6 @@
 """Serve an offline dashboard fixture from a disposable SQLite file."""
 import argparse
+import json
 import signal
 import sys
 import tempfile
@@ -8,7 +9,8 @@ from pathlib import Path
 
 from test_cipool import add_machine, add_repo, make_engine, queue_job
 from test_access_paths import InvitationGitHub, RECIPIENT, WRITE
-from cipool import capacity, kubernetes, telemetry, usage
+from test_outbound import URL, Worker
+from cipool import capacity, kubernetes, outbound, telemetry, usage, workerlink
 from cipool.db import DB
 from cipool.router import HOSTED, fleet_value
 from cipool.server import DashboardServer, make_handler
@@ -16,13 +18,29 @@ from cipool.server import DashboardServer, make_handler
 # Test-only: resets the simulated collaborator invitations so a retried Playwright test starts clean. The route exists
 # only in this synthetic preview server, never in the controller's own handler (cipool.server).
 INVITATION_RESET = "/__fixture__/collaborator-invitations/reset"
+# Test-only, like the reset above: a simulated outbound worker that asks to connect, then types the code it is given.
+OUTBOUND_JOIN, OUTBOUND_CODE = "/__fixture__/outbound/join", "/__fixture__/outbound/code"
 
 
 def preview_server(fixture, port, invitations):
     base = make_handler(fixture)
+    lent = []
+
+    def outbound_fixture(path, data):
+        link = fixture.outbound
+        if path == OUTBOUND_JOIN:
+            fixture.db.x("DELETE FROM machines WHERE name='lent-mac'")
+            link.forget("lent-mac")
+            lent[:] = [Worker(link)]
+            lent[0].join(link.invite("lent-mac", ["alice/api"])["link"])
+            return {"request": lent[0].request, "words": link.pending()[0]["words"]}
+        return {"connected": "session" in lent[0].code(data["code"])}
 
     class PreviewHandler(base):
         def do_POST(self):
+            if self.path in (OUTBOUND_JOIN, OUTBOUND_CODE) and fixture.outbound and self._local_request():
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                return self._send(200, json.dumps(outbound_fixture(self.path, data)))
             if self.path != INVITATION_RESET:
                 return super().do_POST()
             if invitations is None or not self._local_request() or self.headers.get("X-CiPool") != "1":
@@ -196,6 +214,7 @@ def main():
         fixture.placement_budget = capacity.limits(capacity.DEFAULTS)
         fixture.cfg['runner']['image'] = ''
         fixture.live_blocker = 'Configure a verified runner image to go live.'
+        fixture.outbound = outbound.Link(fixture.db, {"outbound_workers": {"url": URL}}, workerlink.SigningKey(), now=fixture.now)
         invitations = None
         if args.scenario != "empty":
             for login in ("alice", "bob"):

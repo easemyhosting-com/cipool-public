@@ -47,6 +47,24 @@ describe("controller payload contract", () => {
     }
   });
 
+  it("treats a state without the outbound block as outbound workers being off", () => {
+    const { outbound: _outbound, ...older } = state as Record<string, unknown>;
+    expect(FleetStateSchema.parse(older).outbound).toEqual({ enabled: false, requests: [], workers: {} });
+  });
+
+  it("parses waiting outbound requests and session times from the state", () => {
+    const parsed = FleetStateSchema.parse({
+      ...state,
+      outbound: {
+        enabled: true,
+        requests: [{ id: "req-1", name: "office-mac", first: true, arch: "arm64", repos: ["acme/web"], words: "amber river quiet harbor", expires_in: 540 }],
+        workers: { laptop: 25200 },
+      },
+    });
+    expect(parsed.outbound.requests[0]).toMatchObject({ id: "req-1", first: true, words: "amber river quiet harbor" });
+    expect(parsed.outbound.workers).toEqual({ laptop: 25200 });
+  });
+
   it("rejects payloads with unknown statuses", () => {
     const broken = structuredClone(integrations);
     broken.integrations[0].status = "mystery";
