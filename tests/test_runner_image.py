@@ -230,6 +230,14 @@ class Wrapper(unittest.TestCase):
         for stream in (process.stdin, process.stdout):
             stream.close()
 
+    def test_the_listener_can_be_interrupted(self):
+        """Job processes inherit the listener's signal settings, and GitHub cancels a step with SIGINT first."""
+        with open(self.listener, "w", encoding="utf-8") as file:
+            file.write(STUB + "trap 'echo int > \"$out/signal\"' INT\nkill -INT $$\n")
+        result = self.run_wrapper(FAKE_JIT.encode() + b"\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.output("signal"), "int\n")
+
     def test_passes_a_stop_signal_on_and_still_reports(self):
         with open(self.listener, "w", encoding="utf-8") as file:
             file.write(STUB + "trap 'echo stopped > \"$out/stopped\"; exit 5' TERM\n"
@@ -262,7 +270,7 @@ class Wrapper(unittest.TestCase):
         code = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
         self.assertNotIn("sudo", code)
         self.assertNotIn("--jitconfig", code)
-        self.assertIn('exec "$listener" run </dev/null', code)
+        self.assertIn('exec env --default-signal=INT,QUIT "$listener" run </dev/null', code)
         self.assertTrue(os.stat(WRAPPER).st_mode & stat.S_IXUSR, "the wrapper must be executable in Git")
 
 
