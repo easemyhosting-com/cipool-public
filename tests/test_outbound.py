@@ -425,6 +425,19 @@ class Jobs(Base):
         worker.done(answer["start"], "cipool-usage v=1 cpu_usec=6")
         self.assertEqual((self.events, backend.list()), ([b"cipool-usage v=1 cpu_usec=5", "exit"], set()))
 
+    def test_a_job_is_not_offered_to_a_start_that_was_not_checked(self):
+        worker = self.connected()
+
+        def replaced(open_gate):
+            worker.restart()
+            worker.start["image"] = "sha256:" + "b" * 64
+            worker.hello()
+            worker.code(self.link.approve(worker.request)["code"])
+            open_gate()
+        with self.assertRaisesRegex(RuntimeError, "not connected"):
+            self.backend().start("cipool-r1", "alice/app", "JIT", on_spawn=replaced)
+        self.assertEqual((worker.poll(), self.backend().list()), ({}, set()))
+
     def test_a_busy_worker_gets_nothing_and_a_second_job_is_refused(self):
         worker = self.connected()
         self.start()
@@ -452,13 +465,14 @@ class Jobs(Base):
             return found
 
         with mock.patch.object(self.db, "q", slow):
-            thread = threading.Thread(target=self.link.refresh)
+            settled = []
+            thread = threading.Thread(target=lambda: settled.append(self.link.refresh()))
             thread.start()
             time.sleep(0.1)
             answer = worker.poll()
             collected.set()
             thread.join(5)
-        self.assertEqual((answer, self.events), ({}, [("failed", 1)]), "withdrawn, so it is not handed out as well")
+        self.assertEqual((settled, answer, self.events), ([None], {}, [("failed", 1)]), "withdrawn, so it is not handed out as well")
 
     def test_a_job_whose_receipt_is_lost_never_runs(self):
         worker = self.connected()
@@ -475,13 +489,14 @@ class Jobs(Base):
         lease = worker.poll()["start"]
         worker.got(lease)
         with mock.patch.object(wire, "POLL_S", 5):
-            stale = threading.Thread(target=lambda: self.assertEqual(worker.poll(), {}))
+            answers = []
+            stale = threading.Thread(target=lambda: answers.append(worker.poll()))
             with mock.patch.object(self.link, "_next", return_value=None):
                 stale.start()
                 time.sleep(0.2)
                 worker.poll(busy=True)
             stale.join(4)
-        self.assertFalse(stale.is_alive())
+        self.assertEqual(answers, [{}])
         self.assertEqual(self.backend().list(), {"cipool-r1"})
 
     def test_a_silent_worker_goes_offline_and_its_job_is_given_up_later(self):
@@ -722,6 +737,20 @@ class OverHttp(Base):
                 with mock.patch.object(agent, "CALL_S", 0.6), self.assertRaises(agent.NoAnswer):
                     controller.call(wire.SigningKey(), "poll", {})
                 self.assertLess(time.monotonic() - started, 3)
+
+    def test_slow_calls_do_not_pile_up(self):
+        controller = agent.Controller(URL, wire.SigningKey().public)
+        started, release = [], threading.Event()
+        self.addCleanup(release.set)
+
+        def stuck(*_):
+            started.append(1)
+            release.wait(20)
+        with mock.patch.object(controller, "_call", stuck), mock.patch.object(agent, "CALL_S", 0.01), \
+                mock.patch.object(agent.time, "sleep"):
+            for _ in range(agent.MAX_SLOW_CALLS + 5):
+                self.assertRaises(agent.NoAnswer, controller.call, None, "poll", {})
+        self.assertEqual(len(started), agent.MAX_SLOW_CALLS)
 
     def test_a_connection_from_the_container_that_just_ended_is_not_the_next_runner(self):
         runner = agent.Runner(("127.0.0.1", 0))

@@ -8,14 +8,15 @@ for (const [size, viewport] of Object.entries({ desktop: { width: 1440, height: 
     await page.goto("/workers/");
     await page.getByRole("button", { name: "Add worker" }).click();
     await page.getByRole("button", { name: "Connect a computer without SSH" }).click();
-    await page.getByLabel("Worker name").fill("other-mac");
+    await page.getByLabel("Worker name").fill("lent-mac");
     await page.getByRole("checkbox", { name: "alice/api" }).check();
     await noHorizontalScroll(page);
     await page.screenshot({ path: test.info().outputPath("invite.png") });
     await page.getByRole("button", { name: "Create link" }).click();
-    await expect(page.getByRole("textbox", { name: "Connection link" })).toHaveValue(/^https:\/\/cipool\.example\.com\/worker\/connect#1\./);
+    const shown = page.getByRole("textbox", { name: "Connection link" });
+    await expect(shown).toHaveValue(/^https:\/\/cipool\.example\.com\/worker\/connect#1\./);
 
-    const joined = await (await request.post("/__fixture__/outbound/join", { data: {} })).json();
+    const joined = await (await request.post("/__fixture__/outbound/join", { data: { link: await shown.inputValue() } })).json();
     await page.goto(`/workers/?connect=${joined.request}`);
     const waiting = page.getByRole("listitem").filter({ hasText: joined.words });
     await expect(waiting).toBeFocused();

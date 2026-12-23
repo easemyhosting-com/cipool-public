@@ -127,6 +127,21 @@ describe("connect a computer without SSH", () => {
     expect(screen.getByLabelText("Worker name")).toHaveValue("");
   });
 
+  it("names the worker the link was made for, even if the field was edited meanwhile", async () => {
+    serve(snapshot());
+    let answer = (_: { ok: true; link: string; expires_in: number }) => {};
+    vi.spyOn(api, "outboundInvite").mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    await renderWorkers();
+    const user = userEvent.setup();
+    await openConnect(user);
+    await user.type(screen.getByLabelText("Worker name"), "office-mac");
+    await user.click(screen.getByRole("checkbox", { name: "acme/web" }));
+    await user.click(screen.getByRole("button", { name: "Create link" }));
+    await user.type(screen.getByLabelText("Worker name"), "-two");
+    answer({ ok: true, link: "https://cipool.example/x", expires_in: 600 });
+    expect(await screen.findByText("Link for office-mac")).toBeInTheDocument();
+  });
+
   it("shows the controller's refusal and keeps the form for another try", async () => {
     serve(snapshot());
     vi.spyOn(api, "outboundInvite").mockRejectedValue(new Error("A worker with this name already exists."));
@@ -266,11 +281,11 @@ describe("outbound workers in the list", () => {
     expect(save).toHaveBeenCalledWith("laptop", { allowed: "acme/api" });
   });
 
-  it("offers removal, not another revoke, once revoked", async () => {
-    serve(snapshot({ machines: [{ ...laptop, enabled: 0 }], outbound: { enabled: true, requests: [], workers: {} } }));
+  it.each(["laptop", "constructor"])("offers removal, not another revoke, once %s is revoked", async (name) => {
+    serve(snapshot({ machines: [{ ...laptop, name, enabled: 0 }], outbound: { enabled: true, requests: [], workers: {} } }));
     await renderWorkers();
-    expect(await screen.findByRole("button", { name: "Remove laptop" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Revoke connection to laptop" })).toBeNull();
+    expect(await screen.findByRole("button", { name: `Remove ${name}` })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: `Revoke connection to ${name}` })).toBeNull();
     expect(screen.queryByRole("button", { name: /Resume|Enable/ })).toBeNull();
   });
 
