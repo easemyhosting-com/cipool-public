@@ -7,7 +7,8 @@ for a few hours.
 SSH and Kubernetes workers are unchanged. The feature is off until you set `url`.
 
 **Status: it cannot run your jobs yet.** You can connect, approve and revoke a worker, but [live mode](REFERENCE.md#live-mode-and-startup)
-refuses this worker type until it has its own readiness checks, and dry run starts no jobs. Everything on this page has been tested with a
+refuses this worker type until it has its own readiness checks, and dry run starts no jobs. Keep it disabled on a controller you use: an
+enabled one keeps every worker out of live mode. Everything on this page has been tested with a
 stand-in controller and stand-in jobs in local Docker, not with a real GitHub job. The worker image is not published yet, so you build it
 yourself.
 
@@ -88,7 +89,8 @@ The computer needs Docker Engine 28 or later, and Docker Compose. With Docker De
 2. On the computer, run `./cipool-worker` and paste the link.
 3. The worker shows a page address and four words. Open the page and sign in. **Approve only if it shows the same four words.**
 4. The page shows a code. Type it into the worker within 5 minutes. After 5 wrong tries the request is cancelled.
-5. The worker is registered but disabled. Enable it on the **Workers** page.
+5. The worker is registered but disabled. **Leave it disabled for now.** While it is enabled, the controller cannot enter live mode for any
+   worker, because this worker type has no readiness checks yet.
 
 Without the dashboard, use `cipool outbound invite NAME --repo OWNER/REPO`, `pending`, `approve REQUEST` and `revoke NAME`.
 
