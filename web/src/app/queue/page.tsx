@@ -62,6 +62,8 @@ export default function QueuePage() {
   const comparison = usePoll(() => api.comparison(TIMING_DAYS), 60000);
   const times = useMemo(() => indexTimes(comparison.data), [comparison.data]);
   const [toggled, setToggled] = useState<Record<string, boolean>>({});
+  // A search opens every match. Groups closed during it stay closed until the search changes.
+  const [searchToggled, setSearchToggled] = useState<Record<string, boolean>>({});
 
   const now = data?.now ?? 0;
   const planFresh = data?.plan_checked_at != null && now - data.plan_checked_at <= data.freshness_s;
@@ -72,13 +74,16 @@ export default function QueuePage() {
   const hosts = data ? runnerHosts(data.machines) : new Map<string, string>();
 
   const longQueue = waiting.length + running.length > EXPANDED_JOBS;
-  const isOpen = (group: QueueGroup) => query.trim() !== "" || (toggled[group.key] ?? !(longQueue && group.level === 2));
+  const searching = query.trim() !== "";
+  const setOpen = searching ? setSearchToggled : setToggled;
+  const isOpen = (group: QueueGroup) =>
+    searching ? searchToggled[group.key] ?? true : toggled[group.key] ?? !(longQueue && group.level === 2);
   const setAll = (open: boolean) => {
     const keys = (groups: QueueGroup[]): string[] => groups.flatMap((g) => [g.key, ...keys(g.groups)]);
-    setToggled(Object.fromEntries(keys(groupJobs([...waiting, ...running])).map((key) => [key, open])));
+    setOpen(Object.fromEntries(keys(groupJobs([...waiting, ...running])).map((key) => [key, open])));
   };
 
-  const shared = { state: data!, times, isOpen, onToggle: (g: QueueGroup) => setToggled((t) => ({ ...t, [g.key]: !isOpen(g) })) };
+  const shared = { state: data!, times, isOpen, onToggle: (g: QueueGroup) => setOpen((t) => ({ ...t, [g.key]: !isOpen(g) })) };
 
   function changeRule(rule: RuleTarget, name: string, change: RuleChange) {
     const key = `${rule.scope}:${rule.target}:${rule.branch ?? ""}`;
@@ -104,7 +109,7 @@ export default function QueuePage() {
           <label className="flex w-full flex-col gap-1 sm:w-64">
             <span className="sr-only">Search jobs</span>
             <input type="search" value={query} placeholder="Search jobs, PR or branch" className={`${INPUT} font-sans`}
-              onChange={(e) => setQuery(e.target.value)} />
+              onChange={(e) => { setQuery(e.target.value); setSearchToggled({}); }} />
           </label>
           <Button onClick={() => setAll(true)}>Expand all</Button>
           <Button onClick={() => setAll(false)}>Collapse all</Button>

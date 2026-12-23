@@ -665,8 +665,8 @@ To reserve each runner for its job, give every pooled job its own label:
 runs-on: ${{ fromJSON((contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && format('["{0}","cipool-job-{1}-test-{2}"]', join(fromJSON(vars.CI_RUNNER), '","'), github.run_id, strategy.job-index)) || '"ubuntu-latest"') }}
 ```
 
-Replace `test` with the job's ID, or run `cipool workflow patch FILE --exact`, which fills it in and also upgrades lines
-that use the standard contract. The label names the run, the job and the matrix copy. Queue shows **Exact** when every waiting pool
+Replace `test` with the job's ID, or preview the change with `cipool workflow patch FILE --exact` and apply it with
+`cipool workflow patch FILE --exact --write`. The command fills in the job ID and also upgrades lines that use the standard contract. The label names the run, the job and the matrix copy. Queue shows **Exact** when every waiting pool
 job of a repository has one.
 
 - **Update CIPool first.** An older controller does not know the label and leaves these jobs waiting. Before rolling back

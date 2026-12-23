@@ -1045,6 +1045,7 @@ class Engine:
                 raise ValueError("Only fresh, eligible pool requests can be placed." if scope == "job"
                                  else f"CIPool does not know this {'profile' if scope == 'owner' else scope}.")
         if prioritized is not None:
+            machine = ""
             columns, values = ("prioritized",), (int(prioritized),)
         else:
             if mode == "any":
@@ -1054,15 +1055,20 @@ class Engine:
             else:
                 self._refuse_untagged(machine)
             columns, values = ("machine", "machine_mode"), (machine, "" if mode == "any" else mode)
-        self.db.atomic([
+        # The worker is checked again in the write: one removed since then would leave its jobs waiting for it forever.
+        chosen = machine or None
+        saved, *_ = self.db.atomic([
             (f"""INSERT INTO queue_rules(scope,target,branch,updated_at,{",".join(columns)})
-                 VALUES(?,?,?,?,{",".join("?" * len(columns))}) ON CONFLICT(scope,target,branch) DO UPDATE SET
+                 SELECT ?,?,?,?,{",".join("?" * len(columns))}
+                 WHERE ? IS NULL OR EXISTS(SELECT 1 FROM machines WHERE name=?) ON CONFLICT(scope,target,branch) DO UPDATE SET
                  updated_at=excluded.updated_at,{",".join(f"{c}=excluded.{c}" for c in columns)}""",
-             (scope, str(target), branch, self.now(), *values)),
+             (scope, str(target), branch, self.now(), *values, chosen, chosen)),
             ("DELETE FROM queue_rules WHERE prioritized=0 AND machine=''", ()),
             ("""DELETE FROM queue_rules WHERE scope='job'
                 AND target NOT IN (SELECT CAST(id AS TEXT) FROM jobs WHERE status='queued')""", ()),
         ])
+        if not saved:
+            raise ValueError("Choose a registered worker.")
 
     def _place(self, machines, job):
         """The worker for a queued job: the operator's choice first, then any compatible one unless it is the only one."""

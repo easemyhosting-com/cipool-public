@@ -65,7 +65,7 @@ RUNS_ON = re.compile(r"^(\s*runs-on:\s*)(.*?)\s*$")
 
 
 KEY = re.compile(r"""^( *)(["']?)([^\s"':#-][^"':#]*?)\2 *:(?:\s|$)""")
-JOB_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+JOB_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,99}")  # longer ones would not fit queue_rules.EXACT_LABEL
 STANDARD = re.compile(re.escape(CONTRACT).replace("%s", '"(ubuntu-[a-z0-9.]+)"'))
 
 
