@@ -108,6 +108,8 @@ class Link:
         self._known_lock = threading.Lock()  # taken last; never held while taking another lock of this object
         self._read_at = None
         db.script(SCHEMA)
+        with self._known_lock:
+            self._read_known()  # so connected workers are known from the first message after a restart
 
     @property
     def enabled(self):
