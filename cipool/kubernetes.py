@@ -9,7 +9,7 @@ environment, an annotation, kubectl's argv or a log; only the runner process ins
 """
 import datetime, ipaddress, json, os, re, socket, urllib.parse
 
-from . import egress
+from . import egress, liveuse
 from .machines import (MAX_JOB_SECONDS, BACKENDS, LaunchRefused, NAME_RE, RUNNER_HOME_DIR, RUNNER_SCRATCH, StopUnconfirmed, WorkerBackend, _run,
                        attached_launch, tmpfs_size, validate_runner_config)
 
@@ -56,6 +56,8 @@ WORKER_RESOURCES = {
     ("authorization.k8s.io", "selfsubjectaccessreviews"): {"create"},
     ("authorization.k8s.io", "selfsubjectrulesreviews"): {"create"},
     ("authentication.k8s.io", "selfsubjectreviews"): {"create"},
+    # Optional, read-only: live pod figures from metrics-server ([kubernetes_usage] pods = "metrics-server").
+    ("metrics.k8s.io", "pods"): {"get", "list"},
 }
 # How many pod names an identity finding lists. The rest are counted.
 AUDIT_NAMES_SHOWN = 5
@@ -374,6 +376,7 @@ class KubernetesBackend(WorkerBackend):
         known = {k: stored.get(k) for k in KEYS if stored.get(k) not in (None, {}, "")}
         self.worker = {**validate_worker(machine["name"], known), "machine": machine["name"]}
         self.wait_reasons = {}  # pod name -> wait_reason(), from the last list()
+        self.pod_nodes = {}  # pod name -> the node it was scheduled on, from the last list()
 
     def _kubectl(self, *args):
         w = self.worker
@@ -425,7 +428,7 @@ class KubernetesBackend(WorkerBackend):
             items = json.loads(r.stdout or "").get("items") or []
         except (ValueError, AttributeError):
             raise RuntimeError("Kubernetes list failed") from None
-        names, waits = set(), {}
+        names, waits, nodes = set(), {}, {}
         for pod in items:
             meta = (pod or {}).get("metadata") or {}
             name = meta.get("name")
@@ -439,8 +442,32 @@ class KubernetesBackend(WorkerBackend):
                 reason = wait_reason(pod)
                 if reason:
                     waits[name] = reason
-        self.wait_reasons = waits
+                node = ((pod or {}).get("spec") or {}).get("nodeName")
+                if isinstance(node, str) and liveuse.NODE_NAME_RE.fullmatch(node):
+                    nodes[name] = node
+        self.wait_reasons, self.pod_nodes = waits, nodes
         return names
+
+    def _get_json(self, *args):
+        r = self.run(self._kubectl("get", *args, "-o", "json", "--request-timeout=10s"), timeout=15)
+        if r.returncode != 0:
+            raise RuntimeError("Kubernetes metrics read failed")
+        try:
+            return json.loads(r.stdout or "")
+        except ValueError:
+            raise RuntimeError("Kubernetes metrics read failed") from None
+
+    def pod_usage(self, names):
+        """{pod: {"memory_mib", "cpu"}} from metrics-server for this worker's pods, in its namespace only (Role: get,
+        list pods.metrics.k8s.io). Raises RuntimeError when refused or unreadable."""
+        return liveuse.pod_metrics(self._get_json("pods.metrics.k8s.io", "-l", self._selector()), set(names))
+
+    def node_usage(self, node):
+        """One node's use and allocatable capacity from metrics-server and its Node object (ClusterRole: get nodes and
+        nodes.metrics.k8s.io). Raises RuntimeError when refused or unreadable."""
+        if not isinstance(node, str) or not liveuse.NODE_NAME_RE.fullmatch(node):
+            raise RuntimeError("bad node name")
+        return liveuse.node_figures(self._get_json("nodes.metrics.k8s.io", node), self._get_json("node", node))
 
     def unidentified_pods(self, peer_labels=()):
         """Every pod in the runner namespace that lacks this worker's CIPool identity, as (name, phase, reason).
