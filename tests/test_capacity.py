@@ -72,7 +72,7 @@ class Placement(unittest.TestCase):
         self.e.collect()
         self.assertIsNotNone(self.e.prioritize(1, True))
 
-    def sampled_tick(self, runner_kib, available_mib, fail=False):
+    def sampled_tick(self, runner_kib, available_mib, fail=False, inspected=None):
         """One worker with one busy runner, sampled through the real probe path with a synthetic shell."""
         self.e.placement_budget = (1.0, 3072, 0.25, 1024)
         self.db.x("DELETE FROM machines WHERE name='busy'")
@@ -85,6 +85,8 @@ class Placement(unittest.TestCase):
             text, result = " ".join(cmd), shell(cmd, input, timeout)
             if "container inspect" in text:
                 self.assertIn("cipool-spare-1", text)
+                if inspected is not None:
+                    inspected.append(text)
                 if fail:
                     raise TimeoutError()
                 result.stdout = runner_kib
@@ -110,6 +112,15 @@ class Placement(unittest.TestCase):
         # Almost no other use: 7168 - 3072 - 1024 leaves exactly one more runner, whatever the first one uses.
         plan, worker = self.sampled_tick(f"{2000 * 1024}\n", 7168 - 2000)
         self.assertEqual((plan["action"], worker["fit"]["memory_free_mib"]), ("spawn", 3072))
+
+    def test_only_tracked_runners_are_measured(self):
+        # A container CIPool no longer counts as active (ending, or left by another controller) holds no limit here, so
+        # adding its use back as free memory would overstate the room.
+        self.shell.containers.add("cipool-spare-stray")
+        inspected = []
+        self.sampled_tick(f"{500 * 1024}\n", 7168 - 2048 - 500, inspected=inspected)
+        self.assertEqual(len(inspected), 1)
+        self.assertNotIn("cipool-spare-stray", inspected[0])
 
     def test_a_failed_runner_reading_keeps_the_sample_and_stays_safe(self):
         plan, worker = self.sampled_tick("", 7168 - 2000, fail=True)

@@ -864,7 +864,10 @@ class Engine:
         if self.placement_budget and isinstance(ex, Executor):
             # Before the host's sample: a runner that grows in between then looks like other use, not like free memory.
             try:
-                runners_mib = ex.runner_memory(present, self.placement_budget[1])
+                # Only runners placement still counts: their limits are set aside, so their use may be added back.
+                tracked = {r["name"] for r in self.db.q(
+                    "SELECT name FROM runners WHERE machine=? AND state!='gone'", (m["name"],))}
+                runners_mib = ex.runner_memory(present & tracked, self.placement_budget[1])
             except (RuntimeError, ValueError, TimeoutError, OSError):
                 pass  # unmeasured: placement then sets the runners' full limits aside on top of their use
         try:

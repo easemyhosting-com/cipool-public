@@ -306,7 +306,9 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    use, would not fit. It measures CIPool's own containers from cgroup v2 so their use is not counted twice (simulated
    tests, and one local check of the reading on a Linux Docker engine). Still to verify on a real worker: that the
    `cipool` login can read the figures over SSH with rootless Docker and with Podman, and that a two-slot host refuses the
-   second job.
+   second job. Only containers placement still counts as active are measured. Routing still counts an idle worker
+   whose other services leave no memory for one runner as online. Changing that would send such a repository's jobs to
+   hosted runners while minutes remain, so it waits for an owner decision.
    Also consider disk-backed workspaces for Docker workers, which Kubernetes workers already have. A macOS worker stays registered with no slots.
 8. **Docker workers in live mode.** A rootless Docker worker ran a real job on 2026-12-21 ([current state](#current-state-2026-12-24)). The full readiness check pulls the exact digest on the verified rootless daemon. Still open for release gate 1: refusal of a replaced or wrong daemon and a context change on a real worker (simulated coverage only), and the [onboarding follow-up](#worker-onboarding-follow-up-2026-12-21).
 9. **Per-job resource classes.** Every pool runner gets the same 3 GiB / 1–1.5 CPU, so a repository's heaviest job
