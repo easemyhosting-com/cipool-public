@@ -319,7 +319,7 @@ CI opens a rebuild PR. The controller warns before the pinned runner falls behin
 
 ### J-33 · Upgrade or move the controller (Operator)
 Follow the [restore drill](RELEASING.md#restore-drill). Select dry mode on the restored copy before starting the service. Check retained admissions, reconcile outstanding work and require fresh approval.
-**Today:** *Partial.* One disposable Compose migration has been done. Local SQLite tests cover clearing saved live approval and a pending retry on restore. Clean-host rollback remains open. An in-place upgrade of a live Kubernetes deployment (new image digest, same data) returned to live mode without operator action on 2026-12-21. A new runner image or other `[runner]` change [waits for approval](REFERENCE.md#changing-runner-while-live) while the pool keeps running on the approved settings (simulated only).
+**Today:** *Partial.* One disposable Compose migration has been done. Local SQLite tests cover clearing saved live approval and a pending retry on restore. Clean-host rollback remains open. An in-place upgrade of a live Kubernetes deployment (new image digest, same data) returned to live mode without operator action on 2026-12-21. A new runner image or other `[runner]` change [waits for approval](REFERENCE.md#changing-runner-while-live) while the pool keeps running on the approved settings. A live deployment did this on 2026-12-24; approving the new settings while live is simulated only.
 **Complete when:** a disposable restore keeps intended policy without replaying stale changes.
 **Epics:** F16, F03
 

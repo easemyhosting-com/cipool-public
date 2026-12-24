@@ -332,7 +332,7 @@ sequenceDiagram
   - per-worker allow-lists limit which accounts or repositories a worker runs, checked at placement, at
     reservation and after runner registration;
   - worker extra labels are limited to a safe set and cannot claim cipool's own or GitHub-hosted labels.
-- **Kubernetes namespace (opt-in, in live use on real clusters, [evidence](ROADMAP.md#current-state-2026-12-23)):** the controller's kubeconfig or service account can create,
+- **Kubernetes namespace (opt-in, in live use on real clusters, [evidence](ROADMAP.md#current-state-2026-12-24)):** the controller's kubeconfig or service account can create,
   get, list, watch and delete pods and attach to them in one runner namespace, and nothing else (the Role in
   `deploy/kubernetes-worker/`; it cannot read pod logs). Anyone else who can attach to or
   exec into pods there can read a runner's JIT config and job output, so the namespace must be dedicated to
@@ -353,7 +353,7 @@ sequenceDiagram
   from a temporary container in the existing Docker worker boundary. It has passed on real rootless workers. The
   example firewall rules are not verified as written.
 - **Built and published from CI, in live use:** the runner image and the controller image
-  (`ghcr.io/<owner>/<repository>`), with buildx provenance and an SBOM ([evidence](ROADMAP.md#current-state-2026-12-23)). Images published from the
+  (`ghcr.io/<owner>/<repository>`), with buildx provenance and an SBOM ([evidence](ROADMAP.md#current-state-2026-12-24)). Images published from the
   public repository also carry a GitHub artifact attestation. That step fails on a user-owned private repository, so
   images built there have unsigned provenance only.
 

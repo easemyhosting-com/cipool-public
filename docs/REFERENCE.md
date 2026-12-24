@@ -730,7 +730,7 @@ Run one at a time and open `http://127.0.0.1:8877`.
 cipool builds a default runner image from `runner/` (GitHub's official runner plus a stdin entrypoint) and
 publishes it to GHCR from CI; see [Runner image](DOCKER.md#runner-image) for pinning it and what it lacks
 compared with `ubuntu-latest`. It runs real jobs on real workers
-([evidence](ROADMAP.md#current-state-2026-12-23)). Any image must be digest-pinned with
+([evidence](ROADMAP.md#current-state-2026-12-24)). Any image must be digest-pinned with
 `/usr/local/bin/cipool-runner` as its bootstrap. The bootstrap must read one JIT payload from stdin as the configured
 non-root UID/GID, keep that payload out of process arguments, environment, files and logs, and exit after one job.
 The upstream command-line JIT example does not meet this contract. Docker runs the image without host mounts,
