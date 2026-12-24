@@ -997,6 +997,19 @@ class Gateway(unittest.TestCase):
         for at in range(5, len(hello)):  # damaged input is refused or misses the name; it never crashes the gateway
             gateway.server_name(hello[:at] + b"\xff" + hello[at + 1:])
 
+    def receive(self, sock, complete):
+        """Read until the message is complete: one recv may return only a part of it."""
+        data = b""
+        while not complete(data):
+            part = sock.recv(65536)
+            if not part:
+                break
+            data += part
+        return data
+
+    def response(self, sock):
+        return self.receive(sock, lambda data: data.endswith(b"\r\n\r\n"))
+
     def test_only_a_matching_handshake_is_passed_on(self):
         for asked, sent, passed in (("github.com", "github.com", True), ("github.com", "evil.example.com", False)):
             with self.subTest(sent=sent), socket.create_server(("127.0.0.1", 0)) as upstream:
@@ -1014,7 +1027,7 @@ class Gateway(unittest.TestCase):
                     thread.start()
                     job.settimeout(5)
                     job.sendall(f"CONNECT {asked}:443 HTTP/1.1\r\n\r\n".encode())
-                    self.assertTrue(job.recv(100).startswith(b"HTTP/1.1 200"))
+                    self.assertTrue(self.response(job).startswith(b"HTTP/1.1 200"))
                     hello = self.hello(sent)
                     job.sendall(hello)
                     if passed:
@@ -1022,7 +1035,7 @@ class Gateway(unittest.TestCase):
                         server, _ = upstream.accept()
                         with server:
                             server.settimeout(5)
-                            self.assertEqual(server.recv(65536), hello)
+                            self.assertEqual(self.receive(server, lambda data: len(data) >= len(hello)), hello)
                     else:
                         self.assertEqual(job.recv(100), b"")
                     self.assertEqual(reached, [("198.51.100.7", 443), ("203.0.113.9", 443)] if passed else [])
@@ -1035,7 +1048,7 @@ class Gateway(unittest.TestCase):
                 job.settimeout(5)
                 threading.Thread(target=gateway.serve, args=(client, gateway.rules(gateway.ALLOW)), daemon=True).start()
                 job.sendall(b"CONNECT github.com:443 HTTP/1.1\r\n\r\n")
-                self.assertEqual(job.recv(100)[9:12], answer)
+                self.assertEqual(self.response(job)[9:12], answer)
 
     def test_a_long_download_is_not_idle_but_a_quiet_tunnel_ends(self):
         (server, up), (job, client) = socket.socketpair(), socket.socketpair()
