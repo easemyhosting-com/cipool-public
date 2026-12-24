@@ -302,9 +302,11 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 6. **Phase 1 real-service checks.** The [offline rehearsals](#offline-rehearsals-2026-12-18) cover the local fixture, delayed-write recovery after restart and active drain. Verify the remote fixture and rehearse recovery and Kubernetes drain under owner supervision.
 7. **More Docker workers.** The first amd64 worker joined on 2026-12-23 and ran out of memory with two slots
    ([evidence](#first-amd64-worker-2026-12-23)). It now runs one. Next: complete a build and a browser job on it.
-   In code, make placement refuse a runner when all active runners at their full memory limit, plus the memory other
-   services use, would not fit. Today it compares those limits with the host's total memory less the reserve, and
-   separately checks the memory available now, so a job that grows later can take memory other services already use.
+   Placement now refuses a runner when all active runners at their full memory limit, plus the memory other services
+   use, would not fit. It measures CIPool's own containers from cgroup v2 so their use is not counted twice (simulated
+   tests, and one local check of the reading on a Linux Docker engine). Still to verify on a real worker: that the
+   `cipool` login can read the figures over SSH with rootless Docker and with Podman, and that a two-slot host refuses the
+   second job.
    Also consider disk-backed workspaces for Docker workers, which Kubernetes workers already have. A macOS worker stays registered with no slots.
 8. **Docker workers in live mode.** A rootless Docker worker ran a real job on 2026-12-21 ([current state](#current-state-2026-12-24)). The full readiness check pulls the exact digest on the verified rootless daemon. Still open for release gate 1: refusal of a replaced or wrong daemon and a context change on a real worker (simulated coverage only), and the [onboarding follow-up](#worker-onboarding-follow-up-2026-12-21).
 9. **Per-job resource classes.** Every pool runner gets the same 3 GiB / 1–1.5 CPU, so a repository's heaviest job

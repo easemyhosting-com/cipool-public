@@ -50,11 +50,42 @@ class Headroom(unittest.TestCase):
     def test_pending_and_active_commitments_reduce_headroom(self):
         budget = (1.0, 1024, 0.25, 512)
         m = {"cpu_cores": 8, "cpu_load": 2.0, "ram_total_mib": 16384, "ram_available_mib": 8192,
-             "active": 3, "pending": 2}
-        # cpu: min(8-2-2, 8-3) - 0.25 ; ram: min(8192-2048, 16384-3072) - 512
+             "ram_runners_mib": 1024, "active": 3, "pending": 2}
+        # cpu: min(8-2-2, 8-3) - 0.25 ; ram: 8192+1024 - 3*1024 - 512
         self.assertEqual(capacity.headroom(m, budget), (3.75, 5632))
         m.update(active=8, pending=0, cpu_load=0.0)
-        self.assertEqual(capacity.headroom(m, budget), (-0.25, 7680))
+        self.assertEqual(capacity.headroom(m, budget), (-0.25, 512))
+
+    def test_running_jobs_keep_their_full_limit_next_to_other_services(self):
+        # 7 GiB host, 2 GiB used by other services, 3 GiB runners, 1 GiB reserve. One busy job uses 500 MiB so far.
+        budget = (1.0, 3072, 0.25, 1024)
+        m = {"cpu_cores": 8, "cpu_load": 1.0, "ram_total_mib": 7168, "ram_available_mib": 7168 - 2048 - 500,
+             "ram_runners_mib": 500, "active": 1, "pending": 0}
+        fit = capacity.fit(m, budget)
+        self.assertEqual((fit["fits"], fit["memory_free_mib"], fit["memory_held_mib"]), (False, 1024, 2572))
+        # The answer does not depend on how much of its limit the job uses: its use is never counted twice.
+        for used in (0, 500, 3072):
+            m.update(ram_available_mib=7168 - 2048 - used, ram_runners_mib=used)
+            self.assertEqual(capacity.headroom(m, budget)[1], 1024, used)
+        # Two runners, 2 GiB of services and the reserve fill 9 GiB exactly.
+        for total, fits in ((9216, True), (9215, False)):
+            m.update(ram_total_mib=total, ram_available_mib=total - 2048 - 3072, ram_runners_mib=3072)
+            self.assertEqual(capacity.fit(m, budget)["fits"], fits, total)
+
+    def test_an_unmeasured_runner_is_never_mistaken_for_free_memory(self):
+        budget = (1.0, 3072, 0.25, 1024)
+        m = {"cpu_cores": 8, "cpu_load": 1.0, "ram_total_mib": 16384, "ram_available_mib": 12288, "active": 1,
+             "pending": 0}
+        for missing in ({}, {"ram_runners_mib": None}, {"ram_runners_mib": 0}):
+            self.assertEqual(capacity.headroom(m | missing, budget)[1], 12288 - 3072 - 1024)
+        # Readings taken a moment apart never add up to more than the machine has.
+        self.assertEqual(capacity.headroom(m | {"ram_available_mib": 16000, "ram_runners_mib": 3072}, budget)[1],
+                         16384 - 3072 - 1024)
+
+    def test_runner_memory_output(self):
+        self.assertEqual(capacity.parse_runner_memory("512000\n1536000\n", 1024), 500 + 1024)
+        self.assertEqual(capacity.parse_runner_memory("", 1024), 0)
+        self.assertEqual(capacity.parse_runner_memory("awk: error\n-5\n2048\n", 1024), 2)
 
 
 if __name__ == "__main__":

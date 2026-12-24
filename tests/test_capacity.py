@@ -72,6 +72,49 @@ class Placement(unittest.TestCase):
         self.e.collect()
         self.assertIsNotNone(self.e.prioritize(1, True))
 
+    def sampled_tick(self, runner_kib, available_mib, fail=False):
+        """One worker with one busy runner, sampled through the real probe path with a synthetic shell."""
+        self.e.placement_budget = (1.0, 3072, 0.25, 1024)
+        self.db.x("DELETE FROM machines WHERE name='busy'")
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,seen_at,job_started_at)
+                     VALUES('cipool-spare-1','spare','alice/build','busy',?,?,?)""", (NOW - 60, NOW, NOW - 50))
+        self.shell.containers.add("cipool-spare-1")
+        shell = self.shell
+
+        def run(cmd, input=None, timeout=60):
+            text, result = " ".join(cmd), shell(cmd, input, timeout)
+            if "container inspect" in text:
+                self.assertIn("cipool-spare-1", text)
+                if fail:
+                    raise TimeoutError()
+                result.stdout = runner_kib
+            elif "/proc/meminfo" in text:
+                result.stdout = f"linux 8\n1.0 1.0 1.0 1/1 1\nMemTotal: {7168 * 1024}\nMemAvailable: {available_mib * 1024}\n"
+            return result
+
+        self.e.run = run
+        self.e.reconcile_machines()
+        queue_job(self.g, "alice/release", 2)
+        self.e.collect()
+        return self.e.dispatch()[0], self.e.snapshot()["machines"][0]
+
+    def test_dispatch_and_dashboard_keep_a_running_jobs_full_limit(self):
+        # Services use 2 GiB of 7 GiB; the running 3 GiB job uses 500 MiB so far. A second one would not fit later.
+        plan, worker = self.sampled_tick(f"{500 * 1024}\n", 7168 - 2048 - 500)
+        self.assertEqual((plan["action"], plan["reason"]), ("wait", "No compatible machine has enough CPU and memory"))
+        self.assertEqual(worker["ram_runners_mib"], 500)
+        self.assertEqual({k: worker["fit"][k] for k in ("fits", "memory_free_mib", "memory_held_mib")},
+                         {"fits": False, "memory_free_mib": 1024, "memory_held_mib": 2572})
+
+    def test_a_second_job_starts_when_both_limits_fit(self):
+        # Almost no other use: 7168 - 3072 - 1024 leaves exactly one more runner, whatever the first one uses.
+        plan, worker = self.sampled_tick(f"{2000 * 1024}\n", 7168 - 2000)
+        self.assertEqual((plan["action"], worker["fit"]["memory_free_mib"]), ("spawn", 3072))
+
+    def test_a_failed_runner_reading_keeps_the_sample_and_stays_safe(self):
+        plan, worker = self.sampled_tick("", 7168 - 2000, fail=True)
+        self.assertEqual((plan["action"], worker["ram_runners_mib"], worker["ram_available_mib"]), ("wait", 0, 5168))
+
     def test_container_caps_match_admission(self):
         queue_job(self.g, "alice/build", 1)
         self.e.collect()

@@ -180,6 +180,8 @@ class DB:
                     "machines": {"node_id": "TEXT", "probe_checked_at": "REAL", "capacity_checked_at": "REAL",
                                  "cpu_cores": "INTEGER", "cpu_load": "REAL",
                                  "ram_total_mib": "INTEGER", "ram_available_mib": "INTEGER",
+                                 # Memory CIPool's own runners used at that sample; 0 or NULL when not measured.
+                                 "ram_runners_mib": "INTEGER",
                                  "allowed": "TEXT NOT NULL DEFAULT ''",
                                  "health_override": "TEXT NOT NULL DEFAULT ''",
                                  "ever_enabled": "INTEGER NOT NULL DEFAULT 0",

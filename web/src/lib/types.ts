@@ -185,7 +185,8 @@ export const MachineSchema = z.object({
   // What placement sees after this worker's reserve, for a sampled worker with placement on; null otherwise.
   fit: z.object({
     cpu_free: z.number(), memory_free_mib: z.number(), cpu_needed: z.number(), memory_needed_mib: z.number(),
-    reserve_cpus: z.number(), reserve_memory_mib: z.number(), fits: z.boolean(),
+    reserve_cpus: z.number(), reserve_memory_mib: z.number(),
+    memory_held_mib: z.number().default(0), fits: z.boolean(),
   }).nullish().transform((v) => v ?? null),
   ever_enabled: flag.default(0),
   connection: ConnectionPayloadSchema.nullish().transform((v) => v ?? null),

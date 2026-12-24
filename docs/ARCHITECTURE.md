@@ -294,7 +294,7 @@ sequenceDiagram
   C->>GH: Router: read billing (App user token)
   C->>GH: Set CI_RUNNER to the pool labels or a hosted runner (live mode only)
   GH-->>C: Tick: queued job asks for the pool labels
-  C->>C: Check trust (push or workflow_dispatch from the same repo), slots, CPU and memory headroom
+  C->>C: Check trust (push or workflow_dispatch from the same repo), slots, CPU and memory headroom<br/>(active runners at their full limits)
   C->>GH: Mint a repo-level JIT runner config (installation token)
   C->>W: SSH: docker run -i --rm (JIT on stdin)
   W->>R: Start the one-job runner

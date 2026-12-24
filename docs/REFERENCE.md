@@ -764,7 +764,8 @@ job of a repository has one.
 The default admission budget is 1 CPU and 1 GiB per runner, with 0.25 CPU and 512 MiB kept available on
 the host. Adjust the `[placement]` settings for your workflows. Enabled placement applies the same CPU
 and RAM limits to the containers and requires fresh readings. Linux and macOS samples use one-minute
-load and available memory. macOS reports host estimates. Set `enabled = false` in `[placement]` for
+load and available memory; every active runner keeps its full memory limit
+([sizing](DOCKER.md#size-a-docker-worker-for-placement)). macOS reports host estimates. Set `enabled = false` in `[placement]` for
 slot-only admission, which uses the optional limits under `[runner]`.
 
 To see the board with a disposable database and fake GitHub and machine I/O:

@@ -246,13 +246,15 @@ Docker-socket-dependent GitHub workflow jobs require separate setup and verifica
 ### Size a Docker worker for placement
 
 With `[placement] enabled = true`, a Docker or Podman worker takes a job only when its latest sample has room for
-one more runner plus the reserve: free CPU of at least `cpus_per_runner + reserve_cpus` and available memory of at
-least `memory_mib_per_runner + reserve_memory_mib`. Kubernetes workers are not sampled and use slots. A host that
+one more runner plus the reserve: free CPU of at least `cpus_per_runner + reserve_cpus`, and enough memory for every
+active runner and the new one at `memory_mib_per_runner` each, what the host's other services use now, and
+`reserve_memory_mib`. Kubernetes workers are not sampled and use slots. A host that
 also runs a controller, desktop tools or other services can be online and healthy yet never take a job. Queued jobs
 then show "No compatible worker has enough CPU and memory" on the dashboard's Queue page, and the Workers page shows
 the worker's available memory.
 When an enabled worker has no room, its Workers row says so: for example "Not enough room for a runner: 1.7 GiB memory
-free after a 1.0 GiB reserve; a runner needs 3.0 GiB". Free memory on the host, or lower what this worker keeps free.
+free after a 1.0 GiB reserve; a runner needs 3.0 GiB". While runners are active it also names the memory they may still
+use. Free memory on the host, or lower what this worker keeps free.
 Under **Worker settings**, **Keep CPU free** and **Keep memory free** take a fixed amount (`0.5` CPUs, `2048` MiB) or a
 percentage of the machine (`25%`, at most 90%). Empty uses the `[placement]` reserve. The CLI equivalent is
 `cipool machine NAME --reserve-cpus 0.5 --reserve-memory 20%`. A percentage applies to the latest sample's total. The
@@ -260,11 +262,13 @@ reserve protects the host's other services, so lower it only as far as they can 
 `memory_mib_per_runner` instead lowers every runner's memory cap, which large builds may not fit. Without placement, a
 busy host can run out of memory: the kernel then kills jobs, and GitHub reports the runner as having lost communication.
 
-Placement checks memory only when it starts a runner. It checks the memory available at that moment, and
-separately each active runner's full limit against the host's total memory, both less the reserve. It does not add the
-future growth of running jobs to what other services use, so together they can need more memory than the host has. Set slots so that every runner at its memory limit,
-plus the host's other services, fits in physical memory. For example, a 7 GiB host whose services use 2 GiB
-fits one 3 GiB runner with a 1 GiB reserve, not two.
+Placement checks memory only when it starts a runner, but it sets each active runner's full limit aside, so a job that
+grows later stays within what was planned for it. For example, a 7 GiB host whose services use 2 GiB fits one 3 GiB
+runner with a 1 GiB reserve, not two, even while the first job is still small. The reserve must cover growth of the
+other services after the check. To tell runners from other services, each sample reads the process memory and in-memory
+files of CIPool's own containers from cgroup v2. Where that is not possible (macOS, a Docker engine in a virtual machine,
+cgroup v1, or a rootless engine without the memory controller), the use of active runners counts as other use on top of
+their full limits, so such a worker takes a further job later than it could, never earlier.
 Do not count swap: on a real worker, two 3 GiB jobs pushed the host into swap until it stopped answering SSH.
 
 ### Rootless Docker workers
