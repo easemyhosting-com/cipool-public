@@ -84,6 +84,25 @@ A job can forge its own figures (see above). The worst it can do is make itself 
 its own container: admission always counts the limits CIPool sets, never a measured figure, and a figure only chooses
 between the sizes the owner configured.
 
+### What worker rules do to waiting (simulated)
+
+**Simulated only**, with made-up jobs (a week, 12 seeds, the memory check that counts every active limit), not CIPool
+data. Mean wait in minutes, median over the seeds:
+
+| Fleet and jobs | Today, 3 GiB fixed | Sized, plain slots | `standard:1,small:1` on every worker | `small:4` on the smallest worker |
+| --- | --- | --- | --- | --- |
+| Three 8 GiB workers, 1 slot each today, 60% light jobs | 8.8 | 8.8 | **3.7** (p95 34 → 18) | – |
+| An 8 GiB and a 4 GiB worker, 4 slots each, 75% light | 255.5 | 77.0 | 77.7 | 77.0 |
+| The same, half light | 454.6 | 157.6 | 157.8 | 157.6 |
+| One 8 GiB worker, many light jobs | 1178.8 | 295.4 | 523.3 | – |
+| An 8 GiB and a 4 GiB worker, 15% light | 972.1 | 912.1 | 912.1 | 912.1 |
+
+Kills at the runner's limit were the same in every column of a row. What it suggests: on one-slot workers, the rule
+`standard:1,small:1` with two slots is where sizing pays, because it adds a place only small jobs can use. Where
+workers already have several slots, sizes alone do the work and a rule adds nothing; capping a worker at one standard
+and one small can even slow a flood of light jobs. A small-only rule on a worker too small for a standard runner
+changes nothing once every active limit is counted, because that worker already takes only small jobs.
+
 ## Labels
 
 GitHub gives a queued job to any idle runner that has **all** the labels the job asks for. Extra labels on a runner
