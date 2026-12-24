@@ -82,6 +82,23 @@ class Headroom(unittest.TestCase):
         self.assertEqual(capacity.headroom(m | {"ram_available_mib": 16000, "ram_runners_mib": 3072}, budget)[1],
                          16384 - 3072 - 1024)
 
+    def test_each_runner_counts_at_its_own_size(self):
+        budget = (1.0, 3072, 0.25, 1024)
+        base = {"cpu_cores": 8, "cpu_load": 1.0, "ram_total_mib": 16384, "ram_available_mib": 12288,
+                "ram_runners_mib": 0}
+        # With one size, sums give exactly the old products.
+        one = base | {"active": 2, "pending": 1}
+        summed = one | {"active_mib": 6144, "pending_mib": 3072, "active_cpu": 2.0, "pending_cpu": 1.0}
+        self.assertEqual(capacity.headroom(one, budget), capacity.headroom(summed, budget))
+        # A 3 GiB runner and a 1 GiB runner hold 4 GiB, not 6.
+        mixed = base | {"active": 2, "pending": 0, "active_mib": 4096, "pending_mib": 0, "active_cpu": 2.0,
+                        "pending_cpu": 0.0}
+        self.assertEqual(capacity.headroom(mixed, budget)[1], 12288 - 4096 - 1024)
+        # fit() answers for the size being placed.
+        self.assertTrue(capacity.fit(mixed, budget, need=(1.0, 1024))["fits"])
+        self.assertEqual(capacity.fit(mixed, budget, need=(1.0, 1024))["memory_needed_mib"], 1024)
+        self.assertEqual(capacity.fit(mixed, budget)["memory_held_mib"], 4096)
+
     def test_runner_memory_output(self):
         names = {"cipool-a", "cipool-b"}
         self.assertEqual(capacity.parse_runner_memory("cipool-a 512000\ncipool-b 1536000\n", names),

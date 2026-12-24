@@ -1065,15 +1065,41 @@ class Engine:
                 continue  # held back at a restart or enabled after the approval: waits for its own probe (recheck)
             if m["kind"] == outbound.KIND and not (self.outbound and self.outbound.ready(m["name"])):
                 continue  # its runner container is still ending the last job
-            counts = self.db.one("""SELECT COUNT(*) active,
-                        SUM(CASE WHEN state IN ('starting','idle') THEN 1 ELSE 0 END) pending
-                        FROM runners WHERE machine=? AND state!='gone'""", (m["name"],))
-            m["active"] = counts["active"]
-            m["pending"] = counts["pending"] or 0
+            m.update(self._commitments(m["name"]))
             m["free"] = m["slots"] - m["active"]
             m["labels"] = set(machine_labels(m))
             out.append(m)
         return out
+
+    def _standard_size(self):
+        """(CPUs, MiB) of a standard runner: placement's budget, else [runner] cpus and memory (0 when unset)."""
+        if self.placement_budget:
+            return self.placement_budget[0], self.placement_budget[1]
+        runner = self.cfg.get("runner") or {}
+        try:
+            cpus = float(runner.get("cpus") or 0)
+        except (TypeError, ValueError):
+            cpus = 0.0
+        memory = kubernetes.DOCKER_MEMORY_RE.fullmatch(str(runner.get("memory") or ""))
+        mib = 0
+        if memory:
+            mib = int(memory[1]) * {"": 1, "b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}[memory[2].lower()] // (1024 ** 2)
+        return cpus, mib
+
+    def _commitments(self, machine):
+        """Runner counts on a worker and the CPU and memory they hold, each at its own stored size. A runner recorded
+        before sizes were stored counts at today's standard size."""
+        cpu, mib = self._standard_size()
+        row = self.db.one("""SELECT COUNT(*) active,
+                    COALESCE(SUM(CASE WHEN state IN ('starting','idle') THEN 1 ELSE 0 END), 0) pending,
+                    COALESCE(SUM(COALESCE(memory_mib, ?)), 0) active_mib,
+                    COALESCE(SUM(CASE WHEN state IN ('starting','idle') THEN COALESCE(memory_mib, ?) ELSE 0 END), 0)
+                      pending_mib,
+                    COALESCE(SUM(COALESCE(cpus, ?)), 0) active_cpu,
+                    COALESCE(SUM(CASE WHEN state IN ('starting','idle') THEN COALESCE(cpus, ?) ELSE 0 END), 0)
+                      pending_cpu
+                    FROM runners WHERE machine=? AND state!='gone'""", (mib, mib, cpu, cpu, machine))
+        return dict(row)
 
     def demand(self):
         need = set(x.lower() for x in self.cfg["fleet_labels"])
@@ -1292,6 +1318,10 @@ class Engine:
                     m["free"] -= 1
                     m["active"] += 1
                     m["pending"] += 1
+                    size = self._standard_size()
+                    for key, value in (("active_cpu", size[0]), ("pending_cpu", size[0]), ("active_mib", size[1]),
+                                       ("pending_mib", size[1])):
+                        m[key] = m.get(key, 0) + value
                     active_by_repo[repo] = active_by_repo.get(repo, 0) + 1
                     if apply and (can_apply is None or can_apply()):
                         try:
@@ -1350,12 +1380,14 @@ class Engine:
             return False
         name = re.sub(r"[^a-z0-9-]", "", f"cipool-{m['name'].lower()}")[:40] + "-" + secrets.token_hex(8)
         labels = machine_labels(m) + ([exact] if exact else [])
-        reserved = self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels)
-            SELECT ?,name,?,'starting',?,? FROM machines
+        size = self._standard_size()
+        reserved = self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels,size,cpus,memory_mib)
+            SELECT ?,name,?,'starting',?,?,'standard',?,? FROM machines
             WHERE name=? AND enabled=1 AND slots>(
                 SELECT COUNT(*) FROM runners WHERE machine=machines.name AND state!='gone'
             )""",
-                             (name, repo, self.now(), json.dumps(labels), m["name"]))
+                             (name, repo, self.now(), json.dumps(labels), size[0] or None, size[1] or None,
+                              m["name"]))
         if reserved:
             # Durable launch marker, written before any GitHub or runtime call so another process sees it.
             self._extend_launch_window(name)
@@ -2421,11 +2453,9 @@ class Engine:
             # What placement sees on a sampled worker: free CPU and memory after its reserve against one runner.
             fresh = (m["capacity_checked_at"] is not None
                      and now - m["capacity_checked_at"] <= max(30, self.cfg["loop_interval_s"] * 3))
-            counts = self.db.one("""SELECT COUNT(*) active,
-                        COALESCE(SUM(CASE WHEN state IN ('starting','idle') THEN 1 ELSE 0 END), 0) pending
-                        FROM runners WHERE machine=? AND state!='gone'""", (m["name"],))
+            counts = self._commitments(m["name"])
             m["live_usage"] = self._live_usage(m, now)
-            m["fit"] = (capacity.fit(m | dict(counts), self.placement_budget)
+            m["fit"] = (capacity.fit(m | counts, self.placement_budget)
                         if self.placement_budget and measures_headroom(m) and fresh else None)
             m["tags"] = machine_tags(m)
             m["backend"] = backend_summary(m)  # replaces the stored config, which names kubeconfig paths
