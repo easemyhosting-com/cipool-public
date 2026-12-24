@@ -333,6 +333,7 @@ no free worker could check them, nothing changes. A Docker worker that waits bec
 no new job until its own check has passed, usually within about five minutes; if it cannot use the new image, it stays out, also
 after a restart, and `live-deferred-workers` stays open.
 
+- Settings that are not valid, such as `memory = "4gb"`, wait like any other. The approval refuses them and names the problem.
 - To drop the update, put the approved settings back in the configuration.
 - While new settings wait, `cipool readiness --configured` checks the approved ones, which the pool uses, and says so.
 - Switching to dry run and then live approves the configuration as it is then, new settings included.

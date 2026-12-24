@@ -446,11 +446,10 @@ class EngineWiring(EngineCase):
         with self.assertRaisesRegex(ValueError, "dedicated namespace"):
             self.make(bad)
 
-    def test_bad_runner_memory_stops_the_engine_when_kubernetes_workers_exist(self):
+    def test_bad_runner_memory_blocks_live_mode_when_kubernetes_workers_exist(self):
         bad = json.loads(json.dumps(self.cfg))
         bad["runner"]["memory"] = "4gb"
-        with self.assertRaisesRegex(ValueError, r"\[runner\] memory"):
-            self.make(bad)
+        self.assertRegex(self.make(bad).live_blocker, r"\[runner\] memory")
 
     def test_reconcile_brings_the_cluster_online_without_capacity_readings(self):
         self.e.reconcile_machines()

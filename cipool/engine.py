@@ -225,8 +225,6 @@ class Engine:
         self.ssh_hosts = self.cfg.get("ssh_hosts", {})
         validate_ssh_hosts(self.ssh_hosts)
         self.kubernetes_workers = kubernetes.validate_workers(self.cfg.get("kubernetes_workers", {}))
-        if self.kubernetes_workers:
-            kubernetes.runner_limits(self.cfg["runner"])  # pods turn [runner] memory and cpus into limits
         validate_usage_settings(self.cfg)
         recommend.settings(self.cfg)
         health.validate_config(self.cfg)
@@ -247,8 +245,10 @@ class Engine:
         self.last_live_readiness = None
         self.live_blocker = None
         self.waiting_runner = None  # [runner] settings from the configuration that wait for approval (live.py)
-        try:
+        try:  # never fatal: a live controller goes on with the approved settings (hold_approved_runner)
             validate_runner_config(self.cfg["runner"])
+            if self.kubernetes_workers:
+                kubernetes.runner_limits(self.cfg["runner"])  # pods turn [runner] memory and cpus into limits
         except ValueError as error:
             self.live_blocker = str(error)
         self.connection_checks = {}
