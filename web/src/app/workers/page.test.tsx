@@ -340,6 +340,16 @@ describe("Workers page", () => {
     expect(within(ciHost).getByText(/Node node-a:/).parentElement).toHaveTextContent("2.5 of 4 CPU · 4.0 GiB memory of an unknown total (metrics-server)");
   });
 
+  it("says why a small runner is being removed", async () => {
+    withMachine("ci-host", { runners: [
+      { name: "cipool-fixture-1", repo: "alice/api", state: "stopping", size: "small", stop_reason: "its job runs standard now" },
+    ] });
+    render(<WorkersPage />);
+    const ciHost = await row("ci-host");
+    expect(within(ciHost).getByRole("list", { name: "Runners on ci-host" }))
+      .toHaveTextContent("cipool-fixture-1 · alice/api · small · stopping · being removed: its job runs standard now");
+  });
+
   it("marks an old or refused live reading", async () => {
     withMachine("ci-host", {
       runners: [{ name: "cipool-fixture-1", repo: "alice/api", state: "busy" }],

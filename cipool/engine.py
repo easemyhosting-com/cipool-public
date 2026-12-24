@@ -1356,7 +1356,10 @@ class Engine:
         for j in fair_order(demand, active_by_repo):
             repo = j["repo"]
             item = {"job_id": j["id"], "repo": repo, "job": j["job_name"], "priority": j["priority"], "action": "", "machine": "", "reason": ""}
-            if j["id"] in covering:
+            if self._small_runner_stopping(j):
+                item.update(action="wait", reason="the small runner started for it is being removed; it starts "
+                                                  "standard once that is confirmed")
+            elif j["id"] in covering:
                 item.update(action="covered", reason="a runner for this repo is already starting, stopping, or idle")
             elif j["max_slots"] and active_by_repo.get(repo, 0) >= j["max_slots"]:
                 item.update(action="wait", reason=f"repo cap of {j['max_slots']} slots reached")
@@ -1382,7 +1385,8 @@ class Engine:
                     active_by_repo[repo] = active_by_repo.get(repo, 0) + 1
                     if apply and (can_apply is None or can_apply()):
                         try:
-                            if self._spawn(m, j["owner"], repo, can_apply, j["github_id"], j["exact"], size):
+                            if self._spawn(m, j["owner"], repo, can_apply, j["github_id"], j["exact"], size,
+                                           for_job=[repo, j.get("workflow") or "", j.get("job_name") or ""]):
                                 self.db.resolve_alert("spawn-failed", m["name"])
                                 self.db.resolve_alert("spawn-failed", repo)  # raised below for a GitHub error
                             else:
@@ -1406,7 +1410,7 @@ class Engine:
         self.plan_checked_at = self.now()
         return plan
 
-    def _spawn(self, m, owner, repo, can_apply=None, github_id=None, exact=None, size="standard"):
+    def _spawn(self, m, owner, repo, can_apply=None, github_id=None, exact=None, size="standard", for_job=None):
         validate_runner_config(self.cfg["runner"])
         self.gh.require_private_repo(owner, repo, github_id)
 
@@ -1447,8 +1451,8 @@ class Engine:
         cap = (sizes.caps(current.get("accepts")) or {}).get(size) if sizes.caps(current.get("accepts")) else None
         if sizes.caps(current.get("accepts")) is not None and cap is None:
             return False
-        reserved = self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels,size,cpus,memory_mib)
-            SELECT ?,name,?,'starting',?,?,?,?,? FROM machines
+        reserved = self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels,size,cpus,memory_mib,for_job)
+            SELECT ?,name,?,'starting',?,?,?,?,?,? FROM machines
             WHERE name=? AND enabled=1 AND slots>(
                 SELECT COUNT(*) FROM runners WHERE machine=machines.name AND state!='gone'
             ) AND (? IS NULL OR ?>(
@@ -1456,6 +1460,7 @@ class Engine:
                   AND COALESCE(size,'standard')=?
             ))""",
                              (name, repo, self.now(), json.dumps(labels), size, limits[0] or None, limits[1] or None,
+                              json.dumps(for_job) if size != "standard" and for_job else None,
                               m["name"], cap, cap, size))
         if reserved:
             # Durable launch marker, written before any GitHub or runtime call so another process sees it.
@@ -2269,11 +2274,12 @@ class Engine:
             # Persist the window of every client exit seen so far before unblock or reap can act on an expired one.
             self._absorb_launch_exits()
             self.health_pass()
+            # Before cleanup: a small runner waiting for a job that runs standard now is marked, and reap removes it.
+            self._review_sizes()
             if apply:
                 self.reap(apply, may_write)
             # Record after reaping: the next tick must reconcile GitHub and runtime state before cleanup.
             self._record_delayed_launch_failures()
-            self._review_sizes()  # before dispatch: a job that ran out of memory in a small runner starts standard
             self.dispatch(apply, may_write)
             self.check_stuck()
             self.settle_replaced_jobs()
@@ -2381,6 +2387,7 @@ class Engine:
                          'set by the owner') ON CONFLICT(repo,workflow,job) DO UPDATE SET size='standard',
                          approved_at=excluded.approved_at, reverted_at=NULL, reason=excluded.reason""",
                       (repo, workflow, job, now))
+            self._withdraw_small_runners()
             return
         if not self.sizes["enabled"]:
             raise ValueError("Turn [sizes] enabled on first.")
@@ -2399,6 +2406,30 @@ class Engine:
                        reason=excluded.reason""",
                   (repo, workflow, job, arch, now, json.dumps(suggestions[arch])))
 
+    def _withdraw_small_runners(self):
+        """Stop each small runner still waiting for a job that no longer runs small (moved back, or the approval
+        withdrawn), so that job cannot take it. Only runners not yet busy; the existing cleanup (reap) then checks with
+        GitHub, keeps one that took its job meanwhile, and retries until removal is confirmed. Idempotent: it reads
+        only the database, so a restart in between marks the same runners."""
+        for r in self.db.q("""SELECT name, for_job FROM runners
+                              WHERE size='small' AND state IN ('starting','idle') AND for_job IS NOT NULL"""):
+            try:
+                repo, workflow, job = json.loads(r["for_job"])
+            except (TypeError, ValueError):
+                continue
+            row = self.db.one("SELECT size FROM job_sizes WHERE repo=? AND workflow=? AND job=?", (repo, workflow, job))
+            if not self.sizes["enabled"] or not row or row["size"] != "small":
+                self.db.x("""UPDATE runners SET state='stopping', stop_reason='its job runs standard now'
+                             WHERE name=? AND state IN ('starting','idle')""", (r["name"],))
+
+    def _small_runner_stopping(self, job):
+        """Whether a small runner started for this job's own label is still being removed. Until it is gone, a new
+        runner with the same label would let GitHub give the job to either."""
+        exact = job.get("exact")
+        return bool(exact) and self.db.one(
+            """SELECT 1 FROM runners WHERE repo=? AND size='small' AND stop_reason!='' AND state!='gone'
+                 AND labels=?""", (job["repo"], json.dumps([exact]))) is not None
+
     def _review_sizes(self):
         """Move a small job back to standard at the first sign that it ran out of memory in a small runner."""
         for row in self.db.q("SELECT * FROM job_sizes WHERE size='small'"):
@@ -2411,6 +2442,7 @@ class Engine:
                           (self.now(), reason, row["repo"], row["workflow"], row["job"]))
                 self.db.raise_alert("size-reverted", f"{row['repo']} {row['workflow']} / {row['job']}",
                                     f"Runs standard again: {reason}. Approve small again after new runs.", self.notify)
+        self._withdraw_small_runners()
 
     def comparison(self, owner=None, days=None, *, through=None):
         """Read-only: per job, hosted versus pool run time and the hosted cost the pool saved (cipool.recommend)."""
@@ -2616,7 +2648,8 @@ class Engine:
             m["connection"] = self.machine_connection(m)
             m["busy"] = self.db.one("SELECT COUNT(*) c FROM runners WHERE machine=? AND state='busy'", (m["name"],))["c"]
             m["waiting"] = self.db.one("SELECT COUNT(*) c FROM runners WHERE machine=? AND state IN ('starting','idle')", (m["name"],))["c"]
-            m["runners"] = self.db.q("SELECT name, repo, state FROM runners WHERE machine=? AND state!='gone'", (m["name"],))
+            m["runners"] = self.db.q("SELECT name, repo, state, size, stop_reason FROM runners WHERE machine=? AND state!='gone'",
+                                     (m["name"],))
             probed = m["probe_checked_at"]
             waits = (self.pod_waits.get(m["name"], {}) if probed is not None
                      and now - probed <= max(30, self.cfg["loop_interval_s"] * 3) else {})

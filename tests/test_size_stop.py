@@ -1,0 +1,115 @@
+"""SIMULATED: a small runner waiting for a job whose small approval ended is stopped before that job is placed again."""
+import unittest
+
+from cipool import capacity, sizes
+from cipool.engine import Engine
+from cipool.github import GHError
+from test_size_labels import Setup, own
+from test_cipool import NOW
+
+
+class StopWaitingSmallRunner(Setup):
+    def start_small(self):
+        self.queue(1, [own(1)])
+        self.e.collect()
+        plan = self.e.dispatch(apply=True)
+        self.assertEqual(plan[0]["size"], "small")
+        name = self.db.one("SELECT name FROM runners WHERE size='small'")["name"]
+        self.db.x("UPDATE runners SET state='idle', seen_at=? WHERE name=?", (NOW, name))
+        self.g.runners_["alice/app"] = [{"id": 101, "name": name, "busy": False}]
+        return name
+
+    def revert(self):
+        self.db.x("UPDATE job_sizes SET size='standard', reverted_at=?, reason='it ran out of memory'", (NOW,))
+
+    def row(self, name):
+        return self.db.one("SELECT state, stop_reason FROM runners WHERE name=?", (name,))
+
+    def test_a_reverted_job_holds_until_its_waiting_small_runner_is_gone(self):
+        name = self.start_small()
+        self.revert()
+        self.e._withdraw_small_runners()
+        self.assertEqual(dict(self.row(name)), {"state": "stopping", "stop_reason": "its job runs standard now"})
+        plan = self.e.dispatch(apply=True)
+        self.assertEqual(plan[0]["action"], "wait")
+        self.assertIn("small runner started for it is being removed", plan[0]["reason"])
+        self.assertEqual(self.db.one("SELECT COUNT(*) c FROM runners WHERE state!='gone'")["c"], 1)
+        # The existing cleanup removes it once its launch window has ended; then the job starts standard.
+        self.e.reap(apply=True)
+        self.assertEqual(self.row(name)["state"], "stopping")
+        later = NOW + 3600
+        self.e.now = lambda: later
+        self.db.x("UPDATE machines SET capacity_checked_at=?, probe_checked_at=?", (later, later))
+        self.e.reap(apply=True)
+        self.e.collect()
+        self.assertEqual(self.row(name)["state"], "gone")
+        self.assertTrue(any(path.endswith("/actions/runners/101") for path in self.g.deleted))
+        plan = self.e.dispatch(apply=True)
+        self.assertEqual((plan[0]["action"], plan[0]["size"]), ("spawn", "standard"))
+
+    def test_withdrawing_the_approval_also_stops_it(self):
+        name = self.start_small()
+        self.e.set_job_size("alice/app", "CI", "test", "standard")
+        self.e._withdraw_small_runners()
+        self.assertEqual(self.row(name)["state"], "stopping")
+
+    def test_a_runner_still_approved_small_is_left_alone(self):
+        name = self.start_small()
+        self.e._withdraw_small_runners()
+        self.assertEqual(dict(self.row(name)), {"state": "idle", "stop_reason": ""})
+
+    def test_a_runner_that_took_the_job_meanwhile_is_kept(self):
+        name = self.start_small()
+        self.revert()
+        self.e._withdraw_small_runners()
+        self.g.runners_["alice/app"] = [{"id": 101, "name": name, "busy": True}]
+        self.e.reap(apply=True)
+        self.assertEqual(self.row(name)["state"], "busy")
+        self.assertEqual(self.g.deleted, [])
+        # A busy runner is never marked again.
+        self.e._withdraw_small_runners()
+        self.assertEqual(self.row(name)["state"], "busy")
+
+    def test_an_unconfirmed_stop_keeps_the_hold_and_shows_why(self):
+        name = self.start_small()
+        self.revert()
+        self.e._withdraw_small_runners()
+
+        def silent(*_):
+            raise GHError(502, "bad gateway")
+        self.e.gh.runners = silent
+        self.e.reap(apply=True)
+        self.assertEqual(self.row(name)["state"], "stopping")
+        self.assertEqual(self.db.one("SELECT kind FROM alerts WHERE resolved_at IS NULL")["kind"], "cleanup-failed")
+        self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "wait")
+        worker = self.e.snapshot()["machines"][0]
+        self.assertEqual(worker["runners"][0]["stop_reason"], "its job runs standard now")
+
+    def restarted(self):
+        """A new controller process on the same database: nothing kept in memory survives."""
+        e = Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW)
+        e.placement_budget = self.e.placement_budget
+        e.sizes = sizes.settings(e.cfg)
+        return e
+
+    def test_the_hold_survives_a_restart(self):
+        name = self.start_small()
+        self.revert()
+        # The controller stops after the move back but before it marked the runner; the next one marks it.
+        e2 = self.restarted()
+        e2._withdraw_small_runners()
+        self.assertEqual(self.row(name)["state"], "stopping")
+        # Another restart after marking still holds the job, and its cleanup goes on.
+        e3 = self.restarted()
+        e3.collect()
+        self.assertEqual(e3.dispatch(apply=True)[0]["action"], "wait")
+        # A new process cannot see the old launch client, so cleanup waits for the launch window to end first.
+        e3.reap(apply=True)
+        self.assertEqual(self.row(name)["state"], "stopping")
+        e3.now = lambda: NOW + 3600
+        e3.reap(apply=True)
+        self.assertEqual(self.row(name)["state"], "gone")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -80,6 +80,13 @@ At the first out-of-memory kill in a small runner, a failed small run with no fi
 limit, the job goes back to standard before the next placement, without asking, and the `size-reverted` alert says why.
 Small then needs new runs and a new approval.
 
+A small runner may already be waiting for that job's queued run when it moves back, or when you choose **Use
+standard**. Before cleanup, CIPool marks each such runner that has not taken a job for removal, and the normal cleanup
+removes it: it asks GitHub first, keeps a runner that took its job meanwhile (that run then finishes small), and
+retries while GitHub or the worker does not answer, with a `cleanup-failed` alert. Until removal is confirmed the job
+waits ("the small runner started for it is being removed") instead of getting a standard runner with the same label,
+and the Workers page shows the runner as being removed. The mark lives in the database, so a restart continues it.
+
 A job can forge its own figures (see above). The worst it can do is make itself small and then run out of memory in
 its own container: admission always counts the limits CIPool sets, never a measured figure, and a figure only chooses
 between the sizes the owner configured.
