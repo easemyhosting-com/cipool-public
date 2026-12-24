@@ -7,6 +7,7 @@ import { api } from "@/lib/api";
 import { advice, byAccount, KIND_LABEL, usd, VERDICTS, type AccountAdvice } from "@/lib/recommend";
 import type { Recommendation, Verdict } from "@/lib/types";
 import { usePoll } from "@/lib/usePoll";
+import { MeasuredUse } from "./MeasuredUse";
 
 const WINDOWS = [
   { days: 0, label: "Month to date" },
@@ -130,7 +131,7 @@ function Comparison({ days }: { days: number }) {
           ) : null}
           {jobs.length ? (
             <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
+              <table aria-label="Hosted versus pool run time" className="w-full text-left text-sm">
                 <thead><tr>{["Job", "Hosted median", "Pool median", "Estimated savings", "Basis"].map((header) => (
                   <th key={header} scope="col" className="px-2 py-2 font-semibold">{header}</th>
                 ))}</tr></thead>
@@ -187,6 +188,7 @@ export default function RecommendationsPage() {
         on the pool for the whole window.
       </p>
       <Comparison key={days} days={days} />
+      <MeasuredUse />
       {error ? <Banner tone="error">Could not load recommendations: {error}</Banner> : null}
       {(loading || !current) && !error ? <p className="text-sm text-slate">Loading recommendations…</p> : null}
       {current ? (

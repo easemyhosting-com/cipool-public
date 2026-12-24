@@ -64,6 +64,7 @@ nav:
   - Deploy:
       - Docker Compose: DOCKER.md
       - Kubernetes: KUBERNETES.md
+      - Job sizing: SIZING.md
   - Design:
       - Architecture: ARCHITECTURE.md
       - Dashboard: UI_ARCHITECTURE.md

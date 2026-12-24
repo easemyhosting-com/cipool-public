@@ -109,6 +109,13 @@ class Base(unittest.TestCase):
 
 
 class Reads(Base):
+    def test_sizing_is_read_only_and_checks_days(self):
+        status, body = self.get("/api/v1/sizing?days=7")
+        self.assertEqual((status, body["jobs"], body["window"]["days"]), (200, [], 7))
+        self.assertEqual(self.get("/api/v1/sizing")[1]["window"]["days"], 30)
+        for bad in ("x", "0", "400"):
+            self.assertEqual(self.get(f"/api/v1/sizing?days={bad}")[0], 400, bad)
+
     def test_security_headers_on_json(self):
         status, headers, body = self.request("GET", "/api/state")
         self.assertEqual(status, 200)

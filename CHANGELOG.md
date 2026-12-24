@@ -33,6 +33,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- `cipool sizing`, `GET /api/v1/sizing` and **Recommendations → Measured use** show per job what finished pool jobs used: run, queue and runner start time, peak and working memory, in-memory files, average cores, throttled time, out-of-memory kills, runs that reached their limit, and set-up, container, checkout and cache step times. Each is a median, 95th percentile and highest value with its sample count. A figure no run reported reads "not measured" ([job sizing](docs/SIZING.md)). Docker and Podman workers now sample each runner's working memory at every probe, also with placement off.
 - Queue groups waiting and running jobs by profile, repository and pull request, with expand and collapse. Every level has a priority control, and a control to prefer or require one worker. Profile, repository and pull request choices stay until undone; a job's priority still ends after an hour ([priority and worker choices](docs/REFERENCE.md#priority-and-worker-choices)). `cipool prioritize` takes `--profile`, `--repo` and `--branch`, and `cipool place` chooses a worker.
 - Queue shows each job's typical time on GitHub-hosted runners and on the pool, and on each worker when choosing one.
 - Opt-in per-job runner labels (`cipool workflow patch --exact`), so GitHub gives a runner only to the job it was started for ([exact job targeting](docs/REFERENCE.md#exact-job-targeting)). Update the controller before the workflows.

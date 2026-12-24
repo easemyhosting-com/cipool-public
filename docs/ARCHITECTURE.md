@@ -110,7 +110,8 @@ flowchart LR
     removed. SQLite also holds verified old listing ranges for repositories with known GitHub IDs. Discovery
     clears those ranges on a repository scope change in the same transaction that records the change.
     `cipool recommend` and `GET /api/v1/recommendations` read the ledger to suggest which jobs suit the
-    pool; they change nothing.
+    pool; they change nothing. `cipool sizing` and `GET /api/v1/sizing` join finished pool jobs to their runners'
+    measured use ([job sizing](SIZING.md)); they change nothing either.
     Before each `CI_RUNNER` write (PATCH or POST), eligibility is checked again after the GitHub credential resolves, because an App token renewal can take minutes, and again just before the request is sent. Verified by simulated tests only.
   - Metrics are served on `127.0.0.1:9464` by default: HTTP request counts and durations with fixed route labels,
     and label-free router gauges and counters for ledger sync time against the write window (slow-scan condition).

@@ -539,6 +539,39 @@ def cmd_compare(e, a):
               "are priced from their pool time, which overstates the saving when the pool is slower.")
 
 
+def cmd_sizing(e, a):
+    try:
+        r = e.sizing(a.owner, a.days)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+
+    def stat(name, job, unit=""):
+        figure = job["figures"][name]
+        if figure is None:
+            return "not measured"
+        return f"{figure['p50']:g}/{figure['p95']:g}/{figure['max']:g}{unit}"
+    _table([{"repo": j["repo"], "workflow": j["workflow"], "job": j["job"], "arch": j["arch"],
+             "workspace": j["workspace"], "measured": f"{j['measured']} of {j['runs']}",
+             "peak MiB": stat("peak_mib", j), "working MiB": stat("working_mib", j),
+             "in-memory files MiB": stat("shmem_mib", j), "cores": stat("avg_cores", j),
+             "throttled %": stat("throttled_pct", j), "run s": stat("duration_s", j), "queue s": stat("queue_s", j),
+             "limit MiB": j["limit_mib"] or "none", "at limit": j["near_limit_runs"], "OOM": j["oom_runs"]}
+            for j in r["jobs"]],
+           ["repo", "workflow", "job", "arch", "workspace", "measured", "peak MiB", "working MiB",
+            "in-memory files MiB", "cores", "throttled %", "run s", "queue s", "limit MiB", "at limit", "OOM"])
+    print(f"\nFinished pool jobs in the last {r['window']['days']} days. Each figure is median/95th percentile/highest "
+          "over the runs that reported it; 'not measured' means no run did. 'at limit': runs whose peak reached 95% "
+          "of the memory limit, so their real need is unknown. Advice only: the figures can be forged by the job.")
+    steps = [j for j in r["jobs"] if any(j["figures"][k] for k in ("start_s", "setup_s", "containers_s",
+                                                                    "checkout_s", "cache_s"))]
+    if steps:
+        print("\nStart-up time (median/95th percentile/highest seconds)")
+        _table([{"repo": j["repo"], "job": j["job"], "runner start": stat("start_s", j),
+                 "set up job": stat("setup_s", j), "containers": stat("containers_s", j),
+                 "checkout": stat("checkout_s", j), "cache": stat("cache_s", j)} for j in steps],
+               ["repo", "job", "runner start", "set up job", "containers", "checkout", "cache"])
+
+
 def cmd_recommend(e, a):
     try:
         r = e.recommendations(a.owner, a.days)
@@ -838,6 +871,9 @@ def main(argv=None):
     cp.add_argument("--owner"); cp.add_argument("--days", type=int, help="last N days (default: this month to date)")
     cp.add_argument("--all", action="store_true", help="also list jobs that ran only hosted")
     cp.set_defaults(fn=cmd_compare)
+    sz = sub.add_parser("sizing", help="per job: memory, CPU and time finished pool jobs used (advice only)")
+    sz.add_argument("--owner"); sz.add_argument("--days", type=int, default=30, help="last N days (default 30)")
+    sz.set_defaults(fn=cmd_sizing)
     rc = sub.add_parser("recommend", help="which jobs suit the pool and which should stay hosted (advice only)")
     rc.add_argument("--owner"); rc.add_argument("--days", type=int, help="last N days (default: this month to date)")
     rc.set_defaults(fn=cmd_recommend)

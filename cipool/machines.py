@@ -1081,14 +1081,15 @@ class Executor(WorkerBackend):
         response = self._wrap(PROBE, timeout=15)
         return parse_sample(response.stdout) if response.returncode == 0 else None
 
-    def runner_memory(self, names, limit_mib):
-        """MiB the named runners use now. A runner that cannot be measured (macOS, a VM, cgroup v1) counts as 0."""
+    def runner_memory(self, names):
+        """{name: MiB in use now} for the named runners. A runner that cannot be measured (macOS, a VM, cgroup v1) is
+        absent."""
         names = [name for name in sorted(names) if name.startswith("cipool-") and NAME_RE.fullmatch(name)]
         if not names:
-            return 0
-        response = self.container_command("container inspect --format '{{.Id}} {{.State.Pid}}' "
+            return {}
+        response = self.container_command("container inspect --format '{{.Name}} {{.Id}} {{.State.Pid}}' "
                                           f"{' '.join(names)} 2>/dev/null | {RUNNER_MEMORY}", timeout=15)
-        return parse_runner_memory(response.stdout, limit_mib) if response.returncode == 0 else 0
+        return parse_runner_memory(response.stdout, set(names)) if response.returncode == 0 else {}
 
     def list(self):
         r = self.container_command("ps -a --filter label=cipool=1 --format '{{.Names}}'")

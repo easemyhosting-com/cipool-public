@@ -173,7 +173,9 @@ class DB:
                     "routing_write_intents": {"prior": "TEXT"},
                     # max_job_seconds: the limit the runner was started with. NULL for one started before it was recorded.
                     "runners": {"labels": "TEXT", "job_started_at": "REAL", "deadline_at": "REAL",
-                                "max_job_seconds": "INTEGER"},
+                                "max_job_seconds": "INTEGER",
+                                # Highest process and in-memory-file use sampled while it ran (MiB). NULL: never sampled.
+                                "working_peak_mib": "INTEGER"},
                     # NULL marks a job recorded before these were collected; a later scan fills them in.
                     "usage_jobs": {"workflow": "TEXT", "job_name": "TEXT", "labels": "TEXT",
                                    "timing_runner": "TEXT", "run_seconds": "REAL", "queue_seconds": "REAL"},
@@ -194,7 +196,10 @@ class DB:
                                  "reserve_cpus": "TEXT NOT NULL DEFAULT ''",
                                  "reserve_memory": "TEXT NOT NULL DEFAULT ''"},
                     # Where the job came from, for operators. NULL until the next poll of a queued or running run.
-                    "jobs": {"priority_until": "REAL", "head_branch": "TEXT", "pr_number": "INTEGER"},
+                    "jobs": {"priority_until": "REAL", "head_branch": "TEXT", "pr_number": "INTEGER",
+                             # Seconds in named steps of a finished job (cipool.sizing.step_seconds). NULL: no such step.
+                             "setup_seconds": "REAL", "containers_seconds": "REAL", "checkout_seconds": "REAL",
+                             "cache_seconds": "REAL"},
                     "alerts": {"notification_pending": "INTEGER NOT NULL DEFAULT 0"},
                     "usage_calibration": {"repositories": "TEXT", "count_self_hosted": "INTEGER",
                                           "billing_preweighted": "INTEGER"},

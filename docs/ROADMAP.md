@@ -364,8 +364,11 @@ disk-backed workspace and more CPU would probably help that job more than a high
    with an invalid config. *Checked on real jobs, 2026-12-24:* rootless
    Docker workers over SSH and a Kubernetes worker wrote a row for each of the 21 runners that ended. `kubectl` may still
    miss output written just before a pod ends.
-2. **Show.** Put the per-worker times from `recommend`, split by architecture, next to the hosted median. Add median and 95th percentile
-   memory and CPU, the sample count, and whether the job was limited by CPU, memory or neither.
+2. **Show (built 2026-12-25).** `cipool sizing`, `GET /api/v1/sizing` and Recommendations → Measured use
+   ([job sizing](SIZING.md#measured-use-per-job)): median, 95th percentile and highest of each figure per repository,
+   workflow, job, architecture and workspace, with sample counts, kills and runs that reached their limit. Tested
+   with simulated job history only. Still to do: per-worker times from
+   `recommend` next to the hosted median, and whether CPU, memory or neither limited the job.
 3. **Recommend.** Suggest a small, standard or large class per job from its 95th percentile peak plus a margin. Require
    a minimum number of successful runs on the same architecture and workspace type. An OOM kill moves the job up a
    class. A job without enough samples stays standard. Changes no placement.

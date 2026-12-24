@@ -30,7 +30,7 @@ class _LaunchFailureQueued(Exception):
 
 from .preview import RoutingPreview
 from .usage import settings as usage_settings, validate_settings as validate_usage_settings
-from . import bootstrap, capacity, demo_lab, health, kubernetes, measure, outbound, queue_rules, recommend, selfstats, telemetry, usage
+from . import bootstrap, capacity, demo_lab, health, kubernetes, measure, outbound, queue_rules, recommend, selfstats, sizing, telemetry, usage
 
 try:
     import tomllib
@@ -635,6 +635,13 @@ class Engine:
                   ts(j.get("completed_at")), j.get("html_url"), self.now(),
                   branch if isinstance(branch := run.get("head_branch"), str) else None,
                   self._run_pr(repo, run), "event" in run, "event" in run, "event" in run))
+        if j.get("status") == "completed" and j.get("steps"):
+            # Step times come with the job list: no extra call. Kept for sizing (cipool.sizing); NULL when absent.
+            steps = sizing.step_seconds(j["steps"])
+            self.db.x("""UPDATE jobs SET setup_seconds=?,containers_seconds=?,checkout_seconds=?,cache_seconds=?
+                         WHERE id=? AND repo=?""",
+                      (*(steps.get(k) for k in ("setup_seconds", "containers_seconds", "checkout_seconds",
+                                                "cache_seconds")), j["id"], repo))
         if j.get("runner_name") and j.get("status") == "completed":
             self.db.x("UPDATE runners SET job_started_at=NULL,deadline_at=NULL WHERE name=? AND repo=?",
                       (j["runner_name"], repo))
@@ -860,16 +867,20 @@ class Engine:
         except (RuntimeError, ValueError, TimeoutError, OSError):
             return {"failure": failure}
         checked_at = self.now()
-        runners_mib = 0
-        if self.placement_budget and isinstance(ex, Executor):
+        runners_mib, working = 0, {}
+        if isinstance(ex, Executor):
             # Before the host's sample: a runner that grows in between then looks like other use, not like free memory.
-            try:
-                # Only runners placement still counts: their limits are set aside, so their use may be added back.
-                tracked = {r["name"] for r in self.db.q(
-                    "SELECT name FROM runners WHERE machine=? AND state!='gone'", (m["name"],))}
-                runners_mib = ex.runner_memory(present & tracked, self.placement_budget[1])
-            except (RuntimeError, ValueError, TimeoutError, OSError):
-                pass  # unmeasured: placement then sets the runners' full limits aside on top of their use
+            # Only runners placement still counts: their limits are set aside, so their use may be added back.
+            tracked = {r["name"] for r in self.db.q(
+                "SELECT name FROM runners WHERE machine=? AND state!='gone'", (m["name"],))}
+            if tracked & present:
+                try:
+                    working = ex.runner_memory(tracked & present)
+                except (RuntimeError, ValueError, TimeoutError, OSError):
+                    pass  # unmeasured: placement then sets the runners' full limits aside on top of their use
+            if self.placement_budget:
+                # Each runner counts for at most its limit, the most placement sets aside for it.
+                runners_mib = sum(min(mib, self.placement_budget[1]) for mib in working.values())
         try:
             sample = ex.capacity()
         except (RuntimeError, ValueError, TimeoutError, OSError):
@@ -877,7 +888,7 @@ class Engine:
         if m["kind"] == kubernetes.KIND:
             self._audit_pod_identity(m, ex)
         return {"failure": None, "executor": ex, "detail": detail, "present": present, "checked_at": checked_at,
-                "sample": sample, "runners_mib": runners_mib, "sampled_at": self.now()}
+                "sample": sample, "runners_mib": runners_mib, "working": working, "sampled_at": self.now()}
 
     def _record_probe(self, m, settings, static, previous_runtime, probe):
         failure = probe["failure"]
@@ -909,6 +920,10 @@ class Engine:
             self.db.x("""UPDATE machines SET cpu_cores=?,cpu_load=?,ram_total_mib=?,ram_available_mib=?,
                          ram_runners_mib=?,capacity_checked_at=? WHERE name=?""",
                       (*sample, probe["runners_mib"], probe["sampled_at"], m["name"]))
+        for runner, mib in probe["working"].items():
+            # The highest working memory seen while it ran: sampled, so a short peak between samples is missed.
+            self.db.x("UPDATE runners SET working_peak_mib=MAX(COALESCE(working_peak_mib,0),?) WHERE name=? AND machine=?",
+                      (mib, runner, m["name"]))
         self._heartbeat(m["name"], settings, True, clean_detail, sample)
         fields = clean_detail.split("|")
         if len(fields) >= 3:  # Older probes report two fields; leave the mode unknown for them.
@@ -2150,6 +2165,15 @@ class Engine:
         return recommend.recommend(rows, opts, rates_usd, owners=owners, window={
             "start": start, "end": now, "days": opts["lookback_days"],
             "label": "month to date" if not opts["lookback_days"] else f"last {opts['lookback_days']} days"})
+
+    def sizing(self, owner=None, days=30):
+        """Read-only: what finished pool jobs used, per job (cipool.sizing.summarize). Changes nothing."""
+        if type(days) is not int or not 1 <= days <= 365:
+            raise ValueError("days must be a whole number from 1 to 365")
+        now = self.now()
+        start = now - days * 86400
+        jobs = sizing.summarize(sizing.figures(self.db, start, now, owner))
+        return {"window": {"start": start, "end": now, "days": days}, "jobs": jobs}
 
     def comparison(self, owner=None, days=None, *, through=None):
         """Read-only: per job, hosted versus pool run time and the hosted cost the pool saved (cipool.recommend)."""

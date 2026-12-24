@@ -504,6 +504,36 @@ const ComparisonSideSchema = z.object({
   runs: z.number().int(),
   run_p50_seconds: z.number().nullable(),
 });
+/** GET /api/v1/sizing: what finished pool jobs used, per job (cipool/sizing.py). null: no run measured it. */
+const FigureSchema = z.object({ samples: z.number().int(), p50: z.number(), p95: z.number(), max: z.number() })
+  .nullish().transform((v) => v ?? null);
+export const SIZING_FIGURES = ["duration_s", "queue_s", "start_s", "peak_mib", "working_mib", "shmem_mib", "cpu_s",
+  "avg_cores", "throttled_pct", "setup_s", "containers_s", "checkout_s", "cache_s"] as const;
+export const SizingJobSchema = z.object({
+  repo: z.string(),
+  workflow: z.string(),
+  job: z.string(),
+  arch: z.string(),
+  workspace: z.string(),
+  runs: z.number().int(),
+  measured: z.number().int(),
+  not_reported: z.number().int(),
+  failed: z.number().int(),
+  oom_runs: z.number().int(),
+  near_limit_runs: z.number().int(),
+  limit_mib: z.number().nullable(),
+  cpu_limit: z.number().nullable(),
+  last_at: z.number().nullable(),
+  figures: z.object(Object.fromEntries(SIZING_FIGURES.map((k) => [k, FigureSchema])) as
+    Record<(typeof SIZING_FIGURES)[number], typeof FigureSchema>),
+});
+export const SizingSchema = z.object({
+  window: z.object({ start: z.number(), end: z.number(), days: z.number().int() }),
+  jobs: z.array(SizingJobSchema),
+});
+export type SizingJob = z.infer<typeof SizingJobSchema>;
+export type Figure = SizingJob["figures"]["peak_mib"];
+
 export const ComparisonSchema = z.object({
   jobs: z.array(z.object({
     repo: z.string(),
