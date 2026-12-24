@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Fixed
 
+- Outbound workers (off by default): messages from unknown senders are answered from memory instead of the database, and the nginx example counts an IPv6 /64 as one client. If you use that example, copy the new version.
 - A controller that is restarted again while its startup checks run no longer forgets that it was live. Before, the second start came up in dry run without an alert and needed the approval phrase again.
 - A worker that was already held out of placement no longer stops the controller from returning to live mode at the next restart, however many restarts follow each other.
 - `cipool readiness --configured` checks the approved `[runner]` settings while different ones wait for approval, so it explains why a worker is held out.
