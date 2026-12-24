@@ -553,9 +553,11 @@ def enable(engine, provided, *, saved=None, expected=UNSET, runner=None):
                         "Drain tracked runners on the approved Docker daemon before changing it.")])
             admission = scope_checks(cfg, repos, workers, current)
             if restored:
-                # The settings of a worker that would not receive runners anyway may have changed during the checks.
+                # The settings of a worker that was waiting, or disabled when the checks began, may have changed since.
                 in_use = checked_workers(db)
-                idle = {w for w in workers if w in deferred or w not in probed or (in_use is not None and w not in in_use)}
+                skipped = {row["scope"] for row in decision["checks"]
+                           if row["check"] == "worker_admission" and row["status"] == "not_applicable"}
+                idle = {w for w in workers if w in skipped or (in_use is not None and w not in in_use)}
                 held = {*held, *(row["scope"] for row in admission if row["check"] == "worker_admission"
                                  and row["status"] == "fail" and row["scope"] in idle)}
                 deferred = sorted({*deferred, *held})
