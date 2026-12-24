@@ -68,7 +68,9 @@ function Runners({ m }: { m: Machine }) {
         <ul aria-label={`Runners on ${m.name}`} className="flex flex-col gap-1 text-[13px]">
           {m.runners.map((r) => (
             <li key={r.name} className="font-mono text-xs">
-              {r.name} · {r.repo || "untracked"} · {r.state}{r.state === "busy" ? runnerUse(m.live_usage, r.name) : ""}
+              {r.name} · {r.repo || "untracked"}{r.size === "small" ? " · small" : ""} · {r.state}
+              {r.state === "busy" ? runnerUse(m.live_usage, r.name) : ""}
+              {r.stop_reason ? ` · being removed: ${r.stop_reason}` : ""}
             </li>
           ))}
         </ul>

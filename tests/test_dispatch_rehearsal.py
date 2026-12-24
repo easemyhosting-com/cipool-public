@@ -201,7 +201,7 @@ class DispatchRehearsal(unittest.TestCase):
         self.assertEqual(self.actions(), {102: "wait", 103: "wait", 202: "wait"})
         self.assertIn(newer_name, self.kube.pods[newer_worker])
         self.assertEqual(self.worker(newer_worker)["runners"],
-                         [{"name": newer_name, "repo": NEWER_REPO, "state": "stopping"}])
+                         [{"name": newer_name, "repo": NEWER_REPO, "state": "stopping", "size": "standard", "stop_reason": ""}])
         self.assertEqual(self.github.jit_n, 2)
         self.assertEqual(len(self.kube.launches), 2)
 
@@ -231,7 +231,8 @@ class DispatchRehearsal(unittest.TestCase):
         self.engine.tick()
         worker = self.worker(drained)
         self.assertEqual((worker["enabled"], worker["slots"], worker["busy"]), (0, 1, 1))
-        self.assertEqual(worker["runners"], [{"name": active_name, "repo": OLDER_REPO, "state": "busy"}])
+        self.assertEqual(worker["runners"], [{"name": active_name, "repo": OLDER_REPO, "state": "busy", "size": "standard",
+                                              "stop_reason": ""}])
         self.assertEqual(self.actions(), {102: "wait"})
         self.assertEqual(self.kube.deletions, [])
         self.assertEqual(self.github.deleted, [])
