@@ -66,7 +66,8 @@ CREATE TRIGGER IF NOT EXISTS queue_rules_worker_gone AFTER DELETE ON machines BE
 END;
 CREATE TABLE IF NOT EXISTS runners(
   name TEXT PRIMARY KEY, machine TEXT, repo TEXT, runner_id INTEGER, state TEXT,
-  spawned_at REAL, seen_at REAL, ended_at REAL, labels TEXT, job_started_at REAL, deadline_at REAL);
+  spawned_at REAL, seen_at REAL, ended_at REAL, labels TEXT, job_started_at REAL, deadline_at REAL,
+  max_job_seconds INTEGER);
 CREATE TABLE IF NOT EXISTS runner_measurements(
   runner TEXT PRIMARY KEY, repo TEXT NOT NULL, machine TEXT NOT NULL, arch TEXT NOT NULL, workspace TEXT NOT NULL,
   ended_at REAL NOT NULL, memory_limit INTEGER, memory_peak INTEGER, memory_shmem INTEGER, oom_kills INTEGER,
@@ -170,7 +171,9 @@ class DB:
                     # recorded before this column existed) means no baseline, so recovery stays manual.
                     "managed_variables": {"baseline_updated_at": "TEXT"},
                     "routing_write_intents": {"prior": "TEXT"},
-                    "runners": {"labels": "TEXT", "job_started_at": "REAL", "deadline_at": "REAL"},
+                    # max_job_seconds: the limit the runner was started with. NULL for one started before it was recorded.
+                    "runners": {"labels": "TEXT", "job_started_at": "REAL", "deadline_at": "REAL",
+                                "max_job_seconds": "INTEGER"},
                     # NULL marks a job recorded before these were collected; a later scan fills them in.
                     "usage_jobs": {"workflow": "TEXT", "job_name": "TEXT", "labels": "TEXT",
                                    "timing_runner": "TEXT", "run_seconds": "REAL", "queue_seconds": "REAL"},

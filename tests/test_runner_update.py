@@ -15,6 +15,7 @@ from unittest.mock import patch
 from cipool import cli, live, readiness
 from cipool.db import DB
 from cipool.engine import Engine
+from cipool.machines import MAX_JOB_SECONDS
 from test_cipool import add_machine, add_repo, make_engine
 from test_live import BINDING, FAILED, PASS, PASSING, PHRASE, REPO, UNKNOWN, WORKER
 from test_readiness import TARGET_ARGS
@@ -580,6 +581,44 @@ class RunnerUpdate(unittest.TestCase):
                     self.assertTrue(live.startup(later)["ready"])
                 self.assertEqual([live.placeable(later.db, w) for w in (WORKER, "second")], [True, False])
 
+    def test_a_waiting_worker_edited_during_the_restart_checks_does_not_stop_the_pool(self):
+        for edit in ("allowed='bob/other'", "slots=0", "enabled=1, allowed='bob/other'"):
+            for in_use, live_again in (([WORKER], True), ([WORKER, "second"], False)):
+                if edit.startswith("enabled") and not live_again:
+                    continue  # a disabled worker is not in use
+                with self.subTest(edit=edit, in_use=in_use):
+                    self.setUp()
+                    db = self.two_docker_workers().db
+                    db.put(live.CHECKED_WORKERS, json.dumps(in_use))
+                    db.x("UPDATE machines SET enabled=? WHERE name='second'", (int(not edit.startswith("enabled")),))
+
+                    def report(*_args, **_kwargs):
+                        db.x(f"UPDATE machines SET {edit} WHERE name='second'")
+                        return PASSING
+                    later = self.boot()
+                    with patch.object(readiness, "report", side_effect=report):
+                        self.assertEqual(live.startup(later)["ready"], live_again)
+                    if live_again:
+                        self.assertEqual([live.placeable(db, w) for w in (WORKER, "second")], [True, False])
+                        self.assertIn("live-deferred-workers", self.alerts(later))
+
+    def test_a_running_job_keeps_the_time_limit_it_started_with(self):
+        from test_cipool import NOW as now, queue_job
+        e = self.restart(NEW, max_job_seconds=600)
+        e._sync_inventory = lambda: None
+        started = e.cfg["runner"].get("max_job_seconds", MAX_JOB_SECONDS)
+        self.assertGreater(started, 600)
+        queue_job(self.github, REPO, 1, created=now - 60)
+        e.tick()
+        name = e.db.one("SELECT name FROM runners")["name"]
+        self.assertTrue(self.check(live.approve_runner, e, live.runner_update(e)["confirmation"])["ready"])
+        self.assertEqual(e.cfg["runner"]["max_job_seconds"], 600)
+        job = {"id": 1, "name": "job1", "status": "in_progress", "labels": ["self-hosted", "fleet"], "runner_name": name,
+               "started_at": "2026-12-24T00:00:00Z", "created_at": "2026-12-24T00:00:00Z"}
+        e._upsert_job(REPO, {"id": 1, "name": "CI"}, job)
+        row = e.db.one("SELECT job_started_at, deadline_at FROM runners WHERE name=?", (name,))
+        self.assertEqual(row["deadline_at"] - row["job_started_at"], started)
+
     def test_only_an_unusable_worker_that_passes_does_not_prove_a_new_image(self):
         e = self.two_docker_workers(second_enabled=False)
         e.db.x("UPDATE machines SET enabled=1-enabled")
@@ -642,7 +681,7 @@ class Sequence:
         self.db.x("UPDATE machines SET container_runtime='docker', ever_enabled=1 WHERE kind!='kubernetes'")
         test.cfg["readiness"] = {"repository": REPO, "workers": self.workers, "egress_targets": TARGET_ARGS}
         self.config, self.busy, self.daemons, self.log = OLD, set(), set(), []
-        self.enabled, self.pausing = set(self.workers), None
+        self.enabled, self.pausing, self.narrowing = set(self.workers), None, None
         self.approve()
 
     def approve(self):
@@ -664,6 +703,8 @@ class Sequence:
 
         def report(cfg, *rest, **kwargs):
             self.images.add(cfg["runner"]["image"])
+            if self.narrowing:  # the owner takes the repository from a waiting worker's allow-list while the checks run
+                self.db.x("UPDATE machines SET allowed='bob/other' WHERE name=?", (self.narrowing,))
             if self.pausing:  # the owner pauses a worker while the checks run
                 self.db.x("UPDATE machines SET enabled=0 WHERE name=?", (self.pausing,))
             return evidence(cfg, *rest, **kwargs)
@@ -697,6 +738,9 @@ class Sequence:
         if len(self.enabled) > 1 and self.rng.random() < 0.2:
             self.pausing = self.rng.choice(sorted(self.enabled))
             self.enabled = self.enabled - {self.pausing}
+        waiting = sorted(self.enabled - self.in_use)
+        if waiting and self.rng.random() < 0.3:
+            self.narrowing = self.rng.choice(waiting)
         in_use = self.in_use & self.enabled
         blockers = {w for w in in_use if not self.passes(w) and not self.only_busy(w)}
         decision = self.call(live.startup, self.e)
@@ -704,15 +748,17 @@ class Sequence:
         self.t.assertEqual(self.e.db.is_live(), not blockers, (self.log, live.blocking(decision)))
         self.t.assertEqual(self.images, {self.approved}, self.log)
         if not blockers:
-            self.joined({w for w in probed if self.passes(w)})
+            self.joined({w for w in probed - {self.narrowing} if self.passes(w)})
         elif all(self.results[w] in ("unknown", "raise", "tailscale") for w in blockers):
             self.t.assertIsNotNone(self.e.live_retry, self.log)
             for worker in blockers:
                 self.results[worker] = "pass"
             self.t.assertTrue(self.call(live.retry, self.e, *self.e.live_retry), self.log)
             self.t.assertTrue(self.e.db.is_live(), self.log)
-            self.joined({w for w in self.enabled if self.passes(w)})
-        else:
+            self.joined({w for w in self.enabled - {self.narrowing} if self.passes(w)})
+        self.narrowing = None
+        self.db.x("UPDATE machines SET allowed=''")
+        if not self.e.db.is_live():
             self.approve()
 
     def joined(self, workers):

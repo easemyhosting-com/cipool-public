@@ -379,8 +379,8 @@ def image_checks(worker, executor, runner, image_ok, clock, endpoint=None):
 
 
 def tailscale_check(required, run, now, worker):
-    """Required only for a worker reached over SSH. It is then that worker's own check, so it never counts against a
-    worker that does not need Tailscale."""
+    """Required only for a worker discovered through Tailscale. It is then that worker's own check, so it never counts
+    against a worker that does not need Tailscale."""
     scope = worker if required else "controller"
     if not required and not tailscale_configured():
         return result("tailscale_version", "controller", "not_applicable", "Tailscale configuration",

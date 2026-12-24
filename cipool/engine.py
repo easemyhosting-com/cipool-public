@@ -11,7 +11,7 @@ from collections import Counter, deque
 
 from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
-from .machines import (Executor, LaunchRefused, NAME_RE, StopUnconfirmed, NO_BOUND_MESSAGE, executor_for, launch_pending, pending_launch_names,
+from .machines import (Executor, LaunchRefused, MAX_JOB_SECONDS, NAME_RE, StopUnconfirmed, NO_BOUND_MESSAGE, executor_for, launch_pending, pending_launch_names,
                        launch_client_pids, launch_client_alive, process_start, terminate_launch, TERMINATE_BOUND_S, while_client_running, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
                        tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run,
                        machine_tags, tailnet_peer, validate_worker_tags, worker_tag_guard, worker_tagged)
@@ -633,10 +633,11 @@ class Engine:
         elif j.get("runner_name") and j.get("started_at"):
             started = ts(j["started_at"])
             if started is not None:
-                deadline = started + self.cfg["runner"].get("max_job_seconds", 5 * 24 * 60 * 60)
+                # The limit it was started with: new [runner] settings may have been approved since.
                 self.db.x("""UPDATE runners SET job_started_at=COALESCE(job_started_at,?),
-                            deadline_at=COALESCE(deadline_at,?) WHERE name=? AND repo=?""",
-                          (started, deadline, j["runner_name"], repo))
+                            deadline_at=COALESCE(deadline_at,?+COALESCE(max_job_seconds,?)) WHERE name=? AND repo=?""",
+                          (started, started, self.cfg["runner"].get("max_job_seconds", MAX_JOB_SECONDS),
+                           j["runner_name"], repo))
 
     def _parallel(self, fn, items, on_result=None):
         def add_cpu(seconds):
@@ -1277,6 +1278,8 @@ class Engine:
             jit, rid = self.gh.jit_config(owner, repo, name, labels, allow=can_start_reserved_runner)
             self.db.x("UPDATE runners SET runner_id=? WHERE name=?", (rid, name))
             runner_cfg = capacity.dispatch_runner(self.cfg["runner"], self.placement_budget)
+            self.db.x("UPDATE runners SET max_job_seconds=? WHERE name=?",
+                      (runner_cfg.get("max_job_seconds", MAX_JOB_SECONDS), name))
             if not can_start_reserved_runner():
                 # The executor is never called: keep the slot for cleanup, but this row cannot produce a runner.
                 self._mark_never_launched(name)

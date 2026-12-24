@@ -329,7 +329,7 @@ A new runner image, or any other `[runner]` change, does not stop the pool. The 
 controller keeps starting jobs with the settings you approved, raises `runner-update-waiting`, and shows the new ones under **Settings →
 Controller mode**. Type the phrase shown there to approve them, or run `cipool mode runner` and then
 `cipool mode runner --confirm-live 'USE RUNNER ...'`. CIPool runs the readiness checks with the new settings first. If one fails, or
-no free worker could check them, nothing changes. A Docker worker that waits because its daemon is not approved does not count. Jobs already running finish on the old image. A Kubernetes worker that is busy during the checks gets
+no free worker could check them, nothing changes. A Docker worker that waits because its daemon is not approved does not count. Jobs already running finish on the old image and keep the time limit they started with. A Kubernetes worker that is busy during the checks gets
 no new job until its own check has passed, usually within about five minutes; if it cannot use the new image, it stays out, also
 after a restart, and `live-deferred-workers` stays open.
 
@@ -376,7 +376,7 @@ fresh operator approval are never deferred either. The third case is a worker th
 waiting, whatever its own checks, daemon or settings show, and never stops live mode from returning. That also holds when every worker
 waits, for example after several restarts during one long job: live mode returns and routing goes on. New jobs use hosted runners while the
 account has allowance left; after that `pool_without_worker` decides, and by default they wait for a worker. A worker that you disable while
-the restart checks run does not count either. Tailscale is checked only for workers reached over SSH. Dry run does not reap tracked runners; if runners remain, startup
+the restart checks run does not count either. Tailscale is required only for workers discovered through it. Dry run does not reap tracked runners; if runners remain, startup
 also opens a `live-parked-runners` alert ([manual cleanup](guides/rollback-and-drain.md#switch-back-to-dry-run)),
 and both alerts close when live mode returns. Restarting while a Kubernetes runner pod is busy
 defers only that worker. Restart or upgrade with no Docker container running, so the Docker checks can run at once.
