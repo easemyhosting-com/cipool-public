@@ -66,7 +66,7 @@ sharing, onboarding skill), #47 (live retry after a restart refused for unknown 
 ledger fix), #50 (runner 2.339.0). Since then an amd64 rootless Docker worker was added with two slots, now one
 ([details](#first-amd64-worker-2026-12-23)). The deployed controller is `3226de8`, since 2026-12-24. It includes #104
 (peak memory and CPU per job, repository launch alerts), #105 (queue priority and worker choice) and #106 (the pool stays
-live while a new runner image waits for approval). Outbound workers (HW-08) come after it and are not deployed.
+live while a new runner image waits for approval). Outbound workers (HW-08, #107) are merged but not deployed.
 
 | Evidence | Level |
 | --- | --- |
@@ -381,7 +381,7 @@ standard runner, and no job is OOM-killed because of its class.
 
 ### Outbound workers (HW-08)
 
-Built 2026-12-23, off by default: [outbound workers](OUTBOUND_WORKERS.md). Unit tests cover the protocol, leases, expiry, replay, revocation and
+Built 2026-12-23, merged 2026-12-24 (#107), off by default: [outbound workers](OUTBOUND_WORKERS.md). Unit tests cover the protocol, leases, expiry, replay, revocation and
 dispatch with a fake GitHub. A container test runs the shipped containers with a stand-in controller over TLS and a stand-in job that tries to
 get out. Checked on Docker Engine 29.2 in a Colima VM on arm64.
 
