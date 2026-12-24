@@ -46,8 +46,8 @@ files do not publish its port yet. On Kubernetes, a proxy in the controller's ow
       default $binary_remote_addr;
       "~(?s)^(?!\x00{10}\xff\xff)(?<worker_net>.{8}).{8}$" $worker_net;
     }
-    limit_req_zone $worker_client zone=worker:1m rate=5r/s;
-    limit_conn_zone $worker_client zone=workers:1m;
+    limit_req_zone $worker_client zone=worker_api:1m rate=5r/s;
+    limit_conn_zone $worker_client zone=worker_api_open:1m;
 
     # In the server block:
     location /worker/v1/ {
@@ -55,8 +55,8 @@ files do not publish its port yet. On Kubernetes, a proxy in the controller's ow
       proxy_read_timeout 60s;            # the worker waits up to 25 seconds for a job
       client_max_body_size 8k;
       proxy_request_buffering on;        # nginx's default: a slow sender waits here, not at the controller
-      limit_req zone=worker burst=20;
-      limit_conn workers 8;              # raise it for more than 8 workers behind one address
+      limit_req zone=worker_api burst=20;
+      limit_conn worker_api_open 8;      # raise it for more than 8 workers behind one address
     }
     ```
 
