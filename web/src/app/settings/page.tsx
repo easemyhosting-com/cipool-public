@@ -133,7 +133,7 @@ function RunnerUpdate({ update, action }: { update: NonNullable<FleetState["runn
   );
 }
 
-function Mode({ data, action }: { data: FleetState; action: Action }) {
+function Mode({ data, action, approval }: { data: FleetState; action: Action; approval: Action }) {
   const [confirming, setConfirming] = useState(false);
   const [typed, setTyped] = useState("");
   // A refusal belongs to the scope it was requested for; a restart with a new [readiness] scope discards it.
@@ -177,7 +177,7 @@ function Mode({ data, action }: { data: FleetState; action: Action }) {
   if (data.live) {
     return (
       <div className="flex flex-col gap-3">
-        {data.runner_update ? <RunnerUpdate key={data.runner_update.confirmation} update={data.runner_update} action={action} /> : null}
+        {data.runner_update ? <RunnerUpdate key={data.runner_update.confirmation} update={data.runner_update} action={approval} /> : null}
         <p className="text-[13px] leading-5">
           The controller writes <code className="font-mono">CI_RUNNER</code> on GitHub and starts runner containers.
           Switching to dry run stops new writes and launches; running jobs finish.
@@ -295,6 +295,7 @@ function Section({ id, title, children }: { id: string; title: string; children:
 export default function SettingsPage() {
   const { data, error, loading, refresh } = usePoll(api.state);
   const action = useAction(data?.live ?? false, refresh);
+  const approval = useAction(data?.live ?? false, refresh); // its checks can take minutes, and dry run must stay available
 
   return (
     <div className={`${PAGE} max-w-[880px]`}>
@@ -302,6 +303,7 @@ export default function SettingsPage() {
       {error ? <Banner tone="error">Could not load settings: {error}</Banner> : null}
       {loading && !data ? <p className="text-sm text-slate">Loading settings…</p> : null}
       <FeedbackLine feedback={action.feedback} />
+      <FeedbackLine feedback={approval.feedback} />
       <Section id="workstation" title="Workstation connection">
         <p className="text-[13px] leading-5">
           In a CIPool checkout on your workstation, run <code className="font-mono">python -m pip install .</code>.
@@ -329,7 +331,7 @@ cipool remote --k3s k3s-host -- status`}</code></pre>
               <h2 id="mode" className="text-lg font-semibold tracking-[-0.015em]">Controller mode</h2>
               <StatusPill tone={data.live ? "ok" : "warn"}>{data.live ? "Live" : "Dry run"}</StatusPill>
             </div>
-            <Mode data={data} action={action} />
+            <Mode data={data} action={action} approval={approval} />
           </section>
 
           <Section id="health" title="Worker health"><Health data={data} /></Section>

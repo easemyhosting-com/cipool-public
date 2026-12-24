@@ -191,7 +191,7 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
 
 def validate_runner_config(cfg):
     validate_hardening(cfg)
-    if not IMAGE_RE.fullmatch(cfg.get("image") or ""):
+    if not isinstance(cfg.get("image"), str) or not IMAGE_RE.fullmatch(cfg["image"]):
         raise ValueError("live dispatch requires a runner image pinned by SHA-256 digest")
     uid, gid = cfg.get("uid"), cfg.get("gid")
     if type(uid) is not int or type(gid) is not int or not (0 < uid < 2**31 and 0 < gid < 2**31):

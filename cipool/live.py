@@ -709,7 +709,8 @@ def recheck(engine):
         if not db.is_live():
             return []
         cfg, intent, names = dict(engine.cfg), db.get(INTENT), checked_workers(db)
-    if names is None:
+    # Another thread takes up approved settings without the lock (in_force), so the copy may be of an earlier approval.
+    if names is None or stamp(cfg, db.q, docker_bindings(db)) != intent:
         return []
     repos, workers = scope(cfg)
     state = inventory(db.q, repos, workers)

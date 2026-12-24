@@ -248,7 +248,7 @@ class Engine:
         self.last_live_readiness = None
         self.live_blocker = None
         self.waiting_runner = None  # [runner] settings from the configuration that wait for approval (live.py)
-        try:  # never fatal: a live controller goes on with the approved settings (hold_approved_runner)
+        try:  # a bad value is not fatal: a live controller goes on with the approved settings (hold_approved_runner)
             validate_runner_config(self.cfg["runner"])
             if self.kubernetes_workers:
                 kubernetes.runner_limits(self.cfg["runner"])  # pods turn [runner] memory and cpus into limits

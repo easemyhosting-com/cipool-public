@@ -257,6 +257,29 @@ describe("Settings page", () => {
       expect(within(form).getByRole("list")).toHaveTextContent("image_pull (worker-a, fail). Cannot pull it.");
     });
 
+    it("can switch to dry run while the approval checks run", async () => {
+      withState((d) => Object.assign(d, { live: true, live_blocker: "", runner_update: update }));
+      const answer = globalThis.fetch;
+      let finish = () => {};
+      const checks = new Promise<void>((resolve) => { finish = resolve; });
+      vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (input, init) => {
+        const response = await answer(input, init);
+        if (String(input) === "/api/v1/runner-update") await checks;
+        return response;
+      }));
+      render(<SettingsPage />);
+      const form = await screen.findByRole("form", { name: "New runner settings" });
+      const user = userEvent.setup();
+      await user.type(within(form).getByRole("textbox"), update.confirmation);
+      await user.click(within(form).getByRole("button", { name: "Approve" }));
+      expect(await within(form).findByRole("button", { name: "Checking workers…" })).toBeDisabled();
+      await user.click(screen.getByRole("button", { name: "Switch to dry run" }));
+      await waitFor(() => expect(posts.map((p) => p.url)).toEqual(["/api/v1/runner-update", "/api/v1/mode"]));
+      expect(await screen.findByText(/^Switched to dry run/)).toBeInTheDocument();
+      finish();
+      await within(form).findByRole("button", { name: "Approve" });
+    });
+
     it("shows nothing when no settings wait", async () => {
       withState((d) => Object.assign(d, { live: true, live_blocker: "" }));
       render(<SettingsPage />);
