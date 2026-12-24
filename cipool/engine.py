@@ -1096,21 +1096,36 @@ class Engine:
             return float(self.sizes["small_cpus"]), self.sizes["small_memory_mib"]
         return self._standard_size()
 
-    def _job_size(self, job):
+    def _job_size(self, job, shared=None):
         """The size a queued job runs at: small only with sizes on, the owner's approval for this job, and a label
         contract under which no other job can take its runner (_small_allowed). Anything else is standard."""
         if not self.sizes["enabled"]:
             return "standard", None
         row = self.db.one("""SELECT size, arch FROM job_sizes WHERE repo=? AND workflow=? AND job=?""",
                           (job["repo"], job.get("workflow") or "", job.get("job_name") or ""))
-        if not row or row["size"] != "small" or not self._small_allowed(job):
+        if not row or row["size"] != "small" or not self._small_allowed(job, shared):
             return "standard", None
         return "small", row["arch"]
 
-    def _small_allowed(self, job):
-        """Whether a runner started for this job alone can be taken by no other job. Until the label guarantee exists
-        nothing is small."""
-        return False
+    def _small_allowed(self, job, shared=None):
+        """Whether a runner started for this job alone can be taken by no other job (docs/SIZING.md#labels).
+
+        Only a job that asks for nothing but its own label qualifies: its small runner gets only that label, and GitHub
+        gives a runner only to a job whose labels it has. Not when another waiting job asks for the same label
+        (`shared`), when the job looks like a call of a reusable workflow ("caller / job"), when two jobs of a recorded
+        run of this repository ever shared one, or while a small-labels alert for the repository is open."""
+        exact = job.get("exact")
+        if not exact or job.get("label_set") != {exact} or " / " in (job.get("job_name") or ""):
+            return False
+        if shared is not None and shared.get((job["repo"], exact), 0) > 1:
+            return False
+        if self.db.one("SELECT 1 FROM alerts WHERE kind='small-labels' AND key=? AND resolved_at IS NULL",
+                       (job["repo"],)):
+            return False
+        return not self.db.one("""SELECT 1 FROM jobs a JOIN jobs b ON b.repo=a.repo AND b.run_id=a.run_id
+                                    AND b.id>a.id AND b.labels=a.labels
+                                  WHERE a.repo=? AND a.workflow IS ? AND a.job_name IS ? AND a.labels LIKE '%cipool-job-%'
+                                  LIMIT 1""", (job["repo"], job.get("workflow"), job.get("job_name")))
 
     def _commitments(self, machine):
         """Runner counts on a worker and the CPU and memory they hold, each at its own stored size. A runner recorded
@@ -1141,9 +1156,11 @@ class Engine:
         out = []
         for j in rows:
             labels = set(json.loads(j["labels"] or "[]"))
-            if need <= labels:
+            exact = queue_rules.exact_label(labels, j["run_id"])
+            # The own-label contract: the job asks only for its own label, so only a runner started for it fits.
+            if need <= labels or (exact is not None and labels == {exact}):
                 j["label_set"] = labels
-                j["exact"] = queue_rules.exact_label(labels, j["run_id"])
+                j["exact"] = exact
                 out.append(queue_rules.resolve(j, rules))
         return sorted(out, key=queue_rules.order)
 
@@ -1335,6 +1352,7 @@ class Engine:
         plan = []
         demand = self.demand()
         covering = self._cover(demand, covered)
+        shared = Counter((j["repo"], j["exact"]) for j in demand if j["exact"])
         for j in fair_order(demand, active_by_repo):
             repo = j["repo"]
             item = {"job_id": j["id"], "repo": repo, "job": j["job_name"], "priority": j["priority"], "action": "", "machine": "", "reason": ""}
@@ -1343,7 +1361,7 @@ class Engine:
             elif j["max_slots"] and active_by_repo.get(repo, 0) >= j["max_slots"]:
                 item.update(action="wait", reason=f"repo cap of {j['max_slots']} slots reached")
             else:
-                size, arch = self._job_size(j)
+                size, arch = self._job_size(j, shared)
                 m, reason = self._place(machines, j, size, arch)
                 if size != "standard" and m is None:
                     # Small found no worker: standard may, and is always safe.
@@ -1418,7 +1436,11 @@ class Engine:
         if not current or not worker_tagged(current, self.worker_tags) or not machine_allows(current, repo):
             return False
         name = re.sub(r"[^a-z0-9-]", "", f"cipool-{m['name'].lower()}")[:40] + "-" + secrets.token_hex(8)
-        labels = machine_labels(m) + ([exact] if exact else [])
+        # A small runner carries only its job's own label, so no other job can take it. A standard one keeps the shared
+        # labels as before.
+        labels = [exact] if size != "standard" else machine_labels(m) + ([exact] if exact else [])
+        if size != "standard" and not exact:
+            return False
         limits = self._size_limits(size)
         # The worker's rule for this size, checked in the same statement as the slot so that two placements cannot
         # both take its last place. None: any size.
@@ -1443,8 +1465,22 @@ class Engine:
         attempted = False
         gate_closed = []  # set when a database error before the gate opened kept the client from starting anything
         try:
-            jit, rid = self.gh.jit_config(owner, repo, name, labels, allow=can_start_reserved_runner)
+            if size == "standard":
+                jit, rid = self.gh.jit_config(owner, repo, name, labels, allow=can_start_reserved_runner)
+                registered = labels
+            else:  # a small runner needs GitHub's own list of its labels
+                jit, rid, registered = self.gh.jit_config_with_labels(owner, repo, name, labels,
+                                                                      allow=can_start_reserved_runner)
             self.db.x("UPDATE runners SET runner_id=? WHERE name=?", (rid, name))
+            if size != "standard" and registered != labels:
+                # GitHub gave the runner other labels than its own (or did not say): another job could take it. Start
+                # nothing; cleanup deletes the registration. The repository runs standard until the alert is resolved.
+                self._mark_never_launched(name)
+                self.db.raise_alert("small-labels", repo,
+                                    f"GitHub registered a small runner with labels {sorted(registered or [])}, not only "
+                                    "its job's own label. Its jobs run standard until you resolve this alert.",
+                                    self.notify)
+                return False
             runner_cfg = capacity.dispatch_runner(self.cfg["runner"], self.placement_budget if size == "standard"
                                                   else self._size_limits(size))
             self.db.x("UPDATE runners SET max_job_seconds=? WHERE name=?",
@@ -2256,7 +2292,8 @@ class Engine:
         for r in rows:
             if r["created_at"] is None:
                 continue
-            pool = r["runner_name"].startswith("cipool-") or fleet <= set(json.loads(r["labels"] or "[]"))
+            pool = r["runner_name"].startswith("cipool-") or usage.classify(
+                json.loads(r["labels"] or "[]"), None, list(fleet)) == "pool"
             kind = "pool" if pool else "hosted"
             g = groups.setdefault((r["repo"], kind), {"q": [], "r": [], "fail": 0})
             g["q"].append(max(0, r["started_at"] - r["created_at"]))
@@ -2614,7 +2651,8 @@ class Engine:
         for job in jobs:
             in_scope = job["repo"] in monitored
             (queue if in_scope else unmonitored).append(job)
-            job["pool"] = fleet <= set(json.loads(job["labels"] or "[]"))
+            job["pool"] = (fleet <= set(json.loads(job["labels"] or "[]"))
+                           or queue_rules.own_label_only(json.loads(job["labels"] or "[]")))
             job["exact"] = job["exact"] is not None and own_labels[job["repo"], job["exact"]] <= 1
             job["can_prioritize"] = in_scope and job["id"] in demand
         # Preserve the dispatcher's fair-share ordering within each priority tier.

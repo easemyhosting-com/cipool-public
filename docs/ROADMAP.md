@@ -379,7 +379,11 @@ disk-backed workspace and more CPU would probably help that job more than a high
    Large is left out: in the simulation a job moved to a size no worker could hold waited up to a day. Worker rules
    such as `standard:1,small:1` and `small:2`, and per-runner limits in every slot, CPU and memory check, are built.
    Simulated tests only.
-4. **Place.** Let a job opt into a class with a label, and check a worker's headroom against that class. Prefer the
+4. **Place (built 2026-12-25, off by default; simulated tests only).** A job approved small runs in a small runner
+   only under the own-label contract, registered with that one label and checked against GitHub's response
+   ([labels](SIZING.md#labels)). Still to verify on GitHub: the labels a JIT runner reports, that a job asking only for
+   its own label runs, reusable-workflow job names, and re-runs. The original plan follows.
+   Let a job opt into a class with a label, and check a worker's headroom against that class. Prefer the
    worker with the best measured time among those that fit. A label added to the small runner is not enough: GitHub gives
    a runner [any matching job](REFERENCE.md#known-limitations), and a runner's extra labels exclude nothing, so a small
    runner that also carries the standard labels could receive a heavy job. A small runner must therefore leave out a

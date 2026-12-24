@@ -80,6 +80,53 @@ At the first out-of-memory kill in a small runner, a failed small run with no fi
 limit, the job goes back to standard before the next placement, without asking, and the `size-reverted` alert says why.
 Small then needs new runs and a new approval.
 
+A job can forge its own figures (see above). The worst it can do is make itself small and then run out of memory in
+its own container: admission always counts the limits CIPool sets, never a measured figure, and a figure only chooses
+between the sizes the owner configured.
+
+## Labels
+
+GitHub gives a queued job to any idle runner that has **all** the labels the job asks for. Extra labels on a runner
+exclude nothing. So a small runner that kept the shared labels (`self-hosted`, `fleet`, the architecture, `linux`, the
+worker's own) could be taken by any heavy job of the repository that asks only for those. A label added to the small
+runner is not enough.
+
+CIPool therefore starts a small runner only for a job under the **own-label contract**, and registers it with that one
+label and nothing else:
+
+```yaml
+runs-on: ${{ fromJSON((contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && format('["cipool-job-{0}-{1}-test-{2}"]', github.run_id, github.run_attempt, strategy.job-index)) || '"ubuntu-latest"') }}
+```
+
+`cipool workflow patch FILE --own` writes it (add `--write` to save); it also upgrades lines with the standard or the
+exact contract. `CI_RUNNER` still decides pool or hosted. On the pool the job asks only for
+`cipool-job-RUN-ATTEMPT-JOB-INDEX`, which names its run, attempt, job and matrix copy. A small runner has only that
+label, so by GitHub's rule only a job asking for exactly that label can take it. A standard job, a bare `self-hosted`
+job, a job with the exact contract and another job's own label all lack it.
+
+The guarantee fails closed to standard:
+
+| Case | What CIPool does |
+| --- | --- |
+| The job uses the standard or exact contract | Standard. Its runner keeps the shared labels, as before |
+| GitHub registers the small runner with other labels than the one asked for, or does not list them | Starts nothing, marks the registration for cleanup, opens a `small-labels` alert for the repository, and runs its jobs standard until the alert is resolved |
+| Two waiting jobs ask for the same label (a reusable workflow called twice in one run) | Standard |
+| A job named `caller / job` (a reusable workflow call) | Standard |
+| Two jobs of a recorded run of the repository ever asked for the same label | Standard for that job |
+| No worker of the job's measured architecture takes a small job now | Standard, wherever it fits |
+
+A standard runner started for an own-label job keeps the shared labels and adds the job's label, so that job fits it
+and the run never waits on a size.
+
+**Rolling back:** an older controller does not recognise the own-label contract and leaves those jobs waiting.
+Restore the standard contract (`cipool workflow patch` without `--own` does not downgrade; edit the line back) before
+going back to an older version.
+
+**Not verified on GitHub.** The rule above is GitHub's documented matching applied to CIPool's labels in simulated
+tests. Before relying on it, check on a private test repository that a just-in-time runner registered with one custom
+label reports exactly that label, that a job asking only for that label is accepted and runs, how jobs of a reusable
+workflow are named, and that re-running a job evaluates `runs-on` again.
+
 ## Live use on Kubernetes
 
 The end-of-job usage line works on Kubernetes workers too, but it arrives only when the job ends. For a live view of

@@ -16,6 +16,7 @@ from collections.abc import Generator
 from dataclasses import dataclass
 
 from .github import GHError, job_finished, ts
+from . import queue_rules
 
 # USD per minute for GitHub-hosted standard runners (published Actions rates; override under [usage.rates_usd]).
 DEFAULT_RATES = {"linux": 0.006, "linux_arm": 0.005, "linux_slim": 0.002, "windows": 0.010, "macos": 0.062}
@@ -93,8 +94,8 @@ def classify(labels, runner_name, fleet_labels):
     """Return the runner kind for a job: a hosted kind, 'pool' (CIPool runner) or 'self_hosted' (other)."""
     lab = {str(x).lower() for x in labels or []}
     fleet = {str(x).lower() for x in fleet_labels or []}
-    if (runner_name or "").startswith("cipool-") or (fleet and fleet <= lab):
-        return "pool"
+    if (runner_name or "").startswith("cipool-") or (fleet and fleet <= lab) or queue_rules.own_label_only(lab):
+        return "pool"  # a job that asks only for its own cipool-job label can run nowhere else
     if "self-hosted" in lab:
         return "self_hosted"
     if "ubuntu-slim" in lab:
