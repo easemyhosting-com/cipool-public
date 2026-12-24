@@ -119,17 +119,22 @@ class Link:
 
         Another process, such as the CLI, can add rows, so an unknown sender causes a new read, at most one each REREAD_S.
         A row that is gone may still be named here; the caller reads the row itself."""
-        if sender in self._known:
-            return True
-        with self._known_lock:
-            now = time.monotonic()
-            if self._read_at is None or now - self._read_at >= REREAD_S:
-                rows = self.db.q("""SELECT 'join' op, id FROM outbound_invites UNION ALL SELECT 'code', id FROM outbound_requests
-                                    UNION ALL SELECT 'hello', key FROM outbound_workers
-                                    UNION ALL SELECT 'session', id FROM outbound_sessions""")
-                self._known = frozenset((row["op"], row["id"]) for row in rows)
-                self._read_at = now
-            return sender in self._known
+        # One caller reads at a time. The others are answered at once, so a slow database cannot hold their connections.
+        if sender not in self._known and self._known_lock.acquire(blocking=False):
+            try:
+                if self._read_at is None or time.monotonic() - self._read_at >= REREAD_S:
+                    self._read_known()
+            finally:
+                self._known_lock.release()
+        return sender in self._known
+
+    def _read_known(self):
+        """Read the known senders again, which also forgets the deleted ones. Runs under _known_lock."""
+        self._read_at = time.monotonic()  # first, so a failing database is not asked more often
+        rows = self.db.q("""SELECT 'join' op, id FROM outbound_invites UNION ALL SELECT 'code', id FROM outbound_requests
+                            UNION ALL SELECT 'hello', key FROM outbound_workers
+                            UNION ALL SELECT 'session', id FROM outbound_sessions""")
+        self._known = frozenset((row["op"], row["id"]) for row in rows)
 
     def _expect(self, *senders):
         """Remember rows this process has just stored, so their first message does not wait for the next read."""
@@ -229,6 +234,8 @@ class Link:
         """Mark workers online or offline and settle leases that ran out. Called once per tick."""
         with self._lock:
             self._forget_expired()
+            with self._known_lock:
+                self._read_known()
             for m in self.db.q("SELECT name, online FROM machines WHERE kind=?", (KIND,)):
                 online = int(self.session(m["name"]) is not None)
                 if online != m["online"]:
