@@ -369,6 +369,9 @@ disk-backed workspace and more CPU would probably help that job more than a high
    workflow, job, architecture and workspace, with sample counts, kills and runs that reached their limit. Tested
    with simulated job history only. Still to do: per-worker times from
    `recommend` next to the hosted median, and whether CPU, memory or neither limited the job.
+   **Live use on Kubernetes (built 2026-12-25, off by default):** per runner pod and per node, from a namespaced
+   metrics-server read or a read-only Prometheus URL ([sources compared](SIZING.md#sources-compared)). Checked on a
+   throwaway K3s cluster; not yet on a real worker.
 3. **Recommend.** Suggest a small, standard or large class per job from its 95th percentile peak plus a margin. Require
    a minimum number of successful runs on the same architecture and workspace type. An OOM kill moves the job up a
    class. A job without enough samples stays standard. Changes no placement.
