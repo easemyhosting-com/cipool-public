@@ -1,5 +1,5 @@
 "use client";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import { isOutboundName } from "@/lib/outbound";
 import { Button } from "./Button";
@@ -8,6 +8,7 @@ import { INPUT } from "./Operations";
 /** The option in the add-worker area. Closing it unmounts the form and any link it shows. */
 export function OutboundConnect({ enabled, repos }: { enabled: boolean; repos: string[] }) {
   const [open, setOpen] = useState(false);
+  const toggle = useRef<HTMLButtonElement>(null);
   if (!enabled) {
     return (
       <p className="text-[13px] text-slate">
@@ -22,11 +23,11 @@ export function OutboundConnect({ enabled, repos }: { enabled: boolean; repos: s
         <p className="min-w-0 text-[13px] text-slate">
           For a computer this controller cannot reach. It connects out to CIPool, so it needs no SSH or Tailscale.
         </p>
-        <Button className="shrink-0" aria-expanded={open} aria-controls="outbound-connect" onClick={() => setOpen((v) => !v)}>
+        <Button ref={toggle} className="shrink-0" aria-expanded={open} aria-controls="outbound-connect" onClick={() => setOpen((v) => !v)}>
           Connect a computer without SSH
         </Button>
       </div>
-      {open ? <OutboundInvite repos={repos} onDone={() => setOpen(false)} /> : null}
+      {open ? <OutboundInvite repos={repos} onDone={() => { setOpen(false); toggle.current?.focus(); }} /> : null}
     </div>
   );
 }
@@ -76,7 +77,7 @@ function OutboundInvite({ repos, onDone }: { repos: string[]; onDone: () => void
         <label className="flex flex-col gap-1.5">
           <span className="text-[13px] font-medium">Link for {made.name}</span>
           <div className="flex flex-wrap gap-2">
-            <input readOnly value={link} aria-label="Connection link" onFocus={(e) => e.currentTarget.select()}
+            <input readOnly autoFocus value={link} aria-label="Connection link" onFocus={(e) => e.currentTarget.select()}
               spellCheck={false} className={`${INPUT} min-w-0 flex-1`} />
             <Button onClick={() => void copy(link)}>Copy link</Button>
           </div>

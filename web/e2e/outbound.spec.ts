@@ -2,6 +2,13 @@
 // and types the code (test-only routes in tests/preview_dashboard.py).
 import { expect, noHorizontalScroll, row, test, unfold } from "./fixtures";
 
+// The controller outlives a failed test, and a leftover worker would fail the retry and the next test.
+test.afterEach(async ({ request }) => {
+  for (const [path, data] of [["outbound/revoke", {}], ["machine", { enabled: false }], ["remove-machine", {}]] as const) {
+    await request.post(`/api/v1/${path}`, { headers: { "X-CiPool": "1" }, data: { name: "lent-mac", ...data } }); // refused when it is gone
+  }
+});
+
 for (const [size, viewport] of Object.entries({ desktop: { width: 1440, height: 900 }, phone: { width: 375, height: 812 } })) {
   test(`connect, enable, limit, revoke and remove a computer (${size})`, async ({ page, request }) => {
     await page.setViewportSize(viewport);

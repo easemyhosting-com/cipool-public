@@ -127,15 +127,19 @@ def copy(source, sink, active):
     while True:
         try:
             data = source.recv(65536)
-            if not data:
-                break
-            sink.sendall(data)
-            active[0] = time.monotonic()
         except TimeoutError:
             if time.monotonic() - active[0] >= IDLE_S:
                 break
+            continue
         except OSError:
             break
+        if not data:
+            break
+        try:
+            sink.sendall(data)
+        except OSError:  # a timeout too: part of `data` may be gone, so going on would leave a hole in the stream
+            break
+        active[0] = time.monotonic()
     for side in (source, sink):
         try:
             side.shutdown(socket.SHUT_RDWR)

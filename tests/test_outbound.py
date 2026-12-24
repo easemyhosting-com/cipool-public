@@ -156,6 +156,8 @@ class Setup(Base):
         invite, _, public = wire.read_invitation(self.invite(), URL)
         worker = Worker(self.link)
         self.refused(worker.join, wire.invitation(URL, invite, b"x" * 32, public))
+        for proof in ("\u00e9" * 43, "", None):  # answered like any wrong proof
+            self.refused(worker.send, "join", {"invite": invite, "proof": proof, "key": worker.key.public, "start": worker.start})
         self.assertEqual(len(self.db.q("SELECT 1 FROM outbound_invites")), 1, "a wrong secret does not use up the link")
         self.refused(worker.hello)
         self.refused(worker.send, "poll", {"session": "s" * 24, "busy": False, "seq": 99})
@@ -1027,6 +1029,30 @@ class Gateway(unittest.TestCase):
                 thread.join(3)
             up.close()
             client.close()
+
+    def test_a_side_that_stops_reading_ends_the_tunnel_instead_of_losing_data(self):
+        (server, up), (job, client) = socket.socketpair(), socket.socketpair()
+        with server, up, job, client:
+            client.settimeout(0.3)
+            active = [time.monotonic() + 60]  # the other way is busy
+            sent = os.urandom(8 << 20)
+            threading.Thread(target=lambda: self.ignore_oserror(server.sendall, sent), daemon=True).start()
+            thread = threading.Thread(target=gateway.copy, args=(up, client, active), daemon=True)
+            thread.start()
+            thread.join(5)  # the job reads nothing
+            self.assertFalse(thread.is_alive())
+            job.settimeout(3)
+            got = b""
+            while data := job.recv(1 << 20):
+                got += data
+            self.assertTrue(got and sent.startswith(got), "what arrived has no hole")
+
+    @staticmethod
+    def ignore_oserror(call, *args):
+        try:
+            call(*args)
+        except OSError:
+            pass
 
     def test_a_name_that_points_inside_is_refused(self):
         for addresses, expected in ((["140.82.112.4", "140.82.112.3"], ["140.82.112.3", "140.82.112.4"]), ([ip(192, 168, 1, 1)], []),
