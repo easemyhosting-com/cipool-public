@@ -570,6 +570,8 @@ def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, 
         runner = cfg["runner"]
     try:
         validate_runner_config(runner)
+        if machine.get("kind") == kubernetes.KIND:
+            kubernetes.runner_limits(runner)
     except ValueError as error:
         image = result("runner_config", "controller", "fail", "runner configuration", str(error))
     else:

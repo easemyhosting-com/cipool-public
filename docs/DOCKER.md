@@ -608,7 +608,7 @@ tmpfs_size = "1g"         # each writable mount's cap; 1m to 64g; needs read_onl
 network = "cipool-egress" # an operator-created Docker network; default: Docker's bridge
 ```
 
-`[runner]` rejects keys it does not know, so a typo blocks live mode instead of being ignored.
+`[runner]` rejects keys it does not know, so a typo is refused instead of being ignored.
 
 ### Read-only root filesystem
 

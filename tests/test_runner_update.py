@@ -618,6 +618,29 @@ class RunnerUpdate(unittest.TestCase):
                         self.assertFalse(live.startup(later)["ready"])
                     self.assertFalse(later.db.is_live())
 
+    def test_settings_that_are_not_valid_wait_and_are_refused(self):
+        from test_kubernetes_backend import WORKER as SPEC
+        from test_readiness import NOW as now
+        db = self.with_cluster()[0].db
+        db.x("UPDATE runners SET state='gone'")
+        self.cfg["kubernetes_workers"] = {"cluster": SPEC}
+        for change in ({"memory": "4gb"}, {"cpus": "two"}, {"memroy": "4g"}):
+            with self.subTest(change=change):
+                e = self.restart(**change)
+                self.assertEqual((e.db.is_live(), e.live_blocker), (True, None))
+                phrase = live.runner_update(e)["confirmation"]
+                real = readiness.report
+
+                def report(*args, **options):  # the real checks, with no GitHub, worker or cluster to reach
+                    return real(*args, **{**options, "run": lambda *_args, **_kwargs: None, "clock": lambda: now})
+                with patch.object(readiness, "report", side_effect=report), \
+                        patch.object(readiness, "github_checks", return_value=[]):
+                    decision = live.approve_runner(e, phrase)
+                self.assertFalse(decision["ready"])
+                self.assertIn("[runner]", next(c["reason"] for c in decision["checks"]
+                                               if c["check"] == "runner_config" and c["status"] == "fail"))
+                self.assertTrue(e.db.is_live())
+
     def test_a_running_job_keeps_the_time_limit_it_started_with(self):
         from test_cipool import NOW as now, queue_job
         e = self.restart(NEW, max_job_seconds=600)
