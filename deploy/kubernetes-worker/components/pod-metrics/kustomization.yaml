@@ -1,0 +1,22 @@
+# Opt-in: lets the controller read live CPU and memory of pods in the runner namespace from metrics-server
+# (pods.metrics.k8s.io), for [kubernetes_usage.<worker>] pods = "metrics-server". See docs/SIZING.md#live-use-on-kubernetes.
+# Adds one read-only rule to the launcher Role, so it stays in the runner namespace: no cluster-wide right.
+# Not included by deploy/kubernetes-worker; add
+#   components:
+#     - components/pod-metrics
+# to your overlay.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      group: rbac.authorization.k8s.io
+      version: v1
+      kind: Role
+      name: cipool-pod-launcher
+    patch: |-
+      - op: add
+        path: /rules/-
+        value:
+          apiGroups: ["metrics.k8s.io"]
+          resources: ["pods"]
+          verbs: ["get", "list"]

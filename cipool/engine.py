@@ -30,7 +30,7 @@ class _LaunchFailureQueued(Exception):
 
 from .preview import RoutingPreview
 from .usage import settings as usage_settings, validate_settings as validate_usage_settings
-from . import bootstrap, capacity, demo_lab, health, kubernetes, measure, outbound, queue_rules, recommend, selfstats, sizing, telemetry, usage
+from . import bootstrap, capacity, demo_lab, health, kubernetes, liveuse, measure, outbound, queue_rules, recommend, selfstats, sizing, telemetry, usage
 
 try:
     import tomllib
@@ -228,6 +228,8 @@ class Engine:
         self.ssh_hosts = self.cfg.get("ssh_hosts", {})
         validate_ssh_hosts(self.ssh_hosts)
         self.kubernetes_workers = kubernetes.validate_workers(self.cfg.get("kubernetes_workers", {}))
+        liveuse.validate(self.cfg, self.kubernetes_workers)
+        self.prometheus_opener = None  # tests replace urllib's opener for the optional Prometheus source
         validate_usage_settings(self.cfg)
         recommend.settings(self.cfg)
         health.validate_config(self.cfg)
@@ -887,8 +889,48 @@ class Engine:
             sample = None
         if m["kind"] == kubernetes.KIND:
             self._audit_pod_identity(m, ex)
-        return {"failure": None, "executor": ex, "detail": detail, "present": present, "checked_at": checked_at,
+            live = self._kubernetes_use(m, ex, present)
+            if live is not None:
+                working = {name: v["memory_mib"] for name, v in live["runners"].items() if v["memory_mib"] is not None}
+        else:
+            live = {"runners": {name: {"memory_mib": mib, "cpu": None} for name, mib in working.items()},
+                    "node": None, "source": {"pods": "cgroup", "node": ""}, "errors": [],
+                    "at": checked_at} if isinstance(ex, Executor) else None
+        return {"failure": None, "live": live, "executor": ex, "detail": detail, "present": present, "checked_at": checked_at,
                 "sample": sample, "runners_mib": runners_mib, "working": working, "sampled_at": self.now()}
+
+    def _kubernetes_use(self, m, ex, present):
+        """Live use of this Kubernetes worker's runner pods and their nodes, from the sources [kubernetes_usage] names,
+        or None when it names none. A source that fails adds an error and no figure: never zero."""
+        try:
+            opts = liveuse.settings(self.cfg, m["name"])
+        except ValueError:
+            return None
+        if not opts["pods"] and not opts["node"]:
+            return None
+        tracked = {r["name"] for r in self.db.q("SELECT name FROM runners WHERE machine=? AND state!='gone'",
+                                                (m["name"],))} & set(present)
+        prometheus = (liveuse.Prometheus(opts["prometheus_url"], opts["prometheus_token_env"], self.prometheus_opener)
+                      if opts["prometheus_url"] else None)
+        out = {"runners": {}, "node": None, "source": {"pods": opts["pods"], "node": opts["node"]}, "errors": [],
+               "at": self.now()}
+        if opts["pods"] and tracked:
+            try:
+                out["runners"] = (ex.pod_usage(tracked) if opts["pods"] == "metrics-server"
+                                  else prometheus.pods(ex.worker["namespace"], tracked))
+            except (RuntimeError, ValueError, TimeoutError, OSError):
+                out["errors"].append("runner pods could not be read")
+        nodes = sorted({ex.pod_nodes[name] for name in tracked if name in ex.pod_nodes})
+        if opts["node"] and nodes:
+            figures = []
+            try:
+                for node in nodes[:8]:
+                    read = ex.node_usage(node) if opts["node"] == "metrics-server" else prometheus.node(node)
+                    figures.append({"name": node, **read})
+                out["node"] = figures
+            except (RuntimeError, ValueError, TimeoutError, OSError):
+                out["errors"].append("node could not be read")
+        return out
 
     def _record_probe(self, m, settings, static, previous_runtime, probe):
         failure = probe["failure"]
@@ -920,6 +962,8 @@ class Engine:
             self.db.x("""UPDATE machines SET cpu_cores=?,cpu_load=?,ram_total_mib=?,ram_available_mib=?,
                          ram_runners_mib=?,capacity_checked_at=? WHERE name=?""",
                       (*sample, probe["runners_mib"], probe["sampled_at"], m["name"]))
+        if probe["live"] is not None:
+            self.db.x("UPDATE machines SET live_usage=? WHERE name=?", (json.dumps(probe["live"]), m["name"]))
         for runner, mib in probe["working"].items():
             # The highest working memory seen while it ran: sampled, so a short peak between samples is missed.
             self.db.x("UPDATE runners SET working_peak_mib=MAX(COALESCE(working_peak_mib,0),?) WHERE name=? AND machine=?",
@@ -2349,6 +2393,17 @@ class Engine:
         if not created:
             raise ValueError("A worker with this name or address already exists.")
 
+    def _live_usage(self, m, now):
+        """The worker's last live reading, marked stale past three loop intervals, or None when nothing reads it."""
+        try:
+            live = json.loads(m.pop("live_usage", None) or "null")
+        except ValueError:
+            return None
+        if not isinstance(live, dict):
+            return None
+        live["stale"] = now - (live.get("at") or 0) > max(30, self.cfg["loop_interval_s"] * 3)
+        return live
+
     def snapshot(self):
         now = self.now()
         machines = self.db.q("SELECT * FROM machines ORDER BY enabled DESC, name")
@@ -2362,6 +2417,7 @@ class Engine:
             counts = self.db.one("""SELECT COUNT(*) active,
                         COALESCE(SUM(CASE WHEN state IN ('starting','idle') THEN 1 ELSE 0 END), 0) pending
                         FROM runners WHERE machine=? AND state!='gone'""", (m["name"],))
+            m["live_usage"] = self._live_usage(m, now)
             m["fit"] = (capacity.fit(m | dict(counts), self.placement_budget)
                         if self.placement_budget and measures_headroom(m) and fresh else None)
             m["tags"] = machine_tags(m)

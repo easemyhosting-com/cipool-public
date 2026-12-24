@@ -184,6 +184,8 @@ class DB:
                                  "ram_total_mib": "INTEGER", "ram_available_mib": "INTEGER",
                                  # Memory CIPool's own runners used at that sample; 0 or NULL when not measured.
                                  "ram_runners_mib": "INTEGER",
+                                 # Last live reading of runners and nodes (JSON, cipool.liveuse); NULL when never read.
+                                 "live_usage": "TEXT",
                                  "allowed": "TEXT NOT NULL DEFAULT ''",
                                  "health_override": "TEXT NOT NULL DEFAULT ''",
                                  "ever_enabled": "INTEGER NOT NULL DEFAULT 0",

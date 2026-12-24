@@ -1,0 +1,10 @@
+# Opt-in: lets the controller read the CPU and memory of the nodes its runner pods run on, from metrics-server, for
+# [kubernetes_usage.<worker>] node = "metrics-server". See docs/SIZING.md#live-use-on-kubernetes.
+# This is a cluster-wide right: get on Node objects and nodes.metrics.k8s.io, for every node. It reveals node names,
+# addresses, labels and capacity, not workloads or secrets. Prefer node = "prometheus" if a read-only Prometheus
+# with node-exporter is available, which needs no Kubernetes right. Applying it needs the right to create
+# ClusterRoles. The ServiceAccount's namespace must match your overlay's.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - clusterrole.yaml
