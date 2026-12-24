@@ -467,6 +467,13 @@ class UnknownSenders(Base):
             release.set()
             first.join()
 
+    def test_a_connected_worker_is_known_at_once_after_a_restart(self):
+        worker = self.connected()
+        worker.link = outbound.Link(self.db, {"outbound_workers": {"url": URL}}, self.link.key, now=lambda: self.clock)
+        self.clock += 1
+        with worker.link._known_lock:  # another caller's read has not finished
+            self.assertEqual(worker.poll(), {})
+
     def test_a_failing_database_is_not_asked_more_often(self):
         self.tick += outbound.REREAD_S
         with mock.patch.object(self.db, "q", side_effect=sqlite3.OperationalError("disk")) as read:
