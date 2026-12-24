@@ -375,7 +375,8 @@ that was in use, a failed check is never deferred, nor is an unknown check on a 
 fresh operator approval are never deferred either. The third case is a worker that was already waiting before the restart: it goes on
 waiting, whatever its own checks, daemon or settings show, and never stops live mode from returning. That also holds when every worker
 waits, for example after several restarts during one long job: live mode returns and routing goes on. New jobs use hosted runners while the
-account has allowance left; after that `pool_without_worker` decides, and by default they wait for a worker. A worker that you disable while
+account has allowance left; after that `pool_without_worker` decides, and by default they wait for a worker. For up to one router cycle after
+the restart, existing routing is kept, and a job already queued for the pool stays there when routing changes. A worker that you disable while
 the restart checks run does not count either. Tailscale is required only for workers discovered through it. Dry run does not reap tracked runners; if runners remain, startup
 also opens a `live-parked-runners` alert ([manual cleanup](guides/rollback-and-drain.md#switch-back-to-dry-run)),
 and both alerts close when live mode returns. Restarting while a Kubernetes runner pod is busy

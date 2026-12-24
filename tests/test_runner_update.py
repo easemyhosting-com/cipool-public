@@ -602,6 +602,22 @@ class RunnerUpdate(unittest.TestCase):
                         self.assertEqual([live.placeable(db, w) for w in (WORKER, "second")], [True, False])
                         self.assertIn("live-deferred-workers", self.alerts(later))
 
+    def test_a_busy_worker_in_use_edited_during_the_restart_checks_still_counts(self):
+        for edit in ("allowed='bob/other'", "slots=0"):
+            for status in ("unknown", "raise"):
+                with self.subTest(edit=edit, status=status):
+                    self.setUp()
+                    e, busy = self.with_cluster()
+                    evidence = probe({busy: status})
+
+                    def report(*args, **kwargs):
+                        e.db.x(f"UPDATE machines SET {edit} WHERE name=?", (busy,))
+                        return evidence(*args, **kwargs)
+                    later = self.boot()
+                    with patch.object(readiness, "report", side_effect=report):
+                        self.assertFalse(live.startup(later)["ready"])
+                    self.assertFalse(later.db.is_live())
+
     def test_a_running_job_keeps_the_time_limit_it_started_with(self):
         from test_cipool import NOW as now, queue_job
         e = self.restart(NEW, max_job_seconds=600)
@@ -703,7 +719,7 @@ class Sequence:
 
         def report(cfg, *rest, **kwargs):
             self.images.add(cfg["runner"]["image"])
-            if self.narrowing:  # the owner takes the repository from a waiting worker's allow-list while the checks run
+            if self.narrowing:  # the owner takes the repository from a worker's allow-list while the checks run
                 self.db.x("UPDATE machines SET allowed='bob/other' WHERE name=?", (self.narrowing,))
             if self.pausing:  # the owner pauses a worker while the checks run
                 self.db.x("UPDATE machines SET enabled=0 WHERE name=?", (self.pausing,))
@@ -738,21 +754,24 @@ class Sequence:
         if len(self.enabled) > 1 and self.rng.random() < 0.2:
             self.pausing = self.rng.choice(sorted(self.enabled))
             self.enabled = self.enabled - {self.pausing}
-        waiting = sorted(self.enabled - self.in_use)
-        if waiting and self.rng.random() < 0.3:
-            self.narrowing = self.rng.choice(waiting)
+        if self.rng.random() < 0.3:
+            self.narrowing = self.rng.choice(sorted(self.enabled & self.busy or self.enabled))
         in_use = self.in_use & self.enabled
-        blockers = {w for w in in_use if not self.passes(w) and not self.only_busy(w)}
+        blockers = {w for w in in_use if w == self.narrowing or not self.passes(w) and not self.only_busy(w)}
         decision = self.call(live.startup, self.e)
         self.pausing = None
         self.t.assertEqual(self.e.db.is_live(), not blockers, (self.log, live.blocking(decision)))
         self.t.assertEqual(self.images, {self.approved}, self.log)
         if not blockers:
             self.joined({w for w in probed - {self.narrowing} if self.passes(w)})
-        elif all(self.results[w] in ("unknown", "raise", "tailscale") for w in blockers):
+        elif all(self.results[w] in ("unknown", "raise", "tailscale") or w == self.narrowing and self.passes(w)
+                 for w in blockers):
             self.t.assertIsNotNone(self.e.live_retry, self.log)
-            for worker in blockers:
+            for worker in blockers:  # the owner undoes the change, and the checks work again
                 self.results[worker] = "pass"
+                self.db.x("UPDATE machines SET allowed='' WHERE name=?", (worker,))
+            if self.narrowing in blockers:
+                self.narrowing = None
             self.t.assertTrue(self.call(live.retry, self.e, *self.e.live_retry), self.log)
             self.t.assertTrue(self.e.db.is_live(), self.log)
             self.joined({w for w in self.enabled - {self.narrowing} if self.passes(w)})
@@ -781,7 +800,7 @@ class Sequence:
 
     def run(self, steps):
         for _ in range(steps):
-            step = self.rng.choice(("restart", "restart", "crash", "probe", "probe", "job", "finish", "recheck", "pause",
+            step = self.rng.choice(("restart", "restart", "crash", "probe", "probe", "job", "job", "finish", "recheck", "pause",
                                     "resume", "image", "update", "dry"))
             worker = self.rng.choice(self.workers)
             self.log.append((step, worker, dict(self.results), sorted(self.in_use), sorted(self.busy)))
@@ -789,7 +808,8 @@ class Sequence:
                 self.restart(step == "crash")
             elif step == "probe":
                 self.results[worker] = self.result(worker)
-            elif step == "job" and worker in self.in_use & self.enabled - self.busy:
+            elif step == "job" and self.in_use & self.enabled - self.busy:
+                worker = self.rng.choice(sorted(self.in_use & self.enabled - self.busy))
                 self.busy = self.busy | {worker}
                 self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES(?,?,?,'busy',0)",
                           (f"cipool-{len(self.log)}", worker, REPO))
