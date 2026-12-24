@@ -109,6 +109,15 @@ class Base(unittest.TestCase):
 
 
 class Reads(Base):
+    def test_job_size_needs_the_rule_and_complete_fields(self):
+        status, body = self.post("/api/v1/job-size", {"repo": "alice/api", "workflow": "CI", "job": "test",
+                                                      "size": "small"})
+        self.assertEqual(status, 409)
+        self.assertIn("[sizes] enabled", body["error"])
+        self.assertEqual(self.post("/api/v1/job-size", {"repo": "alice/api", "workflow": "CI", "job": "test",
+                                                        "size": "standard"})[0], 200)
+        self.assertEqual(self.post("/api/v1/job-size", {"repo": "alice/api"})[0], 400)
+
     def test_sizing_is_read_only_and_checks_days(self):
         status, body = self.get("/api/v1/sizing?days=7")
         self.assertEqual((status, body["jobs"], body["window"]["days"]), (200, [], 7))

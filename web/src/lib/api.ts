@@ -100,6 +100,8 @@ export interface MachineChanges {
   reserve_cpus?: string;
   /** "" uses [placement]; otherwise MiB (e.g. "2048") or a percentage of the machine ("20%"). */
   reserve_memory?: string;
+  /** "" takes any size; otherwise SIZE:N pairs such as "standard:1,small:1" or "small:2". */
+  accepts?: string;
 }
 
 export interface RepoChanges {
@@ -145,6 +147,9 @@ export const api = {
   enableMachine: ({ name, slots }: { name: string; slots: number }) => post("machine", { name, enabled: true, slots }, OkSchema),
   /** One validated change to a worker; the controller applies all fields or none. */
   setMachine: (name: string, changes: MachineChanges) => post("machine", { name, ...changes }, OkSchema),
+  /** The owner's size for one job. The controller refuses small unless its rule suggests it. */
+  setJobSize: (repo: string, workflow: string, job: string, size: "standard" | "small") =>
+    post("job-size", { repo, workflow, job, size }, OkSchema),
   /** Forgets a disabled worker with no runners; the controller refuses one its configuration still names. */
   removeMachine: (name: string) => post("remove-machine", { name }, OkSchema),
   /** value null removes the saved value, so config.toml or the default applies. */

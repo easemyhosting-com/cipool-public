@@ -272,6 +272,20 @@ describe("Workers page", () => {
     expect(posts[0]!.body).toEqual({ name: "builder", reserve_cpus: "0.5", reserve_memory: "20%" });
   });
 
+  it("saves which job sizes a worker takes at once", async () => {
+    render(<WorkersPage />);
+    const builder = await row("builder");
+    await userEvent.click(within(builder).getByText("Worker settings"));
+    const field = within(builder).getByLabelText(/^Job sizes at once/);
+    await userEvent.type(field, "large:1");
+    expect(within(builder).getByRole("alert")).toHaveTextContent("SIZE:N pairs");
+    await userEvent.clear(field);
+    await userEvent.type(field, "standard:1,small:1");
+    await userEvent.click(within(builder).getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]!.body).toEqual({ name: "builder", accepts: "standard:1,small:1" });
+  });
+
   it("shows the controller's reason when a change is rejected", async () => {
     routes["/api/v1/machine"] = { status: 400, body: { error: "slots cannot be lower than the number of active runners" } };
     render(<WorkersPage />);

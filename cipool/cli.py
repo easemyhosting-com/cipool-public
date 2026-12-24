@@ -242,7 +242,7 @@ def cmd_repo(e, a):
 
 
 MACHINE_CHANGES = ("enable", "disable", "slots", "cls", "ssh_user", "labels", "allow", "reserve_cpus", "reserve_memory",
-                   "container_engine")
+                   "accepts", "container_engine")
 
 
 def cmd_machine(e, a):
@@ -266,6 +266,7 @@ def cmd_machine(e, a):
     if a.allow is not None: d["allowed"] = a.allow
     if getattr(a, "reserve_cpus", None) is not None: d["reserve_cpus"] = a.reserve_cpus
     if getattr(a, "reserve_memory", None) is not None: d["reserve_memory"] = a.reserve_memory
+    if getattr(a, "accepts", None) is not None: d["accepts"] = a.accepts
     if getattr(a, "container_engine", None):
         if len(d) != 1:
             sys.exit("Set the container engine separately from other worker changes.")
@@ -559,10 +560,17 @@ def cmd_sizing(e, a):
              "in-memory files MiB": stat("shmem_mib", j), "cores": stat("avg_cores", j),
              "throttled %": stat("throttled_pct", j), "run s": stat("duration_s", j), "queue s": stat("queue_s", j),
              "limit MiB": known(j["limit_mib"]) or "none", "at limit": known(j["near_limit_runs"]),
-             "OOM": known(j["oom_runs"])}
+             "OOM": known(j["oom_runs"]),
+             "suggested": j["suggestion"]["size"] if "suggestion" in j else "",
+             "approved": j.get("approved", "")}
             for j in r["jobs"]],
            ["repo", "workflow", "job", "arch", "workspace", "measured", "peak MiB", "working MiB",
-            "in-memory files MiB", "cores", "throttled %", "run s", "queue s", "limit MiB", "at limit", "OOM"])
+            "in-memory files MiB", "cores", "throttled %", "run s", "queue s", "limit MiB", "at limit", "OOM"]
+           + (["suggested", "approved"] if r["sizes"]["enabled"] else []))
+    for j in r["jobs"]:
+        if "suggestion" in j:
+            print(f"{j['repo']} {j['workflow']} / {j['job']} ({j['arch']}): {j['suggestion']['size']}, "
+                  f"{j['suggestion']['reason']}" + (f"; moved back: {j['reverted']['reason']}" if j["reverted"] else ""))
     print(f"\nFinished pool jobs in the last {r['window']['days']} days. Each figure is median/95th percentile/highest "
           "(runs that reported it); 'not measured' means no run did. 'at limit': runs whose peak reached 95% "
           "of the memory limit, so their real need is unknown. Advice only: the figures can be forged by the job.")
@@ -575,6 +583,14 @@ def cmd_sizing(e, a):
                  "set up job": stat("setup_s", j), "containers": stat("containers_s", j),
                  "checkout": stat("checkout_s", j), "cache": stat("cache_s", j)} for j in steps],
                ["repo", "workflow", "job", "arch", "workspace", "runner start", "set up job", "containers", "checkout", "cache"])
+
+
+def cmd_size(e, a):
+    try:
+        e.set_job_size(a.repo, a.workflow, a.job, a.size)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    print("ok")
 
 
 def cmd_recommend(e, a):
@@ -840,6 +856,8 @@ def main(argv=None):
                    help="CPU this worker keeps free for its host, e.g. 0.5 or 25%%; empty uses [placement]")
     m.add_argument("--reserve-memory", metavar="MIB|N%",
                    help="memory this worker keeps free for its host, e.g. 2048 or 20%%; empty uses [placement]")
+    m.add_argument("--accepts", metavar="RULE",
+                   help="runner sizes this worker takes at once, e.g. standard:1,small:1 or small:2; '' takes any size")
     m.add_argument("--allow", metavar="LIST",
                    help="accounts (OWNER) or repositories (OWNER/REPO) this worker may run, comma separated; '' allows all")
     m.add_argument("--container-engine", choices=("docker", "podman"),
@@ -879,6 +897,10 @@ def main(argv=None):
     sz = sub.add_parser("sizing", help="per job: memory, CPU and time finished pool jobs used (advice only)")
     sz.add_argument("--owner"); sz.add_argument("--days", type=int, default=30, help="last N days (default 30)")
     sz.set_defaults(fn=cmd_sizing)
+    zs = sub.add_parser("size", help="approve a job's runner size: small needs the rule's suggestion; standard always works")
+    zs.add_argument("repo"); zs.add_argument("workflow"); zs.add_argument("job")
+    zs.add_argument("size", choices=["standard", "small"])
+    zs.set_defaults(fn=cmd_size)
     rc = sub.add_parser("recommend", help="which jobs suit the pool and which should stay hosted (advice only)")
     rc.add_argument("--owner"); rc.add_argument("--days", type=int, help="last N days (default: this month to date)")
     rc.set_defaults(fn=cmd_recommend)

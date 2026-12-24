@@ -68,6 +68,11 @@ CREATE TABLE IF NOT EXISTS runners(
   name TEXT PRIMARY KEY, machine TEXT, repo TEXT, runner_id INTEGER, state TEXT,
   spawned_at REAL, seen_at REAL, ended_at REAL, labels TEXT, job_started_at REAL, deadline_at REAL,
   max_job_seconds INTEGER);
+-- The owner's size choice per job (cipool.sizes). No row, or size 'standard', means standard.
+CREATE TABLE IF NOT EXISTS job_sizes(
+  repo TEXT NOT NULL, workflow TEXT NOT NULL, job TEXT NOT NULL, size TEXT NOT NULL, arch TEXT NOT NULL DEFAULT '',
+  approved_at REAL, evidence TEXT NOT NULL DEFAULT '', reverted_at REAL, reason TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(repo, workflow, job));
 CREATE TABLE IF NOT EXISTS runner_measurements(
   runner TEXT PRIMARY KEY, repo TEXT NOT NULL, machine TEXT NOT NULL, arch TEXT NOT NULL, workspace TEXT NOT NULL,
   ended_at REAL NOT NULL, memory_limit INTEGER, memory_peak INTEGER, memory_shmem INTEGER, oom_kills INTEGER,
@@ -199,7 +204,10 @@ class DB:
                                  "tags": "TEXT NOT NULL DEFAULT '[]'",
                                  # Per-worker placement reserve: "" uses [placement], else CPUs/MiB or "N%".
                                  "reserve_cpus": "TEXT NOT NULL DEFAULT ''",
-                                 "reserve_memory": "TEXT NOT NULL DEFAULT ''"},
+                                 "reserve_memory": "TEXT NOT NULL DEFAULT ''",
+                                 # Which runner sizes this worker takes at once (cipool.sizes.parse_accepts); ""
+                                 # takes any size, limited by slots alone.
+                                 "accepts": "TEXT NOT NULL DEFAULT ''"},
                     # Where the job came from, for operators. NULL until the next poll of a queued or running run.
                     "jobs": {"priority_until": "REAL", "head_branch": "TEXT", "pr_number": "INTEGER",
                              # Seconds in named steps of a finished job (cipool.sizing.step_seconds). NULL: no such step.

@@ -95,6 +95,25 @@ describe("Recommendations page", () => {
     expect(posts).toHaveLength(0);
   });
 
+  it("lets the owner choose small only where the rule suggests it", async () => {
+    const sizes = { enabled: true, small_cpus: 1, small_memory_mib: 1024, standard_cpus: 1, standard_memory_mib: 3072 };
+    routes["/api/v1/sizing?days=30"] = { body: { window: { start: 0, end: 1, days: 30 }, sizes, jobs: [
+      { ...sizingJob, suggestion: { size: "small", reason: "highest peak 410 MiB in 12 runs fits 1024 MiB" }, approved: "standard" },
+      { ...sizingJob, job: "E2E", suggestion: { size: "standard", reason: "a run ran out of memory" }, approved: "standard",
+        reverted: { at: 1, reason: "it ran out of memory in a small runner" } },
+    ] } };
+    render(<RecommendationsPage />);
+    const table = await screen.findByRole("table", { name: "Measured use of pool jobs" });
+    const build = within(table).getByRole("row", { name: /Build/ });
+    expect(build).toHaveTextContent("Suggested small: highest peak 410 MiB");
+    const e2e = within(table).getByRole("row", { name: /E2E/ });
+    expect(e2e).toHaveTextContent("Moved back: it ran out of memory in a small runner");
+    expect(within(e2e).queryByRole("button")).toBeNull();
+    await userEvent.click(within(build).getByRole("button", { name: "Use small" }));
+    await screen.findByRole("status");
+    expect(posts.map((p) => p.body)).toEqual([{ repo: "alice/api", workflow: "CI", job: "Build", size: "small" }]);
+  });
+
   it("says when no pool job reported figures", async () => {
     routes["/api/v1/sizing?days=30"] = { body: { window: { start: 0, end: 1, days: 30 }, jobs: [] } };
     render(<RecommendationsPage />);
