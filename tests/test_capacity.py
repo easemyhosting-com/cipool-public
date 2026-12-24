@@ -102,7 +102,7 @@ class Placement(unittest.TestCase):
 
     def test_dispatch_and_dashboard_keep_a_running_jobs_full_limit(self):
         # Services use 2 GiB of 7 GiB; the running 3 GiB job uses 500 MiB so far. A second one would not fit later.
-        plan, worker = self.sampled_tick(f"{500 * 1024}\n", 7168 - 2048 - 500)
+        plan, worker = self.sampled_tick(f"cipool-spare-1 {500 * 1024}\n", 7168 - 2048 - 500)
         self.assertEqual((plan["action"], plan["reason"]), ("wait", "No compatible machine has enough CPU and memory"))
         self.assertEqual(worker["ram_runners_mib"], 500)
         self.assertEqual({k: worker["fit"][k] for k in ("fits", "memory_free_mib", "memory_held_mib")},
@@ -110,7 +110,7 @@ class Placement(unittest.TestCase):
 
     def test_a_second_job_starts_when_both_limits_fit(self):
         # Almost no other use: 7168 - 3072 - 1024 leaves exactly one more runner, whatever the first one uses.
-        plan, worker = self.sampled_tick(f"{2000 * 1024}\n", 7168 - 2000)
+        plan, worker = self.sampled_tick(f"cipool-spare-1 {2000 * 1024}\n", 7168 - 2000)
         self.assertEqual((plan["action"], worker["fit"]["memory_free_mib"]), ("spawn", 3072))
 
     def test_only_tracked_runners_are_measured(self):
@@ -118,9 +118,25 @@ class Placement(unittest.TestCase):
         # adding its use back as free memory would overstate the room.
         self.shell.containers.add("cipool-spare-stray")
         inspected = []
-        self.sampled_tick(f"{500 * 1024}\n", 7168 - 2048 - 500, inspected=inspected)
+        self.sampled_tick(f"cipool-spare-1 {500 * 1024}\n", 7168 - 2048 - 500, inspected=inspected)
         self.assertEqual(len(inspected), 1)
         self.assertNotIn("cipool-spare-stray", inspected[0])
+
+    def test_the_highest_working_memory_of_each_runner_is_kept(self):
+        self.sampled_tick(f"cipool-spare-1 {500 * 1024}\nnot-ours 99\n", 7168 - 2048 - 500)
+        self.e.placement_budget = None  # recorded with placement off too: it is a measurement, not admission
+        for kib in (900 * 1024, 300 * 1024):
+            self.e.run = lambda cmd, input=None, timeout=60, kib=kib: self._answer(cmd, input, timeout, kib)
+            self.db.x("UPDATE machines SET probe_checked_at=NULL")
+            self.e.reconcile_machines()
+        self.assertEqual(self.db.one("SELECT working_peak_mib FROM runners WHERE name='cipool-spare-1'")["working_peak_mib"],
+                         900)
+
+    def _answer(self, cmd, input, timeout, kib):
+        result = self.shell(cmd, input, timeout)
+        if "container inspect" in " ".join(cmd):
+            result.stdout = f"cipool-spare-1 {kib}\n"
+        return result
 
     def test_a_failed_runner_reading_keeps_the_sample_and_stays_safe(self):
         plan, worker = self.sampled_tick("", 7168 - 2000, fail=True)

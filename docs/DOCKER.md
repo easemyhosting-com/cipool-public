@@ -488,8 +488,9 @@ the figures in the `runner_measurements` table, one row per runner:
 | `cpu_usec`, `throttled_usec` | CPU time used, and time held back by the CPU limit, in microseconds |
 | `oom_kills` | Processes the kernel killed at the memory limit |
 
-Only recording exists today: no page or command shows the figures, and nothing uses them to place jobs. They are kept as
-long as the job history. To read them, run this against the controller's database:
+`cipool sizing` and **Recommendations → Measured use** show them per job ([job sizing](SIZING.md#measured-use-per-job)).
+Nothing uses them to place jobs. They are kept as long as the job history. To read them directly, run this against
+the controller's database:
 
 ```sql
 SELECT j.repo, j.job_name, m.machine, m.memory_peak / 1048576 AS peak_mib, m.cpu_usec / 1000000 AS cpu_s

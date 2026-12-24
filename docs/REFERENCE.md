@@ -539,6 +539,12 @@ The ledger stores workflow and job names. Jobs recorded
 earlier are fetched once more on the next scan to fill in this month's names without counting their minutes twice;
 anything older shows only as "unattributed minutes". Verified with simulated job history only.
 
+## What pool jobs use
+
+`cipool sizing [--owner X] [--days N]` (and `GET /api/v1/sizing?owner=X&days=N`, 1 to 365 days, default 30) shows
+memory, CPU and time per finished pool job: median, 95th percentile and highest value, with the number of runs that
+reported each figure. See [job sizing](SIZING.md#measured-use-per-job) for the sources and what "not measured" means.
+
 ## What the pool costs in time and saves in money
 
 `cipool compare` (and `GET /api/v1/comparison?owner=X&days=N`) puts each job's hosted and pool runs side by side

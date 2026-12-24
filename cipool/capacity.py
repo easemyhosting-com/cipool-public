@@ -66,25 +66,28 @@ def parse_sample(output: str) -> tuple[int, float, int, int] | None:
     return cores, load, total, available
 
 
-# Reads "ID PID" lines and prints, per container, the memory its own cgroup v2 holds that MemAvailable never counts as
-# available: process memory (anon) and in-memory files (shmem), but not page cache. The container ID must be in the
-# cgroup path, so a PID from another machine (a VM behind Docker Desktop) is not mistaken for a local process.
-RUNNER_MEMORY = r"""while read -r id pid; do
+# Reads "NAME ID PID" lines and prints "NAME KIB" per container: the memory its own cgroup v2 holds that MemAvailable
+# never counts as available: process memory (anon) and in-memory files (shmem), but not page cache. The container ID
+# must be in the cgroup path, so a PID from another machine (a VM behind Docker Desktop) is not mistaken for a local
+# process. Docker prefixes the name with "/"; Podman does not.
+RUNNER_MEMORY = r"""while read -r name id pid; do
   group=$(sed -n 's/^0:://p' "/proc/$pid/cgroup" 2>/dev/null)
   case $group in *"$id"*) ;; *) continue ;; esac
   stat="/sys/fs/cgroup$group/memory.stat"
   [ -r "$stat" ] || continue
-  awk '$1 == "anon" || $1 == "shmem" { n++; kib += $2 / 1024 } END { if (n == 2) printf "%d\n", kib }' "$stat"
+  awk -v name="${name#/}" '$1 == "anon" || $1 == "shmem" { n++; kib += $2 / 1024 }
+    END { if (n == 2) printf "%s %d\n", name, kib }' "$stat"
 done"""
 
 
-def parse_runner_memory(output: str, limit_mib: int) -> int:
-    """MiB in use by the measured runners. Each counts for at most its limit, the most that placement sets aside for it."""
-    return sum(
-        min(int(line) // 1024, limit_mib)
-        for line in output.splitlines()
-        if line.isascii() and line.isdigit()
-    )
+def parse_runner_memory(output: str, names) -> dict:
+    """{runner name: MiB in use} for the named runners that could be measured. Other lines are ignored."""
+    out = {}
+    for line in output.splitlines():
+        name, _, kib = line.partition(" ")
+        if name in names and kib.isascii() and kib.isdigit():
+            out[name] = int(kib) // 1024
+    return out
 
 
 def dispatch_runner(runner_cfg, budget):

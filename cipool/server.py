@@ -454,6 +454,18 @@ def make_handler(engine, web_root=WEB_DIST):
                 except ValueError as error:
                     return self._send(400, json.dumps({"error": str(error)}))
                 self._send(200, json.dumps(result))
+            elif url.path == "/api/v1/sizing":
+                # Read-only: what finished pool jobs used, per job; shape documented in cipool.sizing.summarize.
+                params = parse_qs(url.query)
+                owner = (params.get("owner") or [None])[0]
+                days = (params.get("days") or ["30"])[0]
+                try:
+                    if not days.isdigit():
+                        raise ValueError("days must be a whole number from 1 to 365")
+                    result = engine.sizing(owner, int(days))
+                except ValueError as error:
+                    return self._send(400, json.dumps({"error": str(error)}))
+                self._send(200, json.dumps(result))
             elif url.path == "/api/v1/recommendations":
                 # Read-only advice from job history; shape documented in cipool.recommend.recommend.
                 params = parse_qs(url.query)

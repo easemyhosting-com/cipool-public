@@ -17,6 +17,19 @@ beforeEach(() => {
     totals: { saved_minutes: 2, saved_usd: 0.01, extra_run_minutes: 5.5, pool_runs_priced_from_pool_time: 1 },
   } };
 });
+const figure = (p50: number, p95: number, max: number, samples = 3) => ({ samples, p50, p95, max });
+const sizingJob = {
+  repo: "alice/api", workflow: "CI", job: "Build", arch: "x64", workspace: "memory", runs: 4, measured: 3,
+  not_reported: 1, failed: 0, oom_runs: 1, near_limit_runs: 1, limit_mib: 3072, cpu_limit: 1.5, last_at: 1797321600,
+  figures: {
+    duration_s: figure(300, 410, 420, 4), queue_s: figure(20, 50, 55, 4), start_s: null, peak_mib: figure(900, 2900, 3072),
+    working_mib: null, shmem_mib: figure(400, 600, 610), cpu_s: figure(200, 300, 310), avg_cores: figure(0.7, 1.2, 1.3),
+    throttled_pct: figure(5, 30, 31), setup_s: null, containers_s: null, checkout_s: figure(6, 9, 9), cache_s: null,
+  },
+};
+beforeEach(() => {
+  routes["/api/v1/sizing?days=30"] = { body: { window: { start: 0, end: 1, days: 30 }, jobs: [sizingJob] } };
+});
 afterEach(() => vi.unstubAllGlobals());
 
 const { default: RecommendationsPage } = await import("./page");
@@ -24,7 +37,7 @@ const { default: RecommendationsPage } = await import("./page");
 describe("Recommendations page", () => {
   it("shows per-job hosted and pool timings and labels the fallback estimate", async () => {
     render(<RecommendationsPage />);
-    const table = await screen.findByRole("table");
+    const table = await screen.findByRole("table", { name: "Hosted versus pool run time" });
     expect(within(table).getByRole("row", { name: /Build/ })).toHaveTextContent("1.5 min (2 runs)");
     expect(within(table).getByRole("row", { name: /Build/ })).toHaveTextContent("7 min (1 run)");
     expect(within(table).getByText("hosted median")).toBeInTheDocument();
@@ -63,6 +76,27 @@ describe("Recommendations page", () => {
     expect(screen.getByText(/Self-hosted · 1 measured · run p50 12s/)).toBeInTheDocument();
     expect(screen.getByText(/worker-a · 1 measured/)).toHaveTextContent("1 reached 40 min");
     expect(screen.getByText(/Latest measured completion/)).toHaveTextContent("verified usage scan through unknown");
+  });
+
+  it("shows measured use per job and says what was not measured", async () => {
+    render(<RecommendationsPage />);
+    const table = await screen.findByRole("table", { name: "Measured use of pool jobs" });
+    const row = within(table).getByRole("row", { name: /Build/ });
+    expect(row).toHaveTextContent("x64 · in-memory workspace");
+    expect(row).toHaveTextContent("3 of 4 runs");
+    expect(row).toHaveTextContent("900 / 2,900 / 3,072 MiB");
+    expect(row).toHaveTextContent("of 3,072 MiB");
+    expect(row).toHaveTextContent("Working memory not measured");
+    expect(row).toHaveTextContent("0.7 / 1.2 / 1.3 cores");
+    expect(row).toHaveTextContent("1 out of memory");
+    expect(row).toHaveTextContent("1 reached its limit");
+    expect(posts).toHaveLength(0);
+  });
+
+  it("says when no pool job reported figures", async () => {
+    routes["/api/v1/sizing?days=30"] = { body: { window: { start: 0, end: 1, days: 30 }, jobs: [] } };
+    render(<RecommendationsPage />);
+    expect(await screen.findByText(/No finished pool jobs in the last 30 days/)).toBeInTheDocument();
   });
 
   it("loads another window when asked", async () => {

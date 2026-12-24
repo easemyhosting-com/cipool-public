@@ -83,9 +83,12 @@ class Headroom(unittest.TestCase):
                          16384 - 3072 - 1024)
 
     def test_runner_memory_output(self):
-        self.assertEqual(capacity.parse_runner_memory("512000\n1536000\n", 1024), 500 + 1024)
-        self.assertEqual(capacity.parse_runner_memory("", 1024), 0)
-        self.assertEqual(capacity.parse_runner_memory("awk: error\n-5\n2048\n", 1024), 2)
+        names = {"cipool-a", "cipool-b"}
+        self.assertEqual(capacity.parse_runner_memory("cipool-a 512000\ncipool-b 1536000\n", names),
+                         {"cipool-a": 500, "cipool-b": 1500})
+        self.assertEqual(capacity.parse_runner_memory("", names), {})
+        self.assertEqual(capacity.parse_runner_memory("awk: error\ncipool-a -5\nother 2048\ncipool-b 2048\n", names),
+                         {"cipool-b": 2})
 
 
 if __name__ == "__main__":
