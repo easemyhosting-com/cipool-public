@@ -624,9 +624,9 @@ class RunnerUpdate(unittest.TestCase):
         db = self.with_cluster()[0].db
         db.x("UPDATE runners SET state='gone'")
         self.cfg["kubernetes_workers"] = {"cluster": SPEC}
-        for change in ({"memory": "4gb"}, {"cpus": "two"}, {"memroy": "4g"}):
+        for change in ({"memory": "4gb"}, {"cpus": "two"}, {"memroy": "4g"}, {"image": 5}):
             with self.subTest(change=change):
-                e = self.restart(**change)
+                e = self.restart(**{"image": OLD, **change})
                 self.assertEqual((e.db.is_live(), e.live_blocker), (True, None))
                 phrase = live.runner_update(e)["confirmation"]
                 real = readiness.report
@@ -637,9 +637,51 @@ class RunnerUpdate(unittest.TestCase):
                         patch.object(readiness, "github_checks", return_value=[]):
                     decision = live.approve_runner(e, phrase)
                 self.assertFalse(decision["ready"])
-                self.assertIn("[runner]", next(c["reason"] for c in decision["checks"]
-                                               if c["check"] == "runner_config" and c["status"] == "fail"))
+                reason = next(c["reason"] for c in decision["checks"] if c["check"] == "runner_config" and c["status"] == "fail")
+                self.assertRegex(reason, r"\[runner\]|runner image")
                 self.assertTrue(e.db.is_live())
+
+    def test_a_waiting_cluster_worker_that_cannot_use_the_memory_format_does_not_stop_the_pool(self):
+        from test_kubernetes_backend import WORKER as SPEC
+        from test_readiness import NOW as now
+        self.with_cluster()
+        self.cfg["kubernetes_workers"] = {"cluster": SPEC}
+        self.cfg["runner"]["memory"] = "4gb"  # Docker takes this, pods do not
+        live.dry(self.e.db)
+        self.e.db.x("UPDATE runners SET state='gone'")
+        self.e.db.x("UPDATE machines SET enabled=0 WHERE name='cluster'")
+        self.e = self.boot()
+        self.assertTrue(self.check(live.enable, self.e, live.confirmation(self.e.cfg))["ready"])
+        self.e.db.x("UPDATE machines SET enabled=1 WHERE name='cluster'")
+        real, passing = readiness.report, probe({})
+
+        def report(cfg, repo, worker, *args, **options):
+            if worker != "cluster":
+                return passing(cfg, repo, worker)
+            return real(cfg, repo, worker, *args, **{**options, "run": lambda *_args, **_kwargs: None, "clock": lambda: now})
+        for _ in range(2):
+            later = self.boot()
+            with patch.object(readiness, "report", side_effect=report), \
+                    patch.object(readiness, "github_checks", return_value=[]):
+                self.assertTrue(live.startup(later)["ready"])
+            self.assertEqual([live.placeable(later.db, w) for w in (WORKER, "cluster")], [True, False])
+
+    def test_a_recheck_never_uses_settings_of_an_earlier_approval(self):
+        e = self.restart(NEW)
+        old = e.cfg["runner"]
+        self.assertTrue(self.check(live.approve_runner, e, live.runner_update(e)["confirmation"])["ready"])
+        e.db.put(live.CHECKED_WORKERS, "[]")
+        real, late = e.db.is_live, [old]
+
+        def is_live():
+            result = real()
+            if late:  # a thread that verified the earlier approval installs it only now
+                e.cfg["runner"] = late.pop()
+            return result
+        with patch.object(e.db, "is_live", side_effect=is_live):
+            self.assertEqual((self.check(live.recheck, e), self.probed), ([], []))
+        self.assertTrue(e.db.is_live())
+        self.assertEqual((self.check(live.recheck, e), self.probed), ([WORKER], [NEW]))
 
     def test_a_running_job_keeps_the_time_limit_it_started_with(self):
         from test_cipool import NOW as now, queue_job

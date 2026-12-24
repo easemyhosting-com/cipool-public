@@ -570,8 +570,6 @@ def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, 
         runner = cfg["runner"]
     try:
         validate_runner_config(runner)
-        if machine.get("kind") == kubernetes.KIND:
-            kubernetes.runner_limits(runner)
     except ValueError as error:
         image = result("runner_config", "controller", "fail", "runner configuration", str(error))
     else:
@@ -580,7 +578,13 @@ def report(cfg, repo_name, worker, stored_repo, machine, *, probe_worker=False, 
     checks = [image, *github_checks(repo_name, stored_repo, now, cfg["discovery_interval_s"] * 3, app, tokens, probe_github)]
     if machine.get("kind") == kubernetes.KIND:
         profile = KUBERNETES_PROFILE
-        checks.extend(kubernetes_checks(worker, machine, runner, image["status"] == "configured", probe_worker,
+        usable = image["status"] == "configured"
+        try:
+            kubernetes.runner_limits(runner)
+        except ValueError as error:  # only pods need this format, so it is this worker's own check
+            usable = False
+            checks.append(result("runner_config", worker, "fail", "runner configuration", str(error)))
+        checks.extend(kubernetes_checks(worker, machine, runner, usable, probe_worker,
                                         clock, egress_targets, run, repo_name))
     else:
         profile = DOCKER_PROFILE
