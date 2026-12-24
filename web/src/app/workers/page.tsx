@@ -18,6 +18,7 @@ import { usePoll } from "@/lib/usePoll";
 
 type Action = ReturnType<typeof useAction>;
 
+const ACCEPTS = /^$|^(standard:([1-9]|[12][0-9]|3[0-2]))?(,?small:([1-9]|[12][0-9]|3[0-2]))?$/;
 const CLASS_LABEL = { always_on: "Always on", opportunistic: "Opportunistic · used last" } as const;
 
 function TagList({ tags }: { tags: string[] }) {
@@ -167,6 +168,7 @@ function Settings({ m, action, placement }: { m: Machine; action: Action; placem
   const [login, setLogin] = useState(m.ssh_user);
   const [reserveCpus, setReserveCpus] = useState(m.reserve_cpus);
   const [reserveMemory, setReserveMemory] = useState(m.reserve_memory);
+  const [accepts, setAccepts] = useState(m.accepts);
   const changes: MachineChanges = {};
   if (slots !== String(m.slots)) changes.slots = Number(slots);
   if (cls !== m.class) changes.class = cls;
@@ -174,8 +176,10 @@ function Settings({ m, action, placement }: { m: Machine; action: Action; placem
   if (m.kind !== "local" && login.trim() !== m.ssh_user) changes.ssh_user = login.trim();
   if (reserveCpus.trim() !== m.reserve_cpus) changes.reserve_cpus = reserveCpus.trim();
   if (reserveMemory.trim() !== m.reserve_memory) changes.reserve_memory = reserveMemory.trim();
+  if (accepts.trim() !== m.accepts) changes.accepts = accepts.trim();
   const reservesValid = reserveValid(reserveCpus, "cpu") && reserveValid(reserveMemory, "memory");
-  const valid = isValidNumber(slots, 0, 32) && reservesValid;
+  const acceptsValid = ACCEPTS.test(accepts.trim().replace(/\s/g, "").toLowerCase());
+  const valid = isValidNumber(slots, 0, 32) && reservesValid && acceptsValid;
   const dirty = Object.keys(changes).length > 0;
 
   return (
@@ -216,6 +220,17 @@ function Settings({ m, action, placement }: { m: Machine; action: Action; placem
           : "Applies when placement is enabled in config.toml."}
       </p>
       {!reservesValid ? <p role="alert" className="text-[13px] text-warn sm:col-span-3">Use a number or a percentage up to 90%.</p> : null}
+      {m.kind !== "outbound" ? (
+        <label className="flex flex-col gap-1 sm:col-span-2">
+          <span className="text-xs font-medium">Job sizes at once</span>
+          <input value={accepts} onChange={(e) => setAccepts(e.target.value)} maxLength={40} spellCheck={false} autoComplete="off"
+            placeholder="any size, up to the slots" aria-invalid={!acceptsValid} className={INPUT} />
+          <span className="text-[11px] text-slate">
+            For example standard:1,small:1 (one heavy and one small) or small:2 (small jobs only). Empty takes any size.
+          </span>
+        </label>
+      ) : null}
+      {!acceptsValid ? <p role="alert" className="text-[13px] text-warn sm:col-span-3">Use SIZE:N pairs such as standard:1,small:1.</p> : null}
       {m.kind !== "local" ? (
         <label className="flex flex-col gap-1 sm:col-span-2">
           <span className="text-xs font-medium">Worker login</span>
@@ -391,7 +406,7 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
       ) : m.in_inventory ? (
         <details className="group">
           <summary className="w-fit cursor-pointer rounded-md text-[13px] font-medium">Worker settings</summary>
-          <Settings key={`${m.slots}|${m.class}|${m.allowed}|${m.ssh_user}|${m.reserve_cpus}|${m.reserve_memory}`} m={m} action={action} placement={state.placement} />
+          <Settings key={`${m.slots}|${m.class}|${m.allowed}|${m.ssh_user}|${m.reserve_cpus}|${m.reserve_memory}|${m.accepts}`} m={m} action={action} placement={state.placement} />
         </details>
       ) : null}
     </li>

@@ -32,6 +32,54 @@ that worker's latest measured run.
 **Advice only.** A job writes to the same stream as its runner and can forge its own line, so the figures never admit
 a job to a worker or change a limit.
 
+## Sizes and worker rules
+
+Off by default. With it off, every runner is standard and every worker takes any job up to its slots, as before.
+
+```toml
+[sizes]
+enabled = true
+small_cpus = 1.0          # CPU limit of a small runner
+small_memory_mib = 1024   # memory limit of a small runner
+# The rule that suggests small (defaults shown):
+# min_runs = 10, window_runs = 20, max_age_days = 60, margin_percent = 25
+```
+
+**Standard** is today's runner: `[placement]` `cpus_per_runner` and `memory_mib_per_runner`, or `[runner]` `cpus` and
+`memory` with placement off. **Small** has the limits above. Each runner is counted at its own size in the slot, CPU and
+memory checks, and its limits are stored with it.
+
+**What each worker takes.** Under **Worker settings → Job sizes at once**, or `cipool machine NAME --accepts RULE`:
+
+| Rule | Meaning |
+| --- | --- |
+| empty (default) | Any size, up to the worker's slots. Today's behaviour |
+| `standard:1,small:1` | At most one heavy and one small job at the same time. Set slots to 2 |
+| `small:2` | Only small jobs, two at a time. A heavy job never goes there |
+| `standard:1` | One heavy job, no small ones |
+
+Slots still limit the total, and with placement on, CPU and memory must fit each runner's own size. The rule is checked
+in the same database statement that reserves the slot, so two placements cannot both take its last place. An outbound
+worker keeps one standard job. On a Kubernetes worker the small limits apply to the pod unless the worker's own
+`limits` are set, which win.
+
+**Suggest, approve, fall back.** `cipool sizing` and Recommendations → Measured use show, per job and architecture, the
+size the rule suggests and why:
+
+- Small only with at least `min_runs` successful measured runs among the latest `window_runs` (no older than
+  `max_age_days`), when the highest peak plus `margin_percent` fits the small memory limit, and, when small has fewer
+  CPUs than standard, the highest average cores plus the margin fit too.
+- Standard at once for any out-of-memory kill, a failed run that reported nothing (possibly killed as a whole), or a peak
+  at 95% of the limit (its real need is unknown). The highest value is used, not the 95th percentile: with 10 to 20 runs
+  the 95th percentile hides the one heavy run.
+
+The owner then chooses per job: **Use small** on the page, `cipool size REPO WORKFLOW JOB small`, or
+`POST /api/v1/job-size`. The controller refuses small unless the rule suggests it at that moment, and records the
+evidence and the architecture: a small job runs only on workers of that architecture. **Use standard** always works.
+At the first out-of-memory kill in a small runner, a failed small run with no figures, or a small peak at 95% of the
+limit, the job goes back to standard before the next placement, without asking, and the `size-reverted` alert says why.
+Small then needs new runs and a new approval.
+
 ## Live use on Kubernetes
 
 The end-of-job usage line works on Kubernetes workers too, but it arrives only when the job ends. For a live view of

@@ -30,7 +30,7 @@ class _LaunchFailureQueued(Exception):
 
 from .preview import RoutingPreview
 from .usage import settings as usage_settings, validate_settings as validate_usage_settings
-from . import bootstrap, capacity, demo_lab, health, kubernetes, liveuse, measure, outbound, queue_rules, recommend, selfstats, sizing, telemetry, usage
+from . import bootstrap, capacity, demo_lab, health, kubernetes, liveuse, measure, sizes, outbound, queue_rules, recommend, selfstats, sizing, telemetry, usage
 
 try:
     import tomllib
@@ -229,6 +229,7 @@ class Engine:
         validate_ssh_hosts(self.ssh_hosts)
         self.kubernetes_workers = kubernetes.validate_workers(self.cfg.get("kubernetes_workers", {}))
         liveuse.validate(self.cfg, self.kubernetes_workers)
+        self.sizes = sizes.settings(self.cfg)
         self.prometheus_opener = None  # tests replace urllib's opener for the optional Prometheus source
         validate_usage_settings(self.cfg)
         recommend.settings(self.cfg)
@@ -1067,6 +1068,9 @@ class Engine:
                 continue  # its runner container is still ending the last job
             m.update(self._commitments(m["name"]))
             m["free"] = m["slots"] - m["active"]
+            m["by_size"] = {r["size"]: r["c"] for r in self.db.q(
+                """SELECT COALESCE(size,'standard') size, COUNT(*) c FROM runners WHERE machine=? AND state!='gone'
+                   GROUP BY COALESCE(size,'standard')""", (m["name"],))}
             m["labels"] = set(machine_labels(m))
             out.append(m)
         return out
@@ -1085,6 +1089,28 @@ class Engine:
         if memory:
             mib = int(memory[1]) * {"": 1, "b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}[memory[2].lower()] // (1024 ** 2)
         return cpus, mib
+
+    def _size_limits(self, size):
+        """(CPUs, MiB) of a runner of this size."""
+        if size == "small":
+            return float(self.sizes["small_cpus"]), self.sizes["small_memory_mib"]
+        return self._standard_size()
+
+    def _job_size(self, job):
+        """The size a queued job runs at: small only with sizes on, the owner's approval for this job, and a label
+        contract under which no other job can take its runner (_small_allowed). Anything else is standard."""
+        if not self.sizes["enabled"]:
+            return "standard", None
+        row = self.db.one("""SELECT size, arch FROM job_sizes WHERE repo=? AND workflow=? AND job=?""",
+                          (job["repo"], job.get("workflow") or "", job.get("job_name") or ""))
+        if not row or row["size"] != "small" or not self._small_allowed(job):
+            return "standard", None
+        return "small", row["arch"]
+
+    def _small_allowed(self, job):
+        """Whether a runner started for this job alone can be taken by no other job. Until the label guarantee exists
+        nothing is small."""
+        return False
 
     def _commitments(self, machine):
         """Runner counts on a worker and the CPU and memory they hold, each at its own stored size. A runner recorded
@@ -1189,17 +1215,21 @@ class Engine:
             self._refuse_untagged(machine)
             raise ValueError("Choose a registered worker.")
 
-    def _place(self, machines, job):
+    def _place(self, machines, job, size="standard", arch=None):
         """The worker for a queued job: the operator's choice first, then any compatible one unless it is the only one."""
         labels, repo, choice = job["label_set"] - {job["exact"]}, job["repo"], job["placement"]
+        if size != "standard":
+            # A small job's own label is all it asks for; the worker must match the architecture it was measured on.
+            labels = set()
+            machines = [m for m in machines if m["kind"] != outbound.KIND and arch and m.get("arch") == arch]
         if choice:
             name = choice["machine"]
-            m, reason = self._choose_machine([m for m in machines if m["name"] == name], labels, repo)
+            m, reason = self._choose_machine([m for m in machines if m["name"] == name], labels, repo, size)
             if m is not None:
                 return m, ""
             if choice["mode"] == "only":
                 return None, f"Waiting for {name} only. {reason}"
-        return self._choose_machine(machines, labels, repo)
+        return self._choose_machine(machines, labels, repo, size)
 
     @staticmethod
     def _cover(demand, runners_by_repo):
@@ -1228,7 +1258,7 @@ class Engine:
                 runners.remove(covered[job["id"]])
         return covered
 
-    def _choose_machine(self, machines, labels, repo):
+    def _choose_machine(self, machines, labels, repo, size="standard"):
         compatible = [m for m in machines if labels <= m["labels"]]
         if not compatible:
             return None, "No compatible machine is ready"
@@ -1238,6 +1268,9 @@ class Engine:
         available = [m for m in compatible if m["free"] > 0]
         if not available:
             return None, "No free slot on a compatible machine"
+        available = [m for m in available if sizes.admits(m.get("accepts"), m.get("by_size", {}), size)]
+        if not available:
+            return None, f"No compatible worker takes another {size} job now"
         budget = self.placement_budget
         if budget is None:
             return min(available, key=lambda m: (m["class"] != "always_on", -m["free"], m["name"])), ""
@@ -1250,7 +1283,7 @@ class Engine:
             return None, "Waiting for fresh CPU and memory readings"
         for m in current:
             cpu_free, memory_free = capacity.headroom(m, budget)
-            cpu, memory = budget[:2]
+            cpu, memory = self._size_limits(size)
             if cpu_free >= cpu and memory_free >= memory:
                 fit = min(cpu_free / cpu, memory_free / memory)
                 eligible.append((m["class"] != "always_on", -fit, m["name"], m))
@@ -1310,22 +1343,28 @@ class Engine:
             elif j["max_slots"] and active_by_repo.get(repo, 0) >= j["max_slots"]:
                 item.update(action="wait", reason=f"repo cap of {j['max_slots']} slots reached")
             else:
-                m, reason = self._place(machines, j)
+                size, arch = self._job_size(j)
+                m, reason = self._place(machines, j, size, arch)
+                if size != "standard" and m is None:
+                    # Small found no worker: standard may, and is always safe.
+                    size, arch = "standard", None
+                    m, reason = self._place(machines, j)
                 if m is None:
                     item.update(action="wait", reason=reason)
                 else:
-                    item.update(action="spawn", machine=m["name"], reason="compatible capacity")
+                    item.update(action="spawn", machine=m["name"], reason="compatible capacity", size=size)
                     m["free"] -= 1
                     m["active"] += 1
                     m["pending"] += 1
-                    size = self._standard_size()
-                    for key, value in (("active_cpu", size[0]), ("pending_cpu", size[0]), ("active_mib", size[1]),
-                                       ("pending_mib", size[1])):
+                    limits = self._size_limits(size)
+                    for key, value in (("active_cpu", limits[0]), ("pending_cpu", limits[0]),
+                                       ("active_mib", limits[1]), ("pending_mib", limits[1])):
                         m[key] = m.get(key, 0) + value
+                    m.setdefault("by_size", {})[size] = m.get("by_size", {}).get(size, 0) + 1
                     active_by_repo[repo] = active_by_repo.get(repo, 0) + 1
                     if apply and (can_apply is None or can_apply()):
                         try:
-                            if self._spawn(m, j["owner"], repo, can_apply, j["github_id"], j["exact"]):
+                            if self._spawn(m, j["owner"], repo, can_apply, j["github_id"], j["exact"], size):
                                 self.db.resolve_alert("spawn-failed", m["name"])
                                 self.db.resolve_alert("spawn-failed", repo)  # raised below for a GitHub error
                             else:
@@ -1349,7 +1388,7 @@ class Engine:
         self.plan_checked_at = self.now()
         return plan
 
-    def _spawn(self, m, owner, repo, can_apply=None, github_id=None, exact=None):
+    def _spawn(self, m, owner, repo, can_apply=None, github_id=None, exact=None, size="standard"):
         validate_runner_config(self.cfg["runner"])
         self.gh.require_private_repo(owner, repo, github_id)
 
@@ -1380,14 +1419,22 @@ class Engine:
             return False
         name = re.sub(r"[^a-z0-9-]", "", f"cipool-{m['name'].lower()}")[:40] + "-" + secrets.token_hex(8)
         labels = machine_labels(m) + ([exact] if exact else [])
-        size = self._standard_size()
+        limits = self._size_limits(size)
+        # The worker's rule for this size, checked in the same statement as the slot so that two placements cannot
+        # both take its last place. None: any size.
+        cap = (sizes.caps(current.get("accepts")) or {}).get(size) if sizes.caps(current.get("accepts")) else None
+        if sizes.caps(current.get("accepts")) is not None and cap is None:
+            return False
         reserved = self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels,size,cpus,memory_mib)
-            SELECT ?,name,?,'starting',?,?,'standard',?,? FROM machines
+            SELECT ?,name,?,'starting',?,?,?,?,? FROM machines
             WHERE name=? AND enabled=1 AND slots>(
                 SELECT COUNT(*) FROM runners WHERE machine=machines.name AND state!='gone'
-            )""",
-                             (name, repo, self.now(), json.dumps(labels), size[0] or None, size[1] or None,
-                              m["name"]))
+            ) AND (? IS NULL OR ?>(
+                SELECT COUNT(*) FROM runners WHERE machine=machines.name AND state!='gone'
+                  AND COALESCE(size,'standard')=?
+            ))""",
+                             (name, repo, self.now(), json.dumps(labels), size, limits[0] or None, limits[1] or None,
+                              m["name"], cap, cap, size))
         if reserved:
             # Durable launch marker, written before any GitHub or runtime call so another process sees it.
             self._extend_launch_window(name)
@@ -1398,7 +1445,8 @@ class Engine:
         try:
             jit, rid = self.gh.jit_config(owner, repo, name, labels, allow=can_start_reserved_runner)
             self.db.x("UPDATE runners SET runner_id=? WHERE name=?", (rid, name))
-            runner_cfg = capacity.dispatch_runner(self.cfg["runner"], self.placement_budget)
+            runner_cfg = capacity.dispatch_runner(self.cfg["runner"], self.placement_budget if size == "standard"
+                                                  else self._size_limits(size))
             self.db.x("UPDATE runners SET max_job_seconds=? WHERE name=?",
                       (runner_cfg.get("max_job_seconds", MAX_JOB_SECONDS), name))
             if not can_start_reserved_runner():
@@ -2189,6 +2237,7 @@ class Engine:
                 self.reap(apply, may_write)
             # Record after reaping: the next tick must reconcile GitHub and runtime state before cleanup.
             self._record_delayed_launch_failures()
+            self._review_sizes()  # before dispatch: a job that ran out of memory in a small runner starts standard
             self.dispatch(apply, may_write)
             self.check_stuck()
             self.settle_replaced_jobs()
@@ -2256,7 +2305,75 @@ class Engine:
         now = self.now()
         start = now - days * 86400
         jobs = sizing.summarize(sizing.figures(self.db, start, now, owner))
-        return {"window": {"start": start, "end": now, "days": days}, "jobs": jobs}
+        if self.sizes["enabled"]:
+            approved = {(r["repo"], r["workflow"], r["job"]): r for r in self.db.q("SELECT * FROM job_sizes")}
+            for group in jobs:
+                group["suggestion"] = self._suggest_size(group["repo"], group["workflow"], group["job"], group["arch"])
+                row = approved.get((group["repo"], group["workflow"], group["job"]))
+                group["approved"] = row["size"] if row else "standard"
+                group["approved_arch"] = row["arch"] if row else None
+                group["reverted"] = ({"at": row["reverted_at"], "reason": row["reason"]}
+                                     if row and row["reverted_at"] else None)
+        return {"window": {"start": start, "end": now, "days": days}, "jobs": jobs,
+                "sizes": {"enabled": self.sizes["enabled"], "small_cpus": self.sizes["small_cpus"],
+                          "small_memory_mib": self.sizes["small_memory_mib"],
+                          "standard_cpus": self._standard_size()[0], "standard_memory_mib": self._standard_size()[1]}}
+
+    def _job_runs(self, repo, workflow, job, since):
+        rows = [r for r in sizing.figures(self.db, since, self.now())
+                if (r["repo"], r["workflow"], r["job"]) == (repo, workflow, job)]
+        return sorted(rows, key=lambda r: r["completed_at"] or 0, reverse=True)
+
+    def _suggest_size(self, repo, workflow, job, arch):
+        """What cipool.sizes.suggest says for this job on this architecture, from its latest runs."""
+        opts = self.sizes
+        runs = [r for r in self._job_runs(repo, workflow, job, self.now() - opts["max_age_days"] * 86400)
+                if r["arch"] == arch][:opts["window_runs"]]
+        return sizes.suggest(runs, opts, opts["small_memory_mib"], float(opts["small_cpus"]), self._standard_size()[0])
+
+    def set_job_size(self, repo, workflow, job, size):
+        """The owner's size for one job. Small needs sizes on and a current small suggestion on some architecture; it
+        then applies on that architecture only. Standard is always allowed. Raises ValueError with the reason."""
+        if size not in sizes.SIZES:
+            raise ValueError("Choose standard or small.")
+        if not all(isinstance(v, str) and 0 < len(v) <= 300 for v in (repo, workflow, job)):
+            raise ValueError("Name the repository, workflow and job.")
+        now = self.now()
+        if size == "standard":
+            self.db.x("""INSERT INTO job_sizes(repo,workflow,job,size,approved_at,reason) VALUES(?,?,?,'standard',?,
+                         'set by the owner') ON CONFLICT(repo,workflow,job) DO UPDATE SET size='standard',
+                         approved_at=excluded.approved_at, reverted_at=NULL, reason=excluded.reason""",
+                      (repo, workflow, job, now))
+            return
+        if not self.sizes["enabled"]:
+            raise ValueError("Turn [sizes] enabled on first.")
+        recent = self._job_runs(repo, workflow, job, now - self.sizes["max_age_days"] * 86400)
+        arches = [a for a in dict.fromkeys(r["arch"] for r in recent) if a not in ("", "unknown")]
+        suggestions = {arch: self._suggest_size(repo, workflow, job, arch) for arch in arches}
+        small = [arch for arch, s in suggestions.items() if s["size"] == "small"]
+        if not small:
+            reason = next(iter(suggestions.values()))["reason"] if suggestions else "no measured runs"
+            raise ValueError(f"The rule does not suggest small for this job: {reason}.")
+        arch = small[0]  # the architecture of its latest runs among those that qualify
+        self.db.x("""INSERT INTO job_sizes(repo,workflow,job,size,arch,approved_at,evidence,reverted_at,reason)
+                     VALUES(?,?,?,'small',?,?,?,NULL,'approved by the owner')
+                     ON CONFLICT(repo,workflow,job) DO UPDATE SET size='small', arch=excluded.arch,
+                       approved_at=excluded.approved_at, evidence=excluded.evidence, reverted_at=NULL,
+                       reason=excluded.reason""",
+                  (repo, workflow, job, arch, now, json.dumps(suggestions[arch])))
+
+    def _review_sizes(self):
+        """Move a small job back to standard at the first sign that it ran out of memory in a small runner."""
+        for row in self.db.q("SELECT * FROM job_sizes WHERE size='small'"):
+            runs = [r for r in self._job_runs(row["repo"], row["workflow"], row["job"], row["approved_at"] or 0)
+                    if r.get("runner_size") == "small"]
+            reason = sizes.downgrade_reason(runs, self.sizes["small_memory_mib"])
+            if reason:
+                self.db.x("""UPDATE job_sizes SET size='standard', reverted_at=?, reason=?
+                             WHERE repo=? AND workflow=? AND job=? AND size='small'""",
+                          (self.now(), reason, row["repo"], row["workflow"], row["job"]))
+                self.db.raise_alert("size-reverted", f"{row['repo']} {row['workflow']} / {row['job']}",
+                                    f"Runs standard again: {reason}. Approve small again after new runs.", self.notify)
 
     def comparison(self, owner=None, days=None, *, through=None):
         """Read-only: per job, hosted versus pool run time and the hosted cost the pool saved (cipool.recommend)."""

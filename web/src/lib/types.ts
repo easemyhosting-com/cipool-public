@@ -196,6 +196,8 @@ export const MachineSchema = z.object({
   tagged: z.boolean().default(true),
   reserve_cpus: z.string().default(""),
   reserve_memory: z.string().default(""),
+  /** Runner sizes this worker takes at once, e.g. "standard:1,small:1"; "" takes any size (cipool/sizes.py). */
+  accepts: z.string().default(""),
   // What placement sees after this worker's reserve, for a sampled worker with placement on; null otherwise.
   fit: z.object({
     cpu_free: z.number(), memory_free_mib: z.number(), cpu_needed: z.number(), memory_needed_mib: z.number(),
@@ -545,9 +547,18 @@ export const SizingJobSchema = z.object({
 });
 export const SizingSchema = z.object({
   window: z.object({ start: z.number(), end: z.number(), days: z.number().int() }),
-  jobs: z.array(SizingJobSchema),
+  jobs: z.array(SizingJobSchema.extend({
+    /** Present only with [sizes] enabled. */
+    suggestion: z.object({ size: z.enum(["standard", "small"]), reason: z.string() }).optional(),
+    approved: z.enum(["standard", "small"]).optional(),
+    reverted: z.object({ at: z.number(), reason: z.string() }).nullish().transform((v) => v ?? null),
+  })),
+  sizes: z.object({
+    enabled: z.boolean(), small_cpus: z.number(), small_memory_mib: z.number(),
+    standard_cpus: z.number(), standard_memory_mib: z.number(),
+  }).optional(),
 });
-export type SizingJob = z.infer<typeof SizingJobSchema>;
+export type SizingJob = z.infer<typeof SizingSchema>["jobs"][number];
 export type Figure = SizingJob["figures"]["peak_mib"];
 
 export const ComparisonSchema = z.object({

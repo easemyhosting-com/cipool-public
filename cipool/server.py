@@ -7,7 +7,7 @@ from . import outbound
 from .appauth import DashboardOnboarding
 from .machines import parse_allow_list, parse_extra_labels, valid_ssh_user
 from .router import FENCED, MANUAL_RESTORE, _atomic, record_manual_recovery
-from . import access, capacity, live, setup_status, telemetry
+from . import access, capacity, live, setup_status, sizes, telemetry
 from .github import GHError
 
 WEB_DIST = os.path.join(os.path.dirname(__file__), "web_dist")
@@ -141,6 +141,7 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=No
             "allowed": _normalized(parse_allow_list),
             "reserve_cpus": _normalized(lambda v: [capacity.parse_reserve(v, "cpu")]),
             "reserve_memory": _normalized(lambda v: [capacity.parse_reserve(v, "memory")]),
+            "accepts": _normalized(lambda v: [sizes.parse_accepts(v)]),
         }),
         "owner": ("owners", "login", {
             "allowance_minutes": (0, 1000000), "reserve_minutes": (0, 1000000),
@@ -195,6 +196,8 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=No
     if kind == "machine" and row["kind"] == outbound.KIND:
         if changes.get("slots", 0) > 1:
             return "An outbound worker runs one job at a time."
+        if changes.get("accepts"):
+            return "An outbound worker runs one standard job at a time."
         if "allowed" in changes and not all("/" in entry for entry in changes["allowed"].split(",")):
             return "Name at least one repository for an outbound worker, as OWNER/REPO."
     if kind == "owner" and "allowance_minutes" in changes:
@@ -603,7 +606,7 @@ def make_handler(engine, web_root=WEB_DIST):
             if self.path == "/api/v1/collaborator-invitations":
                 return self._collaborator_invitation(d)
             routes = {"repo", "machine", "owner", "mode", "discover", "router", "alert-resolve", "priority", "queue-rule",
-                      "check-machine", "remove-machine", "add-worker", "github-app", "github-billing", "tailscale-connect",
+                      "job-size", "check-machine", "remove-machine", "add-worker", "github-app", "github-billing", "tailscale-connect",
                       "repo-confirm-hosted", "routing-setting", "runner-update"}
             prefix, _, kind = self.path.rpartition("/")
             if prefix == "/api/v1/outbound" and kind in ("invite", "approve", "decline", "revoke"):
@@ -697,6 +700,15 @@ def make_handler(engine, web_root=WEB_DIST):
                 try:
                     engine.set_queue_rule(d["scope"], d["target"], d.get("branch", ""), prioritized=d.get("prioritized"),
                                           mode=d.get("mode"), machine=d.get("machine"))
+                except ValueError as error:
+                    return self._send(409, json.dumps({"error": str(error)}))
+                return self._send(200, '{"ok":true}')
+            if kind == "job-size":
+                # The owner's size for one job (cipool.sizes): small needs the rule's suggestion; standard always works.
+                if set(d) != {"repo", "workflow", "job", "size"}:
+                    return self._send(400, '{"error":"expected repo, workflow, job and size"}')
+                try:
+                    engine.set_job_size(d["repo"], d["workflow"], d["job"], d["size"])
                 except ValueError as error:
                     return self._send(409, json.dumps({"error": str(error)}))
                 return self._send(200, '{"ok":true}')

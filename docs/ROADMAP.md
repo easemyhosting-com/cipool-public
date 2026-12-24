@@ -373,9 +373,12 @@ disk-backed workspace and more CPU would probably help that job more than a high
    **Live use on Kubernetes (built 2026-12-25, off by default):** per runner pod and per node, from a namespaced
    metrics-server read or a read-only Prometheus URL ([sources compared](SIZING.md#sources-compared)). Checked on a
    throwaway K3s cluster; not yet on a real worker.
-3. **Recommend.** Suggest a small, standard or large class per job from its 95th percentile peak plus a margin. Require
-   a minimum number of successful runs on the same architecture and workspace type. An OOM kill moves the job up a
-   class. A job without enough samples stays standard. Changes no placement.
+3. **Recommend (built 2026-12-25, off by default).** Small or standard per job and architecture from the highest peak
+   of its latest runs plus a margin, after 10 successful measured runs; the owner approves small per job, and any sign
+   of an out-of-memory kill moves it back to standard without asking ([sizes and worker rules](SIZING.md#sizes-and-worker-rules)).
+   Large is left out: in the simulation a job moved to a size no worker could hold waited up to a day. Worker rules
+   such as `standard:1,small:1` and `small:2`, and per-runner limits in every slot, CPU and memory check, are built.
+   Simulated tests only.
 4. **Place.** Let a job opt into a class with a label, and check a worker's headroom against that class. Prefer the
    worker with the best measured time among those that fit. A label added to the small runner is not enough: GitHub gives
    a runner [any matching job](REFERENCE.md#known-limitations), and a runner's extra labels exclude nothing, so a small

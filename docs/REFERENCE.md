@@ -544,6 +544,9 @@ anything older shows only as "unattributed minutes". Verified with simulated job
 `cipool sizing [--owner X] [--days N]` (and `GET /api/v1/sizing?owner=X&days=N`, 1 to 365 days, default 30) shows
 memory, CPU and time per finished pool job: median, 95th percentile and highest value, with the number of runs that
 reported each figure. See [job sizing](SIZING.md#measured-use-per-job) for the sources and what "not measured" means.
+With `[sizes] enabled`, it also shows the suggested and approved size; `cipool size REPO WORKFLOW JOB small|standard`
+(and `POST /api/v1/job-size`) records the owner's choice, and `cipool machine NAME --accepts standard:1,small:1` sets
+which sizes a worker takes at once ([sizes and worker rules](SIZING.md#sizes-and-worker-rules)).
 
 ## What the pool costs in time and saves in money
 
