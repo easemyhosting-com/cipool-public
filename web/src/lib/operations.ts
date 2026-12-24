@@ -73,7 +73,8 @@ export function fitShortfall(m: Machine): string | null {
   if (!f || f.fits) return null;
   const short: string[] = [];
   if (f.memory_free_mib < f.memory_needed_mib) {
-    short.push(`${gib(f.memory_free_mib)} memory free after a ${gib(f.reserve_memory_mib)} reserve; a runner needs ${gib(f.memory_needed_mib)}`);
+    const held = f.memory_held_mib ? ` and ${gib(f.memory_held_mib)} that active runners may still use` : "";
+    short.push(`${gib(f.memory_free_mib)} memory free after a ${gib(f.reserve_memory_mib)} reserve${held}; a runner needs ${gib(f.memory_needed_mib)}`);
   }
   if (f.cpu_free < f.cpu_needed) {
     short.push(`${Math.max(0, f.cpu_free).toFixed(2)} CPU free after a ${f.reserve_cpus.toFixed(2)} CPU reserve; a runner needs ${f.cpu_needed}`);

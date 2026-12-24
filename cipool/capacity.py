@@ -66,6 +66,27 @@ def parse_sample(output: str) -> tuple[int, float, int, int] | None:
     return cores, load, total, available
 
 
+# Reads "ID PID" lines and prints, per container, the memory its own cgroup v2 holds that MemAvailable never counts as
+# available: process memory (anon) and in-memory files (shmem), but not page cache. The container ID must be in the
+# cgroup path, so a PID from another machine (a VM behind Docker Desktop) is not mistaken for a local process.
+RUNNER_MEMORY = r"""while read -r id pid; do
+  group=$(sed -n 's/^0:://p' "/proc/$pid/cgroup" 2>/dev/null)
+  case $group in *"$id"*) ;; *) continue ;; esac
+  stat="/sys/fs/cgroup$group/memory.stat"
+  [ -r "$stat" ] || continue
+  awk '$1 == "anon" || $1 == "shmem" { n++; kib += $2 / 1024 } END { if (n == 2) printf "%d\n", kib }' "$stat"
+done"""
+
+
+def parse_runner_memory(output: str, limit_mib: int) -> int:
+    """MiB in use by the measured runners. Each counts for at most its limit, the most that placement sets aside for it."""
+    return sum(
+        min(int(line) // 1024, limit_mib)
+        for line in output.splitlines()
+        if line.isascii() and line.isdigit()
+    )
+
+
 def dispatch_runner(runner_cfg, budget):
     """The [runner] settings a launched runner gets: placement's per-runner budget (limits()) replaces cpus and memory.
 
@@ -161,7 +182,8 @@ def machine_reserve(machine, budget):
 
 
 def fit(machine, budget):
-    """What placement sees on this worker: free CPU and memory after its reserve, against one runner's needs."""
+    """What placement sees on this worker, against one runner's needs: free CPU and memory after its reserve and after
+    memory_held_mib, which active runners do not use yet but may."""
     cpu_free, ram_free = headroom(machine, budget)
     reserve_cpu, reserve_ram = machine_reserve(machine, budget)
     return {
@@ -171,6 +193,9 @@ def fit(machine, budget):
         "memory_needed_mib": budget[1],
         "reserve_cpus": round(reserve_cpu, 2),
         "reserve_memory_mib": reserve_ram,
+        "memory_held_mib": max(
+            0, machine["active"] * budget[1] - (machine.get("ram_runners_mib") or 0)
+        ),
         "fits": cpu_free >= budget[0] and ram_free >= budget[1],
     }
 
@@ -188,11 +213,13 @@ def headroom(machine, budget):
         )
         - reserve_cpu
     )
+    # Every active runner may grow to its limit. Available memory already excludes what runners use now, so add that
+    # back before setting their full limits aside. A runner that was not measured adds nothing back: its use then
+    # counts twice, which can delay a job but never overcommits the host.
+    runners_use = machine.get("ram_runners_mib") or 0
     ram_free = (
-        min(
-            machine["ram_available_mib"] - pending * ram,
-            machine["ram_total_mib"] - active * ram,
-        )
+        min(machine["ram_available_mib"] + runners_use, machine["ram_total_mib"])
+        - active * ram
         - reserve_ram
     )
     return cpu_free, ram_free

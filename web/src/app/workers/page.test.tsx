@@ -244,6 +244,17 @@ describe("Workers page", () => {
     expect(within(builder).getByText(/Not enough room for a runner/)).not.toHaveTextContent("CPU free");
   });
 
+  it("says how much memory active runners may still use", async () => {
+    withMachine("builder", {
+      enabled: 1,
+      fit: { cpu_free: 6, memory_free_mib: 1024, cpu_needed: 1, memory_needed_mib: 3072, reserve_cpus: 0.25, reserve_memory_mib: 1024, memory_held_mib: 2572, fits: false },
+    });
+    render(<WorkersPage />);
+    const builder = await row("builder");
+    expect(within(builder).getByText(/Not enough room for a runner/)).toHaveTextContent(
+      "1.0 GiB memory free after a 1.0 GiB reserve and 2.5 GiB that active runners may still use; a runner needs 3.0 GiB");
+  });
+
   it("saves a per-worker reserve as a number or a percentage and refuses anything else", async () => {
     render(<WorkersPage />);
     const builder = await row("builder");

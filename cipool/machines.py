@@ -5,7 +5,7 @@ to the runner entrypoint, so it never shows up in `ps` locally or remotely.
 """
 import json, os, re, selectors, shlex, shutil, signal, socket, subprocess, threading, time
 
-from .capacity import PROBE, parse_sample
+from .capacity import PROBE, RUNNER_MEMORY, parse_runner_memory, parse_sample
 
 SSH_USER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
 SSH_HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
@@ -1080,6 +1080,15 @@ class Executor(WorkerBackend):
     def capacity(self):
         response = self._wrap(PROBE, timeout=15)
         return parse_sample(response.stdout) if response.returncode == 0 else None
+
+    def runner_memory(self, names, limit_mib):
+        """MiB the named runners use now. A runner that cannot be measured (macOS, a VM, cgroup v1) counts as 0."""
+        names = [name for name in sorted(names) if name.startswith("cipool-") and NAME_RE.fullmatch(name)]
+        if not names:
+            return 0
+        response = self.container_command("container inspect --format '{{.Id}} {{.State.Pid}}' "
+                                          f"{' '.join(names)} 2>/dev/null | {RUNNER_MEMORY}", timeout=15)
+        return parse_runner_memory(response.stdout, limit_mib) if response.returncode == 0 else 0
 
     def list(self):
         r = self.container_command("ps -a --filter label=cipool=1 --format '{{.Names}}'")

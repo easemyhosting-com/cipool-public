@@ -860,6 +860,13 @@ class Engine:
         except (RuntimeError, ValueError, TimeoutError, OSError):
             return {"failure": failure}
         checked_at = self.now()
+        runners_mib = 0
+        if self.placement_budget and isinstance(ex, Executor):
+            # Before the host's sample: a runner that grows in between then looks like other use, not like free memory.
+            try:
+                runners_mib = ex.runner_memory(present, self.placement_budget[1])
+            except (RuntimeError, ValueError, TimeoutError, OSError):
+                pass  # unmeasured: placement then sets the runners' full limits aside on top of their use
         try:
             sample = ex.capacity()
         except (RuntimeError, ValueError, TimeoutError, OSError):
@@ -867,7 +874,7 @@ class Engine:
         if m["kind"] == kubernetes.KIND:
             self._audit_pod_identity(m, ex)
         return {"failure": None, "executor": ex, "detail": detail, "present": present, "checked_at": checked_at,
-                "sample": sample, "sampled_at": self.now()}
+                "sample": sample, "runners_mib": runners_mib, "sampled_at": self.now()}
 
     def _record_probe(self, m, settings, static, previous_runtime, probe):
         failure = probe["failure"]
@@ -897,7 +904,8 @@ class Engine:
         self.db.resolve_alert("machine-down", m["name"])
         if sample:
             self.db.x("""UPDATE machines SET cpu_cores=?,cpu_load=?,ram_total_mib=?,ram_available_mib=?,
-                         capacity_checked_at=? WHERE name=?""", (*sample, probe["sampled_at"], m["name"]))
+                         ram_runners_mib=?,capacity_checked_at=? WHERE name=?""",
+                      (*sample, probe["runners_mib"], probe["sampled_at"], m["name"]))
         self._heartbeat(m["name"], settings, True, clean_detail, sample)
         fields = clean_detail.split("|")
         if len(fields) >= 3:  # Older probes report two fields; leave the mode unknown for them.
