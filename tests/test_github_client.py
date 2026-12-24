@@ -1489,6 +1489,15 @@ class Helpers(unittest.TestCase):
                 self.gh((201, body)).jit_config("o", "o/r", "w", [])
             self.assertEqual(str(c.exception), "HTTP 0 unexpected runner registration response")
 
+    def test_jit_config_with_labels(self):
+        labels = [{"id": 1, "name": "cipool-job-1-1-test-0", "type": "custom"}]
+        gh = self.gh((201, {"encoded_jit_config": "ENC", "runner": {"id": 5, "labels": labels}}))
+        self.assertEqual(gh.jit_config_with_labels("o", "o/r", "w1", ["cipool-job-1-1-test-0"]),
+                         ("ENC", 5, ["cipool-job-1-1-test-0"]))
+        for listed in (None, "x", [{"name": 3}]):
+            gh = self.gh((201, {"encoded_jit_config": "ENC", "runner": {"id": 5, "labels": listed}}))
+            self.assertIsNone(gh.jit_config_with_labels("o", "o/r", "w1", [])[2], listed)
+
     def test_deadline_expiring_during_credential_resolution_sends_nothing(self):
         now = [0.0]
 

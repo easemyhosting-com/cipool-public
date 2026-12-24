@@ -963,12 +963,21 @@ class GH:
         return self.paged(owner, f"/repos/{repo}/actions/runners", key="runners")
 
     def jit_config(self, owner, repo, name, labels, *, allow=None):
+        jit, runner_id, _ = self.jit_config_with_labels(owner, repo, name, labels, allow=allow)
+        return jit, runner_id
+
+    def jit_config_with_labels(self, owner, repo, name, labels, *, allow=None):
+        """(encoded config, runner ID, the labels GitHub reports for the new runner, or None if it lists none)."""
         _, d = self.request(owner, "POST", f"/repos/{repo}/actions/runners/generate-jitconfig",
                             {"name": name, "runner_group_id": 1, "labels": labels, "work_folder": "_work"},
                             before_send=allow)
         if not isinstance(d, dict) or not isinstance(d.get("runner"), dict) or type(d["runner"].get("id")) is not int:
             raise GHError(0, "unexpected runner registration response")
-        return d.get("encoded_jit_config"), d["runner"]["id"]
+        listed = d["runner"].get("labels")
+        names = ([x.get("name") for x in listed if isinstance(x, dict)] if isinstance(listed, list) else None)
+        if names is not None and not all(isinstance(x, str) for x in names):
+            names = None
+        return d.get("encoded_jit_config"), d["runner"]["id"], names
 
     # --- optional collaborator invitations ---------------------------------
     def collaborator_recipient_id(self, owner, user, *, deadline=None):

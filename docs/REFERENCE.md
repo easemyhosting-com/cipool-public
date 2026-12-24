@@ -769,6 +769,8 @@ job of a repository has one.
   shows **Best effort** while they wait together.
 - A reserved runner whose job was cancelled is removed after `idle_timeout_s` unless another waiting job fits it.
 - Hosted routing does not change: without a pool value in `CI_RUNNER`, the job uses the hosted fallback.
+- For [small runners](SIZING.md#labels), `cipool workflow patch FILE --own` writes the own-label contract instead: on
+  the pool the job asks only for its own label.
 
 The default admission budget is 1 CPU and 1 GiB per runner, with 0.25 CPU and 512 MiB kept available on
 the host. Adjust the `[placement]` settings for your workflows. Enabled placement applies the same CPU

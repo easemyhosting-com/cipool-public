@@ -487,7 +487,7 @@ def cmd_workflow(e, a):
         _table(maint.lint(text), ["line", "kind", "text"])
         print("\nrouted = reads CI_RUNNER; hosted-linux = can be routed (`cipool workflow patch`); other = left alone on purpose")
     else:
-        new, changed = maint.patch(text, exact=a.exact)
+        new, changed = maint.patch(text, exact=a.exact, own=a.own)
         if not changed:
             print("nothing to change"); return
         print(maint.diff(text, new, os.path.basename(a.path)))
@@ -887,6 +887,8 @@ def main(argv=None):
     wf = sub.add_parser("workflow", help="lint or patch a workflow file for CI_RUNNER routing"); wf.add_argument("action", choices=["lint", "patch"])
     wf.add_argument("path"); wf.add_argument("--write", action="store_true")
     wf.add_argument("--exact", action="store_true", help="patch: give each job its own label, so its runner takes no other job")
+    wf.add_argument("--own", action="store_true",
+                    help="patch: each job asks only for its own label, which a small runner needs (docs/SIZING.md#labels)")
     wf.set_defaults(fn=cmd_workflow)
     mt = sub.add_parser("maintain", help="disk report; --apply pulls the runner image and prunes"); mt.add_argument("--apply", action="store_true"); mt.add_argument("--machine"); mt.set_defaults(fn=cmd_maintain)
     st = sub.add_parser("stats", help="queue and run times per repo and runner type"); st.add_argument("--days", type=int, default=7); st.set_defaults(fn=cmd_stats)

@@ -60,7 +60,10 @@ class FakeGitHub:
             return j({"workflow_runs": [r for r in self.runs_.get(repo, []) if r["status"] == st]})
         if "generate-jitconfig" in path:
             self.jit_n += 1
-            return j({"encoded_jit_config": "SECRETJIT", "runner": {"id": 100 + self.jit_n}}, 201)
+            # GitHub's response lists the runner's labels; jit_extra_labels stands in for labels it might add.
+            labels = json.loads(body)["labels"] + getattr(self, "jit_extra_labels", [])
+            return j({"encoded_jit_config": "SECRETJIT", "runner": {"id": 100 + self.jit_n,
+                                                                    "labels": [{"name": x} for x in labels]}}, 201)
         if "/actions/runners" in path and method == "GET":
             repo = "/".join(path.split("/")[2:4]); return j({"runners": self.runners_.get(repo, [])})
         if "/actions/runners/" in path and method == "DELETE":

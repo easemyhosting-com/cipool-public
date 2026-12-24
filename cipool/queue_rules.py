@@ -25,6 +25,12 @@ def exact_label(labels, run_id):
     return None
 
 
+def own_label_only(labels):
+    """Whether a job asks for nothing but one label of its own (the own-label contract, maint.OWN_CONTRACT)."""
+    labels = list(labels or [])
+    return len(labels) == 1 and isinstance(labels[0], str) and EXACT_LABEL.fullmatch(labels[0].lower()) is not None
+
+
 def load(db):
     return {(r["scope"], r["target"], r["branch"]): r for r in db.q("SELECT * FROM queue_rules")}
 

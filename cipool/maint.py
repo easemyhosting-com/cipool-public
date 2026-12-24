@@ -13,6 +13,13 @@ EXACT_CONTRACT = ("${{ fromJSON((contains(fromJSON('[\"push\",\"workflow_dispatc
                   "join(fromJSON(vars.CI_RUNNER), '\",\"'), github.run_id, github.run_attempt, strategy.job-index)) || '%s') }}")
 
 
+# The own-label contract: on the pool the job asks for nothing but its own label, so a small runner registered with only
+# that label can be taken by no other job (docs/SIZING.md#labels). Needs a controller that knows the contract.
+OWN_CONTRACT = ("${{ fromJSON((contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name) && "
+                "startsWith(vars.CI_RUNNER, '[') && format('[\"cipool-job-{0}-{1}-%s-{2}\"]', "
+                "github.run_id, github.run_attempt, strategy.job-index)) || '%s') }}")
+
+
 # --- maintenance ---------------------------------------------------------------
 def maintain(db, cfg, run, apply=False, machine=None):
     """Report disk and runner image state per machine. With apply: pull the runner image and prune.
@@ -73,6 +80,10 @@ STANDARD = re.compile(re.escape(CONTRACT).replace("%s", '"(ubuntu-[a-z0-9.]+)"')
     + re.escape("(github.event_name == 'push' || github.event_name == 'workflow_dispatch')") + ")"))
 
 
+EXACT = re.compile(re.escape(EXACT_CONTRACT).replace(re.escape("%s"), "([A-Za-z0-9_-]+)", 1)
+                   .replace(re.escape("'%s'"), "'\"(ubuntu-[a-z0-9.]+)\"'"))
+
+
 def classify(line):
     m = RUNS_ON.match(line)
     if not m:
@@ -94,7 +105,7 @@ def lint(text):
     return rows
 
 
-def patch(text, exact=False):
+def patch(text, exact=False, own=False):
     """Replace plain `runs-on: ubuntu-*` with the routing contract. Returns (new_text, changed_line_numbers).
 
     exact uses EXACT_CONTRACT, and also upgrades lines that already hold the standard contract. A runs-on line whose
@@ -112,13 +123,13 @@ def patch(text, exact=False):
         runner = None
         if kind == "hosted-linux":
             runner = m.group(2).strip().strip("'\"")
-        elif kind == "routed" and exact:
-            standard = STANDARD.fullmatch(m.group(2))
-            runner = standard and standard.group(1)
-        if runner and exact:
+        elif kind == "routed" and (exact or own):
+            standard = STANDARD.fullmatch(m.group(2)) or (own and EXACT.fullmatch(m.group(2)))
+            runner = standard and standard.group(standard.lastindex)
+        if runner and (exact or own):
             job = parents[1][1] if len(parents) == 2 and parents[0] == (0, "jobs") else None
             if job and JOB_ID.fullmatch(job):
-                line = m.group(1) + EXACT_CONTRACT % (job, json.dumps(runner))
+                line = m.group(1) + (OWN_CONTRACT if own else EXACT_CONTRACT) % (job, json.dumps(runner))
                 changed.append(i)
         elif runner:
             line = m.group(1) + CONTRACT % json.dumps(runner)
