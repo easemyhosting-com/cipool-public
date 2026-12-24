@@ -219,7 +219,7 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
   const admission = m.enabled
     ? { label: "Drain", text: `Draining ${m.name}: new runner launches paused. Running jobs finish.` }
     : outbound
-      ? !known ? null
+      ? !known || m.slots === 0 ? null // without a slot, "Enable with 1 slot" below is the useful action
         : m.ever_enabled ? { label: "Resume", text: `${m.name} resumed.` }
         : { label: "Enable worker", text: `${m.name} enabled.` }
       : m.slots > 0 && m.in_inventory

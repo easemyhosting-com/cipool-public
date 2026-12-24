@@ -110,6 +110,7 @@ describe("connect a computer without SSH", () => {
     const field = await screen.findByLabelText("Connection link");
     expect(field).toHaveValue(link);
     expect(field).toHaveAttribute("readonly");
+    expect(field).toHaveFocus();
     expect(screen.getByText("Works once, for 10 minutes.")).toBeInTheDocument();
     expect(screen.getByText("Start the worker on that computer and paste this link when it asks.")).toBeInTheDocument();
 
@@ -123,6 +124,7 @@ describe("connect a computer without SSH", () => {
 
     await user.click(screen.getByRole("button", { name: "Done" }));
     expect(screen.queryByDisplayValue(link)).toBeNull();
+    expect(screen.getByRole("button", { name: "Connect a computer without SSH" })).toHaveFocus();
     await user.click(screen.getByRole("button", { name: "Connect a computer without SSH" }));
     expect(screen.getByLabelText("Worker name")).toHaveValue("");
   });
@@ -265,6 +267,15 @@ describe("outbound workers in the list", () => {
     await renderWorkers();
     await userEvent.click(await screen.findByRole("button", { name: /Enable worker/ }));
     expect(save).toHaveBeenCalledWith("laptop", { enabled: true });
+  });
+
+  it("gives a connected worker without a slot one when it is enabled", async () => {
+    serve(snapshot({ machines: [{ ...laptop, enabled: 0, slots: 0 }], outbound: { enabled: true, requests: [], workers: { laptop: 3600 } } }));
+    const save = vi.spyOn(api, "setMachine").mockResolvedValue({ ok: true });
+    await renderWorkers();
+    expect(screen.queryByRole("button", { name: /Resume|Enable worker/ })).toBeNull();
+    await userEvent.click(await screen.findByRole("button", { name: "Enable with 1 slot" }));
+    expect(save).toHaveBeenCalledWith("laptop", { enabled: true, slots: 1 });
   });
 
   it("changes its repositories, and never to none", async () => {

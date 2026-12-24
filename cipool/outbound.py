@@ -407,7 +407,7 @@ class Link:
     def _join(self, message, row):
         start = message["start"] if isinstance(message["start"], dict) else {}
         proof = wire.join_proof(row["secret"], message["key"], start.get("session_key"), start.get("box_key"))
-        if not isinstance(message["proof"], str) or not hmac.compare_digest(proof, message["proof"]):
+        if not hmac.compare_digest(proof, _text(message["proof"], r"[A-Za-z0-9_-]{43}")):
             raise wire.Refused
         self._check_start(start)  # before the link is used up
         with self._lock:

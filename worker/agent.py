@@ -193,6 +193,11 @@ def save(path, state):
         file.flush()
         os.fsync(file.fileno())
     os.replace(temporary, path)
+    folder = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)  # a power cut must not undo the rename
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
 
 
 def describe(session_key, box_key):

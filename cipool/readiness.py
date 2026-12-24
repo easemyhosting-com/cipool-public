@@ -345,7 +345,7 @@ def image_pull_check(worker, executor, runner, endpoint, image_ok, disk_status, 
     source = "Docker image pull for the configured digest"
     if endpoint is None or not image_ok or disk_status != "pass":
         return result("image_pull", worker, "unknown", source,
-                      "Verify rootless Linux Docker, available disk space and the pinned runner image first.")
+                      "Verify rootless Linux Docker, available disk space and the runner configuration first.")
     argv = "docker image pull --quiet -- " + shlex.quote(runner["image"])
     response = command(executor._wrap, pinned_docker(endpoint, argv), timeout=60)
     pulled = response is not None and response.returncode == 0
@@ -517,7 +517,7 @@ def kubernetes_checks(worker, machine, runner, image_ok, probe, clock, egress_ta
     yield result("k8s_egress_gate", worker, gate_row[0], egress.LISTENING_SOURCE, gate_row[1], clock())
 
     if not image_ok or egress_targets is None:
-        reason = ("Configure a pinned runner image first." if not image_ok else
+        reason = ("Fix the runner configuration first." if not image_ok else
                   "Use --probe-egress with approved listening fixtures.")
         for name in names[4:]:
             yield result(name, worker, "unknown", "runner configuration", reason)
