@@ -333,10 +333,10 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 
 ### Job sizing from measured use
 
-Researched 2026-12-23. Step 1 is deployed and records real jobs since 2026-12-24; step 2 was built on 2026-12-25;
-steps 3 and 4 are not built. Today every Docker runner reserves the same CPU and memory. With placement
-on and a 3 GiB runner size, a worker with 1.5 GiB to spare takes no job, even one that needs 300 MiB. Kubernetes workers
-use slots and fixed pod requests instead.
+Researched 2026-12-23. Step 1 is deployed and records real jobs since 2026-12-24. Steps 2 to 4 were built on
+2026-12-25, off by default, and are not deployed ([job sizing](SIZING.md)). Without sizes, every Docker runner reserves
+the same CPU and memory. With placement on and a 3 GiB runner size, a worker with 1.5 GiB to spare takes no job, even
+one that needs 300 MiB. Kubernetes workers use slots and fixed pod requests instead.
 
 **What is available**
 
@@ -399,6 +399,28 @@ process and workspace memory. Samples are kept as long as the job history. A new
 
 **Done when:** a month of real pool jobs has recorded peaks, one small job runs on a worker that could not fit a
 standard runner, and no job is OOM-killed because of its class.
+
+A learned rule cannot promise that last point: a job that suddenly needs more memory dies once in a small runner before
+the rule reacts (in the simulation, about 15 extra kills per 1,000 small starts on a "spiky" mix). The owner should
+set a number instead, for example fewer than 1 in 200 small starts.
+
+**What else to measure (not built).** Ranked by value for sizing against cost. Cheap means a file the runner's shell
+already reads, or data the controller already receives.
+
+| Rank | Signal | Value | Cost |
+| --- | --- | --- | --- |
+| 1 | Memory pressure stall time (`memory.pressure`) and `memory.events` `max` | Tells a job that fills the page cache (peak at the limit, no harm) from one that is short of memory. Today such jobs are never offered small | Cheap: two more files in the usage line; a new runner image and approval |
+| 2 | Swap use (`memory.swap.peak`), and `--memory-swap` equal to `--memory` | Docker allows as much swap again when the host has swap, so a 1 GiB runner can quietly use 2 GiB and its peak hides it | Cheap to read; turning swap off for runners changes behaviour and needs the owner |
+| 3 | Disk written and workspace size (`io.stat`, `du` of the work folder at the end) | Disk-backed workspaces and full disks are the next limit once memory is right | Cheap for `io.stat`; `du` takes time on big checkouts |
+| 4 | Image pull time and cache hits per runner start | Runner start is already shown; splitting pull from registration shows whether pre-pulling helps | Moderate: timing around the container start in the controller |
+| 5 | Step times beyond set-up, checkout and cache | Shows which step a slow pool job loses time in | Free: GitHub's job list already has every step; only grouping is missing |
+| 6 | CPU bursts (`cpu.pressure`, or sampled usage) | Average cores hide bursts; needed before small gets fewer CPUs than standard | Cheap for `cpu.pressure`; sampling costs probe time |
+| 7 | Network bytes per job | Explains slow registries or downloads | Moderate on Docker (per-container counters), not available from cgroup v2 alone |
+| 8 | Host figures for Docker workers from node-exporter | Already covered by the placement sample; adds history | Low value while one Prometheus per host is not common |
+| 9 | GPU or hardware counters | No pool job needs them | Not worth it |
+
+Signals 1 and 2 come first: without them the rule cannot tell cache from need, which is the main reason a job is not
+offered small today.
 
 ### Outbound workers (HW-08)
 
