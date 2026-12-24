@@ -216,7 +216,9 @@ class Link:
         now = self.now()
         self.db.atomic([("DELETE FROM outbound_invites WHERE expires<=?", (now,)),
                         ("DELETE FROM outbound_requests WHERE expires<=?", (now,)),
-                        ("DELETE FROM outbound_leases WHERE state='ended' AND changed<?", (now - 86400,)),
+                        # An ended lease shows that its runner is over (over): keep it until the runner is cleaned up.
+                        ("""DELETE FROM outbound_leases WHERE state='ended' AND changed<?
+                            AND runner NOT IN (SELECT name FROM runners WHERE state!='gone')""", (now - 86400,)),
                         ("DELETE FROM outbound_sessions WHERE expires<? AND seen<?", (now - 86400, now - 86400))])
 
     def _settle(self):

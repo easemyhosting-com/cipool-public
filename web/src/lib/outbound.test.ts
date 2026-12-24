@@ -39,12 +39,13 @@ describe("session and status text", () => {
   });
 
   it("gives an outbound worker a state from its session, after draining and pause", () => {
-    const base = { enabled: 1, runners: [] };
+    const base = { enabled: 1, slots: 1, runners: [] };
     expect(outboundState(base, false)).toEqual({ label: "Not connected", tone: "neutral" });
     expect(outboundState(base, true)).toEqual({ label: "Ready", tone: "ok" });
-    expect(outboundState({ enabled: 1, runners: [{ name: "r", repo: "", state: "busy", wait_reason: "" }] }, true)).toEqual({ label: "In use", tone: "ok" });
-    expect(outboundState({ enabled: 0, runners: [] }, true)).toEqual({ label: "Paused", tone: "neutral" });
-    expect(outboundState({ enabled: 0, runners: [{ name: "r", repo: "", state: "busy", wait_reason: "" }] }, true)).toEqual({ label: "Draining", tone: "warn" });
+    expect(outboundState({ ...base, slots: 0 }, true)).toEqual({ label: "Zero slots", tone: "neutral" });
+    expect(outboundState({ ...base, runners: [{ name: "r", repo: "", state: "busy", wait_reason: "" }] }, true)).toEqual({ label: "In use", tone: "ok" });
+    expect(outboundState({ ...base, enabled: 0 }, true)).toEqual({ label: "Paused", tone: "neutral" });
+    expect(outboundState({ ...base, enabled: 0, runners: [{ name: "r", repo: "", state: "busy", wait_reason: "" }] }, true)).toEqual({ label: "Draining", tone: "warn" });
   });
 
   it("recognises an outbound worker by its kind or its backend type", () => {
