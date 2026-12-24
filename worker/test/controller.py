@@ -18,6 +18,7 @@ db.x("INSERT INTO repos(full_name,owner,name,private,enabled) VALUES('alice/app'
 link = outbound.Link(db, {"outbound_workers": {"url": URL}}, wire.SigningKey())
 server = outbound.WorkerServer(("0.0.0.0", 443), outbound.make_handler(link))
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls.minimum_version = ssl.TLSVersion.TLSv1_2
 tls.load_cert_chain("/srv/cert.pem", "/srv/key.pem")
 server.socket = tls.wrap_socket(server.socket, server_side=True)
 threading.Thread(target=server.serve_forever, daemon=True).start()
