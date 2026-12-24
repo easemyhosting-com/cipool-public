@@ -28,18 +28,17 @@ unset jit
 # This script is PID 1, which a job in the container can neither signal nor trace (worker/Dockerfile), so it watches for
 # the stop itself: a line from the agent, or the end of the connection. It starts no process here, so a job that uses up
 # the process limit cannot block it either. When it exits, the kernel ends everything left in the container.
-left=
+deadline=
 while kill -0 "$job" 2>/dev/null; do
     IFS= read -r -t 1 _ <&3
     status=$?
-    if [ -n "$left" ]; then
-        left=$((left - 1))
-        [ "$left" -gt 0 ] || exit 0
+    if [ -n "$deadline" ]; then
+        [ "$SECONDS" -lt "$deadline" ] || exit 0
         # Once the connection has ended, read returns at once: wait on a pipe that stays silent instead.
-        [ "$status" -gt 128 ] || read -r -t 1 _ <&4
+        [ "$status" -eq 0 ] || [ "$status" -gt 128 ] || read -r -t 1 _ <&4
     elif [ "$status" -le 128 ]; then
         kill -TERM "$job" 2>/dev/null
-        left=20
+        deadline=$((SECONDS + 20))
     fi
 done
 # Let the usage line through before the container ends, but do not wait for it for ever.

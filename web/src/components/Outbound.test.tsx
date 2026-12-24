@@ -273,8 +273,9 @@ describe("outbound workers in the list", () => {
     serve(snapshot({ machines: [{ ...laptop, enabled: 0, slots: 0 }], outbound: { enabled: true, requests: [], workers: { laptop: 3600 } } }));
     const save = vi.spyOn(api, "setMachine").mockResolvedValue({ ok: true });
     await renderWorkers();
+    const enable = await screen.findByRole("button", { name: "Enable with 1 slot" });
     expect(screen.queryByRole("button", { name: /Resume|Enable worker/ })).toBeNull();
-    await userEvent.click(await screen.findByRole("button", { name: "Enable with 1 slot" }));
+    await userEvent.click(enable);
     expect(save).toHaveBeenCalledWith("laptop", { enabled: true, slots: 1 });
   });
 
