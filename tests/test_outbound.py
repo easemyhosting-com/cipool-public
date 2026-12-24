@@ -392,7 +392,7 @@ class UnknownSenders(Base):
 
     def setUp(self):
         super().setUp()
-        self.tick = 1000.0
+        self.tick = time.monotonic()  # stands still until a test moves it
         patch = mock.patch.object(outbound.time, "monotonic", lambda: self.tick)
         patch.start()
         self.addCleanup(patch.stop)
