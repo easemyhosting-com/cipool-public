@@ -6,6 +6,7 @@ import contextlib
 import json
 import os
 import socket
+import sqlite3
 import ssl
 import stat
 import sys
@@ -446,6 +447,46 @@ class UnknownSenders(Base):
             worker.join(link)
             thread.join()
         self.assertEqual(worker.code("WRONG"), {"error": "format"})
+
+    def test_a_blocked_database_holds_up_one_of_them_at_most(self):
+        read, blocked, release = self.db.q, threading.Event(), threading.Event()
+
+        def block(sql, *args, **kwargs):
+            if "UNION ALL" in sql:
+                blocked.set()
+                release.wait(5)
+            return read(sql, *args, **kwargs)
+        with mock.patch.object(self.db, "q", block):
+            self.tick += outbound.REREAD_S
+            first = threading.Thread(target=self.ask)
+            first.start()
+            self.assertTrue(blocked.wait(5))
+            started = time.perf_counter()
+            self.ask(5)  # would wait for `release` behind the first
+            self.assertLess(time.perf_counter() - started, 1)
+            release.set()
+            first.join()
+
+    def test_a_failing_database_is_not_asked_more_often(self):
+        self.tick += outbound.REREAD_S
+        with mock.patch.object(self.db, "q", side_effect=sqlite3.OperationalError("disk")) as read:
+            with self.assertRaises(sqlite3.OperationalError):
+                self.link.handle("poll", {}, json.dumps(self.ASK["poll"]).encode())
+            self.ask(20)
+            self.assertEqual(read.call_count, 1)
+
+    def test_what_is_deleted_is_forgotten_on_the_next_tick(self):
+        worker = self.connected()
+        for _ in range(20):  # each start replaces the worker's one stored request
+            worker.hello()
+        self.link.refresh()
+        self.assertEqual(len(self.link._known), 3)  # its key, its session and the last request
+        self.db.x("DELETE FROM outbound_sessions")
+        self.link.refresh()
+        with mock.patch.object(self.db, "q", wraps=self.db.q) as read:
+            for _ in range(20):
+                self.refused(worker.poll)
+            self.assertEqual(read.call_count, 0)
 
     def test_a_report_about_no_open_job_does_not_wait_for_the_mode_lock(self):
         worker = self.connected()
