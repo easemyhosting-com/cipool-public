@@ -551,10 +551,18 @@ def enable(engine, provided, *, saved=None, expected=UNSET, runner=None):
                     return outcome(repos, workers, decision["checks"] + [readiness.result(
                         "docker_identity", worker, "fail", "tracked runners",
                         "Drain tracked runners on the approved Docker daemon before changing it.")])
+            admission = scope_checks(cfg, repos, workers, current)
+            if restored:
+                # The settings of a worker that would not receive runners anyway may have changed during the checks.
+                in_use = checked_workers(db)
+                idle = {w for w in workers if w in deferred or w not in probed or (in_use is not None and w not in in_use)}
+                held = {*held, *(row["scope"] for row in admission if row["check"] == "worker_admission"
+                                 and row["status"] == "fail" and row["scope"] in idle)}
+                deferred = sorted({*deferred, *held})
             if (approved is not None and before is not None and db.get(INTENT) == expected
                     and not engine.draining.is_set() and not unchecked
                     and before == stamp(cfg, db.q) and readiness.passed(
-                        check for check in scope_checks(cfg, repos, workers, current)
+                        check for check in admission
                         if not (check["check"] == "worker_admission" and check["scope"] in held))):
                 policies = {name: worker_policy(current[1][name]) for name in workers}
                 # Only workers probed in this decision, not ones enabled while it ran; deferred ones wait for recheck.
@@ -723,7 +731,7 @@ def recheck(engine):
                                         probe_github=False, egress_targets=targets, run=engine.run,
                                         clock=engine.now, capture_binding=True)
             # Keep every check except the repository's GitHub checks, which this probe skips on purpose (they do not
-            # change with the worker). Controller-scope evidence such as Tailscale still counts.
+            # change with the worker). Controller-scope evidence such as the runner settings still counts.
             own = [check for check in evidence["checks"] if check["scope"] != repo]
             if not any(check["required"] and check["scope"] == worker for check in own) or not readiness.passed(own):
                 continue
