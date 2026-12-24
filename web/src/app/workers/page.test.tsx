@@ -306,6 +306,38 @@ describe("Workers page", () => {
       .toHaveTextContent("no node can take the pod: 0/1 nodes are available: 1 Insufficient cpu.");
   });
 
+  it("shows live use per runner and for the node, and what was not measured", async () => {
+    withMachine("ci-host", {
+      runners: [
+        { name: "cipool-fixture-1", repo: "alice/api", state: "busy" },
+        { name: "cipool-fixture-2", repo: "alice/api", state: "busy" },
+      ],
+      live_usage: {
+        runners: { "cipool-fixture-1": { memory_mib: 640, cpu: 0.5 } },
+        node: [{ name: "node-a", cpu_used: 2.5, cpu_total: 4, memory_used_mib: 4096, memory_total_mib: null }],
+        source: { pods: "metrics-server", node: "metrics-server" }, errors: [], at: 1, stale: false,
+      },
+    });
+    render(<WorkersPage />);
+    const ciHost = await row("ci-host");
+    const runners = within(ciHost).getByRole("list", { name: "Runners on ci-host" });
+    expect(runners).toHaveTextContent("cipool-fixture-1 · alice/api · busy · 640 MiB, 0.50 CPU");
+    expect(runners).toHaveTextContent("cipool-fixture-2 · alice/api · busy · use not measured");
+    expect(within(ciHost).getByText(/Node node-a:/).parentElement).toHaveTextContent("2.5 of 4 CPU · 4.0 GiB memory of an unknown total (metrics-server)");
+  });
+
+  it("marks an old or refused live reading", async () => {
+    withMachine("ci-host", {
+      runners: [{ name: "cipool-fixture-1", repo: "alice/api", state: "busy" }],
+      live_usage: { runners: { "cipool-fixture-1": { memory_mib: 640, cpu: null } }, node: null,
+        source: { pods: "metrics-server", node: "" }, errors: ["runner pods could not be read"], at: 1, stale: true },
+    });
+    render(<WorkersPage />);
+    const ciHost = await row("ci-host");
+    expect(within(ciHost).getByRole("list", { name: "Runners on ci-host" })).toHaveTextContent("busy · use not measured");
+    expect(within(ciHost).getByText(/Live use is out of date/)).toHaveTextContent("runner pods could not be read");
+  });
+
   it("explains workers that left the inventory and draining workers", async () => {
     withMachine("ci-host", { enabled: 0, in_inventory: false });
     render(<WorkersPage />);

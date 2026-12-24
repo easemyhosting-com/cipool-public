@@ -42,7 +42,9 @@ flowchart LR
     pod[One-job runner pod<br/>JIT on stdin via attach]
     netpol{{Egress NetworkPolicy<br/>optional component}}
     vap{{ValidatingAdmissionPolicy cipool-runner-pod-policy<br/>cluster-wide, runner namespaces}}
+    metrics[metrics-server<br/>optional: pod and node use]
   end
+  prom[(Prometheus query API<br/>optional, read-only)]
   subgraph ghcr [GHCR]
     image[cipool-runner image<br/>pinned by digest]
     cimage[cipool controller image<br/>optional, pinned by digest]
@@ -83,6 +85,8 @@ flowchart LR
   ogate -- "outbound HTTPS" --> actions
   loops -- "kubectl run --stdin, get, delete<br/>(namespace credential)" --> kapi
   kapi --> pod
+  loops -. "opt-in [kubernetes_usage]: get pods.metrics.k8s.io (namespace),<br/>nodes.metrics.k8s.io (ClusterRole)" .-> metrics
+  loops -. "opt-in [kubernetes_usage]: GET /api/v1/query" .-> prom
   pod -- "outbound HTTPS (direct when no policy)" --> actions
   pod -. "opt-in: components/egress" .-> netpol
   netpol -. "DNS + HTTPS to public addresses" .-> actions

@@ -13,7 +13,7 @@ import { allowList, dockerModeLabel, fitShortfall, healthNotes, machineState, pl
 import { isOutboundWorker, outboundRepos, outboundState, sessionLabel } from "@/lib/outbound";
 import { age, headroom } from "@/lib/overview";
 import { plural, workerConnection } from "@/lib/status";
-import type { FleetState, Machine } from "@/lib/types";
+import type { FleetState, LiveUsage, Machine } from "@/lib/types";
 import { usePoll } from "@/lib/usePoll";
 
 type Action = ReturnType<typeof useAction>;
@@ -24,15 +24,55 @@ function TagList({ tags }: { tags: string[] }) {
   return <>{tags.map((t, i) => <span key={t}>{i ? " or " : ""}<code className="font-mono text-xs">{t}</code></span>)}</>;
 }
 
+const gib = (mib: number) => `${(mib / 1024).toFixed(1)} GiB`;
+
+/** One runner's live use, or "use not measured" when the last reading has no figure or is out of date. */
+function runnerUse(live: LiveUsage | null, name: string): string {
+  if (!live) return "";
+  const use = live.stale ? undefined : live.runners[name];
+  if (!use || (use.memory_mib === null && use.cpu === null)) return " · use not measured";
+  const parts = [use.memory_mib === null ? "memory not measured" : `${use.memory_mib.toLocaleString("en")} MiB`];
+  if (use.cpu !== null) parts.push(`${use.cpu.toFixed(2)} CPU`);
+  return ` · ${parts.join(", ")}`;
+}
+
+/** The node figures of a Kubernetes worker, when its configuration reads them. */
+function LiveNodes({ live }: { live: LiveUsage | null }) {
+  if (!live) return null;
+  return (
+    <>
+      {live.stale || live.errors.length ? (
+        <p className="text-[13px] text-warn">
+          {live.stale ? "Live use is out of date. " : ""}{live.errors.length ? `Not measured: ${live.errors.join("; ")}.` : ""}
+        </p>
+      ) : null}
+      {!live.stale && live.node ? live.node.map((n) => (
+        <p key={n.name} className="tabular text-[13px] text-slate">
+          <span className="font-semibold">Node {n.name}:</span>{" "}
+          {n.cpu_used === null ? "CPU not measured" : `${n.cpu_used} of ${n.cpu_total ?? "an unknown number of"} CPU`} ·{" "}
+          {n.memory_used_mib === null ? "memory not measured"
+            : `${gib(n.memory_used_mib)} memory of ${n.memory_total_mib === null ? "an unknown total" : gib(n.memory_total_mib)}`}
+          {" "}({live.source.node})
+        </p>
+      )) : null}
+    </>
+  );
+}
+
 /** Runners still on a worker and any stuck ones: shown read-only so an operator can follow a drain. */
 function Runners({ m }: { m: Machine }) {
   return (
     <>
       {m.runners.length ? (
         <ul aria-label={`Runners on ${m.name}`} className="flex flex-col gap-1 text-[13px]">
-          {m.runners.map((r) => <li key={r.name} className="font-mono text-xs">{r.name} · {r.repo || "untracked"} · {r.state}</li>)}
+          {m.runners.map((r) => (
+            <li key={r.name} className="font-mono text-xs">
+              {r.name} · {r.repo || "untracked"} · {r.state}{r.state === "busy" ? runnerUse(m.live_usage, r.name) : ""}
+            </li>
+          ))}
         </ul>
       ) : null}
+      <LiveNodes live={m.live_usage} />
       {m.runners.filter((r) => r.wait_reason).map((r) => (
         <p key={r.name} className="rounded-lg bg-warn-wash px-3 py-2 text-[13px] text-warn">
           <span className="font-semibold">Runner {r.name} is waiting:</span> {r.wait_reason}.

@@ -151,6 +151,20 @@ export const BackendSchema = z.object({
   namespace: z.string().nullish().transform((v) => v ?? null),
   measures_headroom: z.boolean().default(true),
 });
+/** A live figure is null, or absent, when it was not measured: never read it as zero. */
+export const LiveUsageSchema = z.object({
+  runners: z.record(z.string(), z.object({ memory_mib: z.number().nullable(), cpu: z.number().nullable() })).default({}),
+  node: z.array(z.object({
+    name: z.string(), cpu_used: z.number().nullable(), cpu_total: z.number().nullable(),
+    memory_used_mib: z.number().nullable(), memory_total_mib: z.number().nullable(),
+  })).nullable().default(null),
+  source: z.object({ pods: z.string(), node: z.string() }),
+  errors: z.array(z.string()).default([]),
+  at: z.number(),
+  stale: z.boolean(),
+});
+export type LiveUsage = z.infer<typeof LiveUsageSchema>;
+
 export const MachineSchema = z.object({
   name: z.string(),
   node_id: text,
@@ -191,6 +205,8 @@ export const MachineSchema = z.object({
   ever_enabled: flag.default(0),
   connection: ConnectionPayloadSchema.nullish().transform((v) => v ?? null),
   runners: z.array(RunnerSchema).default([]),
+  // Last live reading of runners and nodes (cipool/liveuse.py); null when nothing reads this worker.
+  live_usage: LiveUsageSchema.nullish().transform((v) => v ?? null),
   heartbeat: HeartbeatSchema.nullish().transform((v) => v ?? null),
   failed_probes_1h: z.number().int().default(0),
   silent: z.boolean().default(false),

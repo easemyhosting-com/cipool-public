@@ -31,3 +31,48 @@ that worker's latest measured run.
 
 **Advice only.** A job writes to the same stream as its runner and can forge its own line, so the figures never admit
 a job to a worker or change a limit.
+
+## Live use on Kubernetes
+
+The end-of-job usage line works on Kubernetes workers too, but it arrives only when the job ends. For a live view of
+each runner pod and of the node it runs on, name a source per worker. Nothing is read unless you do:
+
+```toml
+[kubernetes_usage.cluster-a]          # the name of a [kubernetes_workers] entry
+pods = "metrics-server"               # "", "metrics-server" or "prometheus"
+node = ""                             # "", "metrics-server" or "prometheus"
+# prometheus_url = "https://prometheus.example.internal"   # needed for a prometheus source
+# prometheus_token_env = "CIPOOL_PROMETHEUS_TOKEN"         # optional bearer token, read from this variable
+```
+
+These settings are not part of the worker's live approval, so changing them never ends live mode. Each probe reads
+the sources, keeps the reading on the worker and each runner's highest working memory for
+[measured use](#measured-use-per-job). The Workers page shows each busy runner's memory and CPU, and each node's use
+against its allocatable CPU and memory. A source that is refused or does not answer shows as "not measured" with the
+reason; a reading older than three loop intervals shows as out of date. Neither is ever read as zero, and neither
+changes placement: Kubernetes workers still use slots.
+
+### Sources compared
+
+| Source | What it gives | Access it needs | Choice |
+| --- | --- | --- | --- |
+| The runner's usage line | Peak memory, in-memory files, CPU time, throttling and kills per job, at its end | None beyond today's | Already on; the basis of [measured use](#measured-use-per-job) |
+| metrics-server, pods | Working set and CPU of each runner pod, averaged over about 15 s | `get`, `list` on `pods.metrics.k8s.io` in the runner namespace: add `components/pod-metrics` to the worker overlay | **Default** for live pod figures |
+| metrics-server, nodes | Node working set and CPU, plus allocatable CPU and memory from the Node object | `get` on `nodes` and `nodes.metrics.k8s.io` cluster-wide: `components/node-metrics` (a ClusterRole) | Opt-in |
+| Prometheus query URL | Pods from cAdvisor (`container_memory_working_set_bytes`, `container_cpu_usage_seconds_total`); nodes from node-exporter, matched by `node_uname_info` | No Kubernetes right. Network access to the query API, and a token if it is behind Grafana or a proxy | **Optional**, the better node source where Prometheus and node-exporter already run |
+| Kubelet summary (`/stats/summary`) | Pod and node figures, ephemeral storage | `get` on `nodes/proxy`, which reaches the whole kubelet API | Not used: far more access than the figures need |
+
+K3s ships metrics-server. Grafana is a viewer: use the Prometheus data source behind it. Its proxy URL
+(`https://grafana.example.internal/api/datasources/proxy/uid/UID`) works as `prometheus_url` with a Grafana service
+account token that can only query.
+
+**Checked on a throwaway K3s v1.36 cluster (k3d, arm64), 2026-12-25.** One runner pod held 64 MiB of in-memory files and
+spun on a 500m CPU limit. With only the launcher Role and `components/pod-metrics`, the controller's ServiceAccount
+read `499800u` CPU and `66020Ki` memory for the pod (cipool shows 0.50 CPU and 64 MiB). The kubelet summary showed the
+same figures for that pod. The same credential was refused pod metrics in another namespace, node metrics and the
+kubelet summary. With `components/node-metrics` it could get the node and its metrics, but still not list nodes.
+`KubernetesBackend.pod_usage` and `node_usage` read the same figures through that credential.
+node-exporter 1.8 behind Prometheus 2.53 answered the node queries. In k3d the node is a container, so node-exporter
+reported the virtual machine underneath (5.6 GiB used) while metrics-server reported the node's own use (0.9 GiB): on a
+real host both describe the same machine, but check which one you read. The cAdvisor pod queries were not run against a
+real Prometheus; their series names are those of a standard kube-prometheus setup.

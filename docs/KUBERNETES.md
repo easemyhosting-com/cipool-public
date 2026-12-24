@@ -444,7 +444,10 @@ can be busy at once. CPU and memory requests affect scheduling, while limits cap
 can slow a build through throttling. A tight memory limit can kill it. Account for memory-backed scratch and node
 disk space for disk-backed scratch.
 
-Use **Recommendations** or `cipool recommend` for per-worker job timings where CIPool has a runner match.
+Use **Recommendations** or `cipool recommend` for per-worker job timings where CIPool has a runner match, and
+`cipool sizing` for each job's measured memory and CPU. For live pod and node figures on the Workers page, see
+[live use on Kubernetes](SIZING.md#live-use-on-kubernetes): a namespaced metrics-server read by default, node figures
+only when you opt in.
 Compare them with sustained CPU use, CPU throttling, memory use, and pod evictions in your cluster metrics.
 If the node has insufficient room for the kubelet and OS during busy periods, review kubelet `systemReserved`
 and `kubeReserved` with the cluster operator. On 2 vCPU nodes in one canary, jobs took 3.4–10.5 times as
