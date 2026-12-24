@@ -40,7 +40,13 @@ files do not publish its port yet. On Kubernetes, a proxy in the controller's ow
 
     ```nginx
     # In the http block:
-    limit_req_zone $binary_remote_addr zone=worker:1m rate=5r/s;
+    # One limit for each IPv4 address or IPv6 /64, since one IPv6 user can have a whole /64.
+    map $binary_remote_addr $worker_client {
+      default $binary_remote_addr;
+      "~(?s)^(?<worker_net>.{8}).{8}$" $worker_net;
+    }
+    limit_req_zone $worker_client zone=worker:1m rate=5r/s;
+    limit_conn_zone $worker_client zone=workers:1m;
 
     # In the server block:
     location /worker/v1/ {
@@ -49,6 +55,7 @@ files do not publish its port yet. On Kubernetes, a proxy in the controller's ow
       client_max_body_size 8k;
       proxy_request_buffering on;        # nginx's default: a slow sender waits here, not at the controller
       limit_req zone=worker burst=20;
+      limit_conn workers 8;              # a worker uses one at a time
     }
     ```
 

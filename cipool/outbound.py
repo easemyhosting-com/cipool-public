@@ -21,6 +21,7 @@ SILENT_S = 90  # no message for this long: offline, no new job
 STOP_WAIT_S = 3  # an idle runner ends within this; a longer stop is confirmed by a later pass
 REQUEST_S = 15  # to send a whole request
 MAX_CONNECTIONS = 32
+REREAD_S = 1  # how often a message with an unknown ID may cause one read of the known ones
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,39}")
 IMAGE = re.compile(r"sha256:[a-f0-9]{64}")
 ACTIVE = "('offered','sent','running','stopping')"
@@ -103,11 +104,37 @@ class Link:
         self._nonces = {}
         self._polls = {}  # session -> its newest poll; an older one, left by a dropped connection, must not act
         self._started = now()
+        self._known = frozenset()  # what a sender may name itself by; see _expects
+        self._known_lock = threading.Lock()  # taken last; never held while taking another lock of this object
+        self._read_at = None
         db.script(SCHEMA)
 
     @property
     def enabled(self):
         return bool(self.cfg["url"])
+
+    # --- known senders ------------------------------------------------------------------------------------------------
+    def _expects(self, sender):
+        """True when this ID or key may belong to a stored row. Answered from memory, because anyone can send a message.
+
+        Another process, such as the CLI, can add rows, so an unknown sender causes a new read, at most one each REREAD_S.
+        A row that is gone may still be named here; the caller reads the row itself."""
+        if sender in self._known:
+            return True
+        with self._known_lock:
+            now = time.monotonic()
+            if self._read_at is None or now - self._read_at >= REREAD_S:
+                rows = self.db.q("""SELECT 'join' op, id FROM outbound_invites UNION ALL SELECT 'code', id FROM outbound_requests
+                                    UNION ALL SELECT 'hello', key FROM outbound_workers
+                                    UNION ALL SELECT 'session', id FROM outbound_sessions""")
+                self._known = frozenset((row["op"], row["id"]) for row in rows)
+                self._read_at = now
+            return sender in self._known
+
+    def _expect(self, *senders):
+        """Remember rows this process has just stored, so their first message does not wait for the next read."""
+        with self._known_lock:
+            self._known |= set(senders)
 
     # --- the owner's side: called from the signed-in dashboard or the CLI ---------------------------------------------
     def invite(self, name, repos):
@@ -131,6 +158,7 @@ class Link:
                 ("DELETE FROM outbound_invites WHERE lower(name)=lower(?)", (name,)),
                 ("INSERT INTO outbound_invites VALUES(?,?,?,?,?)",
                  (invite, name, ",".join(allowed), secret, self.now() + INVITE_S))])
+            self._expect(("join", invite))
         return {"link": wire.invitation(self.cfg["url"], invite, secret, self.key.public), "expires_in": INVITE_S}
 
     def pending(self):
@@ -354,19 +382,20 @@ class Link:
     def _sender(self, op, message):
         """The key that must have signed this message, and the stored row it belongs to."""
         now = self.now()
-        if op == "join":
-            row = self.db.one("SELECT * FROM outbound_invites WHERE id=? AND expires>?",
-                              (_text(message["invite"], wire.ID), now))
-            key = _text(message["key"], r"[A-Za-z0-9_-]{43}")
-        elif op == "hello":
-            key = _text(message["key"], r"[A-Za-z0-9_-]{43}")
-            row = self.db.one("SELECT * FROM outbound_workers WHERE key=?", (key,))
-        elif op == "code":
-            row = self.db.one("SELECT * FROM outbound_requests WHERE id=? AND expires>?",
-                              (_text(message["request"], wire.ID), now))
+        key = _text(message["key"], r"[A-Za-z0-9_-]{43}") if op in ("join", "hello") else None
+        kind, sender = {"join": ("join", "invite"), "code": ("code", "request")}.get(op, ("session", "session"))
+        kind, sender = ("hello", key) if op == "hello" else (kind, _text(message[sender], wire.ID))
+        if not self._expects((kind, sender)):
+            raise wire.Refused
+        if kind == "join":
+            row = self.db.one("SELECT * FROM outbound_invites WHERE id=? AND expires>?", (sender, now))
+        elif kind == "hello":
+            row = self.db.one("SELECT * FROM outbound_workers WHERE key=?", (sender,))
+        elif kind == "code":
+            row = self.db.one("SELECT * FROM outbound_requests WHERE id=? AND expires>?", (sender, now))
             key = row and row["key"]
         else:
-            row = self.db.one("SELECT * FROM outbound_sessions WHERE id=?", (_text(message["session"], wire.ID),))
+            row = self.db.one("SELECT * FROM outbound_sessions WHERE id=?", (sender,))
             key = row and row["session_key"]
         if not row:
             raise wire.Refused
@@ -403,6 +432,7 @@ class Link:
         self.db.atomic([("DELETE FROM outbound_requests WHERE name=?", (name,)),
                         ("""INSERT INTO outbound_requests(id,name,repos,key,session_key,box_key,arch,version,image,expires)
                             VALUES(?,?,?,?,?,?,?,?,?,?)""", values)])
+        self._expect(("code", request))
         return {"request": request, "expires_in": INVITE_S,
                 "approve": f"{self.cfg['url']}/workers/?connect={request}"}
 
@@ -479,6 +509,7 @@ class Link:
             self.db.atomic(writes)
         except sqlite3.IntegrityError:
             raise wire.Refused from None  # the name was taken while this request waited
+        self._expect(("session", session), ("hello", row["key"]))
         self._wake()
         for kind in ("outbound-second-start", "outbound-code"):
             self.db.resolve_alert(kind, name)
@@ -555,6 +586,11 @@ class Link:
 
     def _done(self, message, session):
         lease, usage = _text(message["lease"], wire.ID), _text(message["usage"], r"[ -~]{0,512}")
+        # Only a job that is still open needs the "mode" lock, which changes of settings and mode wait for.
+        if not self.db.one(f"SELECT 1 FROM outbound_leases WHERE id=? AND name=? AND state IN {ACTIVE}", (lease, session["name"])):
+            with self._lock:
+                self._heard(session)
+            return {}
         # "mode" keeps out a revoke from another process between reading the session and ending the lease.
         with self.db.operation("mode"), self._lock:
             self._heard(session)

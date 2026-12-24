@@ -383,6 +383,78 @@ class LaterStart(Base):
             self.link.revoke("laptop")
 
 
+class UnknownSenders(Base):
+    ASK = {"poll": {"session": "z" * 24, "busy": False, "seq": 1}, "got": {"session": "z" * 24, "lease": "y" * 24},
+           "done": {"session": "z" * 24, "lease": "y" * 24, "usage": ""}, "code": {"request": "z" * 24, "code": "x"},
+           "join": {"invite": "z" * 24, "proof": "A" * 43, "key": "A" * 43, "start": {}},
+           "hello": {"key": "A" * 43, "start": {}}}
+
+    def setUp(self):
+        super().setUp()
+        self.tick = 1000.0
+        patch = mock.patch.object(outbound.time, "monotonic", lambda: self.tick)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def ask(self, times=1):
+        for _ in range(times):
+            for op, message in self.ASK.items():
+                self.refused(self.link.handle, op, {}, json.dumps(message).encode())
+
+    def test_they_do_not_each_cause_a_database_read(self):
+        self.ask()
+        with mock.patch.object(self.db, "q", wraps=self.db.q) as read:
+            self.ask(50)
+            self.assertEqual(read.call_count, 0)
+            self.tick += outbound.REREAD_S
+            self.ask(50)
+            self.assertEqual(read.call_count, 1)
+
+    def test_a_worker_can_connect_and_work_while_they_ask(self):
+        self.ask()  # the known senders were just read, and time stands still from here
+        worker = self.connected()
+        self.assertEqual(worker.poll(), {})
+        worker.restart()
+        worker.hello()
+        self.assertIn("session", worker.code(self.link.approve(worker.request)["code"]))
+        self.assertEqual(worker.poll(), {})
+
+    def test_a_link_made_by_another_process_works_within_a_second(self):
+        other = outbound.Link(self.db, {"outbound_workers": {"url": URL}}, self.link.key, now=lambda: self.clock)
+        self.ask()
+        worker = Worker(self.link)
+        link = other.invite("laptop", ["alice/app"])["link"]
+        self.refused(worker.join, link)
+        self.tick += outbound.REREAD_S
+        worker.join(link)
+
+    def test_a_read_under_way_does_not_lose_a_new_sender(self):
+        worker, link, read = Worker(self.link), self.invite(), self.db.q
+        started, thread = threading.Event(), None
+
+        def slow(sql, *args, **kwargs):
+            rows = read(sql, *args, **kwargs)
+            if "UNION ALL" in sql and not started.is_set():
+                started.set()
+                time.sleep(0.2)  # the new request is stored after this read and before its result is kept
+            return rows
+        with mock.patch.object(self.db, "q", slow):
+            self.tick += outbound.REREAD_S
+            thread = threading.Thread(target=self.ask)
+            thread.start()
+            self.assertTrue(started.wait(5))
+            worker.join(link)
+            thread.join()
+        self.assertEqual(worker.code("WRONG"), {"error": "format"})
+
+    def test_a_report_about_no_open_job_does_not_wait_for_the_mode_lock(self):
+        worker = self.connected()
+        with mock.patch.object(self.db, "operation", side_effect=AssertionError("took the mode lock")):
+            self.assertEqual(worker.done("y" * 24), {})
+            self.link.db.x("UPDATE outbound_sessions SET expires=0")
+            self.assertEqual(worker.done("y" * 24), {})
+
+
 class Messages(Base):
     def test_each_message_is_accepted_once_on_time_and_unchanged(self):
         worker = self.connected()

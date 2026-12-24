@@ -292,8 +292,9 @@ them in the proxy instructions. A second review of the fixes found nothing major
 [outbound workers](../OUTBOUND_WORKERS.md). Code: `cipool/workerlink.py`, `cipool/outbound.py`, `worker/`.
 
 - **New public surface.** `/worker/v1/` must skip the sign-in proxy. It runs on its own loopback listener with no dashboard route, at most
-  32 connections, 8 KiB bodies and 15 seconds to send a whole request. Messages that do not verify get one identical answer. Rate limits by address
-  belong in the proxy in front, because the controller sees only the proxy's address.
+  32 connections, 8 KiB bodies and 15 seconds to send a whole request. Messages that do not verify get one identical answer. A message that names no
+  known invitation, request, session or key is refused from memory; together they cause at most one database read a second. Rate limits
+  by address (an IPv6 /64 counts as one) belong in the proxy in front, because the controller sees only the proxy's address.
 - **Identity.** Ed25519 signatures on every request and reply, over the operation, a time (60 seconds either way), a nonce accepted once and
   a hash of the body. The record of nonces is in memory, so messages from before the controller started are refused. A worker whose clock runs up to a minute fast can
   have a message accepted twice across a restart, by a proxy that recorded it; the most it does is waste one job offer. A session uses
