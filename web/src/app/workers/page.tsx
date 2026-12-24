@@ -292,7 +292,7 @@ function WorkerRow({ m, state, action }: { m: Machine; state: FleetState; action
             onClick={() => void action.run(`admit:${m.name}`, admission.text, () => api.setMachine(m.name, { enabled: !m.enabled }))}>
             {admission.label}
           </Button>
-        ) : m.connection === "ready" ? (
+        ) : m.connection === "ready" && (!outbound || known) ? (
           <Button size="sm" variant="primary" disabled={busy}
             onClick={() => void action.run(`admit:${m.name}`, `${m.name} enabled with 1 slot.`, () => api.setMachine(m.name, { enabled: true, slots: 1 }))}>
             Enable with 1 slot

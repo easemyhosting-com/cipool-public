@@ -312,7 +312,7 @@ them in the proxy instructions. A second review of the fixes found nothing major
   line held it as well, without this protection; the container test now checks that no process a job can see holds it. If a job does not
   end, the agent leaves a minute after the stop and the containers are removed. The controller ends a session's job one hour after the session, and the agent keeps the same limit on its own.
 - **Residual risk.** The computer's owner can read a job's code and secrets and can falsify its results. A container escape reaches Docker's
-  virtual machine. Allowed hosts, GitHub included, can receive data from a job. A compromised controller can send any job, within the
+  virtual machine, or the computer itself where Docker Engine runs directly on Linux. Allowed hosts, GitHub included, can receive data from a job. A compromised controller can send any job, within the
   same limits. A TLS-ending proxy in front of the dashboard can act as the owner.
 
 ### Runner hardening (opt-in)

@@ -133,8 +133,10 @@ every CIPool worker.
 The agent and gateway containers can use the network normally. Only the runner container, where jobs run, is closed in. Each job gets
 a fresh container life: its root is read-only and its writable folders are in memory and start empty.
 
-**The limit of a container.** A flaw in Docker or the Linux kernel could let a job into Docker's virtual machine, which sees any folder
-shared with it. That is why file sharing must be off.
+**The limit of a container.** A flaw in Docker or the Linux kernel could let a job out of its container. Docker Desktop and Colima run
+containers in a virtual machine, so the job would be in that machine, which sees any folder shared with it. That is why file sharing must
+be off. Docker Engine directly on Linux has no virtual machine in between: the job would be on the computer itself. Do not use a computer
+like that if it holds anything a job must not see.
 
 ## What the worker sends
 

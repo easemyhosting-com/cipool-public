@@ -551,6 +551,19 @@ class Jobs(Base):
         self.link.refresh()
         self.assertEqual((self.link._boxes, self.link._calls), ({}, {}))
 
+    def test_an_ended_job_is_remembered_until_its_runner_is_cleaned_up(self):
+        self.connected()
+        self.start()
+        runner = self.db.one("SELECT runner FROM outbound_leases")["runner"]
+        self.db.x("INSERT OR IGNORE INTO runners(name,machine,repo,state,spawned_at) VALUES(?,'laptop','alice/app','stopping',0)", (runner,))
+        self.db.x("UPDATE outbound_leases SET state='ended', changed=?", (self.clock,))
+        self.clock += 2 * 86400
+        self.link._forget_expired()
+        self.assertTrue(self.link.over(runner), "cleanup still needs to know")
+        self.db.x("UPDATE runners SET state='gone'")
+        self.link._forget_expired()
+        self.assertFalse(self.link.over(runner))
+
     def test_a_job_whose_receipt_is_lost_never_runs(self):
         worker = self.connected()
         self.start()
@@ -870,6 +883,20 @@ class OverHttp(Base):
         with socket.create_connection(runner.address):
             until(lambda: runner.ready)
 
+    def test_a_failed_accept_does_not_end_the_listener(self):
+        real, failed = socket.socket.accept, []
+
+        def accept(server):
+            if not failed:
+                failed.append(True)
+                raise OSError(24, "Too many open files")
+            return real(server)
+        with mock.patch.object(socket.socket, "accept", accept):
+            runner = agent.Runner(("127.0.0.1", 0))
+            with socket.create_connection(runner.address):
+                until(lambda: runner.ready)
+        self.assertTrue(failed)
+
     def test_an_idle_runner_is_not_told_to_stop(self):
         runner = agent.Runner(("127.0.0.1", 0))
         with socket.create_connection(runner.address, 3) as connection:
@@ -935,7 +962,7 @@ class Gateway(unittest.TestCase):
                      "productionresultssa12.blob.core.windows.net"):
             self.assertEqual(ok(name), name)
         for name in ("example.com", "evilgithub.com", "github.com.evil.com", "x.github.com", "127.0.0.1", ip(192, 168, 1, 1), "localhost",
-                     "host.docker.internal", "agent", "mine.blob.core.windows.net", "productionresultssa99999.blob.core.windows.net", "productionresultssa.evil.blob.core.windows.net",
+                     "host.docker.internal", "agent", "mine.blob.core.windows.net", "productionresultssa25.blob.core.windows.net", "productionresultssa99999.blob.core.windows.net", "productionresultssa.evil.blob.core.windows.net",
                      "[::1]", "", "github.com" + chr(64) + "evil.com"):
             self.assertIsNone(ok(name), name)
         self.assertIsNone(ok("github.com", 22))

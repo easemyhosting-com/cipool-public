@@ -292,8 +292,8 @@ describe("outbound workers in the list", () => {
     expect(save).toHaveBeenCalledWith("laptop", { allowed: "acme/api" });
   });
 
-  it.each(["laptop", "constructor"])("offers removal, not another revoke, once %s is revoked", async (name) => {
-    serve(snapshot({ machines: [{ ...laptop, name, enabled: 0, connection: "unreachable" }], outbound: { enabled: true, requests: [], workers: {} } }));
+  it.each([["laptop", "unreachable"], ["constructor", "unreachable"], ["laptop", "ready"]] as const)("offers removal, not another revoke, once %s is revoked (%s)", async (name, connection) => {
+    serve(snapshot({ machines: [{ ...laptop, name, enabled: 0, connection }], outbound: { enabled: true, requests: [], workers: {} } }));
     await renderWorkers();
     expect(await screen.findByRole("button", { name: `Remove ${name}` })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: `Revoke connection to ${name}` })).toBeNull();

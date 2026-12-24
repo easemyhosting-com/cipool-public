@@ -128,7 +128,11 @@ class Runner:
 
     def _accept(self):
         while True:
-            connection, _ = self._server.accept()
+            try:
+                connection, _ = self._server.accept()
+            except OSError:  # for example too many open files: without this thread the worker would get no job again
+                time.sleep(1)
+                continue
             made = time.monotonic()
             with self._lock:
                 taken = self._connection is not None or made < self._quiet
@@ -215,8 +219,8 @@ def connect(url, path=STATE, ask=input, say=print):
     session_key, box_key = wire.SigningKey(), wire.BoxKey()  # new for every start, and never written to disk
     start = describe(session_key, box_key)
     if state is None:
-        say("This worker is not connected yet. On your controller open Workers, choose New worker connection, and "
-            "copy the link.")
+        say("This worker is not connected yet. On your controller open Workers, choose Add worker, then Connect a "
+            "computer without SSH, and copy the link.")
         try:
             invite, secret, public = wire.read_invitation(ask("Paste the link: "), url)
         except wire.Refused:

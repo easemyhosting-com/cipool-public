@@ -45,9 +45,10 @@ export function isOutboundWorker(m: Pick<Machine, "kind" | "backend">): boolean 
  * An outbound worker's state comes from its session, not from SSH or a health probe. Draining and paused come
  * first, as for other workers.
  */
-export function outboundState(m: Pick<Machine, "enabled" | "runners">, connected: boolean): Label {
+export function outboundState(m: Pick<Machine, "enabled" | "runners" | "slots">, connected: boolean): Label {
   if (!m.enabled && m.runners.length) return { label: "Draining", tone: "warn" };
   if (!m.enabled) return { label: "Paused", tone: "neutral" };
   if (!connected) return { label: "Not connected", tone: "neutral" };
+  if (m.slots === 0) return { label: "Zero slots", tone: "neutral" };
   return m.runners.length ? { label: "In use", tone: "ok" } : { label: "Ready", tone: "ok" };
 }

@@ -21,7 +21,11 @@ def check(name, passed, detail=""):
 
 
 def run(*args, **kwargs):
-    return subprocess.run(args, check=True, text=True, capture_output=True, **kwargs).stdout
+    try:
+        return subprocess.run(args, check=True, text=True, capture_output=True, **kwargs).stdout
+    except subprocess.CalledProcessError as error:
+        print(error.stderr, file=sys.stderr)
+        raise
 
 
 def build(runner_image, tmp):

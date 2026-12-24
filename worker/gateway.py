@@ -13,18 +13,19 @@ MAX_HELLO = 65536
 NAME = re.compile(r"(?!-)[a-z0-9-]{1,63}(\.[a-z0-9-]{1,63})+")
 # What the GitHub runner itself needs, plus the npm and Python package registries. CIPOOL_ALLOW adds names.
 ALLOW = """github.com api.github.com codeload.github.com ghcr.io .actions.githubusercontent.com
- .githubusercontent.com .pkg.github.com productionresultssa*.blob.core.windows.net
- registry.npmjs.org pypi.org files.pythonhosted.org nodejs.org"""
+ .githubusercontent.com .pkg.github.com registry.npmjs.org pypi.org files.pythonhosted.org nodejs.org"""
+# GitHub's storage for artifacts, caches and logs, as listed on https://api.github.com/meta (2026-12-24). Not a pattern:
+# anyone can register a storage account with a similar name.
+ALLOW += "".join(f" productionresultssa{n}.blob.core.windows.net" for n in (*range(20), *range(30, 50), *range(100, 200)))
 
 
 def rules(text):
-    """Allowed names: `host`, `.suffix` for every name under it, or `prefix*rest` where * stands for one to three digits."""
+    """Allowed names: `host`, or `.suffix` for every name under it."""
     out = []
     for item in text.lower().replace(",", " ").split():
-        if not re.fullmatch(r"\.?[a-z0-9-]+\*?(\.[a-z0-9-]+)+", item):
+        if not re.fullmatch(r"\.?[a-z0-9-]+(\.[a-z0-9-]+)+", item):
             raise SystemExit(f"gateway: not a host name: {item}")
-        pattern = re.escape(item).replace(r"\*", "[0-9]{1,3}")
-        out.append(re.compile(r"[a-z0-9.-]+" + pattern if item.startswith(".") else pattern))
+        out.append(re.compile(("[a-z0-9.-]+" if item.startswith(".") else "") + re.escape(item)))
     return out
 
 
