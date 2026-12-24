@@ -175,7 +175,10 @@ class DB:
                     "runners": {"labels": "TEXT", "job_started_at": "REAL", "deadline_at": "REAL",
                                 "max_job_seconds": "INTEGER",
                                 # Highest process and in-memory-file use sampled while it ran (MiB). NULL: never sampled.
-                                "working_peak_mib": "INTEGER"},
+                                "working_peak_mib": "INTEGER",
+                                # Size it was started with and its limits. NULL: started before sizes were stored,
+                                # counted at today's standard size.
+                                "size": "TEXT", "cpus": "REAL", "memory_mib": "INTEGER"},
                     # NULL marks a job recorded before these were collected; a later scan fills them in.
                     "usage_jobs": {"workflow": "TEXT", "job_name": "TEXT", "labels": "TEXT",
                                    "timing_runner": "TEXT", "run_seconds": "REAL", "queue_seconds": "REAL"},

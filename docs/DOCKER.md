@@ -262,7 +262,8 @@ reserve protects the host's other services, so lower it only as far as they can 
 `memory_mib_per_runner` instead lowers every runner's memory cap, which large builds may not fit. Without placement, a
 busy host can run out of memory: the kernel then kills jobs, and GitHub reports the runner as having lost communication.
 
-Placement checks memory only when it starts a runner, but it sets each active runner's full limit aside, so a job that
+Each runner is counted at the CPU and memory limits it was started with, stored with it; one started by an older version
+counts at today's size. Placement checks memory only when it starts a runner, but it sets each active runner's full limit aside, so a job that
 grows later stays within what was planned for it. For example, a 7 GiB host whose services use 2 GiB fits one 3 GiB
 runner with a 1 GiB reserve, not two, even while the first job is still small. The reserve must cover growth of the
 other services after the check. To tell runners from other services, each sample reads the process memory and in-memory

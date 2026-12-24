@@ -184,35 +184,48 @@ def machine_reserve(machine, budget):
     return reserve_cpu, reserve_ram
 
 
-def fit(machine, budget):
-    """What placement sees on this worker, against one runner's needs: free CPU and memory after its reserve and after
-    memory_held_mib, which active runners do not use yet but may."""
+def commitments(machine, budget):
+    """(active MiB, pending MiB, active CPUs, pending CPUs) this worker's runners hold: the sums of their own limits
+    when the caller gives them, else counts times the budget's one size."""
+    cpu, ram = budget[0], budget[1]
+    active, pending = machine["active"], machine["pending"]
+    return (
+        machine.get("active_mib", active * ram),
+        machine.get("pending_mib", pending * ram),
+        machine.get("active_cpu", active * cpu),
+        machine.get("pending_cpu", pending * cpu),
+    )
+
+
+def fit(machine, budget, need=None):
+    """What placement sees on this worker, against one runner of size `need` (CPUs, MiB; default the budget's): free CPU
+    and memory after its reserve and after memory_held_mib, which active runners do not use yet but may."""
+    cpu_need, ram_need = need or budget[:2]
     cpu_free, ram_free = headroom(machine, budget)
     reserve_cpu, reserve_ram = machine_reserve(machine, budget)
     return {
         "cpu_free": round(cpu_free, 2),
         "memory_free_mib": int(ram_free),
-        "cpu_needed": budget[0],
-        "memory_needed_mib": budget[1],
+        "cpu_needed": cpu_need,
+        "memory_needed_mib": ram_need,
         "reserve_cpus": round(reserve_cpu, 2),
         "reserve_memory_mib": reserve_ram,
         "memory_held_mib": max(
-            0, machine["active"] * budget[1] - (machine.get("ram_runners_mib") or 0)
+            0, commitments(machine, budget)[0] - (machine.get("ram_runners_mib") or 0)
         ),
-        "fits": cpu_free >= budget[0] and ram_free >= budget[1],
+        "fits": cpu_free >= cpu_need and ram_free >= ram_need,
     }
 
 
 def headroom(machine, budget):
-    cpu, ram = budget[0], budget[1]
     reserve_cpu, reserve_ram = machine_reserve(machine, budget)
-    active, pending = machine["active"], machine["pending"]
+    active_mib, pending_mib, active_cpu, pending_cpu = commitments(machine, budget)
     # Existing busy jobs contribute to the observed load. Reserve future demand
     # from starting and idle runners, and cap total fleet commitments.
     cpu_free = (
         min(
-            machine["cpu_cores"] - machine["cpu_load"] - pending * cpu,
-            machine["cpu_cores"] - active * cpu,
+            machine["cpu_cores"] - machine["cpu_load"] - pending_cpu,
+            machine["cpu_cores"] - active_cpu,
         )
         - reserve_cpu
     )
@@ -224,9 +237,9 @@ def headroom(machine, budget):
     # drops its memory and takes it again in between could otherwise be counted as free twice.
     ram_free = (
         min(
-            machine["ram_available_mib"] + runners_use - active * ram,
-            machine["ram_total_mib"] - active * ram,
-            machine["ram_available_mib"] - pending * ram,
+            machine["ram_available_mib"] + runners_use - active_mib,
+            machine["ram_total_mib"] - active_mib,
+            machine["ram_available_mib"] - pending_mib,
         )
         - reserve_ram
     )

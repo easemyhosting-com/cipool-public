@@ -72,12 +72,13 @@ class Placement(unittest.TestCase):
         self.e.collect()
         self.assertIsNotNone(self.e.prioritize(1, True))
 
-    def sampled_tick(self, runner_kib, available_mib, fail=False, inspected=None):
+    def sampled_tick(self, runner_kib, available_mib, fail=False, inspected=None, keep_runner=False):
         """One worker with one busy runner, sampled through the real probe path with a synthetic shell."""
         self.e.placement_budget = (1.0, 3072, 0.25, 1024)
         self.db.x("DELETE FROM machines WHERE name='busy'")
-        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,seen_at,job_started_at)
-                     VALUES('cipool-spare-1','spare','alice/build','busy',?,?,?)""", (NOW - 60, NOW, NOW - 50))
+        if not keep_runner:
+            self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,seen_at,job_started_at)
+                         VALUES('cipool-spare-1','spare','alice/build','busy',?,?,?)""", (NOW - 60, NOW, NOW - 50))
         self.shell.containers.add("cipool-spare-1")
         shell = self.shell
 
@@ -147,6 +148,18 @@ class Placement(unittest.TestCase):
         if "container inspect" in " ".join(cmd):
             result.stdout = f"cipool-spare-1 {kib}\n"
         return result
+
+    def test_a_runner_started_smaller_is_counted_at_its_own_limit(self):
+        # Total 7168, other services 2048, reserve 1024. One running runner with a stored 1 GiB limit leaves room for
+        # a 3 GiB one: 7168 - 2048 - 1024 - 1024 = 3072. Counted at the 3 GiB default, it would not fit.
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,seen_at,job_started_at,cpus,memory_mib)
+                     VALUES('cipool-spare-1','spare','alice/build','busy',?,?,?,1.0,1024)""", (NOW - 60, NOW, NOW - 50))
+        plan, worker = self.sampled_tick("cipool-spare-1 0\n", 7168 - 2048, keep_runner=True)
+        self.assertEqual(plan["action"], "spawn")
+        self.assertEqual(worker["fit"]["memory_held_mib"], 1024)
+        self.e.dispatch(apply=True)
+        self.assertEqual(self.db.one("SELECT cpus, memory_mib FROM runners WHERE name!='cipool-spare-1'"),
+                         {"cpus": 1.0, "memory_mib": 3072})
 
     def test_a_failed_runner_reading_keeps_the_sample_and_stays_safe(self):
         plan, worker = self.sampled_tick("", 7168 - 2000, fail=True)
