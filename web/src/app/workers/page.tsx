@@ -18,7 +18,12 @@ import { usePoll } from "@/lib/usePoll";
 
 type Action = ReturnType<typeof useAction>;
 
-const ACCEPTS = /^$|^(standard:([1-9]|[12][0-9]|3[0-2]))?(,?small:([1-9]|[12][0-9]|3[0-2]))?$/;
+const ACCEPTS_PAIR = /^(standard|small):([1-9]|[12][0-9]|3[0-2])$/;
+/** The controller's rule (cipool.sizes.parse_accepts): nothing, or SIZE:N pairs in any order, each size once. */
+function acceptsIsValid(text: string) {
+  const pairs = text.replace(/\s/g, "").toLowerCase().split(",").map((pair) => ACCEPTS_PAIR.exec(pair)?.[1]);
+  return text.trim() === "" || (pairs.every(Boolean) && new Set(pairs).size === pairs.length);
+}
 const CLASS_LABEL = { always_on: "Always on", opportunistic: "Opportunistic · used last" } as const;
 
 function TagList({ tags }: { tags: string[] }) {
@@ -180,7 +185,7 @@ function Settings({ m, action, placement }: { m: Machine; action: Action; placem
   if (reserveMemory.trim() !== m.reserve_memory) changes.reserve_memory = reserveMemory.trim();
   if (accepts.trim() !== m.accepts) changes.accepts = accepts.trim();
   const reservesValid = reserveValid(reserveCpus, "cpu") && reserveValid(reserveMemory, "memory");
-  const acceptsValid = ACCEPTS.test(accepts.trim().replace(/\s/g, "").toLowerCase());
+  const acceptsValid = acceptsIsValid(accepts);
   const valid = isValidNumber(slots, 0, 32) && reservesValid && acceptsValid;
   const dirty = Object.keys(changes).length > 0;
 

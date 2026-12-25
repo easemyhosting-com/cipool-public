@@ -1428,13 +1428,17 @@ class Engine:
             from . import live
             return not self.db.is_live() or live.placeable(self.db, m["name"])
 
+        def withdrawn():
+            # The owner may move the job back to standard while GitHub answers.
+            return self.db.one("SELECT 1 FROM runners WHERE name=? AND stop_reason!=''", (name,)) is not None
+
         def can_start_reserved_runner():
             # The current row, not the dispatch snapshot: a refresh that removed the worker tag meanwhile also refuses.
             worker = self.db.one("""SELECT * FROM machines m WHERE name=? AND enabled=1 AND slots>=(
                 SELECT COUNT(*) FROM runners WHERE machine=m.name AND state!='gone'
             )""", (m["name"],))
             return bool(worker and worker_tagged(worker, self.worker_tags) and machine_allows(worker, repo)
-                        and repo_admitted() and worker_placeable())
+                        and repo_admitted() and worker_placeable() and not withdrawn())
 
         if not repo_admitted() or not worker_placeable():
             return False
@@ -1971,7 +1975,7 @@ class Engine:
                 self.db.resolve_alert("job-deadline", r["name"])
                 return True
             if registered and registered.get("busy") and not force:
-                self.db.x("UPDATE runners SET state='busy', seen_at=? WHERE name=?", (self.now(), r["name"]))
+                self.db.x("UPDATE runners SET state='busy', stop_reason='', seen_at=? WHERE name=?", (self.now(), r["name"]))
                 return False
         # For ordinary cleanup, confirm the runner is no longer busy before asking the
         # worker runtime to reconcile an ambiguous launch. Shutdown may begin during lookup.
@@ -1985,7 +1989,7 @@ class Engine:
                 registered = next((item for item in self.gh.runners(owner, repo)
                                    if item["name"] == r["name"]), None)
                 if registered and registered.get("busy"):
-                    self.db.x("UPDATE runners SET state='busy', seen_at=? WHERE name=?",
+                    self.db.x("UPDATE runners SET state='busy', stop_reason='', seen_at=? WHERE name=?",
                               (self.now(), r["name"]))
                     return False
         # A launch may still start its pod or container, and deleting its JIT registration first would leave that

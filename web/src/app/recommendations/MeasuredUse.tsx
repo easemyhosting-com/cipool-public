@@ -1,7 +1,7 @@
 "use client";
 import { useState } from "react";
 import { Banner } from "@/components/PageHeader";
-import { api } from "@/lib/api";
+import { api, ApiError } from "@/lib/api";
 import type { Figure, SizingJob } from "@/lib/types";
 import { usePoll } from "@/lib/usePoll";
 
@@ -99,7 +99,9 @@ export function MeasuredUse() {
       await api.setJobSize(job.repo, job.workflow, job.job, size);
       setMessage(`${job.job} now runs ${size}.`);
     } catch (e) {
-      setMessage(`Not changed: ${e instanceof Error ? e.message : "the controller refused it"}`);
+      // Only an answer with an error status says that nothing changed.
+      setMessage(e instanceof ApiError && e.status >= 400 ? `Not changed: ${e.message}`
+        : "Could not confirm the change. The list below shows the size that applies now.");
     } finally {
       await refresh();
       setBusy(false);

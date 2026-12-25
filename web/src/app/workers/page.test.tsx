@@ -279,6 +279,11 @@ describe("Workers page", () => {
     const field = within(builder).getByLabelText(/^Job sizes at once/);
     await userEvent.type(field, "large:1");
     expect(within(builder).getByRole("alert")).toHaveTextContent("SIZE:N pairs");
+    for (const [text, valid] of [["standard:1small:1", false], [",small:1", false], ["small:1,small:2", false], ["small:1, standard:1", true]] as const) {
+      await userEvent.clear(field);
+      await userEvent.type(field, text);
+      expect(within(builder).queryByRole("alert") === null, text).toBe(valid);
+    }
     await userEvent.clear(field);
     await userEvent.type(field, "standard:1,small:1");
     await userEvent.click(within(builder).getByRole("button", { name: "Save settings" }));
