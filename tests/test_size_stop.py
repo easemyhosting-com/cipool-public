@@ -103,6 +103,20 @@ class StopWaitingSmallRunner(Setup):
         self.assertIn("removed at GitHub", self.row(name)["stop_reason"])
         self.e._withdraw_small_runners()
         self.assertFalse(self.e._small_runner_stopping(self.job()))
+        # It covers nothing either, although its launch window is still open: another worker gets a standard runner.
+        plan = self.e.dispatch()[0]
+        self.assertNotEqual(plan["action"], "covered")
+        self.assertNotIn("being removed", plan["reason"])
+        self.db.x("UPDATE machines SET online=1")
+        self.assertEqual((self.e.dispatch()[0]["action"], self.e.dispatch()[0]["size"]), ("spawn", "standard"))
+
+    def test_switching_sizes_off_keeps_the_approval_and_withdraws_the_runner(self):
+        name = self.start_small()
+        self.e.sizes = {**self.e.sizes, "enabled": False}
+        self.e._review_sizes()
+        self.assertEqual(self.db.one("SELECT size FROM job_sizes")["size"], "small")
+        self.assertEqual(self.db.q("SELECT * FROM alerts"), [])
+        self.assertEqual(self.row(name)["state"], "stopping")
 
     def test_a_runner_already_stopping_for_another_reason_holds_the_job_too(self):
         name = self.start_small()

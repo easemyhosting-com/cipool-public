@@ -1338,7 +1338,8 @@ class Engine:
         self._absorb_launch_exits()
         for r in self.db.q("""SELECT r.*, m.allowed, COALESCE(r.launch_until, r.spawned_at + ?) > ? AS window_open
                               FROM runners r JOIN machines m ON m.name=r.machine
-                              WHERE r.state='stopping' AND r.job_started_at IS NULL AND r.deadline_at IS NULL
+                              WHERE r.state='stopping' AND r.stop_reason='' -- a withdrawn small runner covers nothing
+                                AND r.job_started_at IS NULL AND r.deadline_at IS NULL
                                 AND r.never_launched=0 AND r.launch_outcome != ? AND r.runner_id IS NOT NULL
                                 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.repo=r.repo AND j.runner_name=r.name)""",
                            (self._launch_settle_s(), self.now(), LAUNCH_FAILED)):
@@ -2457,7 +2458,8 @@ class Engine:
 
     def _review_sizes(self):
         """Move a small job back to standard at the first sign that it ran out of memory in a small runner."""
-        for row in self.db.q("SELECT * FROM job_sizes WHERE size='small'"):
+        # Off: no approval changes and no alert. Small runners still waiting are withdrawn below, as every job is standard.
+        for row in self.db.q("SELECT * FROM job_sizes WHERE size='small'") if self.sizes["enabled"] else ():
             runs = [r for r in self._job_runs(row["repo"], row["workflow"], row["job"], row["approved_at"] or 0)
                     if r.get("runner_size") == "small"]
             reason = sizes.downgrade_reason(runs, self.sizes["small_memory_mib"])
