@@ -16,7 +16,7 @@ Each figure is given as median, 95th percentile and highest value, with the numb
 | Run and queue time | GitHub's job timestamps | Queue time runs from the job's creation to its start |
 | Runner start | The runner row: from the runner's launch to the job's start | Includes the image pull and the runner's registration |
 | Peak memory | `memory.peak` in the runner's [usage line](DOCKER.md#measured-use) | Includes page cache the kernel could have reclaimed, so it can overstate need |
-| Working memory | Process memory and in-memory files of the runner's cgroup, sampled at each worker probe | Docker and Podman workers on cgroup v2 only. Sampled, so a short peak between two probes is missed |
+| Working memory | Process memory and in-memory files of the runner's cgroup, sampled at each worker probe | Docker and Podman workers on cgroup v2, and Kubernetes workers whose [live pod figures](#live-use-on-kubernetes) are on. Sampled, so a short peak between two probes is missed |
 | In-memory files | `memory_shmem` in the usage line, read when the job ended | An in-memory workspace, `/tmp` and shared memory |
 | CPU time and average cores | `cpu_usec` in the usage line, divided by the run time | An average: it says nothing about bursts |
 | Throttled | `throttled_usec` as a share of the run time | Time the CPU limit held the job back |
@@ -48,7 +48,8 @@ node = ""                             # "", "metrics-server" or "prometheus"
 These settings are not part of the worker's live approval, so changing them never ends live mode. Each probe reads
 the sources, keeps the reading on the worker and each runner's highest working memory for
 [measured use](#measured-use-per-job). The Workers page shows each busy runner's memory and CPU, and each node's use
-against its allocatable CPU and memory. A source that is refused or does not answer shows as "not measured" with the
+against its allocatable CPU and memory. All reads of one probe share 15 seconds, so a
+slow source cannot hold up the pool. A source that is refused or does not answer shows as "not measured" with the
 reason; a reading older than three loop intervals shows as out of date. Neither is ever read as zero, and neither
 changes placement: Kubernetes workers still use slots.
 

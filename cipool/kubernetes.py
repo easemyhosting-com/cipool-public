@@ -448,8 +448,9 @@ class KubernetesBackend(WorkerBackend):
         self.wait_reasons, self.pod_nodes = waits, nodes
         return names
 
-    def _get_json(self, *args):
-        r = self.run(self._kubectl("get", *args, "-o", "json", "--request-timeout=10s"), timeout=15)
+    def _get_json(self, *args, budget=None):
+        r = self.run(self._kubectl("get", *args, "-o", "json", "--request-timeout=10s"),
+                     timeout=(budget or liveuse.Budget()).left(15))
         if r.returncode != 0:
             raise RuntimeError("Kubernetes metrics read failed")
         try:
@@ -457,17 +458,18 @@ class KubernetesBackend(WorkerBackend):
         except ValueError:
             raise RuntimeError("Kubernetes metrics read failed") from None
 
-    def pod_usage(self, names):
+    def pod_usage(self, names, budget=None):
         """{pod: {"memory_mib", "cpu"}} from metrics-server for this worker's pods, in its namespace only (Role: get,
         list pods.metrics.k8s.io). Raises RuntimeError when refused or unreadable."""
-        return liveuse.pod_metrics(self._get_json("pods.metrics.k8s.io", "-l", self._selector()), set(names))
+        return liveuse.pod_metrics(self._get_json("pods.metrics.k8s.io", "-l", self._selector(), budget=budget), set(names))
 
-    def node_usage(self, node):
+    def node_usage(self, node, budget=None):
         """One node's use and allocatable capacity from metrics-server and its Node object (ClusterRole: get nodes and
         nodes.metrics.k8s.io). Raises RuntimeError when refused or unreadable."""
         if not isinstance(node, str) or not liveuse.NODE_NAME_RE.fullmatch(node):
             raise RuntimeError("bad node name")
-        return liveuse.node_figures(self._get_json("nodes.metrics.k8s.io", node), self._get_json("node", node))
+        return liveuse.node_figures(self._get_json("nodes.metrics.k8s.io", node, budget=budget),
+                                    self._get_json("node", node, budget=budget))
 
     def unidentified_pods(self, peer_labels=()):
         """Every pod in the runner namespace that lacks this worker's CIPool identity, as (name, phase, reason).

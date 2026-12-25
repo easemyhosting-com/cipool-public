@@ -166,7 +166,7 @@ class Engine(unittest.TestCase):
         self.e, self.db, _, _ = make_engine()
         self.addCleanup(self.db._mem.close)
 
-    def probe(self, cfg, answers, opener=None):
+    def probe(self, cfg, answers, opener=None, on_metrics=lambda timeout: None):
         """One Kubernetes worker probe with recorded kubectl answers, keyed by a word in the command."""
         self.e.cfg["kubernetes_workers"] = {"cluster-a": {"kubeconfig": "/etc/cipool/kubeconfig", "namespace":
                                                           "cipool-runners", "slots": 2}}
@@ -182,6 +182,8 @@ class Engine(unittest.TestCase):
         def run(cmd, input=None, timeout=60):
             calls.append(cmd)
             text = " ".join(cmd)
+            if "metrics.k8s.io" in text or "get node " in text:
+                on_metrics(timeout)
             for key, answer in answers.items():
                 if key in text:
                     return answer
@@ -228,6 +230,51 @@ class Engine(unittest.TestCase):
         self.probe({"cluster-a": {"pods": "metrics-server"}}, {"pods.metrics.k8s.io": res(0, json.dumps(POD_METRICS))})
         self.e.now = lambda: NOW + 3600
         self.assertTrue(self.usage()["stale"])
+
+    def slow(self, each):
+        """A clock for the budget, and a stand-in for one live read that takes `each` seconds or times out."""
+        clock, allowed = [1000.0], []
+
+        def spend(timeout):
+            allowed.append(timeout)
+            clock[0] += min(each, timeout)
+            if each > timeout:
+                raise TimeoutError
+        patch = mock.patch.object(liveuse.Budget.__init__, "__defaults__", (liveuse.READ_S, lambda: clock[0]))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return clock, allowed, spend
+
+    def test_a_slow_source_cannot_hold_up_the_probe(self):
+        nodes = [f"node-{n}" for n in range(6)]
+        pods = {"items": [{**POD_LIST["items"][0], "metadata": {**POD_LIST["items"][0]["metadata"], "name": f"cipool-{n}",
+                           "labels": {"cipool": "1", "cipool.worker": "cluster-a", "cipool.runner": f"cipool-{n}"}},
+                           "spec": {"nodeName": node}} for n, node in enumerate(nodes)]}
+        for source in ("prometheus", "metrics-server"):
+            with self.subTest(source):
+                clock, allowed, spend = self.slow(4)
+                e, db, _, _ = make_engine()
+                self.addCleanup(db._mem.close)
+                self.e, self.db = e, db
+                for n in range(6):
+                    db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES(?,?,?,?,?)",
+                         (f"cipool-{n}", "cluster-a", "alice/app", "busy", NOW - 60))
+                plain = prometheus_opener({"MemTotal": vector(({}, 9350000000))}, [])
+
+                def opener(request, timeout):
+                    spend(timeout)
+                    return plain(request, timeout)
+                begun = clock[0]
+                cfg = {"node": source, "prometheus_url": "https://prometheus.example.test"}
+                answers = {"get pods": res(0, json.dumps(pods)), "nodes.metrics.k8s.io": res(0, json.dumps(NODE_METRICS)),
+                           "get node node-": res(0, json.dumps(NODE))}
+                self.probe({"cluster-a": cfg}, answers, opener=opener, on_metrics=spend)
+                self.assertLessEqual(clock[0] - begun, liveuse.READ_S)
+                self.assertLessEqual(max(allowed), 15)
+                usage = self.usage()
+                self.assertEqual(usage["errors"], ["node could not be read"])
+                # Three calls fit in the time. Prometheus needs four for one node, metrics-server two.
+                self.assertEqual([n["name"] for n in usage["node"] or []], [] if source == "prometheus" else ["node-0"])
 
     def test_node_from_prometheus(self):
         answers = {"MemTotal": vector(({"nodename": "node-a"}, 9350000000))}

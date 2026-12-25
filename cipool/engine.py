@@ -910,13 +910,14 @@ class Engine:
             return None
         tracked = {r["name"] for r in self.db.q("SELECT name FROM runners WHERE machine=? AND state!='gone'",
                                                 (m["name"],))} & set(present)
-        prometheus = (liveuse.Prometheus(opts["prometheus_url"], opts["prometheus_token_env"], self.prometheus_opener)
-                      if opts["prometheus_url"] else None)
+        budget = liveuse.Budget()
+        prometheus = (liveuse.Prometheus(opts["prometheus_url"], opts["prometheus_token_env"], self.prometheus_opener,
+                                         budget) if opts["prometheus_url"] else None)
         out = {"runners": {}, "node": None, "source": {"pods": opts["pods"], "node": opts["node"]}, "errors": [],
                "at": self.now()}
         if opts["pods"] and tracked:
             try:
-                out["runners"] = (ex.pod_usage(tracked) if opts["pods"] == "metrics-server"
+                out["runners"] = (ex.pod_usage(tracked, budget) if opts["pods"] == "metrics-server"
                                   else prometheus.pods(ex.worker["namespace"], tracked))
             except (RuntimeError, ValueError, TimeoutError, OSError):
                 out["errors"].append("runner pods could not be read")
@@ -925,11 +926,11 @@ class Engine:
             figures = []
             try:
                 for node in nodes[:8]:
-                    read = ex.node_usage(node) if opts["node"] == "metrics-server" else prometheus.node(node)
+                    read = (ex.node_usage(node, budget) if opts["node"] == "metrics-server" else prometheus.node(node))
                     figures.append({"name": node, **read})
-                out["node"] = figures
             except (RuntimeError, ValueError, TimeoutError, OSError):
                 out["errors"].append("node could not be read")
+            out["node"] = figures or None  # what was read before a failure still counts
         return out
 
     def _record_probe(self, m, settings, static, previous_runtime, probe):
