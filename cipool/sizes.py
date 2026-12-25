@@ -93,11 +93,9 @@ def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
     for run in runs:
         if run.get("oom_kills"):
             return {"size": "standard", "reason": "a run ran out of memory", "counted": counted, "highest_mib": None}
-        if not run["measured"]:
-            if run["conclusion"] != "success":
-                return {"size": "standard", "reason": "a failed run reported nothing, possibly killed",
-                        "counted": counted, "highest_mib": None}
-            continue
+        if run.get("oom_kills") is None and run["conclusion"] != "success":
+            return {"size": "standard", "reason": "a failed run did not report kills: possibly killed",
+                    "counted": counted, "highest_mib": None}
         peak, limit = run.get("memory_peak"), run.get("memory_limit")
         if peak is None:
             continue
@@ -128,13 +126,13 @@ def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
 def downgrade_reason(runs, small_limit_mib):
     """Why a job approved as small must go back to standard, from its runs since the approval, or None.
 
-    Any out-of-memory kill, a failed run that reported nothing (possibly killed as a whole), or a peak at 95% of the
+    Any out-of-memory kill, a failed run that did not report its kills (possibly killed as a whole), or a peak at 95% of the
     small limit is enough."""
     for run in runs:
         if run.get("oom_kills"):
             return "it ran out of memory in a small runner"
-        if not run["measured"] and run["conclusion"] != "success":
-            return "a failed run in a small runner reported nothing, possibly killed"
+        if run.get("oom_kills") is None and run["conclusion"] != "success":
+            return "a failed run in a small runner did not report kills: possibly killed"
         peak = run.get("memory_peak")
         if peak is not None and peak >= NEAR_LIMIT * small_limit_mib * MIB:
             return "it reached the small memory limit"

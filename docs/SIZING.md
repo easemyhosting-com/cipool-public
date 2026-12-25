@@ -69,7 +69,7 @@ size the rule suggests and why:
 - Small only with at least `min_runs` successful measured runs among the latest `window_runs` (no older than
   `max_age_days`), when the highest peak plus `margin_percent` fits the small memory limit, and, when small has fewer
   CPUs than standard, the highest average cores plus the margin fit too.
-- Standard at once for any out-of-memory kill, a failed run that reported nothing (possibly killed as a whole), or a peak
+- Standard at once for any out-of-memory kill, a failed run that did not report its kills (possibly killed as a whole), or a peak
   at 95% of the limit (its real need is unknown). The highest value is used, not the 95th percentile: with 10 to 20 runs
   the 95th percentile hides the one heavy run.
 
