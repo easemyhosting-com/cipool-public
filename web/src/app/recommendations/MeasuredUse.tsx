@@ -57,7 +57,7 @@ function JobRow({ job }: { job: SizingJob }) {
       <td className="tabular px-2 py-2 text-xs">
         {job.oom_runs ? <span className="block text-warn">{job.oom_runs} out of memory</span> : null}
         {job.near_limit_runs ? <span className="block">{job.near_limit_runs} reached its limit</span> : null}
-        {!job.oom_runs && !job.near_limit_runs ? "—" : null}
+        {job.oom_runs === null && job.near_limit_runs === null ? "not measured" : !job.oom_runs && !job.near_limit_runs ? "—" : null}
       </td>
     </tr>
   );

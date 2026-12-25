@@ -54,7 +54,12 @@ class Summarize(unittest.TestCase):
 
     def test_a_limit_of_zero_means_no_limit(self):
         g = sizing.summarize([run(peak=3000 * MIB, memory_limit=0)])[0]
-        self.assertEqual((g["near_limit_runs"], g["limit_mib"]), (0, None))
+        self.assertEqual((g["near_limit_runs"], g["limit_mib"]), (0, 0))
+
+    def test_a_partial_usage_line_leaves_out_what_it_lacks(self):
+        # An older kernel has no memory.peak; the line then has no peak, and a counter it cannot read is left out.
+        g = sizing.summarize([run(peak=None, measured=True, cpu_usec=1_000_000, memory_limit=None, oom_kills=None)])[0]
+        self.assertEqual((g["measured"], g["oom_runs"], g["near_limit_runs"], g["limit_mib"]), (1, None, None, None))
 
 
 class FromTheDatabase(unittest.TestCase):

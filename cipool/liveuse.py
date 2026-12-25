@@ -117,6 +117,19 @@ def node_figures(metrics, node):
             "memory_used_mib": memory_mib(usage.get("memory")), "memory_total_mib": memory_mib(capacity.get("memory"))}
 
 
+# No machine has more: a figure past these is a broken source, and too large for the database or for JSON.
+MOST = {"memory": 2 ** 40, "cpu": 2 ** 20}
+
+
+def plausible(figures):
+    """The same figures, with each one that is not a finite number from 0 to MOST as None."""
+    def check(key, value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return value if 0 <= value <= MOST["cpu" if key.startswith("cpu") else "memory"] else None  # NaN compares false
+    return {key: check(key, value) for key, value in figures.items()}
+
+
 class Budget:
     """The time one probe may spend on live figures, shared by all its calls."""
 

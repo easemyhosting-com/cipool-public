@@ -921,8 +921,9 @@ class Engine:
                "at": self.now()}
         if opts["pods"] and tracked:
             try:
-                out["runners"] = (ex.pod_usage(tracked, budget) if opts["pods"] == "metrics-server"
-                                  else prometheus.pods(ex.worker["namespace"], tracked))
+                read = (ex.pod_usage(tracked, budget) if opts["pods"] == "metrics-server"
+                        else prometheus.pods(ex.worker["namespace"], tracked))
+                out["runners"] = {name: liveuse.plausible(figures) for name, figures in read.items()}
             except Exception:  # shown only: whatever an outside source answers, it must not stop reaping and dispatch
                 out["errors"].append("runner pods could not be read")
         nodes = sorted({ex.pod_nodes[name] for name in tracked if name in ex.pod_nodes})
@@ -931,7 +932,7 @@ class Engine:
             try:
                 for node in nodes:
                     read = (ex.node_usage(node, budget) if opts["node"] == "metrics-server" else prometheus.node(node))
-                    figures.append({"name": node, **read})
+                    figures.append({"name": node, **liveuse.plausible(read)})
             except Exception:  # as above
                 out["errors"].append("node could not be read")
             out["node"] = figures or None  # what was read before a failure still counts
