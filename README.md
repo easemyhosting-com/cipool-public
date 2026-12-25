@@ -96,13 +96,13 @@ docker run --rm --user 0 --entrypoint sh -v cipool-ssh:/ssh "$IMAGE" -c \
 docker run -d --name cipool --network host --read-only --tmpfs /tmp \
   --tmpfs /home/cipool/.ssh:uid=10001,gid=10001,mode=0700 \
   -v cipool-data:/data -v cipool-ssh:/run/cipool/ssh "$IMAGE" serve
-docker exec cipool cipool status    # first line: "mode: dry run"
+docker exec cipool cipool status    # starts with "mode: dry run"
 ```
 
 `--network host` keeps the dashboard on the host's loopback. The dashboard refuses other bind addresses, so
 publishing a port with `-p` cannot reach it. If port 8787 is already in use, the container exits and
 `docker logs cipool` ends with "Address already in use". Run `docker rm cipool`, then start it again with
-`serve --port 8790` in place of `serve`, and use 8790 in step 4.
+`serve --port 8790` in place of `serve`, and use 8790 instead of 8787 everywhere in step 4.
 
 **4. Open the dashboard.** On the host, open `http://127.0.0.1:8787`. From a workstation, tunnel first:
 
@@ -196,7 +196,7 @@ In a second shell, check it. Commands that reach a worker need the key setting h
 ```sh
 . ~/cipool-venv/bin/activate
 export CIPOOL_SSH_IDENTITY=~/.ssh/cipool_controller
-cipool status    # first line: "mode: dry run"
+cipool status    # starts with "mode: dry run"
 ```
 
 Continue from step 4 of the [five-minute dry run](#five-minute-dry-run). Run its `docker exec cipool cipool ...`
