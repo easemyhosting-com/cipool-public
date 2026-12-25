@@ -67,7 +67,8 @@ sidecar. For a quick look without Tailscale, the README's five-minute dry run st
    ```
 
 5. **Optional: run the published image** instead of building. Add two lines to the env file, then pull and
-   start from `deploy/docker` ([details](../DOCKER.md#published-image)):
+   start from `deploy/docker` ([details](../DOCKER.md#published-image)). For this repository's image,
+   `docker pull ghcr.io/easemyhosting-com/cipool-public:main` prints the current digest:
 
    ```sh
    COMPOSE_FILE=compose.yaml:compose.image.yaml

@@ -10,10 +10,10 @@ Thank you for helping. CIPool is a self-hosted controller that routes opted-in p
 
 ## Development setup
 
-You need Python 3.11 or newer. The Python package has no required dependencies beyond the OpenTelemetry and Prometheus client packages it declares.
+You need Python 3.11 or newer. The Python package has no required dependencies beyond the `cryptography`, OpenTelemetry and Prometheus client packages it declares.
 
 ```sh
-python -m venv .venv
+python3 -m venv .venv
 . .venv/bin/activate
 pip install -e .
 ```
