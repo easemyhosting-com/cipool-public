@@ -64,6 +64,7 @@ ACTIVE = ("starting", "idle", "busy", "stopping", "orphan")
 # after an ordinary failure is not definitive: the runtime can still create the runner after that read, so it never
 # sets FAILED and never lets cleanup bypass the launch window. FAILURE_PENDING is a client failure reported while the
 # runtime still listed the runner; it is recorded once, when the runner is later confirmed absent.
+DEREGISTERED = "removed at GitHub; its container goes when the worker is back"
 LAUNCH_FAILED = "failed"
 LAUNCH_FAILURE_PENDING = "failure_pending"
 # Seconds a forced unblock's termination fence allows between reading the clock for the fence and the first signal: the
@@ -1653,6 +1654,7 @@ class Engine:
                     self.db.raise_alert("job-deadline", r["name"],
                                         "maximum job lifetime expired; worker is unreachable, so container cleanup is unconfirmed; restore worker access and retry cleanup",
                                         self.notify)
+                self._deregister_withdrawn(r, can_apply)
                 continue
             try:
                 cleaned = self._cleanup_runner(r, m, force=expired, can_apply=can_apply,
@@ -2408,11 +2410,12 @@ class Engine:
 
     def _withdraw_small_runners(self):
         """Stop each small runner still waiting for a job that no longer runs small (moved back, or the approval
-        withdrawn), so that job cannot take it. Only runners not yet busy; the existing cleanup (reap) then checks with
+        withdrawn), so that job cannot take it. Only runners not yet busy, one already stopping for another reason included; the existing cleanup (reap) then checks with
         GitHub, keeps one that took its job meanwhile, and retries until removal is confirmed. Idempotent: it reads
         only the database, so a restart in between marks the same runners."""
         for r in self.db.q("""SELECT name, for_job FROM runners
-                              WHERE size='small' AND state IN ('starting','idle') AND for_job IS NOT NULL"""):
+                              WHERE size='small' AND for_job IS NOT NULL AND stop_reason=''
+                                AND state IN ('starting','idle','stopping')"""):
             try:
                 repo, workflow, job = json.loads(r["for_job"])
             except (TypeError, ValueError):
@@ -2420,15 +2423,37 @@ class Engine:
             row = self.db.one("SELECT size FROM job_sizes WHERE repo=? AND workflow=? AND job=?", (repo, workflow, job))
             if not self.sizes["enabled"] or not row or row["size"] != "small":
                 self.db.x("""UPDATE runners SET state='stopping', stop_reason='its job runs standard now'
-                             WHERE name=? AND state IN ('starting','idle')""", (r["name"],))
+                             WHERE name=? AND state IN ('starting','idle','stopping')""", (r["name"],))
+
+    def _deregister_withdrawn(self, r, can_apply=None):
+        """Remove a withdrawn small runner's GitHub registration while its worker cannot be reached. Without it the
+        runner can take no job, so its job may start standard elsewhere at once. The slot stays reserved: the container
+        is removed when the worker returns. GitHub refuses to delete a busy runner, which then keeps its job."""
+        if r["state"] != "stopping" or not r["stop_reason"] or r["stop_reason"] == DEREGISTERED:
+            return
+        if self.draining.is_set() or (can_apply is not None and not can_apply()):
+            return
+        owner = r["repo"].split("/")[0]
+        try:
+            registered = next((item for item in self.gh.runners(owner, r["repo"]) if item["name"] == r["name"]), None)
+            if registered and registered.get("busy"):
+                return
+            if registered:
+                self.gh.delete_runner(owner, r["repo"], registered["id"])
+            elif r["runner_id"] is not None:
+                self.gh.delete_runner(owner, r["repo"], r["runner_id"])  # not listed; a 404 confirms it
+        except (GHError, RuntimeError, ValueError, TimeoutError, OSError):
+            self.db.raise_alert("cleanup-failed", r["name"], "runner cleanup needs retry", self.notify)
+            return
+        self.db.x("UPDATE runners SET stop_reason=? WHERE name=? AND state='stopping'", (DEREGISTERED, r["name"]))
 
     def _small_runner_stopping(self, job):
         """Whether a small runner started for this job's own label is still being removed. Until it is gone, a new
         runner with the same label would let GitHub give the job to either."""
         exact = job.get("exact")
         return bool(exact) and self.db.one(
-            """SELECT 1 FROM runners WHERE repo=? AND size='small' AND stop_reason!='' AND state!='gone'
-                 AND labels=?""", (job["repo"], json.dumps([exact]))) is not None
+            """SELECT 1 FROM runners WHERE repo=? AND size='small' AND stop_reason NOT IN ('', ?) AND state!='gone'
+                 AND labels=?""", (job["repo"], DEREGISTERED, json.dumps([exact]))) is not None
 
     def _review_sizes(self):
         """Move a small job back to standard at the first sign that it ran out of memory in a small runner."""
