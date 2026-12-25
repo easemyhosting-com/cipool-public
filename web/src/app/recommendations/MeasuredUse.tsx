@@ -48,6 +48,8 @@ function JobRow({ job }: { job: SizingJob }) {
       <td className="tabular px-2 py-2 text-xs">
         <Cell label="Run" figure={f.duration_s} unit="s" />
         <Cell label="Queue" figure={f.queue_s} unit="s" />
+        {f.start_s ? <Cell label="Runner start" figure={f.start_s} unit="s" /> : null}
+        {f.setup_s ? <Cell label="Set-up" figure={f.setup_s} unit="s" /> : null}
         {f.checkout_s ? <Cell label="Checkout" figure={f.checkout_s} unit="s" /> : null}
         {f.cache_s ? <Cell label="Cache" figure={f.cache_s} unit="s" /> : null}
         {f.containers_s ? <Cell label="Containers" figure={f.containers_s} unit="s" /> : null}
