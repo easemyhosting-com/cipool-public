@@ -1108,13 +1108,19 @@ class Engine:
             return "standard", None
         return "small", row["arch"]
 
-    def _still_small(self, size, for_job):
-        """Whether a runner of this size may still start for [repository, workflow, job]: a small one only while sizes are
-        on and that job is approved small."""
+    def _still_small(self, size, for_job, exact):
+        """Whether a runner of this size may still serve [repository, workflow, job] with the label `exact`: a small one
+        only while sizes are on, that job is approved small, and no other job of the run turned up with its label."""
         if size == "standard" or not for_job:
             return True
-        return self.sizes["enabled"] and self.db.one(
+        return (self.sizes["enabled"] and self.db.one(
             "SELECT 1 FROM job_sizes WHERE repo=? AND workflow=? AND job=? AND size='small'", tuple(for_job)) is not None
+            and self.db.one("SELECT COUNT(*) c FROM jobs WHERE repo=? AND labels=?",
+                            (for_job[0], json.dumps([exact])))["c"] < 2)
+
+    def _accepts(self, worker):
+        """The worker's rule for sizes; with sizes off every worker takes any job, as before."""
+        return worker.get("accepts") if self.sizes["enabled"] else ""
 
     def _small_allowed(self, job, shared=None):
         """Whether a runner started for this job alone can be taken by no other job (docs/SIZING.md#labels).
@@ -1294,7 +1300,7 @@ class Engine:
         available = [m for m in compatible if m["free"] > 0]
         if not available:
             return None, "No free slot on a compatible machine"
-        available = [m for m in available if sizes.admits(m.get("accepts"), m.get("by_size", {}), size)]
+        available = [m for m in available if sizes.admits(self._accepts(m), m.get("by_size", {}), size)]
         if not available:
             return None, f"No compatible worker takes another {size} job now"
         budget = self.placement_budget
@@ -1438,7 +1444,7 @@ class Engine:
 
         def withdrawn():
             # The owner may move the job back to standard at any moment before the start, while GitHub answers included.
-            return (not self._still_small(size, for_job)
+            return (not self._still_small(size, for_job, exact)
                     or self.db.one("SELECT 1 FROM runners WHERE name=? AND stop_reason!=''", (name,)) is not None)
 
         def can_start_reserved_runner():
@@ -1449,7 +1455,7 @@ class Engine:
             return bool(worker and worker_tagged(worker, self.worker_tags) and machine_allows(worker, repo)
                         and repo_admitted() and worker_placeable() and not withdrawn())
 
-        if not repo_admitted() or not worker_placeable() or not self._still_small(size, for_job):
+        if not repo_admitted() or not worker_placeable() or not self._still_small(size, for_job, exact):
             return False
         current = self.db.one("SELECT * FROM machines WHERE name=?", (m["name"],))
         if not current or not worker_tagged(current, self.worker_tags) or not machine_allows(current, repo):
@@ -1463,8 +1469,9 @@ class Engine:
         limits = self._size_limits(size)
         # The worker's rule for this size, checked in the same statement as the slot so that two placements cannot
         # both take its last place. None: any size.
-        cap = (sizes.caps(current.get("accepts")) or {}).get(size) if sizes.caps(current.get("accepts")) else None
-        if sizes.caps(current.get("accepts")) is not None and cap is None:
+        rule = sizes.caps(self._accepts(current))
+        cap = (rule or {}).get(size)
+        if rule is not None and cap is None:
             return False
         reserved = self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at,labels,size,cpus,memory_mib,for_job)
             SELECT ?,name,?,'starting',?,?,?,?,?,? FROM machines
@@ -2380,7 +2387,7 @@ class Engine:
                           "standard_cpus": self._standard_size()[0], "standard_memory_mib": self._standard_size()[1]}}
 
     def _job_runs(self, repo, workflow, job, since):
-        rows = [r for r in sizing.figures(self.db, since, self.now())
+        rows = [r for r in sizing.figures(self.db, since, self.now(), killed=True)
                 if (r["repo"], r["workflow"], r["job"]) == (repo, workflow, job)]
         return sorted(rows, key=lambda r: r["completed_at"] or 0, reverse=True)
 
@@ -2426,18 +2433,19 @@ class Engine:
                   (repo, workflow, job, arch, now, json.dumps(suggestions[arch])))
 
     def _withdraw_small_runners(self):
-        """Stop each small runner still waiting for a job that no longer runs small (moved back, or the approval
-        withdrawn), so that job cannot take it. Only runners not yet busy, one already stopping for another reason included; the existing cleanup (reap) then checks with
-        GitHub, keeps one that took its job meanwhile, and retries until removal is confirmed. Idempotent: it reads
+        """Stop each small runner still waiting for a job that no longer runs small (moved back, the approval withdrawn,
+        or another job turned up with the same label), so no job can take it. Only runners not yet busy, one already
+        stopping for another reason included; the existing cleanup (reap) then checks with GitHub, keeps one that took its job meanwhile, and retries until removal is confirmed. Idempotent: it reads
         only the database, so a restart in between marks the same runners."""
-        for r in self.db.q("""SELECT name, for_job FROM runners
+        for r in self.db.q("""SELECT name, for_job, labels FROM runners
                               WHERE size='small' AND for_job IS NOT NULL AND stop_reason=''
                                 AND state IN ('starting','idle','stopping')"""):
             try:
                 repo, workflow, job = json.loads(r["for_job"])
+                [exact] = json.loads(r["labels"])
             except (TypeError, ValueError):
                 continue
-            if not self._still_small("small", (repo, workflow, job)):
+            if not self._still_small("small", (repo, workflow, job), exact):
                 self.db.x("""UPDATE runners SET state='stopping', stop_reason='its job runs standard now'
                              WHERE name=? AND state IN ('starting','idle','stopping')""", (r["name"],))
 
@@ -2476,6 +2484,9 @@ class Engine:
 
     def _review_sizes(self):
         """Move a small job back to standard at the first sign that it ran out of memory in a small runner."""
+        if self.sizes["enabled"]:
+            with contextlib.suppress(sqlite3.Error):  # retried at the end of the tick; placement never depends on it
+                self._record_measurements()  # a kill reported since the last tick counts before the next placement
         # Off: no approval changes and no alert. Small runners still waiting are withdrawn below, as every job is standard.
         for row in self.db.q("SELECT * FROM job_sizes WHERE size='small'") if self.sizes["enabled"] else ():
             runs = [r for r in self._job_runs(row["repo"], row["workflow"], row["job"], row["approved_at"] or 0)

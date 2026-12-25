@@ -146,6 +146,14 @@ class OwnLabelContract(Setup):
         self.assertEqual((plan[3]["action"], plan[3]["size"]), ("spawn", "small"))
         self.assertEqual(sorted(size for size, _ in self.spawned().values()), ["small", "standard"])
 
+    def test_a_saved_worker_rule_holds_nothing_back_while_sizes_are_off(self):
+        self.assertIsNone(apply_change(self.db, "machine", {"name": "m1", "accepts": "small:2"}))
+        self.e.sizes = {**self.e.sizes, "enabled": False}
+        self.queue(1, ["self-hosted", "fleet"], name="build")
+        self.e.collect()
+        plan = self.e.dispatch(apply=True)
+        self.assertEqual((plan[0]["action"], plan[0]["size"]), ("spawn", "standard"))
+
     def test_a_small_only_worker_never_takes_a_heavy_job(self):
         self.assertIsNone(apply_change(self.db, "machine", {"name": "m1", "accepts": "small:2"}))
         self.queue(1, ["self-hosted", "fleet"], name="build")
