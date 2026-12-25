@@ -22,7 +22,7 @@ const sizingJob = {
   repo: "alice/api", workflow: "CI", job: "Build", arch: "x64", workspace: "memory", runs: 4, measured: 3,
   not_reported: 1, failed: 0, oom_runs: 1, near_limit_runs: 1, limit_mib: 3072, cpu_limit: 1.5, last_at: 1797321600,
   figures: {
-    duration_s: figure(300, 410, 420, 4), queue_s: figure(20, 50, 55, 4), start_s: null, peak_mib: figure(900, 2900, 3072),
+    duration_s: figure(300, 410, 420, 4), queue_s: figure(20, 50, 55, 4), start_s: figure(8, 15, 16), peak_mib: figure(900, 2900, 3072),
     working_mib: null, shmem_mib: figure(400, 600, 610), cpu_s: figure(200, 300, 310), avg_cores: figure(0.7, 1.2, 1.3),
     throttled_pct: figure(5, 30, 31), setup_s: null, containers_s: null, checkout_s: figure(6, 9, 9), cache_s: null,
   },
@@ -88,6 +88,8 @@ describe("Recommendations page", () => {
     expect(row).toHaveTextContent("of 3,072 MiB");
     expect(row).toHaveTextContent("Working memory not measured");
     expect(row).toHaveTextContent("0.7 / 1.2 / 1.3 cores");
+    expect(row).toHaveTextContent("Runner start 8 / 15 / 16 s");
+    expect(row).not.toHaveTextContent("Set-up"); // shown only when a run reported it
     expect(row).toHaveTextContent("1 out of memory");
     expect(row).toHaveTextContent("1 reached its limit");
     expect(posts).toHaveLength(0);
