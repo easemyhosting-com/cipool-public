@@ -286,7 +286,8 @@ backend from the machine's kind and refuses a kind it does not know.
 - **Credential.** The controller now holds a Kubernetes credential when a cluster is configured: a kubeconfig
   file (or the pod's service account in-cluster) bound to a namespace-scoped Role that allows pods
   create/get/list/watch/delete and pods/attach create. Example: `deploy/kubernetes-worker` (opt-in, not applied by
-  default).
+  default). Two further opt-in components let it read pod or node figures from metrics-server
+  ([live use](SIZING.md#live-use-on-kubernetes)); the node one is cluster-wide and read-only.
 
 ## Job lifecycle
 

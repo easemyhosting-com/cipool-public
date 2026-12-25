@@ -1,5 +1,5 @@
 # What the CIPool controller needs in the runner namespace, and nothing else. No cluster-wide rights, no
-# secrets, no exec, no logs.
+# secrets, no exec, no logs. Live figures are opt-in: components/pod-metrics and components/node-metrics.
 #   pods create/get/list/watch/delete: `kubectl run` creates a pod and watches it start; list finds CIPool's
 #     pods (label cipool=1) and, unfiltered, any pod without CIPool identity (reported, never deleted); delete
 #     removes a finished or stuck CIPool pod.

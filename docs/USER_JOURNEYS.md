@@ -329,7 +329,7 @@ From a workstation, follow [workstation setup](REFERENCE.md#workstation-cli-acce
 or Kubernetes exec. Use `--ssh HOST --systemd` with the shipped host unit. For Compose, run the CLI inside
 the controller container. Verify that `status` shows the expected inventory before making changes.
 In the dashboard, open **Recommendations → Hosted versus pool** to see job timings and the
-basis for the savings estimate shown on Overview.
+basis for the savings estimate shown on Overview. **Recommendations → Measured use** shows what each job used.
 **Today:** *Partial.* Unauthenticated requests are rejected in a real deployment, but a full sign-in is unverified. Workstation command dispatch has simulated coverage. Native Windows and deployed service access remain unverified.
 **Complete when:** authentication is required, refresh preserves edits and errors show the next action on desktop and phone.
 **Epics:** F14, F01

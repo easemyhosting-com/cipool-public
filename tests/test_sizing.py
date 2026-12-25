@@ -1,4 +1,4 @@
-import contextlib, io, unittest
+import contextlib, datetime, io, unittest
 from types import SimpleNamespace
 
 from cipool.cli import cmd_sizing
@@ -71,8 +71,9 @@ class FromTheDatabase(unittest.TestCase):
                      created_at,started_at,completed_at,setup_seconds,checkout_seconds)
                      VALUES(?,1,?,'CI','test','[]','completed',?,?,?,?,?,4,7)""",
                   (jid, repo, conclusion, runner, NOW - 300, NOW - 200, NOW - 100))
-        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at,job_started_at) VALUES(?,?,?,'gone',?,?)",
-                  (runner, "m1", repo, NOW - 230, NOW - 200))
+        # No job_started_at: CIPool clears it when the job completes.
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES(?,?,?,'gone',?)",
+                  (runner, "m1", repo, NOW - 230))
         if figures:
             cols = ",".join(figures)
             self.db.x(f"""INSERT INTO runner_measurements(runner,repo,machine,arch,workspace,ended_at,{cols})
@@ -101,6 +102,20 @@ class FromTheDatabase(unittest.TestCase):
         self.job(2, "alice/app", "cipool-m1-a", memory_peak=MIB)
         self.db.x("UPDATE jobs SET status='in_progress' WHERE id=2")
         self.assertEqual(self.e.sizing(days=7)["jobs"], [])
+
+    def test_runner_start_survives_a_job_that_finishes_the_usual_way(self):
+        def at(seconds):
+            return datetime.datetime.fromtimestamp(NOW + seconds, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.db.x("INSERT INTO runners(name,machine,repo,state,spawned_at) VALUES('cipool-m1-z','m1','alice/app','busy',?)",
+                  (NOW - 245,))
+        run_ = {"id": 1, "name": "CI", "event": "push", "head_repository": {"full_name": "alice/app"}}
+        job = {"id": 9, "name": "test", "status": "in_progress", "labels": [], "runner_name": "cipool-m1-z",
+               "created_at": at(-300), "started_at": at(-200)}
+        self.e._upsert_job("alice/app", run_, job)
+        self.e._upsert_job("alice/app", run_, {**job, "status": "completed", "conclusion": "success",
+                                               "completed_at": at(-100)})
+        (group,) = self.e.sizing(days=7)["jobs"]
+        self.assertEqual((group["figures"]["start_s"]["p50"], group["figures"]["duration_s"]["p50"]), (45, 100))
 
     def test_step_times_are_kept_when_the_job_finishes(self):
         run_ = {"id": 1, "name": "CI", "event": "push", "head_repository": {"full_name": "alice/app"}}
