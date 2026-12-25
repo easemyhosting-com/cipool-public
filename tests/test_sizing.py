@@ -42,7 +42,7 @@ class Summarize(unittest.TestCase):
         self.assertIsNone(g["figures"]["cpu_s"])
         empty = sizing.summarize([run()])[0]
         self.assertIsNone(empty["figures"]["peak_mib"])
-        self.assertEqual(empty["oom_runs"], 0)
+        self.assertEqual((empty["oom_runs"], empty["near_limit_runs"]), (None, None))
 
     def test_cpu_cores_throttling_and_kills(self):
         rows = [run(peak=100 * MIB, cpu_usec=150_000_000, throttled_usec=25_000_000, duration_s=100.0),

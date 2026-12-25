@@ -84,7 +84,7 @@ def summarize(rows):
     Returns a list of {"repo", "workflow", "job", "arch", "workspace", "runs", "measured", "not_reported", "failed",
     "oom_runs", "near_limit_runs", "limit_mib", "cpu_limit", "last_at", "figures": {name: None | {"samples", "p50",
     "p95", "max"}}}, sorted by repository, workflow, job, architecture and workspace. `measured` counts runs with a
-    usage line; `near_limit_runs` those whose peak reached 95% of a set limit; `limit_mib` and `cpu_limit` are
+    usage line; `near_limit_runs` those whose peak reached 95% of a set limit (it and `oom_runs` are None when no run was measured); `limit_mib` and `cpu_limit` are
     those of the latest run that reported them (None when unlimited or unknown)."""
     groups = {}
     for row in rows:
@@ -103,8 +103,8 @@ def summarize(rows):
             "repo": key[0], "workflow": key[1], "job": key[2], "arch": key[3], "workspace": key[4],
             "runs": len(runs), "measured": measured, "not_reported": len(runs) - measured,
             "failed": sum(1 for r in runs if r["conclusion"] not in ("success", "skipped", "neutral")),
-            "oom_runs": sum(1 for r in runs if (r.get("oom_kills") or 0) > 0),
-            "near_limit_runs": near,
+            "oom_runs": sum(1 for r in runs if (r.get("oom_kills") or 0) > 0) if measured else None,
+            "near_limit_runs": near if measured else None,
             "limit_mib": round(latest_limit / MIB) if latest_limit else None,
             "cpu_limit": latest_cpu / 1000 if latest_cpu else None,
             "last_at": runs[-1]["completed_at"],

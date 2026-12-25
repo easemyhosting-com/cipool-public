@@ -1,7 +1,7 @@
 """SIMULATED: live use of Kubernetes runner pods and nodes. The kubectl and Prometheus answers are recorded from a
 throwaway k3d cluster (K3s v1.36, metrics-server, node-exporter 1.8, Prometheus 2.53) with synthetic names; no call
 here reaches a cluster."""
-import http.server, io, json, threading, unittest
+import http.client, http.server, io, json, threading, unittest
 from unittest import mock
 
 from cipool import kubernetes as k8s, liveuse
@@ -39,6 +39,10 @@ class Quantities(unittest.TestCase):
         broken["items"][0]["containers"].append({"name": "x", "usage": {"cpu": "bad"}})
         self.assertEqual(liveuse.pod_metrics(broken, {POD}), {POD: {"memory_mib": None, "cpu": None}})
         self.assertEqual(liveuse.pod_metrics({"items": "x"}, {POD}), {})
+        for odd in ("x", {"metadata": "x"}, {"metadata": {"name": ["x"]}, "containers": [{}]}):
+            self.assertEqual(liveuse.pod_metrics({"items": [odd]}, {POD}), {})
+        self.assertEqual(liveuse.pod_metrics({"items": [{"metadata": {"name": POD}, "containers": ["x", {"usage": "x"}]}]},
+                                             {POD}), {POD: {"memory_mib": None, "cpu": None}})
 
     def test_node_figures(self):
         self.assertEqual(liveuse.node_figures(NODE_METRICS, NODE),
@@ -273,6 +277,19 @@ class Engine(unittest.TestCase):
                    {"nodes.metrics.k8s.io": res(0, json.dumps(NODE_METRICS)), "get node node-a": res(0, json.dumps(NODE))})
         self.assertEqual(self.usage()["node"], [{"name": "node-a", "cpu_used": 0.58, "cpu_total": 5.0,
                                                  "memory_used_mib": 964, "memory_total_mib": 8917}])
+
+    def test_a_source_that_does_not_speak_http_leaves_the_pool_running(self):
+        def opener(request, timeout):
+            raise failure
+        both = {"pods": "prometheus", "node": "prometheus", "prometheus_url": "https://prometheus.example.test"}
+        for failure in (http.client.BadStatusLine("SSH-2.0"), http.client.IncompleteRead(b"{"), AttributeError("odd")):
+            with self.subTest(failure):
+                self.db.x("DELETE FROM runners")
+                self.db.x("UPDATE machines SET probe_checked_at=NULL, live_usage=NULL")
+                self.probe({"cluster-a": both}, {}, opener=opener)
+                self.assertEqual(self.usage()["errors"], ["runner pods could not be read", "node could not be read"])
+                self.assertIsNotNone(self.db.one("SELECT probe_checked_at FROM machines WHERE name='cluster-a'")
+                                     ["probe_checked_at"])
 
     def test_a_stale_reading_is_marked(self):
         self.probe({"cluster-a": {"pods": "metrics-server"}}, {"pods.metrics.k8s.io": res(0, json.dumps(POD_METRICS))})

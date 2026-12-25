@@ -11,7 +11,7 @@ Sources, by the least access each needs:
 
 A figure that could not be read is absent, never zero.
 """
-import json, math, os, re, time, urllib.parse, urllib.request
+import http.client, json, math, os, re, time, urllib.parse, urllib.request
 
 POD_SOURCES = ("", "metrics-server", "prometheus")
 NODE_SOURCES = ("", "metrics-server", "prometheus")
@@ -82,18 +82,23 @@ def memory_mib(quantity):
     return int(float(match[1]) * MEMORY_UNITS[match[2]] // MIB) if match else None
 
 
+def _table(value):
+    return value if isinstance(value, dict) else {}
+
+
 def pod_metrics(document, names):
     """{pod: {"memory_mib", "cpu"}} from a PodMetricsList, for the named pods only. Containers are summed; a pod with an
     unreadable container figure leaves that figure out."""
     out = {}
-    items = document.get("items") if isinstance(document, dict) else None
+    items = _table(document).get("items")
     for item in items if isinstance(items, list) else ():
-        name = ((item or {}).get("metadata") or {}).get("name") if isinstance(item, dict) else None
-        containers = item.get("containers") if isinstance(item, dict) else None
-        if name not in names or not isinstance(containers, list) or not containers:
+        name = _table(_table(item).get("metadata")).get("name")
+        containers = _table(item).get("containers")
+        if not isinstance(name, str) or name not in names or not isinstance(containers, list) or not containers:
             continue
-        memory = [memory_mib(((c or {}).get("usage") or {}).get("memory")) for c in containers]
-        cpu = [cpu_cores(((c or {}).get("usage") or {}).get("cpu")) for c in containers]
+        usage = [_table(_table(c).get("usage")) for c in containers]
+        memory = [memory_mib(u.get("memory")) for u in usage]
+        cpu = [cpu_cores(u.get("cpu")) for u in usage]
         out[name] = {"memory_mib": None if None in memory else sum(memory),
                      "cpu": None if None in cpu else round(sum(cpu), 3)}
     return out
@@ -154,7 +159,7 @@ class Prometheus:
                     raw += chunk
                     self.budget.left(PROMETHEUS_TIMEOUT_S)  # a body that trickles in must not outlast the budget
                 body = json.loads(raw[:MAX_RESPONSE])
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:  # the last: a reply that is cut off or not HTTP
             raise RuntimeError("Prometheus query failed") from error
         data = body.get("data") if isinstance(body, dict) and body.get("status") == "success" else None
         if not isinstance(data, dict) or data.get("resultType") != "vector" or not isinstance(data.get("result"), list):
