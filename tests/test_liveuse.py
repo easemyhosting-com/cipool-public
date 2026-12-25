@@ -223,7 +223,7 @@ class Engine(unittest.TestCase):
         def run(cmd, input=None, timeout=60):
             calls.append(cmd)
             text = " ".join(cmd)
-            if "metrics.k8s.io" in text or "get node " in text:
+            if "metrics" in text or "get node " in text:
                 on_metrics(timeout)
             for key, answer in answers.items():
                 if key in text:
