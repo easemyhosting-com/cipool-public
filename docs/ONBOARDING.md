@@ -221,12 +221,11 @@ cip repos              # lists selected private repositories; a fresh default se
 
 Guides: [Linux worker](guides/linux-worker.md), [macOS worker](guides/macos-worker.md), and, for a computer the controller cannot reach, [outbound worker](OUTBOUND_WORKERS.md) (can be connected, but cannot run jobs yet). For a manually prepared Podman login, see [worker runtime setup](DOCKER.md#choose-a-worker-runtime). For the Docker bootstrap:
 
-1. Open **Workers → Add worker**. Under **Prepare the worker**, choose Linux or macOS, copy the script and save it on
-   the worker as `cipool-worker.sh`.
+1. Open **Workers → Add worker**. Under **Prepare the worker**, choose Linux or macOS.
    - The script holds the controller's public key, restricted by default to tailnet addresses when the
      controller uses Tailscale.
-   - If the controller reaches the worker another way, edit **Key usable from** and select **Update script** before
-     copying.
+   - If the controller reaches the worker another way, edit **Key usable from** and select **Update script**.
+   - Then copy the script and save it on the worker as `cipool-worker.sh`.
 2. Run it on the worker with `sudo sh cipool-worker.sh`. It creates the `cipool` login with Docker access, installs the key, and
    prints the host key fingerprints.
    - On Linux it also runs `loginctl enable-linger cipool`, which needs root (the script already requires it), so
