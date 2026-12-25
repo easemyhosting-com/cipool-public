@@ -84,8 +84,8 @@ def summarize(rows):
     Returns a list of {"repo", "workflow", "job", "arch", "workspace", "runs", "measured", "not_reported", "failed",
     "oom_runs", "near_limit_runs", "limit_mib", "cpu_limit", "last_at", "figures": {name: None | {"samples", "p50",
     "p95", "max"}}}, sorted by repository, workflow, job, architecture and workspace. `measured` counts runs with a
-    usage line; `near_limit_runs` those whose peak reached 95% of a set limit; `limit_mib` and `cpu_limit` are the
-    latest run's (None when unlimited or unknown)."""
+    usage line; `near_limit_runs` those whose peak reached 95% of a set limit; `limit_mib` and `cpu_limit` are
+    those of the latest run that reported them (None when unlimited or unknown)."""
     groups = {}
     for row in rows:
         key = (row["repo"], row["workflow"], row["job"], row["arch"], row["workspace"])

@@ -869,24 +869,28 @@ class Engine:
         except (RuntimeError, ValueError, TimeoutError, OSError):
             return {"failure": failure}
         checked_at = self.now()
-        runners_mib, working = 0, {}
+        runners_mib, working, tracked = 0, {}, set()
+
+        def runner_memory(names):
+            try:
+                return ex.runner_memory(names) if names else {}
+            except (RuntimeError, ValueError, TimeoutError, OSError):
+                return {}  # unmeasured: placement then sets the runners' full limits aside on top of their use
         if isinstance(ex, Executor):
-            # Before the host's sample: a runner that grows in between then looks like other use, not like free memory.
             # Only runners placement still counts: their limits are set aside, so their use may be added back.
             tracked = {r["name"] for r in self.db.q(
-                "SELECT name FROM runners WHERE machine=? AND state!='gone'", (m["name"],))}
-            if tracked & present:
-                try:
-                    working = ex.runner_memory(tracked & present)
-                except (RuntimeError, ValueError, TimeoutError, OSError):
-                    pass  # unmeasured: placement then sets the runners' full limits aside on top of their use
-            if self.placement_budget:
-                # Each runner counts for at most its limit, the most placement sets aside for it.
-                runners_mib = sum(min(mib, self.placement_budget[1]) for mib in working.values())
+                "SELECT name FROM runners WHERE machine=? AND state!='gone'", (m["name"],))} & present
+            working = runner_memory(tracked)
         try:
             sample = ex.capacity()
         except (RuntimeError, ValueError, TimeoutError, OSError):
             sample = None
+        if sample and working and self.placement_budget:
+            # Read on both sides of the host's sample, and the lower one counts: a runner that grew or shrank in between
+            # then looks like other use, never like free memory. At most its limit, which is what placement sets aside.
+            after = runner_memory(set(working))
+            runners_mib = sum(min(mib, after.get(name, 0), self.placement_budget[1]) for name, mib in working.items())
+            working = {name: max(mib, after.get(name, 0)) for name, mib in working.items()}
         if m["kind"] == kubernetes.KIND:
             self._audit_pod_identity(m, ex)
             live = self._kubernetes_use(m, ex, present)
@@ -925,7 +929,7 @@ class Engine:
         if opts["node"] and nodes:
             figures = []
             try:
-                for node in nodes[:8]:
+                for node in nodes:
                     read = (ex.node_usage(node, budget) if opts["node"] == "metrics-server" else prometheus.node(node))
                     figures.append({"name": node, **read})
             except (RuntimeError, ValueError, TimeoutError, OSError):
@@ -963,8 +967,9 @@ class Engine:
             self.db.x("""UPDATE machines SET cpu_cores=?,cpu_load=?,ram_total_mib=?,ram_available_mib=?,
                          ram_runners_mib=?,capacity_checked_at=? WHERE name=?""",
                       (*sample, probe["runners_mib"], probe["sampled_at"], m["name"]))
-        if probe["live"] is not None:
-            self.db.x("UPDATE machines SET live_usage=? WHERE name=?", (json.dumps(probe["live"]), m["name"]))
+        # None once no source is named: the last reading must not stay behind as an old one.
+        self.db.x("UPDATE machines SET live_usage=? WHERE name=?",
+                  (None if probe["live"] is None else json.dumps(probe["live"]), m["name"]))
         for runner, mib in probe["working"].items():
             # The highest working memory seen while it ran: sampled, so a short peak between samples is missed.
             self.db.x("UPDATE runners SET working_peak_mib=MAX(COALESCE(working_peak_mib,0),?) WHERE name=? AND machine=?",

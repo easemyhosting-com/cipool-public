@@ -89,7 +89,7 @@ class Placement(unittest.TestCase):
                     inspected.append(text)
                 if fail:
                     raise TimeoutError()
-                result.stdout = runner_kib
+                result.stdout = runner_kib if isinstance(runner_kib, str) else runner_kib.pop(0)
             elif "/proc/meminfo" in text:
                 result.stdout = f"linux 8\n1.0 1.0 1.0 1/1 1\nMemTotal: {7168 * 1024}\nMemAvailable: {available_mib * 1024}\n"
             return result
@@ -119,8 +119,18 @@ class Placement(unittest.TestCase):
         self.shell.containers.add("cipool-spare-stray")
         inspected = []
         self.sampled_tick(f"cipool-spare-1 {500 * 1024}\n", 7168 - 2048 - 500, inspected=inspected)
-        self.assertEqual(len(inspected), 1)
-        self.assertNotIn("cipool-spare-stray", inspected[0])
+        self.assertEqual(len(inspected), 2)  # before and after the host's sample
+        self.assertNotIn("cipool-spare-stray", " ".join(inspected))
+
+    def test_a_runner_that_shrinks_during_the_sample_is_not_counted_as_free_twice(self):
+        # It freed 1.5 GiB just before the host's sample, which therefore already holds that memory as available.
+        for readings in ([2000, 500], [500, 2000], [2000, None]):
+            with self.subTest(readings):
+                self.db.x("DELETE FROM runners")
+                plan, worker = self.sampled_tick(
+                    ["" if mib is None else f"cipool-spare-1 {mib * 1024}\n" for mib in readings], 7168 - 500)
+                self.assertEqual(worker["ram_runners_mib"], 0 if None in readings else 500)
+                self.assertEqual(worker["fit"]["memory_free_mib"], 7168 - (500 if None in readings else 0) - 3072 - 1024)
 
     def test_the_highest_working_memory_of_each_runner_is_kept(self):
         self.sampled_tick(f"cipool-spare-1 {500 * 1024}\nnot-ours 99\n", 7168 - 2048 - 500)
