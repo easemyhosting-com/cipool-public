@@ -705,10 +705,10 @@ def make_handler(engine, web_root=WEB_DIST):
                 return self._send(200, '{"ok":true}')
             if kind == "job-size":
                 # The owner's size for one job (cipool.sizes): small needs the rule's suggestion; standard always works.
-                if set(d) != {"repo", "workflow", "job", "size"}:
-                    return self._send(400, '{"error":"expected repo, workflow, job and size"}')
+                if set(d) - {"arch"} != {"repo", "workflow", "job", "size"}:
+                    return self._send(400, '{"error":"expected repo, workflow, job and size, and optionally arch"}')
                 try:
-                    engine.set_job_size(d["repo"], d["workflow"], d["job"], d["size"])
+                    engine.set_job_size(d["repo"], d["workflow"], d["job"], d["size"], d.get("arch"))
                 except ValueError as error:
                     return self._send(409, json.dumps({"error": str(error)}))
                 return self._send(200, '{"ok":true}')
