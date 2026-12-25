@@ -67,6 +67,12 @@ class Suggest(unittest.TestCase):
         self.assertEqual(self.suggest(busy)["size"], "small")
         self.assertEqual(self.suggest(busy, small_cpus=1.0, standard_cpus=2.0)["size"], "standard")
 
+    def test_a_failed_run_with_a_partial_line_is_not_read_as_unkilled(self):
+        partial = run(peak_mib=300, conclusion="failure", oom_kills=None)  # a line without the kill counter
+        opts = sizes.settings({"enabled": True})
+        self.assertEqual(sizes.suggest([partial] + [run() for _ in range(20)], opts, 1024, 1.0, 2.0)["size"], "standard")
+        self.assertIn("possibly killed", sizes.downgrade_reason([partial], 1024))
+
     def test_downgrade_reasons(self):
         self.assertIsNone(sizes.downgrade_reason([run(500)], 1024))
         self.assertIn("out of memory", sizes.downgrade_reason([run(500, oom_kills=1)], 1024))
