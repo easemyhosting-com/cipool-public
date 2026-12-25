@@ -323,13 +323,13 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    each change measured against the same figures.
 12. **Contributor tooling.** The `uv` pilot is complete. The [Ruff and Pyright pilot](#contributor-tooling-and-release-operations) checks `cipool/bootstrap.py`, `cipool/capacity.py` and `cipool/preview.py`. Expand coverage one module at a time.
 13. **Measure each job's CPU and memory, then place by size** (HW-09). Job times are already recorded for hosted and pool
-   runs. Recording CPU and memory is built, and starts once the published runner image is approved on the deployed controller.
+   runs. Recording CPU and memory is deployed, and real jobs are recorded on Docker and Kubernetes workers since 2026-12-24.
    Next, show the figures, then let small jobs use workers that cannot fit a standard runner.
    See [job sizing from measured use](#job-sizing-from-measured-use).
 
 ### Job sizing from measured use
 
-Researched 2026-12-23. Step 1 is built and partly deployed; steps 2 to 4 are not built. Today every Docker runner reserves the same CPU and memory. With placement
+Researched 2026-12-23. Step 1 is deployed and records real jobs since 2026-12-24; steps 2 to 4 are not built. Today every Docker runner reserves the same CPU and memory. With placement
 on and a 3 GiB runner size, a worker with 1.5 GiB to spare takes no job, even one that needs 300 MiB. Kubernetes workers
 use slots and fixed pod requests instead.
 
@@ -339,7 +339,7 @@ use slots and fixed pod requests instead.
 | --- | --- | --- |
 | Run and queue time | Recorded. `cipool compare` shows the medians per job | Recorded. `cipool recommend` shows them per worker; `compare` combines all pool workers |
 | CPU and memory limit | Published: [2 CPUs and 8 GB](https://docs.github.com/en/actions/reference/runners/github-hosted-runners) for a standard Linux runner on a private repository | Known from `[runner]`, `[placement]` or the Kubernetes worker's limits |
-| Peak memory, CPU use | GitHub's [Actions metrics](https://docs.github.com/en/actions/concepts/metrics) describe run time, queue time, failures and minutes, not CPU or memory. Measuring needs a step inside the workflow | Recorded from the runner's own cgroup once the new runner image is in use |
+| Peak memory, CPU use | GitHub's [Actions metrics](https://docs.github.com/en/actions/concepts/metrics) describe run time, queue time, failures and minutes, not CPU or memory. Measuring needs a step inside the workflow | Recorded from the runner's own cgroup |
 
 The [cgroup v2 counters](https://docs.kernel.org/admin-guide/cgroup-v2.html) that matter are `memory.peak`, `memory.stat`,
 `memory.events` (`oom_kill`) and `cpu.stat` (CPU time and time throttled by the limit). One job read this way on a real
@@ -349,7 +349,7 @@ disk-backed workspace and more CPU would probably help that job more than a high
 
 **Steps, each useful without the next**
 
-1. **Record (built 2026-12-23).** The controller part is deployed. The runner image that prints the figures reached the deployment on 2026-12-24 and waits for approval there, so no real job is recorded yet. The runner prints one bounded line when its job ends, and the controller
+1. **Record (built 2026-12-23).** Deployed. The runner image that prints the figures was approved on 2026-12-24 and real jobs are recorded since. The runner prints one bounded line when its job ends, and the controller
    stores the figures with the worker, architecture and workspace type ([measured use](DOCKER.md#measured-use)).
    The alternative was for the controller to sample Docker workers during its probe. That needs no new image and a job
    cannot forge it, but it misses the end of a job, adds load to every probe and cannot cover Kubernetes, where the
@@ -357,8 +357,9 @@ disk-backed workspace and more CPU would probably help that job more than a high
    restart) or forged by a job, so a missing line is stored as missing and the figures are advice only.
    *Checked in local Docker (arm64, cgroup v2) with a stand-in listener:* a normal exit, a read-only root, a stop signal, a
    force-killed container (nothing recorded) and an out-of-memory kill (counted). The real listener was only started
-   with an invalid config. *Still to verify:* a real job on a rootless Docker worker over SSH, and one on Kubernetes,
-   where `kubectl` may miss output written just before a pod ends.
+   with an invalid config. *Checked on real jobs, 2026-12-24:* rootless
+   Docker workers over SSH and a Kubernetes worker wrote a row for each of the 21 runners that ended. `kubectl` may still
+   miss output written just before a pod ends.
 2. **Show.** Put the per-worker times from `recommend`, split by architecture, next to the hosted median. Add median and 95th percentile
    memory and CPU, the sample count, and whether the job was limited by CPU, memory or neither.
 3. **Recommend.** Suggest a small, standard or large class per job from its 95th percentile peak plus a margin. Require
