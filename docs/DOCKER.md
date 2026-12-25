@@ -269,6 +269,8 @@ other services after the check. To tell runners from other services, each sample
 files of CIPool's own containers from cgroup v2. Where that is not possible (macOS, a Docker engine in a virtual machine,
 cgroup v1, or a rootless engine without the memory controller), the use of active runners counts as other use on top of
 their full limits, so such a worker takes a further job later than it could, never earlier.
+The runners are read just before and just after the host, about a second apart, and the lower figure counts. A running
+job that frees gigabytes and takes them back within that second can still make the worker look freer than it is.
 Do not count swap: on a real worker, two 3 GiB jobs pushed the host into swap until it stopped answering SSH.
 
 ### Rootless Docker workers
