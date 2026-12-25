@@ -182,7 +182,11 @@ python3 -m venv ~/cipool-venv
 python3 -m pip install .
 ```
 
-Create the SSH key the controller uses for workers, then start the controller. A fresh database starts in dry run:
+**To run it as a service**, continue with the [Reference](docs/REFERENCE.md#run-it-as-a-host-service) now instead of the
+steps below. The service has its own state, so GitHub and workers you connect here would not carry over.
+
+To run it in a shell, create the SSH key the controller uses for workers, then start the controller. A fresh database
+starts in dry run:
 
 ```sh
 mkdir -p -m 700 ~/.ssh
@@ -199,17 +203,14 @@ export CIPOOL_SSH_IDENTITY=~/.ssh/cipool_controller
 cipool status    # starts with "mode: dry run"
 ```
 
-Continue from step 4 of the [five-minute dry run](#five-minute-dry-run). Run its `docker exec cipool cipool ...`
-commands as plain `cipool ...`. In step 6, scan and pin the worker's host key as the user that runs `cipool serve`:
+Continue from step 4 of the [five-minute dry run](#five-minute-dry-run). Run a command it
+writes as `docker exec cipool cipool ...` as plain `cipool ...`. In step 6, scan and pin the worker's host key as the user that runs `cipool serve`:
 
 ```sh
 ssh-keyscan -t ed25519 WORKER > ~/worker.scan && ssh-keygen -lf ~/worker.scan
 # only if that fingerprint matches the one the script printed:
 cat ~/worker.scan >> ~/.ssh/known_hosts
 ```
-
-To run it as a service, follow the [Reference](docs/REFERENCE.md#run-it-as-a-host-service) before you connect GitHub or
-add workers: the service starts with its own empty state.
 
 Building a wheel before the dashboard export exists produces a CLI/API-only package. Its root page returns 503 with build instructions. Build the export first when preparing a distributable wheel.
 
