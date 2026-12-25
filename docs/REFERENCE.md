@@ -70,15 +70,17 @@ sudo -u cipool mkdir -m 700 /var/lib/cipool/.ssh
 sudo -u cipool ssh-keygen -q -t ed25519 -N '' -C cipool-controller -f /var/lib/cipool/.ssh/cipool_controller
 ```
 
-Install the unit, point it at that key and start it:
+Install the units, point both services at that key, and start the controller and the weekly timer:
 
 ```sh
-sudo cp deploy/cipool.service /etc/systemd/system/
-sudo mkdir -p /etc/systemd/system/cipool.service.d
-printf '[Service]\nEnvironment=CIPOOL_SSH_IDENTITY=/var/lib/cipool/.ssh/cipool_controller\n' |
-  sudo tee /etc/systemd/system/cipool.service.d/ssh-key.conf
+sudo cp deploy/cipool.service deploy/cipool-maintain.service deploy/cipool-maintain.timer /etc/systemd/system/
+for unit in cipool cipool-maintain; do
+  sudo mkdir -p /etc/systemd/system/$unit.service.d
+  printf '[Service]\nEnvironment=CIPOOL_SSH_IDENTITY=/var/lib/cipool/.ssh/cipool_controller\n' |
+    sudo tee /etc/systemd/system/$unit.service.d/ssh-key.conf
+done
 sudo systemctl daemon-reload
-sudo systemctl enable --now cipool
+sudo systemctl enable --now cipool cipool-maintain.timer
 ```
 
 Wait until its log shows the dashboard address, so that the first start has finished creating the database. Then check it:
