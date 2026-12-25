@@ -49,7 +49,9 @@ cipool remote --ssh ci-host --systemd -- readiness --configured
 ```
 
 `--systemd` runs the installed CLI as `cipool` with the state and credential directories from
-[the shipped unit](../deploy/cipool.service). It does not read unit overrides. For custom host installs, omit
+[the shipped unit](../deploy/cipool.service). It does not read unit overrides, so it has no
+`CIPOOL_SSH_IDENTITY`: run commands that connect to workers, such as `worker bootstrap`, on the host with
+[the Reference's settings](REFERENCE.md#run-it-as-a-host-service). For custom host installs, omit
 `--systemd` and configure the SSH login with the controller environment. Verify the expected inventory with
 `status` first. For Compose, use the helper above to reach the container's database and credentials.
 
