@@ -152,7 +152,8 @@ and the run never waits on a size.
 
 **Rolling back:** an older controller does not recognise the own-label contract and leaves those jobs waiting.
 Restore the standard contract (`cipool workflow patch` without `--own` does not downgrade; edit the line back) before
-going back to an older version.
+going back to an older version. Runs already queued keep the old line, and so does a re-run of them: let them finish, or
+cancel them and start new runs from the corrected commit.
 
 **Not verified on GitHub.** The rule above is GitHub's documented matching applied to CIPool's labels in simulated
 tests. Before relying on it, check on a private test repository that a just-in-time runner registered with one custom
