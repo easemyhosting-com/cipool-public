@@ -555,7 +555,9 @@ def cmd_sizing(e, a):
              "peak MiB": stat("peak_mib", j), "working MiB": stat("working_mib", j),
              "in-memory files MiB": stat("shmem_mib", j), "cores": stat("avg_cores", j),
              "throttled %": stat("throttled_pct", j), "run s": stat("duration_s", j), "queue s": stat("queue_s", j),
-             "limit MiB": j["limit_mib"] or "none", "at limit": j["near_limit_runs"], "OOM": j["oom_runs"]}
+             "limit MiB": (j["limit_mib"] or "none") if j["measured"] else "not measured",
+             **{k: "not measured" if j[f] is None else j[f] for k, f in (("at limit", "near_limit_runs"),
+                                                                         ("OOM", "oom_runs"))}}
             for j in r["jobs"]],
            ["repo", "workflow", "job", "arch", "workspace", "measured", "peak MiB", "working MiB",
             "in-memory files MiB", "cores", "throttled %", "run s", "queue s", "limit MiB", "at limit", "OOM"])

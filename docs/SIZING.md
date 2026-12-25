@@ -49,7 +49,8 @@ These settings are not part of the worker's live approval, so changing them neve
 the sources, keeps the reading on the worker and each runner's highest working memory for
 [measured use](#measured-use-per-job). The Workers page shows each busy runner's memory and CPU, and each node's use
 against its allocatable CPU and memory. All reads of one probe share 15 seconds, so a
-slow source cannot hold up the pool. A source that is refused or does not answer shows as "not measured" with the
+slow source cannot hold up the pool. (The time is checked between reads: a Prometheus server that sends its reply headers
+a few bytes at a time can take longer.) A source that is refused or does not answer shows as "not measured" with the
 reason; a reading older than three loop intervals shows as out of date. Neither is ever read as zero, and neither
 changes placement: Kubernetes workers still use slots.
 
