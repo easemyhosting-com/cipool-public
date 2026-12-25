@@ -96,6 +96,10 @@ def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
         if run.get("oom_kills") is None and run["conclusion"] != "success":
             return {"size": "standard", "reason": "a failed run did not report kills: possibly killed",
                     "counted": counted, "highest_mib": None}
+        average = None
+        if run.get("cpu_usec") is not None and run.get("duration_s"):
+            average = run["cpu_usec"] / 1e6 / run["duration_s"]
+            cores = max(cores, average)  # counts even from a run that did not report its memory
         peak, limit = run.get("memory_peak"), run.get("memory_limit")
         if peak is None:
             continue
@@ -103,9 +107,7 @@ def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
             return {"size": "standard", "reason": "a run reached its memory limit, so its real need is unknown",
                     "counted": counted, "highest_mib": None}
         highest = max(highest, peak)
-        if run.get("cpu_usec") is not None and run.get("duration_s"):
-            cores = max(cores, run["cpu_usec"] / 1e6 / run["duration_s"])
-            cpu_counted += run["conclusion"] == "success"
+        cpu_counted += average is not None and run["conclusion"] == "success"
         if run["conclusion"] == "success":
             counted += 1
     highest_mib = highest // MIB

@@ -96,12 +96,11 @@ export function MeasuredUse() {
     setBusy(true);
     setMessage(null);
     try {
-      await api.setJobSize(job.repo, job.workflow, job.job, size);
+      await api.setJobSize(job, size);
       setMessage(`${job.job} now runs ${size}.`);
     } catch (e) {
-      // Only an answer with an error status says that nothing changed.
-      setMessage(e instanceof ApiError && e.status >= 400 ? `Not changed: ${e.message}`
-        : "Could not confirm the change. The list below shows the size that applies now.");
+      // Only the controller's own refusal says that nothing changed.
+      setMessage(e instanceof ApiError ? `Not changed: ${e.message}` : (e as Error).message);
     } finally {
       await refresh();
       setBusy(false);

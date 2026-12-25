@@ -63,6 +63,34 @@ class StopWaitingSmallRunner(Setup):
         row = self.db.one("SELECT state, never_launched FROM runners WHERE size='small'")
         self.assertEqual((row["state"], row["never_launched"]), ("stopping", 1))
 
+    def test_an_approval_that_ends_before_the_reservation_starts_nothing(self):
+        # No runner row exists yet, so there is nothing to withdraw: the launch must look at the approval itself.
+        self.queue(1, [own(1)])
+        self.e.collect()
+        check = self.e.gh.require_private_repo
+
+        def slow(*args, **kwargs):
+            self.e.set_job_size("alice/app", "CI", "test", "standard")
+            return check(*args, **kwargs)
+        self.e.gh.require_private_repo = slow
+        plan = self.e.dispatch(apply=True)
+        self.assertEqual(plan[0]["action"], "wait")
+        self.assertIsNone(self.db.one("SELECT 1 FROM runners WHERE size='small'"))
+
+    def test_a_shutdown_while_github_answers_deletes_no_registration(self):
+        name = self.start_small()
+        self.e.set_job_size("alice/app", "CI", "test", "standard")
+        listed = self.e.gh.runners
+
+        def slow(*args, **kwargs):
+            self.e.draining.set()
+            return listed(*args, **kwargs)
+        self.e.gh.runners = slow
+        row = self.db.one("SELECT * FROM runners WHERE name=?", (name,))
+        self.e._deregister_withdrawn(row)
+        self.assertEqual(self.g.deleted, [])
+        self.assertEqual(self.row(name)["stop_reason"], "its job runs standard now")
+
     def test_withdrawing_the_approval_also_stops_it(self):
         name = self.start_small()
         self.e.set_job_size("alice/app", "CI", "test", "standard")

@@ -75,7 +75,8 @@ size the rule suggests and why:
 
 The owner then chooses per job: **Use small** on the page, `cipool size REPO WORKFLOW JOB small`, or
 `POST /api/v1/job-size`. The controller refuses small unless the rule suggests it at that moment, and records the
-evidence and the architecture: a small job runs only on workers of that architecture. **Use standard** always works.
+evidence and the architecture: a small job runs only on workers of that architecture. The page and the optional `arch`
+of the request name the one to approve; the command takes the architecture of the latest runs that qualify. **Use standard** always works.
 At the first out-of-memory kill in a small runner, a failed small run with no figures, or a small peak at 95% of the
 limit, the job goes back to standard before the next placement, without asking, and the `size-reverted` alert says why.
 Small then needs new runs and a new approval.

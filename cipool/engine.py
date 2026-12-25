@@ -1108,6 +1108,14 @@ class Engine:
             return "standard", None
         return "small", row["arch"]
 
+    def _still_small(self, size, for_job):
+        """Whether a runner of this size may still start for [repository, workflow, job]: a small one only while sizes are
+        on and that job is approved small."""
+        if size == "standard" or not for_job:
+            return True
+        return self.sizes["enabled"] and self.db.one(
+            "SELECT 1 FROM job_sizes WHERE repo=? AND workflow=? AND job=? AND size='small'", tuple(for_job)) is not None
+
     def _small_allowed(self, job, shared=None):
         """Whether a runner started for this job alone can be taken by no other job (docs/SIZING.md#labels).
 
@@ -1124,7 +1132,7 @@ class Engine:
                        (job["repo"],)):
             return False
         return not self.db.one("""SELECT 1 FROM jobs a JOIN jobs b ON b.repo=a.repo AND b.run_id=a.run_id
-                                    AND b.id>a.id AND b.labels=a.labels
+                                    AND b.id!=a.id AND b.labels=a.labels
                                   WHERE a.repo=? AND a.workflow IS ? AND a.job_name IS ? AND a.labels LIKE '%cipool-job-%'
                                   LIMIT 1""", (job["repo"], job.get("workflow"), job.get("job_name")))
 
@@ -1429,8 +1437,9 @@ class Engine:
             return not self.db.is_live() or live.placeable(self.db, m["name"])
 
         def withdrawn():
-            # The owner may move the job back to standard while GitHub answers.
-            return self.db.one("SELECT 1 FROM runners WHERE name=? AND stop_reason!=''", (name,)) is not None
+            # The owner may move the job back to standard at any moment before the start, while GitHub answers included.
+            return (not self._still_small(size, for_job)
+                    or self.db.one("SELECT 1 FROM runners WHERE name=? AND stop_reason!=''", (name,)) is not None)
 
         def can_start_reserved_runner():
             # The current row, not the dispatch snapshot: a refresh that removed the worker tag meanwhile also refuses.
@@ -1440,7 +1449,7 @@ class Engine:
             return bool(worker and worker_tagged(worker, self.worker_tags) and machine_allows(worker, repo)
                         and repo_admitted() and worker_placeable() and not withdrawn())
 
-        if not repo_admitted() or not worker_placeable():
+        if not repo_admitted() or not worker_placeable() or not self._still_small(size, for_job):
             return False
         current = self.db.one("SELECT * FROM machines WHERE name=?", (m["name"],))
         if not current or not worker_tagged(current, self.worker_tags) or not machine_allows(current, repo):
@@ -2382,13 +2391,15 @@ class Engine:
                 if r["arch"] == arch][:opts["window_runs"]]
         return sizes.suggest(runs, opts, opts["small_memory_mib"], float(opts["small_cpus"]), self._standard_size()[0])
 
-    def set_job_size(self, repo, workflow, job, size):
-        """The owner's size for one job. Small needs sizes on and a current small suggestion on some architecture; it
-        then applies on that architecture only. Standard is always allowed. Raises ValueError with the reason."""
+    def set_job_size(self, repo, workflow, job, size, arch=None):
+        """The owner's size for one job. Small needs sizes on and a current small suggestion on `arch`, or without one on
+        some architecture; it then applies on that architecture only. Standard is always allowed. Raises ValueError with the reason."""
         if size not in sizes.SIZES:
             raise ValueError("Choose standard or small.")
         if not all(isinstance(v, str) and 0 < len(v) <= 300 for v in (repo, workflow, job)):
             raise ValueError("Name the repository, workflow and job.")
+        if arch is not None and (not isinstance(arch, str) or not 0 < len(arch) <= 40):
+            raise ValueError("Name the architecture as the measured runs show it.")
         now = self.now()
         if size == "standard":
             self.db.x("""INSERT INTO job_sizes(repo,workflow,job,size,approved_at,reason) VALUES(?,?,?,'standard',?,
@@ -2400,7 +2411,7 @@ class Engine:
         if not self.sizes["enabled"]:
             raise ValueError("Turn [sizes] enabled on first.")
         recent = self._job_runs(repo, workflow, job, now - self.sizes["max_age_days"] * 86400)
-        arches = [a for a in dict.fromkeys(r["arch"] for r in recent) if a not in ("", "unknown")]
+        arches = [a for a in dict.fromkeys(r["arch"] for r in recent) if a not in ("", "unknown") and arch in (None, a)]
         suggestions = {arch: self._suggest_size(repo, workflow, job, arch) for arch in arches}
         small = [arch for arch, s in suggestions.items() if s["size"] == "small"]
         if not small:
@@ -2426,8 +2437,7 @@ class Engine:
                 repo, workflow, job = json.loads(r["for_job"])
             except (TypeError, ValueError):
                 continue
-            row = self.db.one("SELECT size FROM job_sizes WHERE repo=? AND workflow=? AND job=?", (repo, workflow, job))
-            if not self.sizes["enabled"] or not row or row["size"] != "small":
+            if not self._still_small("small", (repo, workflow, job)):
                 self.db.x("""UPDATE runners SET state='stopping', stop_reason='its job runs standard now'
                              WHERE name=? AND state IN ('starting','idle','stopping')""", (r["name"],))
 
@@ -2437,12 +2447,15 @@ class Engine:
         is removed when the worker returns. GitHub refuses to delete a busy runner, which then keeps its job."""
         if r["state"] != "stopping" or not r["stop_reason"] or r["stop_reason"] == DEREGISTERED:
             return
-        if self.draining.is_set() or (can_apply is not None and not can_apply()):
+        def closed():
+            return self.draining.is_set() or (can_apply is not None and not can_apply())
+
+        if closed():
             return
         owner = r["repo"].split("/")[0]
         try:
             registered = next((item for item in self.gh.runners(owner, r["repo"]) if item["name"] == r["name"]), None)
-            if registered and registered.get("busy"):
+            if registered and registered.get("busy") or closed():  # a shutdown may have begun while GitHub answered
                 return
             if registered:
                 self.gh.delete_runner(owner, r["repo"], registered["id"])

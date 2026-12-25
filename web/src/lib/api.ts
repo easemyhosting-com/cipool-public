@@ -59,6 +59,13 @@ function controllerErrorMessage(body: unknown): string | undefined {
   if (body && typeof body === "object" && "error" in body && typeof body.error === "string") return body.error;
 }
 
+/** The controller's own refusal (400 or 409 with its message): the only error known to come before any change. A gateway's
+ * JSON 502 or 504 may follow an applied one. */
+function isControllerRefusal(error: unknown): boolean {
+  return error instanceof ApiError && (error.status === 400 || error.status === 409)
+    && controllerErrorMessage(error.body) !== undefined;
+}
+
 async function request<S extends z.ZodType>(path: string, schema: S, init?: RequestInit, timeoutMs = TIMEOUT_MS): Promise<z.infer<S>> {
   const response = await fetch(path, { ...init, signal: AbortSignal.timeout(timeoutMs), cache: "no-store" });
   let body: unknown = null;
@@ -147,9 +154,16 @@ export const api = {
   enableMachine: ({ name, slots }: { name: string; slots: number }) => post("machine", { name, enabled: true, slots }, OkSchema),
   /** One validated change to a worker; the controller applies all fields or none. */
   setMachine: (name: string, changes: MachineChanges) => post("machine", { name, ...changes }, OkSchema),
-  /** The owner's size for one job. The controller refuses small unless its rule suggests it. */
-  setJobSize: (repo: string, workflow: string, job: string, size: "standard" | "small") =>
-    post("job-size", { repo, workflow, job, size }, OkSchema),
+  /** The owner's size for one job. The controller refuses small unless its rule suggests it on that architecture. */
+  setJobSize: async ({ repo, workflow, job, arch }: { repo: string; workflow: string; job: string; arch: string },
+    size: "standard" | "small") => {
+    try {
+      return await post("job-size", { repo, workflow, job, size, ...(size === "small" ? { arch } : {}) }, OkSchema);
+    } catch (error) {
+      if (isControllerRefusal(error)) throw error;
+      throw new Error("Could not confirm the change. The list below shows the size that applies now.", { cause: error });
+    }
+  },
   /** Forgets a disabled worker with no runners; the controller refuses one its configuration still names. */
   removeMachine: (name: string) => post("remove-machine", { name }, OkSchema),
   /** value null removes the saved value, so config.toml or the default applies. */
@@ -163,10 +177,8 @@ export const api = {
         InvitationResultsSchema, INVITATIONS_TIMEOUT_MS);
       return validateInvitationResults(approved, report);
     } catch (error) {
-      // Only the controller's own refusals (400, 409) are known to come before any send. Any other failure, including a
-      // gateway's JSON 502 or 504, may follow an accepted grant, so it keeps the unconfirmed-result warning.
-      if (error instanceof ApiError && (error.status === 400 || error.status === 409)
-        && controllerErrorMessage(error.body) !== undefined) throw error;
+      // Any other failure may follow an accepted grant, so it keeps the unconfirmed-result warning.
+      if (isControllerRefusal(error)) throw error;
       throw new Error(UNCONFIRMED_INVITATION_RESULT, { cause: error });
     }
   },

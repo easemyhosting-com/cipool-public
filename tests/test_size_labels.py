@@ -111,8 +111,13 @@ class OwnLabelContract(Setup):
         for jid in (300, 301):
             self.db.x("""INSERT INTO jobs(id,run_id,repo,workflow,job_name,labels,status)
                          VALUES(?,77,'alice/app','CI','test',?,'completed')""", (jid, json.dumps([own(77)])))
-        job.update(job_name="test")
+        job.update(job_name="test", exact=own(77), label_set={own(77)}, run_id=77)
         self.assertFalse(self.e._small_allowed(job))
+        # The same holds when only the other job, with the lower ID, is the one that shares its label.
+        self.db.x("UPDATE jobs SET job_name='build' WHERE id=300")
+        self.assertFalse(self.e._small_allowed(job))
+        self.db.x("DELETE FROM jobs WHERE id=300")
+        self.assertTrue(self.e._small_allowed(job))
 
     def test_extra_labels_in_the_registration_fail_closed_to_standard(self):
         self.g.jit_extra_labels = ["self-hosted"]  # as if GitHub added default labels to the runner
