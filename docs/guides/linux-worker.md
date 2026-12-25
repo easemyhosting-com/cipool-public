@@ -49,7 +49,7 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
    |---|---|---|
    | Docker Compose | `docker compose --env-file "$E" exec -T cipool ssh-keyscan -t ed25519 WORKER > worker.scan; ssh-keygen -lf worker.scan` | Append `worker.scan` (the raw `ssh-keyscan` lines, not the fingerprint) to `ssh/known_hosts` in the private directory, then seed again |
    | Published image | `docker exec cipool sh -c 'ssh-keyscan -t ed25519 WORKER > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan'` | `docker exec cipool sh -c 'cat /tmp/worker.scan >> /run/cipool/ssh/known_hosts'` |
-   | Host service | As the user that runs `cipool serve` (for the systemd unit, use the [Reference's commands](../REFERENCE.md#run-it-as-a-host-service)): `ssh-keyscan -t ed25519 WORKER > ~/worker.scan; ssh-keygen -lf ~/worker.scan` | As the same user: `cat ~/worker.scan >> ~/.ssh/known_hosts` |
+   | Host service | As the user that runs `cipool serve` (for the systemd unit, use the [Reference's commands](../REFERENCE.md#run-it-as-a-host-service)): `ssh-keyscan -t ed25519 WORKER > ~/worker.scan; ssh-keygen -lf ~/worker.scan` | As the same user: `mkdir -p -m 700 ~/.ssh && cat ~/worker.scan >> ~/.ssh/known_hosts` |
    | Kubernetes | Scan from a machine on the same network path | Update the `known_hosts` key of the `cipool-ssh` Secret, then restart the pod |
 
    `ssh-keyscan` does not read OpenSSH configuration. For an alias or non-default port, use `ssh -G WORKER_ALIAS`
