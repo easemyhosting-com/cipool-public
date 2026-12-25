@@ -118,7 +118,8 @@ export function MeasuredUse() {
       {sized && data?.sizes ? (
         <p className="text-sm text-slate">
           A small runner gets {data.sizes.small_cpus} CPU and {data.sizes.small_memory_mib.toLocaleString("en")} MiB; standard
-          gets {data.sizes.standard_cpus} CPU and {data.sizes.standard_memory_mib.toLocaleString("en")} MiB. A job runs small
+          gets {data.sizes.standard_cpus ? `${data.sizes.standard_cpus} CPU` : "no CPU limit"} and {data.sizes.standard_memory_mib
+            ? `${data.sizes.standard_memory_mib.toLocaleString("en")} MiB` : "no memory limit"}. A job runs small
           only after you choose it here, and goes back to standard by itself at the first sign that it ran out of memory.
         </p>
       ) : null}

@@ -184,7 +184,7 @@ class DB:
                                 # Size it was started with and its limits. NULL: started before sizes were stored,
                                 # counted at today's standard size.
                                 "size": "TEXT", "cpus": "REAL", "memory_mib": "INTEGER",
-                                # A small runner's job as JSON [repo, workflow, job]; NULL for standard runners.
+                                # A small runner's job as JSON [repo, workflow, job, architecture]; NULL for standard runners.
                                 "for_job": "TEXT",
                                 # Why CIPool is stopping a runner that has not taken a job; "" otherwise.
                                 "stop_reason": "TEXT NOT NULL DEFAULT ''"},
