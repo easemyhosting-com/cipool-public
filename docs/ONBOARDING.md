@@ -45,13 +45,13 @@ the service account via noninteractive sudo. From a workstation, run:
 
 ```sh
 cipool remote --ssh ci-host --systemd -- status
-cipool remote --ssh ci-host --systemd -- readiness --configured
+cipool remote --ssh ci-host --systemd -- machines
 ```
 
 `--systemd` runs the installed CLI as `cipool` with the state and credential directories from
 [the shipped unit](../deploy/cipool.service). It does not read unit overrides, so it has no
-`CIPOOL_SSH_IDENTITY`: run commands that connect to workers, such as `worker bootstrap`, on the host with
-[the Reference's settings](REFERENCE.md#run-it-as-a-host-service). For custom host installs, omit
+`CIPOOL_SSH_IDENTITY`: run commands that need the worker key, such as `readiness --configured` and `worker bootstrap`, on the
+host with [the Reference's settings](REFERENCE.md#run-it-as-a-host-service). For custom host installs, omit
 `--systemd` and configure the SSH login with the controller environment. Verify the expected inventory with
 `status` first. For Compose, use the helper above to reach the container's database and credentials.
 
