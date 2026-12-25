@@ -115,6 +115,7 @@ describe("Recommendations page", () => {
       { ...sizingJob, suggestion: { size: "small", reason: "highest peak 410 MiB in 12 runs fits 1024 MiB" }, approved: "standard" },
       { ...sizingJob, job: "E2E", suggestion: { size: "standard", reason: "a run ran out of memory" }, approved: "standard",
         reverted: { at: 1, reason: "it ran out of memory in a small runner" } },
+      { ...sizingJob, job: "Lint", arch: "arm64", suggestion: { size: "small", reason: "it fits" }, approved: "standard", approved_arch: "x64" },
     ] } };
     render(<RecommendationsPage />);
     const table = await screen.findByRole("table", { name: "Measured use of pool jobs" });
@@ -123,6 +124,9 @@ describe("Recommendations page", () => {
     const e2e = within(table).getByRole("row", { name: /E2E/ });
     expect(e2e).toHaveTextContent("Moved back: it ran out of memory in a small runner");
     expect(within(e2e).queryByRole("button")).toBeNull();
+    const lint = within(table).getByRole("row", { name: /Lint/ });
+    expect(lint).toHaveTextContent("Small on x64 only");
+    expect(within(lint).queryByRole("button")).toBeNull();
     await userEvent.click(within(build).getByRole("button", { name: "Use small" }));
     await screen.findByRole("status");
     expect(posts.map((p) => p.body)).toEqual([{ repo: "alice/api", workflow: "CI", job: "Build", size: "small" }]);

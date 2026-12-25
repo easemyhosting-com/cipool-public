@@ -85,7 +85,9 @@ def parse_runner_memory(output: str, names) -> dict:
     out = {}
     for line in output.splitlines():
         name, _, kib = line.partition(" ")
-        if name in names and kib.isascii() and kib.isdigit() and len(kib) <= 15:  # longer is no real reading
+        if (
+            name in names and kib.isascii() and kib.isdigit() and len(kib) <= 15
+        ):  # longer is no real reading
             out[name] = int(kib) // 1024
     return out
 

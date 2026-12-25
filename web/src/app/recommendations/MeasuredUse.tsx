@@ -32,6 +32,8 @@ function SizeCell({ job, onSet, busy }: { job: SizingJob; onSet: (size: "standar
       {job.reverted ? <span className="block text-warn">Moved back: {job.reverted.reason}</span> : null}
       {small ? (
         <button type="button" disabled={busy} onClick={() => onSet("standard")} className="mt-1 underline">Use standard</button>
+      ) : job.approved_arch ? (
+        <span className="block text-slate">Small on {job.approved_arch} only</span>
       ) : job.suggestion.size === "small" ? (
         <button type="button" disabled={busy} onClick={() => onSet("small")} className="mt-1 underline">Use small</button>
       ) : null}

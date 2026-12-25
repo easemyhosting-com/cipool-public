@@ -555,6 +555,8 @@ export const SizingSchema = z.object({
     /** Present only with [sizes] enabled. */
     suggestion: z.object({ size: z.enum(["standard", "small"]), reason: z.string() }).optional(),
     approved: z.enum(["standard", "small"]).optional(),
+    /** The architecture small was approved for, also on the rows of the job's other architectures. */
+    approved_arch: z.string().nullish(),
     reverted: z.object({ at: z.number(), reason: z.string() }).nullish().transform((v) => v ?? null),
   })),
   sizes: z.object({

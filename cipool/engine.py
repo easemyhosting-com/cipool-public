@@ -2356,8 +2356,9 @@ class Engine:
             for group in jobs:
                 group["suggestion"] = self._suggest_size(group["repo"], group["workflow"], group["job"], group["arch"])
                 row = approved.get((group["repo"], group["workflow"], group["job"]))
-                group["approved"] = row["size"] if row else "standard"
-                group["approved_arch"] = row["arch"] if row else None
+                small_on = row["arch"] if row and row["size"] == "small" else None
+                group["approved"] = "small" if small_on == group["arch"] else "standard"
+                group["approved_arch"] = small_on  # small runs on this architecture only
                 group["reverted"] = ({"at": row["reverted_at"], "reason": row["reason"]}
                                      if row and row["reverted_at"] else None)
         return {"window": {"start": start, "end": now, "days": days}, "jobs": jobs,
