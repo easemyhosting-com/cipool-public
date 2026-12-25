@@ -186,6 +186,12 @@ class PrometheusSource(unittest.TestCase):
             liveuse.Prometheus("https://x.test", opener=lambda request, timeout: Trickle(b""), budget=budget).query("up")
         self.assertLessEqual(clock[0], 16)
 
+    def test_node_memory_is_never_below_zero(self):
+        answers = {"MemTotal": vector(({"nodename": "node-a"}, 1000 * 2**20)),
+                   "MemAvailable": vector(({"nodename": "node-a"}, 1001 * 2**20))}  # read a moment apart
+        node = liveuse.Prometheus("https://x.test", opener=prometheus_opener(answers, [])).node("node-a")
+        self.assertEqual((node["memory_used_mib"], node["memory_total_mib"]), (0, 1000))
+
     def test_failures_raise(self):
         def broken(request, timeout):
             raise OSError("refused")
