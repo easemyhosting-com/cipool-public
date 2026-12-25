@@ -78,6 +78,20 @@ describe("Recommendations page", () => {
     expect(screen.getByText(/Latest measured completion/)).toHaveTextContent("verified usage scan through unknown");
   });
 
+  it("tells a count nobody measured from a count of none", async () => {
+    const job = (name: string, oom_runs: number | null, near_limit_runs: number | null) => ({ ...sizingJob, job: name, oom_runs, near_limit_runs });
+    routes["/api/v1/sizing?days=30"] = { body: { window: { start: 0, end: 1, days: 30 },
+      jobs: [job("neither", null, null), job("kills only", 0, null), job("both", 0, 0)] } };
+    render(<RecommendationsPage />);
+    const row = async (name: string) => (await screen.findAllByRole("row", { name: new RegExp(name) })).at(-1)!;
+    expect(await row("neither")).toHaveTextContent("Kills not measured");
+    expect(await row("neither")).toHaveTextContent("Reaching the limit not measured");
+    expect(await row("kills only")).not.toHaveTextContent("Kills not measured");
+    expect(await row("kills only")).toHaveTextContent("Reaching the limit not measured");
+    expect(await row("both")).toHaveTextContent("—");
+    expect(await row("both")).not.toHaveTextContent("Reaching the limit not measured");
+  });
+
   it("shows measured use per job and says what was not measured", async () => {
     render(<RecommendationsPage />);
     const table = await screen.findByRole("table", { name: "Measured use of pool jobs" });

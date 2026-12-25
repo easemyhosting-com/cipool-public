@@ -104,6 +104,7 @@ class Headroom(unittest.TestCase):
         self.assertEqual(capacity.parse_runner_memory("cipool-a 512000\ncipool-b 1536000\n", names),
                          {"cipool-a": 500, "cipool-b": 1500})
         self.assertEqual(capacity.parse_runner_memory("", names), {})
+        self.assertEqual(capacity.parse_runner_memory("cipool-a " + "9" * 30, names), {})  # the database would refuse it
         self.assertEqual(capacity.parse_runner_memory("awk: error\ncipool-a -5\nother 2048\ncipool-b 2048\n", names),
                          {"cipool-b": 2})
 
