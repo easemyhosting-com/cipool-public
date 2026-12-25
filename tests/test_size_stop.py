@@ -85,6 +85,37 @@ class StopWaitingSmallRunner(Setup):
         worker = self.e.snapshot()["machines"][0]
         self.assertEqual(worker["runners"][0]["stop_reason"], "its job runs standard now")
 
+    def test_an_offline_worker_does_not_hold_the_job(self):
+        name = self.start_small()
+        self.revert()
+        self.e._withdraw_small_runners()
+        self.db.x("UPDATE machines SET online=0")
+        # GitHub shows it busy: it has the job, so nothing is removed.
+        self.g.runners_["alice/app"] = [{"id": 101, "name": name, "busy": True}]
+        self.e.reap(apply=True)
+        self.assertEqual((self.g.deleted, self.e._small_runner_stopping(self.job())), ([], True))
+        self.g.runners_["alice/app"] = [{"id": 101, "name": name, "busy": False}]
+        self.e.reap(apply=True)
+        self.assertTrue(any(path.endswith("/actions/runners/101") for path in self.g.deleted))
+        # The job may start elsewhere, and the slot stays reserved until the container is gone.
+        self.assertFalse(self.e._small_runner_stopping(self.job()))
+        self.assertEqual(self.row(name)["state"], "stopping")
+        self.assertIn("removed at GitHub", self.row(name)["stop_reason"])
+        self.e._withdraw_small_runners()
+        self.assertFalse(self.e._small_runner_stopping(self.job()))
+
+    def test_a_runner_already_stopping_for_another_reason_holds_the_job_too(self):
+        name = self.start_small()
+        self.db.x("UPDATE runners SET state='stopping' WHERE name=?", (name,))
+        self.revert()
+        self.e._withdraw_small_runners()
+        self.assertEqual(self.row(name)["stop_reason"], "its job runs standard now")
+        self.assertTrue(self.e._small_runner_stopping(self.job()))
+        self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "wait")
+
+    def job(self):
+        return {"repo": "alice/app", "exact": own(1)}
+
     def restarted(self):
         """A new controller process on the same database: nothing kept in memory survives."""
         e = Engine(self.db, gh=self.e.gh, cfg=self.e.cfg, run=self.sh, now=lambda: NOW)
