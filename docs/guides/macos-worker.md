@@ -18,7 +18,8 @@ VM uses memory and disk all the time.
 ## Steps
 
 1. **Get the script** from **Workers → Add worker → Prepare the worker** with macOS selected, or with
-   `cipool worker bootstrap --os macos`. Set **Key usable from** if the controller is not on a tailnet.
+   `cipool worker bootstrap --os macos`. If the controller is not on a tailnet, set **Key usable
+   from** and select **Update script** before you copy it.
 
 2. **Run it** with `sudo`. To change the VM's size, set the variables first:
 

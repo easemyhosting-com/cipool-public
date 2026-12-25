@@ -54,14 +54,39 @@ prepare workers: the bootstrap script embeds its public half. For remote access,
 
 Run it as a service: `deploy/cipool.service` (systemd), plus `deploy/cipool-maintain.timer` for weekly upkeep.
 The unit runs `/usr/local/bin/cipool` as a `cipool` user. The package creates neither, so prepare them first, from
-the checkout with the dashboard built:
+the checkout with the dashboard built. Its home is `/var/lib/cipool`, so its SSH key and pinned host keys stay with
+its state:
 
 ```sh
-sudo useradd --system --create-home cipool
+sudo useradd --system --home-dir /var/lib/cipool --create-home cipool
 sudo python3 -m venv /opt/cipool
 sudo /opt/cipool/bin/pip install .
 sudo ln -s /opt/cipool/bin/cipool /usr/local/bin/cipool
+sudo -u cipool mkdir -m 700 /var/lib/cipool/.ssh
+sudo -u cipool ssh-keygen -q -t ed25519 -N '' -C cipool-controller -f /var/lib/cipool/.ssh/cipool_controller
 ```
+
+Install the unit, point it at that key and start it:
+
+```sh
+sudo cp deploy/cipool.service /etc/systemd/system/
+sudo mkdir -p /etc/systemd/system/cipool.service.d
+printf '[Service]\nEnvironment=CIPOOL_SSH_IDENTITY=/var/lib/cipool/.ssh/cipool_controller\n' |
+  sudo tee /etc/systemd/system/cipool.service.d/ssh-key.conf
+sudo systemctl daemon-reload
+sudo systemctl enable --now cipool
+```
+
+Wait until its log shows the dashboard address, so that the first start has finished creating the database. Then check it:
+
+```sh
+sudo journalctl -u cipool -n 5    # "cipool dry-run · dashboard http://127.0.0.1:8787"
+sudo -u cipool env CIPOOL_HOME=/var/lib/cipool CIPOOL_APP_DIR=/var/lib/cipool/app cipool status    # "mode: dry run"
+```
+
+The service keeps its own state in `/var/lib/cipool`. It does not take over the GitHub App, workers or settings of a
+`cipool serve` you ran as yourself: stop that one first, since both use port 8787, and set up the service in its own
+dashboard. Pin worker host keys as the `cipool` user, in `/var/lib/cipool/.ssh/known_hosts`.
 
 To run it in Docker with a Tailscale sidecar, see [Docker Compose deployment](DOCKER.md). CIPool looks for
 the CLI on `PATH`, in standard and Homebrew locations, and in the macOS app. The lookup also recognizes
