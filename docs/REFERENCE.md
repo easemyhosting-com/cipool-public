@@ -59,10 +59,11 @@ The service keeps its own state in `/var/lib/cipool`. It does not take over the 
 dashboard.
 
 The unit runs `/usr/local/bin/cipool` as a `cipool` user. The package creates neither, so prepare them first, from
-the checkout with the dashboard built. Its home is `/var/lib/cipool`, so its SSH key and pinned host keys stay with
+the checkout. Its home is `/var/lib/cipool`, so its SSH key and pinned host keys stay with
 its state:
 
 ```sh
+(cd web && npm ci && npm run build)    # unless you have built the dashboard already
 sudo useradd --system --home-dir /var/lib/cipool --create-home cipool
 sudo python3 -m venv /opt/cipool
 sudo /opt/cipool/bin/pip install .
