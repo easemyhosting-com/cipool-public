@@ -58,6 +58,7 @@ class Settings(unittest.TestCase):
                     {"pods": "prometheus", "prometheus_url": "ftp://x"},
                     {"pods": "prometheus", "prometheus_url": "https://user:pw@x"},
                     {"pods": "prometheus", "prometheus_url": "https://x/?q=1"},
+                    {"pods": "prometheus", "prometheus_url": "http://prometheus.example.test", "prometheus_token_env": "T"},
                     {"prometheus_token_env": "lower"}):
             with self.assertRaises(ValueError, msg=bad):
                 liveuse.settings({"kubernetes_usage": {"cluster-a": bad}}, "cluster-a")
@@ -201,7 +202,14 @@ class Engine(unittest.TestCase):
 
     def test_off_reads_nothing_new(self):
         calls = self.probe({}, {})
-        self.assertFalse([c for c in calls if "metrics.k8s.io" in " ".join(c)])
+        self.assertFalse([c for c in calls if "metrics" in " ".join(c)])
+        self.assertIsNone(self.usage())
+
+    def test_a_reading_goes_when_its_source_is_no_longer_named(self):
+        self.probe({"cluster-a": {"pods": "metrics-server"}}, {"pods.metrics.k8s.io": res(0, json.dumps(POD_METRICS))})
+        self.assertIsNotNone(self.usage())
+        self.e.cfg["kubernetes_usage"] = {}
+        self.e.reconcile_machines()
         self.assertIsNone(self.usage())
 
     def test_metrics_server_pods_are_kept_and_shown(self):

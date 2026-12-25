@@ -42,7 +42,7 @@ each runner pod and of the node it runs on, name a source per worker. Nothing is
 pods = "metrics-server"               # "", "metrics-server" or "prometheus"
 node = ""                             # "", "metrics-server" or "prometheus"
 # prometheus_url = "https://prometheus.example.internal"   # needed for a prometheus source
-# prometheus_token_env = "CIPOOL_PROMETHEUS_TOKEN"         # optional bearer token, read from this variable
+# prometheus_token_env = "CIPOOL_PROMETHEUS_TOKEN"         # optional bearer token, read from this variable; needs https
 ```
 
 These settings are not part of the worker's live approval, so changing them never ends live mode. Each probe reads
@@ -58,7 +58,7 @@ changes placement: Kubernetes workers still use slots.
 | Source | What it gives | Access it needs | Choice |
 | --- | --- | --- | --- |
 | The runner's usage line | Peak memory, in-memory files, CPU time, throttling and kills per job, at its end | None beyond today's | Already on; the basis of [measured use](#measured-use-per-job) |
-| metrics-server, pods | Working set and CPU of each runner pod, averaged over about 15 s | `get`, `list` on `pods.metrics.k8s.io` in the runner namespace: add `components/pod-metrics` to the worker overlay | **Default** for live pod figures |
+| metrics-server, pods | Working set and CPU of each runner pod, averaged over about 15 s | `get`, `list` on `pods.metrics.k8s.io` in the runner namespace: add `components/pod-metrics` to the worker overlay | Opt-in, the recommended source for pod figures |
 | metrics-server, nodes | Node working set and CPU, plus allocatable CPU and memory from the Node object | `get` on `nodes` and `nodes.metrics.k8s.io` cluster-wide: `components/node-metrics` (a ClusterRole) | Opt-in |
 | Prometheus query URL | Pods from cAdvisor (`container_memory_working_set_bytes`, `container_cpu_usage_seconds_total`); nodes from node-exporter, matched by `node_uname_info` | No Kubernetes right. Network access to the query API, and a token if it is behind Grafana or a proxy | **Optional**, the better node source where Prometheus and node-exporter already run |
 | Kubelet summary (`/stats/summary`) | Pod and node figures, ephemeral storage | `get` on `nodes/proxy`, which reaches the whole kubelet API | Not used: far more access than the figures need |

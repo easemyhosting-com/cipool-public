@@ -55,6 +55,8 @@ def settings(cfg, name):
     token_env = spec.get("prometheus_token_env", "")
     if token_env and (not isinstance(token_env, str) or not ENV_RE.fullmatch(token_env)):
         raise ValueError(f"kubernetes_usage.{name}.prometheus_token_env must name an environment variable")
+    if token_env and url and parsed.scheme != "https" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError(f"kubernetes_usage.{name}.prometheus_url must use https when a token is sent")
     return {"pods": pods, "node": node, "prometheus_url": (url or "").rstrip("/"), "prometheus_token_env": token_env}
 
 
