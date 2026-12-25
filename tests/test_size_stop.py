@@ -168,6 +168,53 @@ class StopWaitingSmallRunner(Setup):
         self.db.x("UPDATE machines SET online=1")
         self.assertEqual((self.e.dispatch()[0]["action"], self.e.dispatch()[0]["size"]), ("spawn", "standard"))
 
+    def test_a_worker_whose_ssh_fails_does_not_hold_the_job(self):
+        # Tailscale still shows it online, so its cleanup is tried and fails on the worker's side.
+        name = self.start_small()
+        self.revert()
+        self.e._withdraw_small_runners()
+
+        def down(*_, **__):
+            raise RuntimeError("ssh: connection refused")
+        self.e._cleanup_runner = down
+        self.g.runners_["alice/app"] = [{"id": 101, "name": name, "busy": True}]
+        self.e.reap(apply=True)
+        self.assertEqual((self.g.deleted, self.e._small_runner_stopping(self.job())), ([], True), "it has the job")
+        self.g.runners_["alice/app"] = [{"id": 101, "name": name, "busy": False}]
+        self.e.reap(apply=True)
+        self.assertTrue(any(path.endswith("/actions/runners/101") for path in self.g.deleted))
+        self.assertFalse(self.e._small_runner_stopping(self.job()))
+        self.assertEqual(self.row(name)["state"], "stopping", "the slot stays reserved")
+
+    def test_a_poll_that_was_reading_github_does_not_undo_a_withdrawal(self):
+        name = self.start_small()
+        repo = self.db.one("SELECT * FROM repos WHERE full_name='alice/app'")
+
+        def poll(busy, status="online"):
+            def answer(*_, **__):
+                self.e.set_job_size("alice/app", "CI", "test", "standard")
+                return [{"id": 101, "name": name, "busy": busy, "status": status}]
+            self.e.gh.runners = answer
+            self.e._sync_runners(repo)
+            return dict(self.row(name))
+        for status in ("online", "offline"):
+            self.db.x("UPDATE runners SET state='idle', stop_reason='' WHERE name=?", (name,))
+            self.assertEqual(poll(False, status), {"state": "stopping", "stop_reason": "its job runs standard now"})
+        self.db.x("UPDATE runners SET state='idle', stop_reason='' WHERE name=?", (name,))
+        self.assertEqual(poll(True), {"state": "busy", "stop_reason": ""}, "it took a job meanwhile")
+        # A mark left on a waiting runner is repeated, not skipped.
+        self.db.x("UPDATE runners SET state='idle', stop_reason='its job runs standard now' WHERE name=?", (name,))
+        self.e._withdraw_small_runners()
+        self.assertEqual(self.row(name)["state"], "stopping")
+
+    def test_a_silent_kill_moves_the_job_back_before_the_same_ticks_placement(self):
+        order = []
+        self.e.reap = lambda *_: order.append("reap")
+        self.e._review_sizes = lambda: order.append("review")
+        self.e.dispatch = lambda *_: order.append("dispatch")
+        self.e.tick()
+        self.assertEqual(order[-3:], ["reap", "review", "dispatch"])
+
     def test_switching_sizes_off_keeps_the_approval_and_withdraws_the_runner(self):
         name = self.start_small()
         self.e.sizes = {**self.e.sizes, "enabled": False}

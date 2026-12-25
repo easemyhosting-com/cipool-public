@@ -89,6 +89,7 @@ def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
     runs: that job's finished pool runs, newest first, as cipool.sizing.figures() returns them, already limited to
     window_runs and max_age_days. Conservative: anything unclear keeps standard.
     """
+    standard_cpus = standard_cpus or math.inf  # 0: a standard runner has no CPU limit
     counted, highest, cores, cpu_counted = 0, 0, 0.0, 0
     for run in runs:
         if run.get("oom_kills"):

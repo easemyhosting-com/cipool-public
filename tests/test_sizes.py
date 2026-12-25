@@ -66,6 +66,8 @@ class Suggest(unittest.TestCase):
         busy = [run(cpu_usec=110_000_000)] * 10  # 0.92 cores, 1.15 with the margin
         self.assertEqual(self.suggest(busy)["size"], "small")
         self.assertEqual(self.suggest(busy, small_cpus=1.0, standard_cpus=2.0)["size"], "standard")
+        # No CPU limit for standard runners (0) is more than any small one.
+        self.assertEqual(self.suggest(busy, small_cpus=1.0, standard_cpus=0)["size"], "standard")
         # A run that reported CPU use but no memory still shows that the job needs more.
         partly = [run(None, cpu_usec=180_000_000)] + [run(cpu_usec=10_000_000)] * 10
         self.assertEqual(self.suggest(partly, small_cpus=1.0, standard_cpus=2.0)["size"], "standard")

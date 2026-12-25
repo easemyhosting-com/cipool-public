@@ -792,17 +792,18 @@ class Engine:
         if not mine:
             return
         listed = {x["name"]: x for x in self._poll_call(self.gh.runners, r["owner"], r["full_name"])}
+        # A runner may be withdrawn while GitHub answers (stop_reason set). Only a job it took meanwhile ends that.
+        write = """UPDATE runners SET state=CASE WHEN stop_reason!='' AND ?!='busy' THEN 'stopping' ELSE ? END,
+                     stop_reason=CASE WHEN ?='busy' THEN '' ELSE stop_reason END, runner_id=?, seen_at=? WHERE name=?"""
         for m in mine:
             g = listed.get(m["name"])
             if g:
                 if g.get("status") == "online":
                     st = "busy" if g.get("busy") else "idle"
-                    self.db.x("UPDATE runners SET state=?, runner_id=?, seen_at=? WHERE name=?",
-                              (st, g["id"], self.now(), m["name"]))
+                    self.db.x(write, (st, st, st, g["id"], self.now(), m["name"]))
                 else:
                     state = "busy" if g.get("busy") else "starting" if m["state"] == "starting" else "stopping"
-                    self.db.x("UPDATE runners SET state=?, runner_id=?, seen_at=NULL WHERE name=?",
-                              (state, g["id"], m["name"]))
+                    self.db.x(write, (state, state, state, g["id"], None, m["name"]))
 
     # --- machines -----------------------------------------------------------
     def _worker_executor(self, machine, runner_cfg, *, launching=False):
@@ -1695,6 +1696,10 @@ class Engine:
                                         self.notify)
                 else:
                     self.db.raise_alert("cleanup-failed", r["name"], "runner cleanup needs retry", self.notify)
+                    # Tailscale may show a worker online whose SSH or Docker is down: that must not hold the job either.
+                    current = self.db.one("SELECT * FROM runners WHERE name=?", (r["name"],))
+                    if current:
+                        self._deregister_withdrawn(current, can_apply)
 
     def _absorb_launch_exits(self):
         """Take client-exit events off the queue and persist each fresh exit's launch window at once.
@@ -2302,6 +2307,8 @@ class Engine:
             self._review_sizes()
             if apply:
                 self.reap(apply, may_write)
+                # A run that reported nothing is judged once its runner is gone, which reap has just recorded.
+                self._review_sizes()
             # Record after reaping: the next tick must reconcile GitHub and runtime state before cleanup.
             self._record_delayed_launch_failures()
             self.dispatch(apply, may_write)
@@ -2441,7 +2448,7 @@ class Engine:
         stopping for another reason included; the existing cleanup (reap) then checks with GitHub, keeps one that took its job meanwhile, and retries until removal is confirmed. Idempotent: it reads
         only the database, so a restart in between marks the same runners."""
         for r in self.db.q("""SELECT name, for_job, labels FROM runners
-                              WHERE size='small' AND for_job IS NOT NULL AND stop_reason=''
+                              WHERE size='small' AND for_job IS NOT NULL AND (stop_reason='' OR state!='stopping')
                                 AND state IN ('starting','idle','stopping')"""):
             try:
                 repo, workflow, job, arch = json.loads(r["for_job"])
