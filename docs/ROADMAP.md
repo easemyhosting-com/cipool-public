@@ -298,7 +298,7 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    40 minutes. Before using history to influence placement, verify enough samples for the same job and worker
    configuration. Any time-based preference applies only among workers that meet the job's existing labels,
    access restrictions and capacity requirements.
-5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. Builds and fake-JIT smoke tests passed locally on amd64 and arm64. Publish after the pin lands, repin the deployment, rerun readiness and [approve the new image](REFERENCE.md#changing-runner-while-live). The pool keeps running on the approved one until then, provided this controller version has already started once in live mode with it.
+5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. The image built from that source was approved on 2026-12-24 and runs real jobs. For each later release: publish after the pin lands, repin the deployment, rerun readiness and [approve the new image](REFERENCE.md#changing-runner-while-live). The pool keeps running on the approved one until then.
 6. **Phase 1 real-service checks.** The [offline rehearsals](#offline-rehearsals-2026-12-18) cover the local fixture, delayed-write recovery after restart and active drain. Verify the remote fixture and rehearse recovery and Kubernetes drain under owner supervision.
 7. **More Docker workers.** The first amd64 worker joined on 2026-12-23 and ran out of memory with two slots
    ([evidence](#first-amd64-worker-2026-12-23)). It now runs one. Next: complete a build and a browser job on it.

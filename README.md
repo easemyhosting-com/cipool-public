@@ -126,10 +126,10 @@ Use the same port number on both sides of the tunnel. The dashboard rejects a di
 4. Select **Allow usage read** and enter the code at `https://github.com/login/device` as that account.
 
 **6. Add one worker.** Open **Workers → Add worker**. Under **Prepare the worker**, choose Linux and set **Key usable
-from** to the controller's address, then select **Update script**. Copy the script, save it on the worker as `cipool-worker.sh`, and run it with
-`sudo sh cipool-worker.sh`. That adds `cipool` to the
-`docker` group, which is root-equivalent, so use it only on a host dedicated to CI; on a host that runs other
-services, run `sudo CIPOOL_ROOTLESS=1 sh cipool-worker.sh` instead ([Linux worker](docs/guides/linux-worker.md)). It prints the
+from** to the controller's address, then select **Update script**. Copy the script, save it on the worker as
+`cipool-worker.sh`, and run it with `sudo sh cipool-worker.sh`. That adds `cipool` to the `docker` group, which is
+root-equivalent, so use it only on a host dedicated to CI; on a host that runs other services, run
+`sudo CIPOOL_ROOTLESS=1 sh cipool-worker.sh` instead ([Linux worker](docs/guides/linux-worker.md)). It prints the
 worker's host key fingerprints. Compare one with a scan from the controller, then pin it:
 
 ```sh
@@ -191,17 +191,20 @@ export CIPOOL_SSH_IDENTITY=~/.ssh/cipool_controller
 cipool serve     # dashboard at http://127.0.0.1:8787; Ctrl+C stops it
 ```
 
-In a second shell, check it:
+In a second shell, check it. Commands that reach a worker need the key setting here too:
 
 ```sh
 . ~/cipool-venv/bin/activate
+export CIPOOL_SSH_IDENTITY=~/.ssh/cipool_controller
 cipool status    # first line: "mode: dry run"
 ```
 
 Continue from step 4 of the [five-minute dry run](#five-minute-dry-run). Run its `docker exec cipool cipool ...`
 commands as plain `cipool ...`. In step 6, run `ssh-keyscan` as the user that runs `cipool serve`, and append the
-checked scan to that user's `~/.ssh/known_hosts`. To run it as a service, see the
-[Reference](docs/REFERENCE.md#run-it-as-a-host-service).
+checked scan to that user's `~/.ssh/known_hosts`.
+
+To run it as a service, follow the [Reference](docs/REFERENCE.md#run-it-as-a-host-service) before you connect GitHub or
+add workers: the service starts with its own empty state.
 
 Building a wheel before the dashboard export exists produces a CLI/API-only package. Its root page returns 503 with build instructions. Build the export first when preparing a distributable wheel.
 
