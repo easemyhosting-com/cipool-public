@@ -77,6 +77,12 @@ class StopWaitingSmallRunner(Setup):
         self.assertEqual(plan[0]["action"], "wait")
         self.assertIsNone(self.db.one("SELECT 1 FROM runners WHERE size='small'"))
 
+    def test_approving_another_architecture_stops_the_waiting_small_runner(self):
+        name = self.start_small()
+        self.db.x("UPDATE job_sizes SET arch='arm64'")
+        self.e._withdraw_small_runners()
+        self.assertEqual(self.row(name)["state"], "stopping")
+
     def test_a_second_job_with_the_same_label_stops_the_waiting_small_runner(self):
         name = self.start_small()
         self.queue(2, [own(1)], run_id=1, name="other")  # never approved small, but GitHub could give it this runner

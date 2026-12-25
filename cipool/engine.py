@@ -1109,12 +1109,13 @@ class Engine:
         return "small", row["arch"]
 
     def _still_small(self, size, for_job, exact):
-        """Whether a runner of this size may still serve [repository, workflow, job] with the label `exact`: a small one
-        only while sizes are on, that job is approved small, and no other job of the run turned up with its label."""
+        """Whether a runner of this size may still serve [repository, workflow, job, architecture] with the label `exact`:
+        a small one only while sizes are on, that job is approved small on that architecture, and no other job of the run turned up with its label."""
         if size == "standard" or not for_job:
             return True
         return (self.sizes["enabled"] and self.db.one(
-            "SELECT 1 FROM job_sizes WHERE repo=? AND workflow=? AND job=? AND size='small'", tuple(for_job)) is not None
+            "SELECT 1 FROM job_sizes WHERE repo=? AND workflow=? AND job=? AND arch IS ? AND size='small'",
+            tuple(for_job)) is not None
             and self.db.one("SELECT COUNT(*) c FROM jobs WHERE repo=? AND labels=?",
                             (for_job[0], json.dumps([exact])))["c"] < 2)
 
@@ -1402,7 +1403,7 @@ class Engine:
                     if apply and (can_apply is None or can_apply()):
                         try:
                             if self._spawn(m, j["owner"], repo, can_apply, j["github_id"], j["exact"], size,
-                                           for_job=[repo, j.get("workflow") or "", j.get("job_name") or ""]):
+                                           for_job=[repo, j.get("workflow") or "", j.get("job_name") or "", arch]):
                                 self.db.resolve_alert("spawn-failed", m["name"])
                                 self.db.resolve_alert("spawn-failed", repo)  # raised below for a GitHub error
                             else:
@@ -2388,7 +2389,9 @@ class Engine:
 
     def _job_runs(self, repo, workflow, job, since):
         rows = [r for r in sizing.figures(self.db, since, self.now(), killed=True)
-                if (r["repo"], r["workflow"], r["job"]) == (repo, workflow, job)]
+                if (r["repo"], r["workflow"], r["job"]) == (repo, workflow, job)
+                # Its runner may still be about to report: GitHub ends the job first. Judge the run once the runner is gone.
+                and (r["measured"] or r["runner_state"] == "gone")]
         return sorted(rows, key=lambda r: r["completed_at"] or 0, reverse=True)
 
     def _suggest_size(self, repo, workflow, job, arch):
@@ -2441,11 +2444,11 @@ class Engine:
                               WHERE size='small' AND for_job IS NOT NULL AND stop_reason=''
                                 AND state IN ('starting','idle','stopping')"""):
             try:
-                repo, workflow, job = json.loads(r["for_job"])
+                repo, workflow, job, arch = json.loads(r["for_job"])
                 [exact] = json.loads(r["labels"])
             except (TypeError, ValueError):
                 continue
-            if not self._still_small("small", (repo, workflow, job), exact):
+            if not self._still_small("small", (repo, workflow, job, arch), exact):
                 self.db.x("""UPDATE runners SET state='stopping', stop_reason='its job runs standard now'
                              WHERE name=? AND state IN ('starting','idle','stopping')""", (r["name"],))
 
@@ -2493,11 +2496,11 @@ class Engine:
                     if r.get("runner_size") == "small"]
             reason = sizes.downgrade_reason(runs, self.sizes["small_memory_mib"])
             if reason:
-                self.db.x("""UPDATE job_sizes SET size='standard', reverted_at=?, reason=?
-                             WHERE repo=? AND workflow=? AND job=? AND size='small'""",
-                          (self.now(), reason, row["repo"], row["workflow"], row["job"]))
                 self.db.raise_alert("size-reverted", f"{row['repo']} {row['workflow']} / {row['job']}",
-                                    f"Runs standard again: {reason}. Approve small again after new runs.", self.notify)
+                                    f"Runs standard again: {reason}. Approve small again after new runs.", self.notify,
+                                    writes=[("""UPDATE job_sizes SET size='standard', reverted_at=?, reason=?
+                                                 WHERE repo=? AND workflow=? AND job=? AND size='small'""",
+                                             (self.now(), reason, row["repo"], row["workflow"], row["job"]))])
         self._withdraw_small_runners()
 
     def comparison(self, owner=None, days=None, *, through=None):

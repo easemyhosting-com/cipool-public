@@ -169,6 +169,19 @@ class Engine(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "out of memory"):
             self.e.set_job_size("alice/app", "CI", "test", "small")
 
+    def test_a_failed_small_run_is_judged_only_once_its_runner_is_gone(self):
+        self.history(10)
+        self.e.set_job_size("alice/app", "CI", "test", "small")
+        self.e.now = lambda: NOW + 10
+        self.history(1, start=20, peak_mib=None, conclusion="failure", size="small")
+        self.db.x("UPDATE jobs SET completed_at=? WHERE id=1020", (NOW + 5,))
+        self.db.x("UPDATE runners SET state='busy' WHERE name='cipool-m1-test-20'")
+        self.e._review_sizes()
+        self.assertEqual(self.db.one("SELECT size FROM job_sizes")["size"], "small", "its figures may still arrive")
+        self.db.x("UPDATE runners SET state='gone' WHERE name='cipool-m1-test-20'")
+        self.e._review_sizes()
+        self.assertEqual(self.db.one("SELECT size FROM job_sizes")["size"], "standard")
+
     def test_a_kill_in_a_cancelled_run_reported_since_the_last_tick_counts(self):
         self.history(10)
         self.e.set_job_size("alice/app", "CI", "test", "small")
