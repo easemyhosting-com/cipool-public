@@ -11,7 +11,7 @@ Sources, by the least access each needs:
 
 A figure that could not be read is absent, never zero.
 """
-import json, math, os, re, urllib.parse, urllib.request
+import json, math, os, re, time, urllib.parse, urllib.request
 
 POD_SOURCES = ("", "metrics-server", "prometheus")
 NODE_SOURCES = ("", "metrics-server", "prometheus")
@@ -24,6 +24,7 @@ MEMORY_UNITS = {"": 1, "Ki": 1024, "Mi": 1024 ** 2, "Gi": 1024 ** 3, "Ti": 1024 
 CPU_UNITS = {"n": 1e-9, "u": 1e-6, "m": 1e-3, "": 1}
 MIB = 1024 * 1024
 PROMETHEUS_TIMEOUT_S = 5
+READ_S = 15  # for everything one probe reads here: a slow source must not hold up the pool's probes
 MAX_RESPONSE = 4 * 1024 * 1024
 NODE_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
 
@@ -109,12 +110,26 @@ def node_figures(metrics, node):
             "memory_used_mib": memory_mib(usage.get("memory")), "memory_total_mib": memory_mib(capacity.get("memory"))}
 
 
+class Budget:
+    """The time one probe may spend on live figures, shared by all its calls."""
+
+    def __init__(self, seconds=READ_S, clock=time.monotonic):
+        self.clock, self.end = clock, clock() + seconds
+
+    def left(self, most):
+        """Seconds the next call may take, at most `most`. Raises TimeoutError once the time is used up."""
+        seconds = self.end - self.clock()
+        if seconds <= 0:
+            raise TimeoutError("no time left for live figures")
+        return min(most, seconds)
+
+
 class Prometheus:
     """A read-only client for the instant query API (GET /api/v1/query). Also works through Grafana's data source
     proxy URL. The bearer token, when used, is read from the named environment variable, never from the config."""
 
-    def __init__(self, url, token_env="", opener=None):
-        self.url, self.token_env = url, token_env
+    def __init__(self, url, token_env="", opener=None, budget=None):
+        self.url, self.token_env, self.budget = url, token_env, budget or Budget()
         self.opener = opener or urllib.request.urlopen
 
     def query(self, promql):
@@ -124,7 +139,7 @@ class Prometheus:
         if token:
             request.add_header("Authorization", f"Bearer {token}")
         try:
-            with self.opener(request, timeout=PROMETHEUS_TIMEOUT_S) as response:
+            with self.opener(request, timeout=self.budget.left(PROMETHEUS_TIMEOUT_S)) as response:
                 body = json.loads(response.read(MAX_RESPONSE + 1)[:MAX_RESPONSE])
         except (OSError, ValueError) as error:
             raise RuntimeError("Prometheus query failed") from error
