@@ -52,7 +52,8 @@ A fresh database starts in dry run. Set `CIPOOL_SSH_IDENTITY` to the controller'
 prepare workers: the bootstrap script embeds its public half. For remote access, run
 `ssh -N -L 8787:127.0.0.1:8787 ci-host` on your workstation and open `http://127.0.0.1:8787`.
 
-Run it as a service: `deploy/cipool.service` (systemd), plus `deploy/cipool-maintain.timer` for weekly upkeep.
+Run it as a service: `deploy/cipool.service` (systemd), plus `deploy/cipool-maintain.service` and its timer for
+weekly upkeep.
 The service keeps its own state in `/var/lib/cipool`. It does not take over the GitHub App, workers or settings of a
 `cipool serve` you ran as yourself. Stop that one first, since both use port 8787, and set up the service in its own
 dashboard.
@@ -88,11 +89,16 @@ Wait until its log shows the dashboard address, so that the first start has fini
 ```sh
 sudo journalctl -u cipool -n 5    # "cipool dry-run · dashboard http://127.0.0.1:8787"
 sudo -u cipool env CIPOOL_HOME=/var/lib/cipool CIPOOL_APP_DIR=/var/lib/cipool/app \
-  CIPOOL_SSH_IDENTITY=/var/lib/cipool/.ssh/cipool_controller cipool status    # "mode: dry run"
+  CIPOOL_SSH_IDENTITY=/var/lib/cipool/.ssh/cipool_controller cipool status    # starts with "mode: dry run"
 ```
 
-Use the same settings for other `cipool` commands. Pin worker host keys as the `cipool` user, in
-`/var/lib/cipool/.ssh/known_hosts`.
+Use the same settings for other `cipool` commands. Scan and pin worker host keys as the `cipool` user too:
+
+```sh
+sudo -u cipool -H sh -c 'ssh-keyscan -t ed25519 WORKER > ~/worker.scan && ssh-keygen -lf ~/worker.scan'
+# only if that fingerprint matches the one the bootstrap script printed:
+sudo -u cipool -H sh -c 'cat ~/worker.scan >> ~/.ssh/known_hosts'
+```
 
 To run it in Docker with a Tailscale sidecar, see [Docker Compose deployment](DOCKER.md). CIPool looks for
 the CLI on `PATH`, in standard and Homebrew locations, and in the macOS app. The lookup also recognizes
