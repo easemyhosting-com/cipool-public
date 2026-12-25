@@ -127,6 +127,10 @@ class Engine(unittest.TestCase):
         self.assertEqual((row["size"], row["arch"]), ("small", "x64"))
         self.assertIn("fits 1024 MiB", json.loads(row["evidence"])["reason"])
         self.assertEqual(self.group()["approved"], "small")
+        # The same job on another architecture is not approved: small runs on the approved one only.
+        self.db.x("UPDATE job_sizes SET arch='arm64'")
+        self.assertEqual((self.group()["approved"], self.group()["approved_arch"]), ("standard", "arm64"))
+        self.db.x("UPDATE job_sizes SET arch='x64'")
         self.e.set_job_size("alice/app", "CI", "test", "standard")
         self.assertEqual(self.group()["approved"], "standard")
         with self.assertRaises(ValueError):
