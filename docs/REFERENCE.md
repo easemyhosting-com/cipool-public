@@ -89,7 +89,7 @@ Wait until its log shows the dashboard address, so that the first start has fini
 ```sh
 sudo journalctl -u cipool -n 5    # "cipool dry-run · dashboard http://127.0.0.1:8787"
 sudo -u cipool env CIPOOL_HOME=/var/lib/cipool CIPOOL_APP_DIR=/var/lib/cipool/app \
-  CIPOOL_SSH_IDENTITY=/var/lib/cipool/.ssh/cipool_controller cipool status    # starts with "mode: dry run"
+  CIPOOL_TOKEN_DIR=/etc/cipool/tokens CIPOOL_SSH_IDENTITY=/var/lib/cipool/.ssh/cipool_controller cipool status    # starts with "mode: dry run"
 ```
 
 Use the same settings for other `cipool` commands. Scan and pin worker host keys as the `cipool` user too:
