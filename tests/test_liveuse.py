@@ -1,7 +1,7 @@
 """SIMULATED: live use of Kubernetes runner pods and nodes. The kubectl and Prometheus answers are recorded from a
 throwaway k3d cluster (K3s v1.36, metrics-server, node-exporter 1.8, Prometheus 2.53) with synthetic names; no call
 here reaches a cluster."""
-import io, json, unittest
+import http.server, io, json, threading, unittest
 from unittest import mock
 
 from cipool import kubernetes as k8s, liveuse
@@ -151,6 +151,40 @@ class PrometheusSource(unittest.TestCase):
                    "cpu_usage": vector(({"pod": POD}, 0.4998))}
         p = liveuse.Prometheus("https://prometheus.example.test", opener=prometheus_opener(answers, []))
         self.assertEqual(p.pods("cipool-runners", {POD}), {POD: {"memory_mib": 63, "cpu": 0.5}})
+
+    def test_a_redirect_fails_and_the_token_stays_with_the_configured_server(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.server.server_port, self.headers.get("Authorization")))
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{other.server_port}/api/v1/query?query=up")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+        servers = [http.server.HTTPServer(("127.0.0.1", 0), Handler) for _ in range(2)]
+        first, other = servers
+        for server in servers:
+            threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+        with mock.patch.dict("os.environ", {"PROM_TOKEN": "synthetic"}), self.assertRaises(RuntimeError):
+            liveuse.Prometheus(f"http://127.0.0.1:{first.server_port}", "PROM_TOKEN").query("up")
+        self.assertEqual(seen, [(first.server_port, "Bearer synthetic")])
+
+    def test_a_body_that_trickles_in_stops_at_the_budget(self):
+        clock = [0.0]
+
+        class Trickle(FakeResponse):
+            def read1(self, _size=-1):
+                clock[0] += 4  # each read is within the socket timeout
+                return b" "
+        budget = liveuse.Budget(15, lambda: clock[0])
+        with self.assertRaises(RuntimeError):
+            liveuse.Prometheus("https://x.test", opener=lambda request, timeout: Trickle(b""), budget=budget).query("up")
+        self.assertLessEqual(clock[0], 16)
 
     def test_failures_raise(self):
         def broken(request, timeout):
