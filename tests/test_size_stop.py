@@ -175,7 +175,8 @@ class StopWaitingSmallRunner(Setup):
     def withdrawn_while_starting(self, listed):
         """A small runner withdrawn before any poll saw it online, whose launch client runs as long as its container."""
         name = self.start_small()
-        self.db.x("UPDATE runners SET state='starting', seen_at=NULL WHERE name=?", (name,))
+        self.db.x("UPDATE runners SET state='starting', seen_at=NULL, spawned_at=?, launch_until=? WHERE name=?",
+                  (NOW - 300, NOW - 60, name))
         self.e.set_job_size("alice/app", "CI", "test", "standard")
         self.g.runners_["alice/app"] = [{"id": 101, "name": name, "busy": False}] if listed else []
         running = [True]
@@ -196,7 +197,11 @@ class StopWaitingSmallRunner(Setup):
                 self.assertEqual(self.row(name)["state"], "stopping", "the slot stays reserved while the client runs")
                 self.assertFalse(self.e._small_runner_stopping(self.job()), "its job no longer waits")
                 self.assertEqual((self.e.dispatch()[0]["action"], self.e.dispatch()[0]["size"]), ("spawn", "standard"))
+                # The client ends without a word: a container it asked for may still appear, so the slot is not free yet.
                 running[0] = False
+                self.db.x("UPDATE runners SET spawned_at=? WHERE name=?", (NOW - 300, name))
+                self.e.reap(apply=True)
+                self.assertEqual(self.row(name)["state"], "stopping")
                 later = NOW + 3600
                 self.e.now = lambda: later
                 self.e.reap(apply=True)
