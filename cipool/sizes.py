@@ -89,7 +89,7 @@ def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
     runs: that job's finished pool runs, newest first, as cipool.sizing.figures() returns them, already limited to
     window_runs and max_age_days. Conservative: anything unclear keeps standard.
     """
-    counted, highest, cores = 0, 0, 0.0
+    counted, highest, cores, cpu_counted = 0, 0, 0.0, 0
     for run in runs:
         if run.get("oom_kills"):
             return {"size": "standard", "reason": "a run ran out of memory", "counted": counted, "highest_mib": None}
@@ -105,6 +105,7 @@ def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
         highest = max(highest, peak)
         if run.get("cpu_usec") is not None and run.get("duration_s"):
             cores = max(cores, run["cpu_usec"] / 1e6 / run["duration_s"])
+            cpu_counted += run["conclusion"] == "success"
         if run["conclusion"] == "success":
             counted += 1
     highest_mib = highest // MIB
@@ -115,6 +116,9 @@ def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
     if highest * margin > small_limit_mib * MIB:
         reason = (f"highest peak {highest_mib} MiB plus {opts['margin_percent']}% does not fit "
                   f"{small_limit_mib} MiB")
+        return {"size": "standard", "reason": reason, "counted": counted, "highest_mib": highest_mib}
+    if small_cpus < standard_cpus and cpu_counted < opts["min_runs"]:
+        reason = f"small has fewer CPUs, and only {cpu_counted} of {opts['min_runs']} runs measured CPU use"
         return {"size": "standard", "reason": reason, "counted": counted, "highest_mib": highest_mib}
     if small_cpus < standard_cpus and cores * margin > small_cpus:
         reason = f"it used {cores:.2f} cores on average, too many for {small_cpus:g}"
@@ -134,6 +138,8 @@ def downgrade_reason(runs, small_limit_mib):
         if run.get("oom_kills") is None and run["conclusion"] != "success":
             return "a failed run in a small runner did not report kills: possibly killed"
         peak = run.get("memory_peak")
-        if peak is not None and peak >= NEAR_LIMIT * small_limit_mib * MIB:
+        # A Kubernetes worker's own limits win over the small ones, so the limit the run had counts too.
+        limit = min(small_limit_mib * MIB, run.get("memory_limit") or small_limit_mib * MIB)
+        if peak is not None and peak >= NEAR_LIMIT * limit:
             return "it reached the small memory limit"
     return None

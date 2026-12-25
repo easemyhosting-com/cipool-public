@@ -73,6 +73,16 @@ class Suggest(unittest.TestCase):
         self.assertEqual(sizes.suggest([partial] + [run() for _ in range(20)], opts, 1024, 1.0, 2.0)["size"], "standard")
         self.assertIn("possibly killed", sizes.downgrade_reason([partial], 1024))
 
+    def test_fewer_cpus_need_measured_cpu_use(self):
+        runs = [run(cpu_usec=None)] * 10
+        self.assertEqual(self.suggest(runs)["size"], "small")  # small has as many CPUs
+        blind = self.suggest(runs, small_cpus=1.0, standard_cpus=2.0)
+        self.assertEqual((blind["size"], "0 of 10 runs measured CPU" in blind["reason"]), ("standard", True))
+
+    def test_the_limit_a_run_had_counts_for_moving_back(self):
+        self.assertIsNone(sizes.downgrade_reason([run(500)], 1024))
+        self.assertIn("memory limit", sizes.downgrade_reason([run(500, memory_limit=512 * MIB)], 1024))
+
     def test_downgrade_reasons(self):
         self.assertIsNone(sizes.downgrade_reason([run(500)], 1024))
         self.assertIn("out of memory", sizes.downgrade_reason([run(500, oom_kills=1)], 1024))

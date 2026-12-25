@@ -130,6 +130,10 @@ describe("Recommendations page", () => {
     await userEvent.click(within(build).getByRole("button", { name: "Use small" }));
     await screen.findByRole("status");
     expect(posts.map((p) => p.body)).toEqual([{ repo: "alice/api", workflow: "CI", job: "Build", size: "small" }]);
+    // The stub answers with something the page cannot read: that is no proof that nothing changed.
+    routes["/api/v1/job-size"] = { body: "?" };
+    await userEvent.click(within(build).getByRole("button", { name: "Use small" }));
+    expect(await screen.findByText(/Could not confirm the change/)).toBeInTheDocument();
   });
 
   it("says when no pool job reported figures", async () => {

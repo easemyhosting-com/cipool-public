@@ -47,6 +47,22 @@ class StopWaitingSmallRunner(Setup):
         plan = self.e.dispatch(apply=True)
         self.assertEqual((plan[0]["action"], plan[0]["size"]), ("spawn", "standard"))
 
+    def test_a_runner_withdrawn_while_github_answers_is_never_started(self):
+        self.queue(1, [own(1)])
+        self.e.collect()
+        answer = self.e.gh.jit_config_with_labels
+
+        def slow(*args, **kwargs):
+            result = answer(*args, **kwargs)
+            self.e.set_job_size("alice/app", "CI", "test", "standard")
+            return result
+        self.e.gh.jit_config_with_labels = slow
+        before = len(self.sh.cmds)
+        self.e.dispatch(apply=True)
+        self.assertFalse([c for c in self.sh.cmds[before:] if "docker run" in " ".join(c)])
+        row = self.db.one("SELECT state, never_launched FROM runners WHERE size='small'")
+        self.assertEqual((row["state"], row["never_launched"]), ("stopping", 1))
+
     def test_withdrawing_the_approval_also_stops_it(self):
         name = self.start_small()
         self.e.set_job_size("alice/app", "CI", "test", "standard")
@@ -64,7 +80,7 @@ class StopWaitingSmallRunner(Setup):
         self.e._withdraw_small_runners()
         self.g.runners_["alice/app"] = [{"id": 101, "name": name, "busy": True}]
         self.e.reap(apply=True)
-        self.assertEqual(self.row(name)["state"], "busy")
+        self.assertEqual(dict(self.row(name)), {"state": "busy", "stop_reason": ""})
         self.assertEqual(self.g.deleted, [])
         # A busy runner is never marked again.
         self.e._withdraw_small_runners()
