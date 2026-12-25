@@ -152,6 +152,14 @@ class Placement(unittest.TestCase):
         plan, worker = self.sampled_tick("", 7168 - 2000, fail=True)
         self.assertEqual((plan["action"], worker["ram_runners_mib"], worker["ram_available_mib"]), ("wait", 0, 5168))
 
+    def test_a_starting_runner_that_dips_during_the_sample_does_not_make_room(self):
+        # 16 GiB, 4 GiB of other use, one starting runner. It used 4 GiB in both readings but none during the sample.
+        worker = {"cpu_cores": 8, "cpu_load": 0, "ram_total_mib": 16384, "ram_available_mib": 12288,
+                  "ram_runners_mib": 4096, "active": 1, "pending": 1}
+        budget = (1.0, 8192, 0, 0)
+        self.assertEqual(capacity.headroom(worker, budget)[1], 4096)
+        self.assertFalse(capacity.fit(worker, budget)["fits"])
+
     def test_container_caps_match_admission(self):
         queue_job(self.g, "alice/build", 1)
         self.e.collect()

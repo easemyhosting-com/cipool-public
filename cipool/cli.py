@@ -566,10 +566,11 @@ def cmd_sizing(e, a):
                                                                     "checkout_s", "cache_s"))]
     if steps:
         print("\nStart-up time (median/95th percentile/highest seconds, runs that reported it)")
-        _table([{"repo": j["repo"], "job": j["job"], "runner start": stat("start_s", j),
+        _table([{"repo": j["repo"], "workflow": j["workflow"], "job": j["job"], "arch": j["arch"],
+                 "workspace": j["workspace"], "runner start": stat("start_s", j),
                  "set up job": stat("setup_s", j), "containers": stat("containers_s", j),
                  "checkout": stat("checkout_s", j), "cache": stat("cache_s", j)} for j in steps],
-               ["repo", "job", "runner start", "set up job", "containers", "checkout", "cache"])
+               ["repo", "workflow", "job", "arch", "workspace", "runner start", "set up job", "containers", "checkout", "cache"])
 
 
 def cmd_recommend(e, a):

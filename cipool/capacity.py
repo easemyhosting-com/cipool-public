@@ -220,9 +220,14 @@ def headroom(machine, budget):
     # back before setting their full limits aside. A runner that was not measured adds nothing back: its use then
     # counts twice, which can delay a job but never overcommits the host.
     runners_use = machine.get("ram_runners_mib") or 0
+    # Starting runners also have to fit in what is available right now: the readings are moments apart, so a runner that
+    # drops its memory and takes it again in between could otherwise be counted as free twice.
     ram_free = (
-        min(machine["ram_available_mib"] + runners_use, machine["ram_total_mib"])
-        - active * ram
+        min(
+            machine["ram_available_mib"] + runners_use - active * ram,
+            machine["ram_total_mib"] - active * ram,
+            machine["ram_available_mib"] - pending * ram,
+        )
         - reserve_ram
     )
     return cpu_free, ram_free
