@@ -29,12 +29,14 @@ counts in "runs" but not in "reported", and leaves each figure it lacks out of t
 run reported reads "not measured". A run with no usage line takes its worker's architecture and the workspace type of
 that worker's latest measured run.
 
-**Advice only.** A job writes to the same stream as its runner and can forge its own line, so the figures never admit
-a job to a worker or change a limit.
+**Advice only.** A job writes to the same stream as its runner and can forge its own line, so the figures never
+admit a job to a worker or change a configured limit. With [sizes](#sizes-and-worker-rules) on, they only help choose
+which of the two configured sizes a job gets: small needs your approval, and a bad sign moves the job back to standard.
 
 ## Sizes and worker rules
 
-Off by default. With it off, every runner is standard and every worker takes any job up to its slots, as before.
+Off by default. With it off, every runner is standard and every worker takes any job up to its slots, as before; saved
+worker rules and approvals are kept but not used.
 
 ```toml
 [sizes]

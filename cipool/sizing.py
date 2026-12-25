@@ -129,14 +129,16 @@ JOIN repos rp ON rp.full_name = j.repo AND rp.private = 1
 LEFT JOIN machines mc ON mc.name = r.machine
 LEFT JOIN runner_measurements m ON m.runner = j.runner_name AND m.repo = j.repo
 WHERE j.status = 'completed' AND j.started_at IS NOT NULL AND j.completed_at IS NOT NULL
-  AND j.completed_at >= ? AND j.completed_at <= ? AND COALESCE(j.conclusion, '') NOT IN ('cancelled', 'skipped')
+  AND j.completed_at >= ? AND j.completed_at <= ?
+  AND (COALESCE(j.conclusion, '') NOT IN ('cancelled', 'skipped') OR (? AND m.oom_kills > 0))
 """
 
 
-def figures(db, start, end, owner=None):
+def figures(db, start, end, owner=None, killed=False):
     """Finished pool jobs in [start, end] with their figures. A run without a usage line takes its worker's architecture
-    and the workspace type that worker's latest measured run used ("unknown" without one)."""
-    args = [start, end]
+    and the workspace type that worker's latest measured run used ("unknown" without one). A cancelled run is left out, as its times say nothing; `killed` adds one that ran out of
+    memory, which the choice of a size must know."""
+    args = [start, end, killed]
     query = QUERY
     if owner is not None:
         query += " AND rp.owner = ?"
