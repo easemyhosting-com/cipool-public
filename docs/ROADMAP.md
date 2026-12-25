@@ -333,7 +333,8 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 
 ### Job sizing from measured use
 
-Researched 2026-12-23. Step 1 is deployed and records real jobs since 2026-12-24; steps 2 to 4 are not built. Today every Docker runner reserves the same CPU and memory. With placement
+Researched 2026-12-23. Step 1 is deployed and records real jobs since 2026-12-24; step 2 was built on 2026-12-25;
+steps 3 and 4 are not built. Today every Docker runner reserves the same CPU and memory. With placement
 on and a 3 GiB runner size, a worker with 1.5 GiB to spare takes no job, even one that needs 300 MiB. Kubernetes workers
 use slots and fixed pod requests instead.
 
