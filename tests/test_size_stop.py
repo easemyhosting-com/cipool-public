@@ -1,5 +1,6 @@
 """SIMULATED: a small runner waiting for a job whose small approval ended is stopped before that job is placed again."""
 import unittest
+from unittest import mock
 
 from cipool import capacity, sizes
 from cipool.engine import Engine
@@ -167,6 +168,39 @@ class StopWaitingSmallRunner(Setup):
         self.assertNotIn("being removed", plan["reason"])
         self.db.x("UPDATE machines SET online=1")
         self.assertEqual((self.e.dispatch()[0]["action"], self.e.dispatch()[0]["size"]), ("spawn", "standard"))
+        # Nor does it use up the repository's own cap: it can take none of its jobs.
+        self.db.x("UPDATE repos SET max_slots=1")
+        self.assertEqual(self.e.dispatch()[0]["action"], "spawn")
+
+    def withdrawn_while_starting(self, listed):
+        """A small runner withdrawn before any poll saw it online, whose launch client runs as long as its container."""
+        name = self.start_small()
+        self.db.x("UPDATE runners SET state='starting', seen_at=NULL WHERE name=?", (name,))
+        self.e.set_job_size("alice/app", "CI", "test", "standard")
+        self.g.runners_["alice/app"] = [{"id": 101, "name": name, "busy": False}] if listed else []
+        running = [True]
+        pending = mock.patch("cipool.engine.launch_pending", lambda _: running[0])
+        pending.start()
+        self.addCleanup(pending.stop)
+        self.e.reap(apply=True)
+        return name, running
+
+    def test_a_runner_withdrawn_before_it_was_seen_is_removed_while_its_client_runs(self):
+        for listed in (True, False):  # online but not polled yet, or never registered at all
+            with self.subTest(listed=listed):
+                self.setUp()
+                before = len(self.sh.cmds)
+                name, running = self.withdrawn_while_starting(listed)
+                self.assertTrue(any(path.endswith("/actions/runners/101") for path in self.g.deleted) or not listed)
+                self.assertTrue([c for c in self.sh.cmds[before:] if "docker rm" in " ".join(c)], "container stopped")
+                self.assertEqual(self.row(name)["state"], "stopping", "the slot stays reserved while the client runs")
+                self.assertFalse(self.e._small_runner_stopping(self.job()), "its job no longer waits")
+                self.assertEqual((self.e.dispatch()[0]["action"], self.e.dispatch()[0]["size"]), ("spawn", "standard"))
+                running[0] = False
+                later = NOW + 3600
+                self.e.now = lambda: later
+                self.e.reap(apply=True)
+                self.assertEqual(self.row(name)["state"], "gone")
 
     def test_a_worker_whose_ssh_fails_does_not_hold_the_job(self):
         # Tailscale still shows it online, so its cleanup is tried and fails on the worker's side.

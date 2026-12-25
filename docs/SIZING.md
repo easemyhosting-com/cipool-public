@@ -86,11 +86,12 @@ Small then needs new runs and a new approval.
 A small runner may already be waiting for that job's queued run when it moves back, or when you choose **Use
 standard**. Before cleanup, CIPool marks each such runner that has not taken a job for removal, and the normal cleanup
 removes it: it asks GitHub first, keeps a runner that took its job meanwhile (that run then finishes small), and
-retries while GitHub or the worker does not answer, with a `cleanup-failed` alert. Until removal is confirmed the job
-waits ("the small runner started for it is being removed") instead of getting a standard runner with the same label,
+retries while GitHub or the worker does not answer, with a `cleanup-failed` alert. Until the registration is
+gone the job waits ("the small runner started for it is being removed") instead of getting a standard runner with the same label,
 and the Workers page shows the runner as being removed. The mark lives in the database, so a restart continues it.
-If its worker is offline or its cleanup fails, CIPool removes the runner's registration at GitHub instead. The runner can then take no job,
-so the job starts standard elsewhere, and the slot stays reserved until the worker is back and the container is gone.
+CIPool removes the runner's registration at GitHub first, also when its worker is offline or does not answer, or when
+the runner is still starting. The runner can then take no job, so the job may start standard at once. The slot stays
+reserved until the container is gone.
 
 A job can forge its own figures (see above). The worst it can do is make itself small and then run out of memory in
 its own container: admission always counts the limits CIPool sets, never a measured figure, and a figure only chooses
