@@ -2028,6 +2028,10 @@ class Engine:
         # final check below still keeps the slot until the launch has ended.
         current = self.db.one("SELECT stop_reason FROM runners WHERE name=?", (r["name"],))
         withdrawn = bool(current and current["stop_reason"])
+        if withdrawn and launch_pending(r["name"]):
+            # The client may still have a create request on its way, and the stop below marks its exit as intentional,
+            # which opens no window. Open one here, so a container that appears late is removed before the slot is free.
+            self._extend_launch_window(r["name"])
         if not force and not withdrawn and r["job_started_at"] is None and not r["seen_at"]:
             if launch_pending(r["name"]) or self._client_elsewhere(r["name"]):
                 return False
