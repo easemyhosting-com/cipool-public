@@ -84,6 +84,12 @@ class StopWaitingSmallRunner(Setup):
         self.e._withdraw_small_runners()
         self.assertEqual(self.row(name)["state"], "stopping")
 
+    def test_a_small_labels_alert_also_stops_the_waiting_small_runner(self):
+        name = self.start_small()
+        self.db.raise_alert("small-labels", "alice/app", "other labels")
+        self.e._withdraw_small_runners()
+        self.assertEqual(self.row(name)["state"], "stopping")
+
     def test_a_second_job_with_the_same_label_stops_the_waiting_small_runner(self):
         name = self.start_small()
         self.queue(2, [own(1)], run_id=1, name="other")  # never approved small, but GitHub could give it this runner

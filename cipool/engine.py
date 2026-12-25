@@ -1111,14 +1111,20 @@ class Engine:
 
     def _still_small(self, size, for_job, exact):
         """Whether a runner of this size may still serve [repository, workflow, job, architecture] with the label `exact`:
-        a small one only while sizes are on, that job is approved small on that architecture, and no other job of the run turned up with its label."""
+        a small one only while sizes are on, that job is approved small on that architecture, no small-labels alert is
+        open, and no other job of the run turned up with its label."""
         if size == "standard" or not for_job:
             return True
-        return (self.sizes["enabled"] and self.db.one(
+        return (self.sizes["enabled"] and not self._labels_alert(for_job[0]) and self.db.one(
             "SELECT 1 FROM job_sizes WHERE repo=? AND workflow=? AND job=? AND arch IS ? AND size='small'",
             tuple(for_job)) is not None
             and self.db.one("SELECT COUNT(*) c FROM jobs WHERE repo=? AND labels=?",
                             (for_job[0], json.dumps([exact])))["c"] < 2)
+
+    def _labels_alert(self, repo):
+        """Whether GitHub gave a small runner of this repository other labels than its own, and nobody has resolved it."""
+        return self.db.one("SELECT 1 FROM alerts WHERE kind='small-labels' AND key=? AND resolved_at IS NULL",
+                           (repo,)) is not None
 
     def _accepts(self, worker):
         """The worker's rule for sizes; with sizes off every worker takes any job, as before."""
@@ -1136,8 +1142,7 @@ class Engine:
             return False
         if shared is not None and shared.get((job["repo"], exact), 0) > 1:
             return False
-        if self.db.one("SELECT 1 FROM alerts WHERE kind='small-labels' AND key=? AND resolved_at IS NULL",
-                       (job["repo"],)):
+        if self._labels_alert(job["repo"]):
             return False
         return not self.db.one("""SELECT 1 FROM jobs a JOIN jobs b ON b.repo=a.repo AND b.run_id=a.run_id
                                     AND b.id!=a.id AND b.labels=a.labels
