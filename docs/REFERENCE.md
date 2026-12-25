@@ -53,6 +53,10 @@ prepare workers: the bootstrap script embeds its public half. For remote access,
 `ssh -N -L 8787:127.0.0.1:8787 ci-host` on your workstation and open `http://127.0.0.1:8787`.
 
 Run it as a service: `deploy/cipool.service` (systemd), plus `deploy/cipool-maintain.timer` for weekly upkeep.
+The service keeps its own state in `/var/lib/cipool`. It does not take over the GitHub App, workers or settings of a
+`cipool serve` you ran as yourself. Stop that one first, since both use port 8787, and set up the service in its own
+dashboard.
+
 The unit runs `/usr/local/bin/cipool` as a `cipool` user. The package creates neither, so prepare them first, from
 the checkout with the dashboard built. Its home is `/var/lib/cipool`, so its SSH key and pinned host keys stay with
 its state:
@@ -81,12 +85,12 @@ Wait until its log shows the dashboard address, so that the first start has fini
 
 ```sh
 sudo journalctl -u cipool -n 5    # "cipool dry-run · dashboard http://127.0.0.1:8787"
-sudo -u cipool env CIPOOL_HOME=/var/lib/cipool CIPOOL_APP_DIR=/var/lib/cipool/app cipool status    # "mode: dry run"
+sudo -u cipool env CIPOOL_HOME=/var/lib/cipool CIPOOL_APP_DIR=/var/lib/cipool/app \
+  CIPOOL_SSH_IDENTITY=/var/lib/cipool/.ssh/cipool_controller cipool status    # "mode: dry run"
 ```
 
-The service keeps its own state in `/var/lib/cipool`. It does not take over the GitHub App, workers or settings of a
-`cipool serve` you ran as yourself: stop that one first, since both use port 8787, and set up the service in its own
-dashboard. Pin worker host keys as the `cipool` user, in `/var/lib/cipool/.ssh/known_hosts`.
+Use the same settings for other `cipool` commands. Pin worker host keys as the `cipool` user, in
+`/var/lib/cipool/.ssh/known_hosts`.
 
 To run it in Docker with a Tailscale sidecar, see [Docker Compose deployment](DOCKER.md). CIPool looks for
 the CLI on `PATH`, in standard and Homebrew locations, and in the macOS app. The lookup also recognizes
@@ -98,8 +102,8 @@ Optional settings: `deploy/config.example.toml` (alerts via ntfy, runner image, 
 ## Published controller image
 
 CI publishes a multi-arch controller image to `ghcr.io/OWNER/REPOSITORY`, with build provenance and an SBOM. For this
-repository, `docker pull ghcr.io/easemyhosting-com/cipool-public:main` prints the current digest. The README's five-minute dry run starts it
-on a Linux Docker host, in dry run, with the dashboard on the host's loopback:
+repository, `docker pull ghcr.io/easemyhosting-com/cipool-public:main` prints the current digest. The README's
+five-minute dry run starts it on a Linux Docker host, in dry run, with the dashboard on the host's loopback:
 
 ```sh
 IMAGE=ghcr.io/OWNER/REPOSITORY@sha256:DIGEST
