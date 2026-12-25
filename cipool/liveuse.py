@@ -198,5 +198,5 @@ class Prometheus:
         idle = one(f'sum by (nodename) (rate(node_cpu_seconds_total{{mode="idle"}}[2m]) {join})')
         return {"cpu_used": None if cores is None or idle is None else round(max(0.0, cores - idle), 2),
                 "cpu_total": cores,
-                "memory_used_mib": None if total is None or available is None else int((total - available) // MIB),
+                "memory_used_mib": None if total is None or available is None else int(max(0.0, total - available) // MIB),
                 "memory_total_mib": None if total is None else int(total // MIB)}
