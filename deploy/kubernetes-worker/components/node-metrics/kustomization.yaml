@@ -3,7 +3,14 @@
 # This is a cluster-wide right: get on Node objects and nodes.metrics.k8s.io, for every node. It reveals node names,
 # addresses, labels and capacity, not workloads or secrets. Prefer node = "prometheus" if a read-only Prometheus
 # with node-exporter is available, which needs no Kubernetes right. Applying it needs the right to create
-# ClusterRoles. The ServiceAccount's namespace must match your overlay's.
+# ClusterRoles. The ServiceAccount's namespace must match your overlay's. For a controller in the same cluster
+# (components/in-cluster), change the ClusterRoleBinding's subject to its ServiceAccount as well:
+#   patches:
+#     - target: {kind: ClusterRoleBinding, name: cipool-node-metrics}
+#       patch: |-
+#         - op: replace
+#           path: /subjects/0
+#           value: {kind: ServiceAccount, name: cipool-controller, namespace: cipool}
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 resources:

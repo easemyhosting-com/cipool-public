@@ -166,6 +166,12 @@ rights in the runner namespace, and cluster-wide access reviews (`*`, secrets, p
 rules reviews of `default` and `kube-system` must show nothing more, so a broader credential blocks live mode. A
 pod-only credential cannot list namespaces, so a RoleBinding in some other namespace is not detected; keep the
 launcher's bindings in gitops and review them.
+Two opt-in components add read-only figures for [live use](../SIZING.md#live-use-on-kubernetes), and the review accepts
+exactly these: `components/pod-metrics` (`get`, `list` on `pods.metrics.k8s.io` in the runner namespace) and
+`components/node-metrics` (`get` on nodes and `nodes.metrics.k8s.io` cluster-wide, which reveals node names, addresses,
+labels and capacity). The other source, a Prometheus URL, needs no Kubernetes right. Its optional bearer token is read
+from an environment variable, sent only to the configured URL (https unless it is loopback, redirects refused), and
+never stored, logged or returned. Use a token that can only query.
 Server-side dry runs must refuse a privileged root pod (restricted Pod Security), refuse a restricted-compliant pod
 that mounts a service account token (only the CIPool runner pod policy refuses that), and accept the runner spec.
 The privileged specimen keeps the token unmounted, so each refusal points at one control. Other policy rules (Secret

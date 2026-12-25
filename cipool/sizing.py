@@ -116,7 +116,7 @@ def summarize(rows):
 QUERY = """
 SELECT j.repo, COALESCE(j.workflow,'') AS workflow, COALESCE(j.job_name,'') AS job, j.conclusion, j.completed_at,
        j.completed_at - j.started_at AS duration_s, j.started_at - j.created_at AS queue_s,
-       r.job_started_at - r.spawned_at AS start_s, r.machine, r.working_peak_mib,
+       j.started_at - r.spawned_at AS start_s, r.machine, r.working_peak_mib,
        j.setup_seconds AS setup_s, j.containers_seconds AS containers_s, j.checkout_seconds AS checkout_s,
        j.cache_seconds AS cache_s, mc.arch AS machine_arch,
        m.runner IS NOT NULL AS measured, m.arch, m.workspace, m.memory_limit, m.memory_peak, m.memory_shmem,

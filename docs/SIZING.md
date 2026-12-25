@@ -18,7 +18,7 @@ Each figure is given as median, 95th percentile and highest value, with the numb
 | Peak memory | `memory.peak` in the runner's [usage line](DOCKER.md#measured-use) | Includes page cache the kernel could have reclaimed, so it can overstate need |
 | Working memory | Process memory and in-memory files of the runner's cgroup, sampled at each worker probe | Docker and Podman workers on cgroup v2, and Kubernetes workers whose [live pod figures](#live-use-on-kubernetes) are on. Sampled, so a short peak between two probes is missed |
 | In-memory files | `memory_shmem` in the usage line, read when the job ended | An in-memory workspace, `/tmp` and shared memory |
-| CPU time and average cores | `cpu_usec` in the usage line, divided by the run time | An average: it says nothing about bursts. The runner's own start is counted too, so a job of a few seconds reads high |
+| Average cores | `cpu_usec` in the usage line, divided by the run time (the API also gives the CPU seconds) | An average: it says nothing about bursts. The runner's own start is counted too, so a job of a few seconds reads high |
 | Throttled | `throttled_usec` as a share of the run time | Time the CPU limit held the job back |
 | Out of memory | Runs whose usage line counted an `oom_kill` | A run killed as a whole prints no line, so it shows as not reported |
 | Reached its limit | Runs whose peak reached 95% of the memory limit | Their real need is unknown |
