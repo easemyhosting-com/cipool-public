@@ -549,7 +549,7 @@ def cmd_sizing(e, a):
         figure = job["figures"][name]
         if figure is None:
             return "not measured"
-        return f"{figure['p50']:g}/{figure['p95']:g}/{figure['max']:g}{unit}"
+        return f"{figure['p50']:g}/{figure['p95']:g}/{figure['max']:g}{unit} ({figure['samples']})"
     _table([{"repo": j["repo"], "workflow": j["workflow"], "job": j["job"], "arch": j["arch"],
              "workspace": j["workspace"], "measured": f"{j['measured']} of {j['runs']}",
              "peak MiB": stat("peak_mib", j), "working MiB": stat("working_mib", j),
@@ -560,12 +560,12 @@ def cmd_sizing(e, a):
            ["repo", "workflow", "job", "arch", "workspace", "measured", "peak MiB", "working MiB",
             "in-memory files MiB", "cores", "throttled %", "run s", "queue s", "limit MiB", "at limit", "OOM"])
     print(f"\nFinished pool jobs in the last {r['window']['days']} days. Each figure is median/95th percentile/highest "
-          "over the runs that reported it; 'not measured' means no run did. 'at limit': runs whose peak reached 95% "
+          "(runs that reported it); 'not measured' means no run did. 'at limit': runs whose peak reached 95% "
           "of the memory limit, so their real need is unknown. Advice only: the figures can be forged by the job.")
     steps = [j for j in r["jobs"] if any(j["figures"][k] for k in ("start_s", "setup_s", "containers_s",
                                                                     "checkout_s", "cache_s"))]
     if steps:
-        print("\nStart-up time (median/95th percentile/highest seconds)")
+        print("\nStart-up time (median/95th percentile/highest seconds, runs that reported it)")
         _table([{"repo": j["repo"], "job": j["job"], "runner start": stat("start_s", j),
                  "set up job": stat("setup_s", j), "containers": stat("containers_s", j),
                  "checkout": stat("checkout_s", j), "cache": stat("cache_s", j)} for j in steps],

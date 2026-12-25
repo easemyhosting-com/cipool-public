@@ -58,6 +58,9 @@ WORKER_RESOURCES = {
     ("authentication.k8s.io", "selfsubjectreviews"): {"create"},
     # Optional, read-only: live pod figures from metrics-server ([kubernetes_usage] pods = "metrics-server").
     ("metrics.k8s.io", "pods"): {"get", "list"},
+    # Optional, read-only and cluster-wide: node figures from metrics-server (node = "metrics-server").
+    ("", "nodes"): {"get"},
+    ("metrics.k8s.io", "nodes"): {"get"},
 }
 # How many pod names an identity finding lists. The rest are counted.
 AUDIT_NAMES_SHOWN = 5
@@ -737,7 +740,7 @@ def access_problems(rules, incomplete):
                 if allowed is None or "*" in verbs or "*" in (group, resource) or extra:
                     shown = f"{group}/{resource}" if group else resource
                     problems.append(f"{shown}: {','.join(sorted(verbs))}")
-                elif not named:
+                elif not named and not group:  # pods in metrics.k8s.io are figures, not the pods themselves
                     granted.setdefault(resource, set()).update(verbs)
     # The controller lists pods to reconcile, and kubectl run gets and watches the pod until it runs.
     for resource, verbs in (("pods", {"create", "delete", "get", "list", "watch"}), ("pods/attach", {"create"})):

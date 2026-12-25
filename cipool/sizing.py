@@ -141,8 +141,8 @@ def figures(db, start, end, owner=None):
         args.append(owner)
     rows = db.q(query, tuple(args))
     workspace = {m["machine"]: m["workspace"] for m in db.q(
-        """SELECT machine, workspace FROM runner_measurements m
-           WHERE ended_at = (SELECT MAX(ended_at) FROM runner_measurements WHERE machine = m.machine)""")}
+        # SQLite takes the other columns from the row that holds the maximum.
+        "SELECT machine, workspace, MAX(ended_at) FROM runner_measurements GROUP BY machine")}
     for row in rows:
         row["measured"] = bool(row["measured"])
         if not row["measured"]:

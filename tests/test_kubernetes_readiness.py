@@ -105,6 +105,15 @@ class AccessRules(unittest.TestCase):
     def test_minimal_pod_rules_pass(self):
         self.assertEqual(k8s.access_problems(MINIMAL_RULES, False), [])
 
+    def test_the_optional_metrics_components_are_accepted_and_grant_no_pod_access(self):
+        figures = [{"apiGroups": ["metrics.k8s.io"], "resources": ["pods"], "verbs": ["get", "list"]},
+                   {"apiGroups": ["metrics.k8s.io"], "resources": ["nodes"], "verbs": ["get"]},
+                   {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get"]}]
+        self.assertEqual(k8s.access_problems(MINIMAL_RULES + figures, False), [])
+        self.assertIn("nodes: get,list", k8s.access_problems(
+            [*MINIMAL_RULES, {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list"]}], False))
+        self.assertIn("missing pods: create,delete,get,list,watch", k8s.access_problems(figures, False))
+
     def test_name_restricted_rules_do_not_count_as_grants(self):
         named_delete = [{"apiGroups": [""], "resources": ["pods"], "verbs": ["create", "get", "list", "watch"]},
                         {"apiGroups": [""], "resources": ["pods"], "verbs": ["delete"], "resourceNames": ["old-pod"]},

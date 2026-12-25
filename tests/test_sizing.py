@@ -121,7 +121,7 @@ class FromTheDatabase(unittest.TestCase):
             cmd_sizing(self.e, SimpleNamespace(owner=None, days=30))
         text = out.getvalue()
         self.assertIn("alice/app", text)
-        self.assertIn("200/200/200", text)  # peak MiB p50/p95/max
+        self.assertIn("200/200/200 (1)", text)  # peak MiB p50/p95/max and the runs that reported it
         self.assertIn("1 of 2", text)  # measured runs
         self.assertIn("not measured", text)  # working memory was never sampled
 

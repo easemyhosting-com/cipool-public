@@ -126,13 +126,20 @@ class Budget:
         return min(most, seconds)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Fails on a redirect: urllib would send the bearer token on to wherever it points."""
+
+    def redirect_request(self, *_args):
+        return None
+
+
 class Prometheus:
     """A read-only client for the instant query API (GET /api/v1/query). Also works through Grafana's data source
     proxy URL. The bearer token, when used, is read from the named environment variable, never from the config."""
 
     def __init__(self, url, token_env="", opener=None, budget=None):
         self.url, self.token_env, self.budget = url, token_env, budget or Budget()
-        self.opener = opener or urllib.request.urlopen
+        self.opener = opener or urllib.request.build_opener(_NoRedirect).open
 
     def query(self, promql):
         """[(labels, value)] for an instant vector. Raises RuntimeError on any failure."""
@@ -142,7 +149,11 @@ class Prometheus:
             request.add_header("Authorization", f"Bearer {token}")
         try:
             with self.opener(request, timeout=self.budget.left(PROMETHEUS_TIMEOUT_S)) as response:
-                body = json.loads(response.read(MAX_RESPONSE + 1)[:MAX_RESPONSE])
+                raw = b""
+                while len(raw) <= MAX_RESPONSE and (chunk := response.read1(65536)):
+                    raw += chunk
+                    self.budget.left(PROMETHEUS_TIMEOUT_S)  # a body that trickles in must not outlast the budget
+                body = json.loads(raw[:MAX_RESPONSE])
         except (OSError, ValueError) as error:
             raise RuntimeError("Prometheus query failed") from error
         data = body.get("data") if isinstance(body, dict) and body.get("status") == "success" else None
