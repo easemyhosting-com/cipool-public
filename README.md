@@ -200,8 +200,13 @@ cipool status    # first line: "mode: dry run"
 ```
 
 Continue from step 4 of the [five-minute dry run](#five-minute-dry-run). Run its `docker exec cipool cipool ...`
-commands as plain `cipool ...`. In step 6, run `ssh-keyscan` as the user that runs `cipool serve`, and append the
-checked scan to that user's `~/.ssh/known_hosts`.
+commands as plain `cipool ...`. In step 6, scan and pin the worker's host key as the user that runs `cipool serve`:
+
+```sh
+ssh-keyscan -t ed25519 WORKER > ~/worker.scan && ssh-keygen -lf ~/worker.scan
+# only if that fingerprint matches the one the script printed:
+cat ~/worker.scan >> ~/.ssh/known_hosts
+```
 
 To run it as a service, follow the [Reference](docs/REFERENCE.md#run-it-as-a-host-service) before you connect GitHub or
 add workers: the service starts with its own empty state.
