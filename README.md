@@ -125,9 +125,10 @@ Use the same port number on both sides of the tunnel. The dashboard rejects a di
    until you review its workflows and enable it; personal repositories can be auto-enabled if that option is set.
 4. Select **Allow usage read** and enter the code at `https://github.com/login/device` as that account.
 
-**6. Add one worker.** Open **Workers → Add worker**. Under **Prepare the worker**, choose Linux and set **Key usable
-from** to the controller's address, then select **Update script**. Copy the script, save it on the worker as
-`cipool-worker.sh`, and run it with `sudo sh cipool-worker.sh`. That adds `cipool` to the `docker` group, which is
+**6. Add one worker.** Open **Workers → Add worker**. Under **Prepare the worker**, choose Linux. Set **Key usable
+from** to the controller's IP address or range and select **Update script**; when the controller uses Tailscale, the
+default is already right. Copy the script, save it on the worker as `cipool-worker.sh`, and run it with
+`sudo sh cipool-worker.sh`. That adds `cipool` to the `docker` group, which is
 root-equivalent, so use it only on a host dedicated to CI; on a host that runs other services, run
 `sudo CIPOOL_ROOTLESS=1 sh cipool-worker.sh` instead ([Linux worker](docs/guides/linux-worker.md)). It prints the
 worker's host key fingerprints. Compare one with a scan from the controller, then pin it:
