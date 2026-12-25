@@ -14,5 +14,6 @@ any repository.
 - How it works and what it trusts: [Architecture](ARCHITECTURE.md) and the [threat model](security/THREAT_MODEL.md).
 - Pick work from the [roadmap](ROADMAP.md) and find acceptance criteria in the [feature catalog](FEATURES.md).
 
-The project README, with the five-minute dry run, lives at the root of the repository. Commands, configuration
+The quickest start is the [five-minute dry run](https://github.com/easemyhosting-com/cipool-public#five-minute-dry-run)
+in the project README, at the root of the repository. Commands, configuration
 and limitations are in the [Reference](REFERENCE.md).

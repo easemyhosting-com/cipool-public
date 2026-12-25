@@ -62,7 +62,14 @@ the `cip access apply` confirmation prompt.
 cip() { kubectl -n cipool exec -i deployment/cipool -c cipool -- cipool "$@"; }
 ```
 
-Install the CLI on a workstation with Python 3.11 or later using `python -m pip install .` from this checkout.
+Install the CLI on a workstation with Python 3.11 or later, in a virtual environment, from this checkout:
+
+```sh
+python3 -m venv ~/cipool-venv
+. ~/cipool-venv/bin/activate
+python3 -m pip install .
+```
+
 The `cipool remote` entry point loads only the small remote client before connecting; other `cipool` commands load
 the controller runtime. On Windows, use `py -m pip install .` with OpenSSH or kubectl installed. Check the connection
 before making changes:
@@ -214,7 +221,7 @@ cip repos              # lists selected private repositories; a fresh default se
 
 Guides: [Linux worker](guides/linux-worker.md), [macOS worker](guides/macos-worker.md), and, for a computer the controller cannot reach, [outbound worker](OUTBOUND_WORKERS.md) (can be connected, but cannot run jobs yet). For a manually prepared Podman login, see [worker runtime setup](DOCKER.md#choose-a-worker-runtime). For the Docker bootstrap:
 
-1. In **Add a worker → Prepare the worker**, choose Linux or macOS and copy the script.
+1. Open **Workers → Add worker**. Under **Prepare the worker**, choose Linux or macOS and copy the script.
    - The script holds the controller's public key, restricted by default to tailnet addresses when the
      controller uses Tailscale.
    - Edit **Key usable from** if the controller reaches the worker another way.

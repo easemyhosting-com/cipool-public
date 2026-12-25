@@ -197,7 +197,7 @@ node identity is kept in the `ts-state` volume after that. Choose one of these:
 
 Run the bootstrap once on each worker. It creates a dedicated `cipool` login with Docker access and installs the
 controller's public key with `restrict`. When the controller is on a tailnet, the key only works from tailnet
-addresses. Get the script from the dashboard (**Add a worker → Prepare the worker**), from
+addresses. Get the script from the dashboard (**Workers → Add worker → Prepare the worker**), from
 `GET /api/v1/worker-bootstrap?os=linux|macos`, or with `cipool worker bootstrap --os linux|macos`. Run it again
 to rotate the key.
 

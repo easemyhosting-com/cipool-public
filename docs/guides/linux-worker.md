@@ -14,7 +14,8 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
 
 - A Linux host with Docker installed and running, `sudo`, and an SSH server the controller can reach.
 - A running controller with its SSH key ([Compose](controller-docker-compose.md), the
-  [published image](../REFERENCE.md#published-controller-image), or [Kubernetes](controller-kubernetes.md)).
+  [published image](../REFERENCE.md#published-controller-image), [Kubernetes](controller-kubernetes.md), or a
+  [host service](../REFERENCE.md#run-it-as-a-host-service) with `CIPOOL_SSH_IDENTITY` set).
 - On a host that runs other services, plan for rootless mode. It needs the `uidmap` and
   `docker-ce-rootless-extras` packages, `slirp4netns` or `pasta`, systemd, cgroup v2, unprivileged user namespaces,
   and a range of at least 65536 IDs for `cipool` in both `/etc/subuid` and `/etc/subgid`. The full list is in
@@ -22,7 +23,8 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
 
 ## Steps
 
-1. **Get the bootstrap script.** In the dashboard, open **Add a worker → Prepare the worker** and choose Linux.
+1. **Get the bootstrap script.** In the dashboard, open **Workers → Add worker**. Under **Prepare the worker**, choose
+   Linux, copy the script and save it on the worker as `cipool-worker.sh`.
    The script holds the controller's public key. When the controller is on a tailnet, the key is limited to
    tailnet addresses; otherwise set **Key usable from** to the controller's address. The same script comes from
    `cipool worker bootstrap --os linux --from CIDRS` or `GET /api/v1/worker-bootstrap?os=linux`.
@@ -47,6 +49,7 @@ SSH as a dedicated `cipool` login and starts one-job runner containers there. Li
    |---|---|---|
    | Docker Compose | `docker compose --env-file "$E" exec -T cipool ssh-keyscan -t ed25519 WORKER > worker.scan; ssh-keygen -lf worker.scan` | Append `worker.scan` (the raw `ssh-keyscan` lines, not the fingerprint) to `ssh/known_hosts` in the private directory, then seed again |
    | Published image | `docker exec cipool sh -c 'ssh-keyscan -t ed25519 WORKER > /tmp/worker.scan && ssh-keygen -lf /tmp/worker.scan'` | `docker exec cipool sh -c 'cat /tmp/worker.scan >> /run/cipool/ssh/known_hosts'` |
+   | Host service | As the user that runs `cipool serve`: `ssh-keyscan -t ed25519 WORKER > worker.scan; ssh-keygen -lf worker.scan` | As the same user: `cat worker.scan >> ~/.ssh/known_hosts` |
    | Kubernetes | Scan from a machine on the same network path | Update the `known_hosts` key of the `cipool-ssh` Secret, then restart the pod |
 
    `ssh-keyscan` does not read OpenSSH configuration. For an alias or non-default port, use `ssh -G WORKER_ALIAS`

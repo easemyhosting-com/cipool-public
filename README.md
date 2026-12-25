@@ -68,16 +68,20 @@ This path uses the published controller image on a Linux host with Docker. It ne
 - a GitHub account with at least one private repository;
 - a Linux machine with Docker and SSH to lend as a worker.
 
-Use the registry path and digest printed in the summary of a manual `Controller image` run on `main`. Always pin the digest. For a local build before an image is published,
-see [the Docker guide](docs/DOCKER.md#deploy).
+The published image is public, so pulling it needs no sign-in. To build the image yourself instead, see
+[the Docker guide](docs/DOCKER.md#deploy).
 
-**1. Pull the controller image.** Set `IMAGE` to the repository's package and digest from the workflow summary.
-For a private package, sign in to GHCR with package read access first.
+**1. Pull the controller image.** Pulling the `main` tag prints the current digest. Always pin that digest in `IMAGE`:
 
 ```sh
-IMAGE=ghcr.io/OWNER/REPOSITORY@sha256:DIGEST
+docker pull ghcr.io/easemyhosting-com/cipool-public:main     # prints "Digest: sha256:..."
+IMAGE=ghcr.io/easemyhosting-com/cipool-public@sha256:DIGEST  # the digest printed above
 docker pull "$IMAGE"
 ```
+
+Copy the digest from this output. On GitHub, the digests under **Artifacts** on a `Controller image` run and the
+package's `sha256-...` tags are not the controller image. For a fork, use its own package path, and sign in to GHCR
+with package read access if that package is private.
 
 **2. Create the controller's SSH key** in a volume, owned by the controller's user (uid 10001):
 
@@ -96,13 +100,17 @@ docker exec cipool cipool status    # first line: "mode: dry run"
 ```
 
 `--network host` keeps the dashboard on the host's loopback. The dashboard refuses other bind addresses, so
-publishing a port with `-p` cannot reach it.
+publishing a port with `-p` cannot reach it. If port 8787 is already in use, the container exits and
+`docker logs cipool` ends with "Address already in use". Run `docker rm cipool`, then start it again with
+`serve --port 8790` in place of `serve`, and use 8790 in step 4.
 
 **4. Open the dashboard.** On the host, open `http://127.0.0.1:8787`. From a workstation, tunnel first:
 
 ```sh
 ssh -N -L 8787:127.0.0.1:8787 HOST
 ```
+
+Use the same port number on both sides of the tunnel. The dashboard rejects a different one with "invalid dashboard origin".
 
 **5. Connect GitHub.** In **Get started**:
 
@@ -117,10 +125,11 @@ ssh -N -L 8787:127.0.0.1:8787 HOST
    until you review its workflows and enable it; personal repositories can be auto-enabled if that option is set.
 4. Select **Allow usage read** and enter the code at `https://github.com/login/device` as that account.
 
-**6. Add one worker.** In **Add a worker → Prepare the worker**, choose Linux. Set **Key usable from** to the
-controller's address, copy the script, and run it on the worker with `sudo sh`. That adds `cipool` to the
+**6. Add one worker.** Open **Workers → Add worker**. Under **Prepare the worker**, choose Linux and set **Key usable
+from** to the controller's address. Copy the script, save it on the worker as `cipool-worker.sh`, and run it with
+`sudo sh cipool-worker.sh`. That adds `cipool` to the
 `docker` group, which is root-equivalent, so use it only on a host dedicated to CI; on a host that runs other
-services, run `sudo CIPOOL_ROOTLESS=1 sh` instead ([Linux worker](docs/guides/linux-worker.md)). It prints the
+services, run `sudo CIPOOL_ROOTLESS=1 sh cipool-worker.sh` instead ([Linux worker](docs/guides/linux-worker.md)). It prints the
 worker's host key fingerprints. Compare one with a scan from the controller, then pin it:
 
 ```sh
@@ -156,15 +165,43 @@ For a long-running controller with Tailscale and remote access, use the
 
 ## Installing from source
 
-The controller image includes the dashboard. For a source install with the dashboard, build it before installing the Python package:
+The controller image includes the dashboard. To run from source on a Linux host instead, you need:
+
+- Git, and Python 3.11 or later with `venv` (on Debian or Ubuntu, `sudo apt install git python3-venv`);
+- [Node](https://nodejs.org/en/download) 24.22.1 to build the dashboard. Ubuntu 24.04's own `nodejs` package is too old.
+
+Build the dashboard first, then install the Python package in a virtual environment. Recent Debian and Ubuntu refuse
+`pip install` outside one ("externally-managed-environment").
 
 ```sh
-cd web
-npm ci
-npm run build
-cd ..
+git clone https://github.com/easemyhosting-com/cipool-public
+cd cipool-public
+(cd web && npm ci && npm run build)
+python3 -m venv ~/cipool-venv
+. ~/cipool-venv/bin/activate
 python3 -m pip install .
 ```
+
+Create the SSH key the controller uses for workers, then start the controller. A fresh database starts in dry run:
+
+```sh
+mkdir -p -m 700 ~/.ssh
+ssh-keygen -q -t ed25519 -N '' -C cipool-controller -f ~/.ssh/cipool_controller
+export CIPOOL_SSH_IDENTITY=~/.ssh/cipool_controller
+cipool serve     # dashboard at http://127.0.0.1:8787; Ctrl+C stops it
+```
+
+In a second shell, check it:
+
+```sh
+. ~/cipool-venv/bin/activate
+cipool status    # first line: "mode: dry run"
+```
+
+Continue from step 4 of the [five-minute dry run](#five-minute-dry-run). Run its `docker exec cipool cipool ...`
+commands as plain `cipool ...`. In step 6, run `ssh-keyscan` as the user that runs `cipool serve`, and append the
+checked scan to that user's `~/.ssh/known_hosts`. To run it as a service, see the
+[Reference](docs/REFERENCE.md#run-it-as-a-host-service).
 
 Building a wheel before the dashboard export exists produces a CLI/API-only package. Its root page returns 503 with build instructions. Build the export first when preparing a distributable wheel.
 

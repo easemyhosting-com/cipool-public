@@ -29,18 +29,22 @@ The controller must already have `cipool` installed, and requires the same opera
 
 ## Requirements
 
-Python 3.11+ (standard library plus `prometheus-client` and OpenTelemetry packages for service metrics and traces).
+Python 3.11+ (standard library plus `cryptography`, and `prometheus-client` and OpenTelemetry packages for service metrics and traces).
+Building the dashboard also needs Node 24.22.1.
 The host also needs the tools for the configured workers and authentication path, such as `openssl`, `docker`, `ssh`,
 `tailscale`, or optionally `gh`.
 
 ## Run it as a host service
 
 From a checkout, build the dashboard (see [Fleet dashboard and capacity](#fleet-dashboard-and-capacity)), then
-install the package and start it:
+install the package in a virtual environment and start it. Recent Debian and Ubuntu refuse `pip install` outside one, and
+need the `python3-venv` package:
 
 ```sh
 (cd web && npm ci && npm run build)
-pip install .
+python3 -m venv ~/cipool-venv
+. ~/cipool-venv/bin/activate
+python3 -m pip install .
 cipool serve                          # dashboard at http://127.0.0.1:8787
 ```
 
@@ -49,6 +53,16 @@ prepare workers: the bootstrap script embeds its public half. For remote access,
 `ssh -N -L 8787:127.0.0.1:8787 ci-host` on your workstation and open `http://127.0.0.1:8787`.
 
 Run it as a service: `deploy/cipool.service` (systemd), plus `deploy/cipool-maintain.timer` for weekly upkeep.
+The unit runs `/usr/local/bin/cipool` as a `cipool` user. The package creates neither, so prepare them first, from
+the checkout with the dashboard built:
+
+```sh
+sudo useradd --system --create-home cipool
+sudo python3 -m venv /opt/cipool
+sudo /opt/cipool/bin/pip install .
+sudo ln -s /opt/cipool/bin/cipool /usr/local/bin/cipool
+```
+
 To run it in Docker with a Tailscale sidecar, see [Docker Compose deployment](DOCKER.md). CIPool looks for
 the CLI on `PATH`, in standard and Homebrew locations, and in the macOS app. The lookup also recognizes
 Windows Program Files installations. Use `CIPOOL_TAILSCALE` for a custom CLI path. Status and discovery
@@ -58,8 +72,8 @@ Optional settings: `deploy/config.example.toml` (alerts via ntfy, runner image, 
 
 ## Published controller image
 
-CI publishes a multi-arch controller image to `ghcr.io/OWNER/REPOSITORY`, with build provenance and an SBOM. The run
-summary of the `Controller image` workflow on `main` prints the digest. The README's five-minute dry run starts it
+CI publishes a multi-arch controller image to `ghcr.io/OWNER/REPOSITORY`, with build provenance and an SBOM. For this
+repository, `docker pull ghcr.io/easemyhosting-com/cipool-public:main` prints the current digest. The README's five-minute dry run starts it
 on a Linux Docker host, in dry run, with the dashboard on the host's loopback:
 
 ```sh
@@ -79,7 +93,7 @@ sockets, as the Compose file does, because the root filesystem is read-only.
 
 `--network host` keeps the dashboard on loopback. It refuses other bind addresses, so `-p` publishing cannot reach
 it. The CLI works through `docker exec cipool cipool status`. The controller GHCR package is public by owner choice,
-so pulls do not need registry credentials even while the source repository stays private. Pin the image by digest.
+so pulls do not need registry credentials. Pin the image by digest.
 For a long-running deployment with Tailscale and remote access, use [Docker Compose](DOCKER.md#published-image) with
 the same image.
 
