@@ -291,6 +291,18 @@ class Engine(unittest.TestCase):
                 self.assertIsNotNone(self.db.one("SELECT probe_checked_at FROM machines WHERE name='cluster-a'")
                                      ["probe_checked_at"])
 
+    def test_an_impossible_figure_is_not_measured_and_leaves_the_pool_running(self):
+        huge = json.loads(json.dumps(POD_METRICS))
+        huge["items"][0]["containers"][0]["usage"] = {"cpu": "9" * 400, "memory": "9" * 20 + "Ti"}
+        self.probe({"cluster-a": {"pods": "metrics-server"}}, {"pods.metrics.k8s.io": res(0, json.dumps(huge))})
+        self.assertEqual(self.usage()["runners"], {POD: {"memory_mib": None, "cpu": None}})
+        json.dumps(self.e.snapshot(), allow_nan=False)
+        self.assertIsNone(self.db.one("SELECT working_peak_mib FROM runners")["working_peak_mib"])
+        self.assertEqual(liveuse.plausible({"memory_mib": 1e30, "cpu": float("nan")}), {"memory_mib": None, "cpu": None})
+        self.assertEqual(liveuse.plausible({"memory_used_mib": -4769, "memory_total_mib": 8916, "cpu_used": 0.5,
+                                            "cpu_total": float("inf")}),
+                         {"memory_used_mib": None, "memory_total_mib": 8916, "cpu_used": 0.5, "cpu_total": None})
+
     def test_a_stale_reading_is_marked(self):
         self.probe({"cluster-a": {"pods": "metrics-server"}}, {"pods.metrics.k8s.io": res(0, json.dumps(POD_METRICS))})
         self.e.now = lambda: NOW + 3600

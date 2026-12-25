@@ -550,14 +550,16 @@ def cmd_sizing(e, a):
         if figure is None:
             return "not measured"
         return f"{figure['p50']:g}/{figure['p95']:g}/{figure['max']:g}{unit} ({figure['samples']})"
+
+    def known(value):
+        return "not measured" if value is None else value
     _table([{"repo": j["repo"], "workflow": j["workflow"], "job": j["job"], "arch": j["arch"],
              "workspace": j["workspace"], "measured": f"{j['measured']} of {j['runs']}",
              "peak MiB": stat("peak_mib", j), "working MiB": stat("working_mib", j),
              "in-memory files MiB": stat("shmem_mib", j), "cores": stat("avg_cores", j),
              "throttled %": stat("throttled_pct", j), "run s": stat("duration_s", j), "queue s": stat("queue_s", j),
-             "limit MiB": (j["limit_mib"] or "none") if j["measured"] else "not measured",
-             **{k: "not measured" if j[f] is None else j[f] for k, f in (("at limit", "near_limit_runs"),
-                                                                         ("OOM", "oom_runs"))}}
+             "limit MiB": known(j["limit_mib"]) or "none", "at limit": known(j["near_limit_runs"]),
+             "OOM": known(j["oom_runs"])}
             for j in r["jobs"]],
            ["repo", "workflow", "job", "arch", "workspace", "measured", "peak MiB", "working MiB",
             "in-memory files MiB", "cores", "throttled %", "run s", "queue s", "limit MiB", "at limit", "OOM"])
