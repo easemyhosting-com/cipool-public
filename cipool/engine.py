@@ -64,7 +64,7 @@ ACTIVE = ("starting", "idle", "busy", "stopping", "orphan")
 # after an ordinary failure is not definitive: the runtime can still create the runner after that read, so it never
 # sets FAILED and never lets cleanup bypass the launch window. FAILURE_PENDING is a client failure reported while the
 # runtime still listed the runner; it is recorded once, when the runner is later confirmed absent.
-DEREGISTERED = "removed at GitHub; its container goes when the worker is back"
+DEREGISTERED = "removed at GitHub; its container goes as soon as its worker allows"
 LAUNCH_FAILED = "failed"
 LAUNCH_FAILURE_PENDING = "failure_pending"
 # Seconds a forced unblock's termination fence allows between reading the clock for the fence and the first signal: the
@@ -1366,7 +1366,8 @@ class Engine:
                     or (r["launch_client_pid"] and (self._client_elsewhere(r["name"]) or self._launch_settling(r["name"])))):
                 covered.setdefault(r["repo"], []).append(r)
         active_by_repo = {r["repo"]: r["c"] for r in self.db.q(
-            "SELECT repo, COUNT(*) c FROM runners WHERE state!='gone' GROUP BY repo")}
+            # A runner whose registration is gone can take no job of its repository: only its worker still counts it.
+            "SELECT repo, COUNT(*) c FROM runners WHERE state!='gone' AND stop_reason!=? GROUP BY repo", (DEREGISTERED,))}
         plan = []
         demand = self.demand()
         covering = self._cover(demand, covered)
@@ -2023,7 +2024,11 @@ class Engine:
         # deleted: the final check below can keep the slot, but it cannot restore a deleted registration.
         # _client_elsewhere also persists every queued exit: a client that exited after the pending check queued its exit
         # before releasing its mark, so a failure arriving during this pass is not deregistered on the old window.
-        if not force and r["job_started_at"] is None and not r["seen_at"]:
+        # A withdrawn small runner needs no registration any more: it is deleted at once, and its container is stopped. The
+        # final check below still keeps the slot until the launch has ended.
+        current = self.db.one("SELECT stop_reason FROM runners WHERE name=?", (r["name"],))
+        withdrawn = bool(current and current["stop_reason"])
+        if not force and not withdrawn and r["job_started_at"] is None and not r["seen_at"]:
             if launch_pending(r["name"]) or self._client_elsewhere(r["name"]):
                 return False
             if self._launch_settling(r["name"]) and self._launch_outcome(r["name"]) != LAUNCH_FAILED:
@@ -2034,6 +2039,8 @@ class Engine:
             self.gh.delete_runner(owner, repo, registered["id"] if registered else r["runner_id"])
             # Once GitHub has deregistered it, a retry must not send the same ID again (it would 404 forever).
             self.db.x("UPDATE runners SET runner_id=NULL WHERE name=?", (r["name"],))
+        if withdrawn:  # it can take no job now, so its job no longer waits for it
+            self.db.x("UPDATE runners SET stop_reason=? WHERE name=? AND state='stopping'", (DEREGISTERED, r["name"]))
         if not force:
             if not allowed():
                 return False

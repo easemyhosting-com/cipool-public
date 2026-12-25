@@ -974,7 +974,7 @@ class GH:
         if not isinstance(d, dict) or not isinstance(d.get("runner"), dict) or type(d["runner"].get("id")) is not int:
             raise GHError(0, "unexpected runner registration response")
         listed = d["runner"].get("labels")
-        names = ([x.get("name") for x in listed if isinstance(x, dict)] if isinstance(listed, list) else None)
+        names = ([x.get("name") if isinstance(x, dict) else None for x in listed] if isinstance(listed, list) else None)
         if names is not None and not all(isinstance(x, str) for x in names):
             names = None
         return d.get("encoded_jit_config"), d["runner"]["id"], names

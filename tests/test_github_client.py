@@ -1494,7 +1494,7 @@ class Helpers(unittest.TestCase):
         gh = self.gh((201, {"encoded_jit_config": "ENC", "runner": {"id": 5, "labels": labels}}))
         self.assertEqual(gh.jit_config_with_labels("o", "o/r", "w1", ["cipool-job-1-1-test-0"]),
                          ("ENC", 5, ["cipool-job-1-1-test-0"]))
-        for listed in (None, "x", [{"name": 3}]):
+        for listed in (None, "x", [{"name": 3}], [*labels, "self-hosted"]):
             gh = self.gh((201, {"encoded_jit_config": "ENC", "runner": {"id": 5, "labels": listed}}))
             self.assertIsNone(gh.jit_config_with_labels("o", "o/r", "w1", [])[2], listed)
 
