@@ -105,7 +105,9 @@ def record(c, name, action, before, after, *, actor="controller", source="contro
     Pass the actual before and after machine rows from the same transaction. An empty diff records nothing.
     """
     changes = diff(before, after)
-    if not changes:
+    # Opening a session replaces credentials and revocation destroys them, even on a disabled
+    # worker. Keep that lifecycle evidence without recording key material or routine heartbeats.
+    if not changes and action not in ("outbound-session", "outbound-revoke"):
         return False
     c.execute("INSERT INTO machine_changes(ts,machine,action,actor,source,changes) VALUES(?,?,?,?,?,?)",
               (time.time() if ts is None else ts, name, _safe_token(action, _ACTION, "change"),

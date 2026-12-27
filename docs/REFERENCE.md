@@ -571,8 +571,8 @@ collection for a finished job reported without an end time.
 
 Run `cipool history --machine worker-a --limit 20` to investigate a change in slots or an unexpected drain.
 Recording begins on upgrade. A successful worker write and its history commit together. Refused requests,
-unchanged fields and heartbeat or online status updates leave no entry. Reconnecting or revoking an outbound
-worker appears only when a tracked field such as architecture or enabled status changes.
+unchanged settings and heartbeat or online status updates leave no entry. Successful outbound session starts
+and key revocations are recorded even when no machine fields change. The CLI shows a dash in that case.
 
 The source distinguishes the local CLI (OS login), dashboard (forwarded email on the configured public host,
 otherwise `local`), outbound session (worker name) and controller automation. These labels aid diagnosis.

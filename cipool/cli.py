@@ -795,7 +795,7 @@ def cmd_history(e, a):
     rows = machine_history.recent(e.db, machine=a.machine, limit=a.limit)
     _table([{"when": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"])), "machine": r["machine"],
              "action": r["action"], "actor": r["actor"], "source": r["source"],
-             "changes": ", ".join(sorted(r["changes"]))} for r in rows],
+             "changes": ", ".join(sorted(r["changes"])) or "-"} for r in rows],
            ["when", "machine", "action", "actor", "source", "changes"])
 
 
