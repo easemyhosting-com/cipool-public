@@ -964,6 +964,20 @@ class LifecycleFollowups(unittest.TestCase):
         self.e.reap(apply=True)
         self.assertEqual(self.g.deleted, [], "not a refusal: the registration waits for the window")
 
+    def test_offline_poll_before_withdrawal_preserves_the_online_sighting(self):
+        repo = self.db.one("SELECT * FROM repos WHERE full_name='alice/app'")
+        runner = {"name": self.name, "id": 101, "status": "online", "busy": False}
+        self.g.runners_["alice/app"] = [runner]
+        self.e._sync_runners(repo)
+        runner["status"] = "offline"
+        self.e._sync_runners(repo)
+        self.db.x("UPDATE runners SET stop_reason='withdrawn'")
+        before = self.until()
+        self.e.intentional_stops.add((self.name, "m1"))
+        self.e.launch_failures.put((self.name, "m1", 137, NOW + 60, False))
+        self.e._absorb_launch_exits()
+        self.assertEqual(self.until(), before)
+
     def test_an_intentional_exit_opens_a_window_only_for_a_withdrawn_runner_never_seen(self):
         stale, exit_at = NOW - 100, NOW + 60
         cases = (
@@ -971,6 +985,7 @@ class LifecycleFollowups(unittest.TestCase):
             ("withdrawn seen online", "withdrawn", NOW + 10, True, False, stale),
             ("not withdrawn", "", None, True, False, stale),
             ("refused", "withdrawn", None, False, True, stale),
+            ("intentional refusal", "withdrawn", None, True, True, stale),
         )
         for label, reason, seen, intentional, refused, expected in cases:
             with self.subTest(case=label):
