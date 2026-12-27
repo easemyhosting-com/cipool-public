@@ -34,10 +34,10 @@ def build(runner_image, tmp):
     run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=controller.test",
         "-addext", "subjectAltName=DNS:controller.test", "-keyout", f"{tmp}/key.pem", "-out", f"{tmp}/cert.pem")
     os.makedirs(f"{tmp}/cipool")
-    for name in ("__init__", "db", "outbound", "workerlink", "machines", "kubernetes", "egress", "capacity"):
-        source = os.path.join(ROOT, "cipool", name + ".py")
-        if os.path.exists(source):
-            shutil.copy(source, f"{tmp}/cipool/")
+    # Package the controller's Python modules together so transitive imports stay in sync.
+    for name in os.listdir(os.path.join(ROOT, "cipool")):
+        if name.endswith(".py"):
+            shutil.copy(os.path.join(ROOT, "cipool", name), f"{tmp}/cipool/")
     for name in ("listener.sh", "controller.py"):
         shutil.copy(os.path.join(HERE, name), tmp)
     with open(f"{tmp}/Dockerfile", "w", encoding="utf-8") as file:
