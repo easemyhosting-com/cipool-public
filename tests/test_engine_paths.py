@@ -964,6 +964,27 @@ class LifecycleFollowups(unittest.TestCase):
         self.e.reap(apply=True)
         self.assertEqual(self.g.deleted, [], "not a refusal: the registration waits for the window")
 
+    def test_cleanup_remembers_online_even_if_a_later_lookup_is_empty(self):
+        for reachable, statuses in ((True, ["online", None]), (True, [None, "online"]),
+                                    (False, ["online"]), (False, ["offline"]), (True, [None, None])):
+            with self.subTest(reachable=reachable, statuses=statuses):
+                self.db.x("""UPDATE runners SET state='stopping', stop_reason='withdrawn', seen_at=NULL,
+                             ever_online=0, launch_until=?""", (NOW - 60,))
+                row = self.db.one("SELECT * FROM runners")
+                replies = [[dict(name=self.name, id=101, status=status, busy=False)] if status else []
+                           for status in statuses]
+                with mock.patch.object(self.e.gh, "runners", side_effect=replies), \
+                        mock.patch("cipool.engine.launch_pending", return_value=True):
+                    if reachable:
+                        self.e._cleanup_runner(row, self.db.one("SELECT * FROM machines"), reconcile_runtime=True)
+                    else:
+                        self.e._deregister_withdrawn(row)
+                self.e.intentional_stops.add((self.name, "m1"))
+                self.e.launch_failures.put((self.name, "m1", 137, NOW, False))
+                self.e._absorb_launch_exits()
+                self.assertEqual(self.until(), NOW - 60 if "online" in statuses else NOW + self.settle)
+                self.e._exit_events.clear()
+
     def test_offline_poll_before_withdrawal_preserves_the_online_sighting(self):
         repo = self.db.one("SELECT * FROM repos WHERE full_name='alice/app'")
         runner = {"name": self.name, "id": 101, "status": "online", "busy": False}

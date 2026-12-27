@@ -1713,8 +1713,8 @@ class Engine:
         """Take client-exit events off the queue and persist each fresh exit's launch window at once.
 
         The window runs from the exit itself, whatever the runtime shows and even if it cannot be read, so cleanup never
-        acts on a window that an exit has already extended. A refusal (nothing started) and an exit this controller
-        caused on purpose extend nothing. The rest of the handling stays with _record_delayed_launch_failures.
+        acts on a window that an exit has already extended. A refusal extends nothing. Intentional exits extend
+        only a withdrawn runner's window if it was never seen online. _record_delayed_launch_failures handles the rest.
 
         An event moves on only after its write succeeds; after a database error it stays first in line and the next
         drain (every tick, and every cleanup check) retries it."""
@@ -1919,6 +1919,14 @@ class Engine:
                 self.intentional_stops.discard(key)
             raise
 
+    def _cleanup_registration(self, owner, runner):
+        """Stopping runners no longer get polled. Remember online evidence before a recheck or deletion loses it."""
+        name = runner["name"]
+        item = next((entry for entry in self.gh.runners(owner, runner["repo"]) if entry["name"] == name), None)
+        if item and item.get("status") == "online":
+            self.db.x("UPDATE runners SET ever_online=1 WHERE name=? AND ever_online=0", (name,))
+        return item
+
     def _cleanup_runner(self, r, m, force=False, can_apply=None, reconcile_runtime=False, end_client=False):
         """Deregister a runner and remove its container. Returns False when busy or cleanup is blocked.
 
@@ -2005,7 +2013,7 @@ class Engine:
             self._stop_runner_container(executor, r, m)
         registered = None
         if owner:
-            registered = next((item for item in self.gh.runners(owner, repo) if item["name"] == r["name"]), None)
+            registered = self._cleanup_registration(owner, r)
             if registered and registered.get("busy") and m["kind"] == outbound.KIND and self.outbound and self.outbound.over(r["name"]):
                 # The computer lost power or was cut off during the job, and its next start said the job is over. GitHub
                 # shows such a runner as busy until it notices, and refuses to delete it meanwhile. It takes only one job,
@@ -2026,8 +2034,7 @@ class Engine:
             # Runtime reconciliation can take time. Re-read GitHub afterward so a job
             # assigned during that read is kept instead of deregistered as idle.
             if owner:
-                registered = next((item for item in self.gh.runners(owner, repo)
-                                   if item["name"] == r["name"]), None)
+                registered = self._cleanup_registration(owner, r)
                 if registered and registered.get("busy"):
                     self.db.x("UPDATE runners SET state='busy', stop_reason='', seen_at=? WHERE name=?",
                               (self.now(), r["name"]))
@@ -2497,7 +2504,7 @@ class Engine:
             return
         owner = r["repo"].split("/")[0]
         try:
-            registered = next((item for item in self.gh.runners(owner, r["repo"]) if item["name"] == r["name"]), None)
+            registered = self._cleanup_registration(owner, r)
             if registered and registered.get("busy") or closed():  # a shutdown may have begun while GitHub answered
                 return
             if registered:
