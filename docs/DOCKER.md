@@ -652,7 +652,9 @@ revision sets those modes for UID and GID 1001. Other IDs require a matching cus
 
 **Disk has no per-mount cap.** Docker ignores `tmpfs_size` for these volumes. Monitor free space on the
 Docker data filesystem and protect it like the runner host. Checkout data and decoded credentials can reach
-disk. Normal exit (`--rm`), controller stop and watchdog removal (`rm -f -v`) remove anonymous volumes.
+disk. Docker removes anonymous volumes on normal runner exit (`--rm`) and when the controller or watchdog
+removes the runner container (`rm -f -v`). Shutting down the controller alone can leave active runners
+and their volumes in place.
 A daemon failure can leave data behind. Check for orphaned volumes after recovery before reusing the worker.
 
 What it costs and what breaks:
