@@ -30,7 +30,7 @@ class _LaunchFailureQueued(Exception):
 
 from .preview import RoutingPreview
 from .usage import settings as usage_settings, validate_settings as validate_usage_settings
-from . import bootstrap, capacity, demo_lab, health, kubernetes, liveuse, measure, sizes, outbound, queue_rules, recommend, selfstats, sizing, telemetry, usage
+from . import bootstrap, capacity, demo_lab, health, kubernetes, liveuse, machine_history, measure, sizes, outbound, queue_rules, recommend, selfstats, sizing, telemetry, usage
 
 try:
     import tomllib
@@ -509,7 +509,11 @@ class Engine:
         for m in self.db.q("SELECT name, kind FROM machines WHERE kind='local' AND arch=''"):
             r = self.run(["uname", "-m"])
             arch = {"x86_64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get((r.stdout or "").strip(), "")
-            self.db.x("UPDATE machines SET arch=? WHERE name=?", (arch, m["name"]))
+            machine_history.mutate(
+                self.db, m["name"], "discover-arch",
+                lambda c, name=m["name"], value=arch: c.execute(
+                    "UPDATE machines SET arch=? WHERE name=?", (value, name)).rowcount,
+                actor="controller", source="controller", ts=self.now())
         # Preserve stored settings and repo associations when GitHub sources disagree on casing.
         stored_logins = {row["login"].casefold(): row["login"] for row in self.db.q(
             "SELECT login FROM owners ORDER BY token_ok, login")}
@@ -959,8 +963,12 @@ class Engine:
         ex, detail, present, sample = probe["executor"], probe["detail"], probe["present"], probe["sample"]
         if isinstance(ex, Executor):
             # Explicit engine changes take the same dispatch lock as reconciliation.
-            updated = self.db.x("UPDATE machines SET container_runtime=? WHERE name=? AND container_runtime=?",
-                                (ex.runtime, m["name"], previous_runtime))
+            updated = machine_history.mutate(
+                self.db, m["name"], "probe-runtime",
+                lambda c: c.execute(
+                    "UPDATE machines SET container_runtime=? WHERE name=? AND container_runtime=?",
+                    (ex.runtime, m["name"], previous_runtime)).rowcount,
+                actor="controller", source="controller", ts=self.now())
             if not updated:
                 return
         clean_detail = detail if re.fullmatch(r"[A-Za-z0-9_.+|-]{1,100}", detail) else "Docker ready"
@@ -988,7 +996,10 @@ class Engine:
         if len(fields) >= 2:
             arch = {"x86_64": "x64", "amd64": "x64", "aarch64": "arm64", "arm64": "arm64"}.get(fields[1])
             if arch and arch != m["arch"]:
-                self.db.x("UPDATE machines SET arch=? WHERE name=?", (arch, m["name"]))
+                machine_history.mutate(
+                    self.db, m["name"], "probe-arch",
+                    lambda c: c.execute("UPDATE machines SET arch=? WHERE name=?", (arch, m["name"])).rowcount,
+                    actor="controller", source="controller", ts=self.now())
         # Finished runners stay in the table as history: load the ones still tracked, and an old row only when the
         # worker lists its name again.
         known = {r["name"]: r for r in self.db.q("SELECT * FROM runners WHERE machine=? AND state!='gone'",
@@ -2164,7 +2175,10 @@ class Engine:
 
     def _drain_silent(self, machine, runner):
         """Stop new placements on a silent worker (the dashboard's Drain) and alert. Never touches the host."""
-        drained = self.db.x("UPDATE machines SET enabled=0 WHERE name=? AND enabled=1", (machine,))
+        drained = machine_history.mutate(
+            self.db, machine, "auto-drain",
+            lambda c: c.execute("UPDATE machines SET enabled=0 WHERE name=? AND enabled=1", (machine,)).rowcount,
+            actor="controller", source="controller", ts=self.now())
         self.db.raise_alert("worker-silent", machine, f"{machine}: no successful heartbeat; drained by auto_unblock",
                             self.notify if self.db.is_live() else None)
         if drained:
@@ -2572,23 +2586,26 @@ class Engine:
             raise ValueError(f"Tag {name} with {' or '.join(self.worker_tags)} in Tailscale, then refresh inventory before "
                              "configuring it. Only tagged peers are CIPool workers.")
 
-    def set_container_engine(self, name, engine):
+    def set_container_engine(self, name, engine, *, actor="controller", source="controller"):
         if engine not in ("docker", "podman"):
             raise ValueError("Choose Docker or Podman.")
         self._refuse_untagged(name)
         guard, guard_args = worker_tag_guard(self.worker_tags)
         with self.db.operation("dispatch"):
-            updated = self.db.x("""UPDATE machines SET container_runtime=?, docker_mode='', detail='',
-                        probe_checked_at=NULL, capacity_checked_at=NULL, fail_count=0, backoff_until=0
-                    WHERE name=? AND enabled=0 AND kind IN ('local','ssh','static-ssh','manual')
-                      AND NOT EXISTS (SELECT 1 FROM runners WHERE machine=? AND state!='gone')""" + guard,
-                    (engine, name, name, *guard_args))
+            updated = machine_history.mutate(
+                self.db, name, "container-engine",
+                lambda c: c.execute("""UPDATE machines SET container_runtime=?, docker_mode='', detail='',
+                            probe_checked_at=NULL, capacity_checked_at=NULL, fail_count=0, backoff_until=0
+                        WHERE name=? AND enabled=0 AND kind IN ('local','ssh','static-ssh','manual')
+                          AND NOT EXISTS (SELECT 1 FROM runners WHERE machine=? AND state!='gone')""" + guard,
+                                    (engine, name, name, *guard_args)).rowcount,
+                actor=actor, source=source, ts=self.now())
         if not updated:
             self._refuse_untagged(name)  # a refresh removed the tag after the check above
             raise ValueError("Choose a disabled container worker with no active runners.")
         self.connection_checks.pop(name, None)
 
-    def check_machine(self, name):
+    def check_machine(self, name, *, actor="controller", source="controller"):
         machine = self.db.one("SELECT * FROM machines WHERE name=?", (name,))
         if not machine or not self.machine_admissible(machine):
             return None
@@ -2602,9 +2619,12 @@ class Engine:
                 executor.link = self.outbound
             status = executor.check_connection()
             if status == "ready" and isinstance(executor, Executor):
-                updated = self.db.x("""UPDATE machines SET container_runtime=?
-                    WHERE name=? AND container_runtime=? AND host IS ? AND ssh_user IS ?""",
-                    (executor.runtime, name, runtime, machine["host"], machine["ssh_user"]))
+                updated = machine_history.mutate(
+                    self.db, name, "check-runtime",
+                    lambda c: c.execute("""UPDATE machines SET container_runtime=?
+                        WHERE name=? AND container_runtime=? AND host IS ? AND ssh_user IS ?""",
+                                       (executor.runtime, name, runtime, machine["host"], machine["ssh_user"])).rowcount,
+                    actor=actor, source=source, ts=self.now())
                 if not updated:
                     return None
                 runtime = executor.runtime
@@ -2634,7 +2654,7 @@ class Engine:
             return machine["name"] in self.kubernetes_workers
         return machine["kind"] != "static-ssh" or machine["name"] in self.ssh_hosts
 
-    def remove_worker(self, name):
+    def remove_worker(self, name, *, actor="controller", source="controller"):
         """Forget a disabled worker with no runners. Raises ValueError with the reason when it must stay."""
         # The dispatch lock keeps out a tick that has probed this worker and may still record a runner found on it.
         deadline = time.monotonic() + REMOVE_WAIT_S
@@ -2642,12 +2662,12 @@ class Engine:
             with self.db.operation("dispatch", blocking=False) as acquired:
                 if acquired:
                     with self.db.operation("mode"):
-                        return self._remove_worker(name)
+                        return self._remove_worker(name, actor=actor, source=source)
             if time.monotonic() >= deadline:
                 raise ValueError("A worker check is still running. Try again in a moment.")
             time.sleep(0.1)
 
-    def _remove_worker(self, name):
+    def _remove_worker(self, name, *, actor="controller", source="controller"):
         machine = self.db.one("SELECT * FROM machines WHERE name=?", (name,))
         if not machine:
             raise ValueError("unknown machine")
@@ -2667,16 +2687,18 @@ class Engine:
         # An outbound worker's key goes with it, also while the feature is off, or the key would work again later.
         forget = [(f"DELETE FROM {table} WHERE name=? AND {gone}", (name, name)) for table in (
             "outbound_workers", "outbound_requests", "outbound_sessions", "outbound_leases")] if machine["kind"] == outbound.KIND else []
-        removed, *_ = self.db.atomic([
-            ("""DELETE FROM machines WHERE name=? AND enabled=0
-                AND NOT EXISTS (SELECT 1 FROM runners WHERE machine=? AND state!='gone')""", (name, name)),
-            (f"DELETE FROM machine_heartbeats WHERE machine=? AND {gone}", (name, name)),
-            (f"""UPDATE alerts SET resolved_at=? WHERE key=? AND resolved_at IS NULL
-                 AND kind IN ({",".join("?" * len(kinds))}) AND {gone}""", (self.now(), name, *kinds, name)),
-            *forget,
-        ])
-        if not removed:
-            raise ValueError("Disable the worker and wait for its runners to finish before removing it.")
+        with self.db.transaction() as c:
+            before = machine_history.read(c, name)
+            removed = c.execute("""DELETE FROM machines WHERE name=? AND enabled=0
+                AND NOT EXISTS (SELECT 1 FROM runners WHERE machine=? AND state!='gone')""", (name, name)).rowcount
+            if not removed:
+                raise ValueError("Disable the worker and wait for its runners to finish before removing it.")
+            c.execute(f"DELETE FROM machine_heartbeats WHERE machine=? AND {gone}", (name, name))
+            c.execute(f"""UPDATE alerts SET resolved_at=? WHERE key=? AND resolved_at IS NULL
+                 AND kind IN ({",".join("?" * len(kinds))}) AND {gone}""", (self.now(), name, *kinds, name))
+            for sql, args in forget:
+                c.execute(sql, args)
+            machine_history.record(c, name, "remove-worker", before, None, actor=actor, source=source, ts=self.now())
         self.connection_checks.pop(name, None)
         self.pod_waits.pop(name, None)
         return tailnet_peer(machine)
@@ -2695,7 +2717,7 @@ class Engine:
         return {"system": system, "login": "cipool", "allow_from": source, "has_key": public_key is not None,
                 "script": bootstrap.render(system, public_key, source) if public_key else None}
 
-    def add_ssh_worker(self, name, host, user, slots, worker_class):
+    def add_ssh_worker(self, name, host, user, slots, worker_class, *, actor="controller", source="controller"):
         if not isinstance(name, str) or not isinstance(user, str) or not user or not valid_ssh_user(user):
             raise ValueError("Enter a worker name and SSH login.")
         validate_ssh_hosts({name: host})
@@ -2709,10 +2731,13 @@ class Engine:
             if any(name.casefold() == label.casefold() or host.casefold() == address.casefold()
                    for label, address in self.ssh_hosts.items()):
                 raise ValueError("This worker is managed by the deployment inventory.")
-            created = self.db.x("""INSERT INTO machines(name,kind,host,ssh_user,slots,class)
-                SELECT ?, 'manual', ?, ?, ?, ? WHERE NOT EXISTS (
-                    SELECT 1 FROM machines WHERE lower(name)=lower(?) OR lower(host)=lower(?))""",
-                (name, host, user, slots, worker_class, name, host))
+            created = machine_history.mutate(
+                self.db, name, "add-worker",
+                lambda c: c.execute("""INSERT INTO machines(name,kind,host,ssh_user,slots,class)
+                    SELECT ?, 'manual', ?, ?, ?, ? WHERE NOT EXISTS (
+                        SELECT 1 FROM machines WHERE lower(name)=lower(?) OR lower(host)=lower(?))""",
+                                    (name, host, user, slots, worker_class, name, host)).rowcount,
+                actor=actor, source=source, ts=self.now())
         if not created:
             raise ValueError("A worker with this name or address already exists.")
 
@@ -2849,6 +2874,7 @@ class Engine:
                 self.placement_budget)), "fleet_labels": list(fleet),
             "usage_ledger_enabled": bool(usage_settings(self.cfg)["enabled"]),
             "decisions": self.db.q("SELECT * FROM decisions ORDER BY id DESC LIMIT 30"),
+            "machine_changes": machine_history.recent(self.db, limit=50),
             "alerts": self.db.q("SELECT * FROM alerts ORDER BY resolved_at IS NOT NULL, id DESC LIMIT 30"),
             "rate": self.gh.rate, "stats": self.stats(),
             "main_account": self.cfg.get("main_account", ""),
@@ -2872,7 +2898,7 @@ class Engine:
         return {key: {"value": value, "source": source}
                 for key, (value, source) in health.effective(self.cfg, health.stored(self.db), override).items()}
 
-    def set_health_setting(self, key, value, machine=None):
+    def set_health_setting(self, key, value, machine=None, *, actor="controller", source="controller"):
         """Validate and store one setting globally, or as a worker override. value=None removes it."""
         if key not in health.DEFAULTS:
             health.validate(key, value)  # raises the unknown-key error
@@ -2895,8 +2921,11 @@ class Engine:
             override[key] = stored
         # Setting an override re-checks the tag in the write itself; removing one stays allowed.
         guard, guard_args = worker_tag_guard(self.worker_tags) if stored is not None else ("", ())
-        if not self.db.x("UPDATE machines SET health_override=? WHERE name=?" + guard,
-                         (json.dumps(override, sort_keys=True) if override else "", machine, *guard_args)):
+        if not machine_history.mutate(
+                self.db, machine, "health-override",
+                lambda c: c.execute("UPDATE machines SET health_override=? WHERE name=?" + guard,
+                                    (json.dumps(override, sort_keys=True) if override else "", machine, *guard_args)).rowcount,
+                actor=actor, source=source, ts=self.now()):
             self._refuse_untagged(machine)
             raise ValueError(f"unknown worker {machine}")
 

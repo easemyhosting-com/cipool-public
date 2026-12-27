@@ -259,7 +259,7 @@ Discovery reports self-hosted runners on enabled repositories that CIPool didn't
 ### J-27 · Suspected compromise (Operator)
 1. Enter dry mode, quarantine affected capacity and restore hosted routing within confirmed authority. The operator decides what happens to active jobs, then checks cleanup and records unresolved repairs.
 2. Follow the printed rotation checklist: App key, SSH, Tailscale node, then tokens.
-3. Read the audit log.
+3. Inspect `cipool history --machine NAME` for worker changes and compare with external access logs. Broader admin audit coverage remains planned.
 
 **Today:** *Planned.* The steps exist only as separate commands.
 **Complete when:** a rehearsal on a test account confirms revocation, hosted routing and the fate of active runners, and reports any partial failure.

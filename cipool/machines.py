@@ -6,6 +6,7 @@ to the runner entrypoint, so it never shows up in `ps` locally or remotely.
 import json, os, re, selectors, shlex, shutil, signal, socket, subprocess, threading, time
 
 from .capacity import PROBE, RUNNER_MEMORY, parse_runner_memory, parse_sample
+from . import machine_history
 
 SSH_USER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
 SSH_HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
@@ -383,10 +384,18 @@ def sync_ssh_hosts(db, hosts):
                for other, row in stored.items()):
             raise ValueError("SSH destination already exists under another machine name.")
     for name, host in hosts.items():
-        db.x("INSERT OR IGNORE INTO machines(name,kind,host) VALUES(?,'static-ssh',?)", (name, host))
+        machine_history.mutate(
+            db, name, "sync-ssh-hosts",
+            lambda c, name=name, host=host: c.execute(
+                "INSERT OR IGNORE INTO machines(name,kind,host) VALUES(?,'static-ssh',?)", (name, host)).rowcount,
+            actor="controller", source="controller")
     for name, row in stored.items():
         if row["kind"] == "static-ssh" and name not in hosts:
-            db.x("UPDATE machines SET online=0,enabled=0 WHERE name=?", (name,))
+            machine_history.mutate(
+                db, name, "sync-ssh-hosts",
+                lambda c, name=name: c.execute(
+                    "UPDATE machines SET online=0,enabled=0 WHERE name=?", (name,)).rowcount,
+                actor="controller", source="controller")
 
 
 TAILSCALE_TAG_RE = re.compile(r"tag:[A-Za-z0-9-]{1,64}")
@@ -446,13 +455,22 @@ def sync_machines(db, run=_run, self_worker=None, stale_after_s=0):
         self_worker = tailscale_self_worker()
     nodes = [n for n in ([me] if me and self_worker else []) + peers if worker_os(n["os"])]
     now = time.time()
-    db.x("UPDATE machines SET ever_enabled=1 WHERE enabled=1 AND ever_enabled=0")
+    for row in db.q("SELECT name FROM machines WHERE enabled=1 AND ever_enabled=0"):
+        machine_history.mutate(
+            db, row["name"], "mark-ever-enabled",
+            lambda c, name=row["name"]: c.execute(
+                "UPDATE machines SET ever_enabled=1 WHERE name=? AND enabled=1 AND ever_enabled=0", (name,)).rowcount,
+            actor="controller", source="controller")
     # Phones, tablets and Windows nodes cannot run the Docker executor; drop ones nobody opted in.
     # Rows that still have runners stay until reap has cleaned them up.
     for row in db.q("""SELECT name, os FROM machines m WHERE kind IN ('ssh','local') AND enabled=0
                        AND NOT EXISTS (SELECT 1 FROM runners r WHERE r.machine=m.name AND r.state!='gone')"""):
         if not worker_os(row["os"]):
-            db.x("DELETE FROM machines WHERE name=? AND enabled=0", (row["name"],))
+            machine_history.mutate(
+                db, row["name"], "prune-machines",
+                lambda c, name=row["name"]: c.execute(
+                    "DELETE FROM machines WHERE name=? AND enabled=0", (name,)).rowcount,
+                actor="controller", source="controller")
     static_hosts = {row["host"].casefold() for row in db.q("SELECT host FROM machines WHERE kind IN ('static-ssh','manual')")}
     seen = set()
     for n in nodes:
@@ -463,14 +481,18 @@ def sync_machines(db, run=_run, self_worker=None, stale_after_s=0):
             continue
         seen.add(n["name"])
         kind = "local" if n["self"] else "ssh"
-        db.x("""INSERT INTO machines(name,kind,host,os,online,last_seen,node_id,tags) VALUES(?,?,?,?,?,?,?,?)
-                ON CONFLICT(name) DO UPDATE SET
-                  host=CASE WHEN machines.kind='manual' THEN machines.host ELSE excluded.host END,
-                  os=excluded.os, node_id=excluded.node_id, tags=excluded.tags,
-                  kind=CASE WHEN machines.kind='manual' THEN 'manual' ELSE excluded.kind END,
-                  online=excluded.online, last_seen=CASE WHEN excluded.online=1 THEN excluded.last_seen ELSE machines.last_seen END""",
-             (n["name"], kind, n["host"], n["os"], 1 if n["online"] else 0, now, n["node_id"],
-              json.dumps(n.get("tags") or [])))
+        machine_history.mutate(
+            db, n["name"], "sync-machines",
+            lambda c, n=n, kind=kind: c.execute(
+                """INSERT INTO machines(name,kind,host,os,online,last_seen,node_id,tags) VALUES(?,?,?,?,?,?,?,?)
+                   ON CONFLICT(name) DO UPDATE SET
+                     host=CASE WHEN machines.kind='manual' THEN machines.host ELSE excluded.host END,
+                     os=excluded.os, node_id=excluded.node_id, tags=excluded.tags,
+                     kind=CASE WHEN machines.kind='manual' THEN 'manual' ELSE excluded.kind END,
+                     online=excluded.online, last_seen=CASE WHEN excluded.online=1 THEN excluded.last_seen ELSE machines.last_seen END""",
+                (n["name"], kind, n["host"], n["os"], 1 if n["online"] else 0, now, n["node_id"],
+                 json.dumps(n.get("tags") or []))).rowcount,
+            actor="controller", source="controller")
     for m in db.q("SELECT name FROM machines WHERE kind NOT IN ('manual','static-ssh','kubernetes','outbound') AND online=1"):
         if m["name"] not in seen:
             db.x("UPDATE machines SET online=0 WHERE name=? AND (last_seen IS NULL OR last_seen<=?)", (m["name"], now))
@@ -492,7 +514,11 @@ def prune_stale_nodes(db, listed, now, stale_after_s):
                        AND NOT EXISTS (SELECT 1 FROM runners r WHERE r.machine=m.name AND r.state!='gone')""",
                     (now - stale_after_s,)):
         if row["name"] not in listed:
-            pruned += 1 if db.x("DELETE FROM machines WHERE name=? AND enabled=0 AND ever_enabled=0", (row["name"],)) else 0
+            pruned += 1 if machine_history.mutate(
+                db, row["name"], "prune-stale-nodes",
+                lambda c, name=row["name"]: c.execute(
+                    "DELETE FROM machines WHERE name=? AND enabled=0 AND ever_enabled=0", (name,)).rowcount,
+                actor="controller", source="controller") else 0
     return pruned
 
 

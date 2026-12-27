@@ -1,7 +1,7 @@
 """cipool command line. Reads/writes the same SQLite file the service uses."""
 import argparse, json, os, signal, sqlite3, sys, threading, time
 
-from . import access as acc, live, maint, observations, readiness
+from . import access as acc, live, machine_history, maint, observations, readiness
 from .appauth import AppAuth, run_manifest_flow
 from .db import DB
 from .engine import Engine, Service, load_config
@@ -220,7 +220,8 @@ def cmd_decisions(e, a):
 def _change(e, kind, data):
     outcome = {}
     with e.db.operation("mode"):
-        err = apply_change(e.db, kind, data, outcome=outcome, cfg=e.cfg)
+        err = apply_change(e.db, kind, data, outcome=outcome, cfg=e.cfg,
+                           actor=machine_history.cli_actor(), source="cli")
     if err:
         sys.exit("error: " + err)
     if outcome.get("disabled"):
@@ -250,7 +251,7 @@ def cmd_machine(e, a):
         if any(getattr(a, k) is not None and getattr(a, k) is not False for k in MACHINE_CHANGES):
             sys.exit("Remove a worker separately from other worker changes.")
         try:
-            discovered = e.remove_worker(a.name)
+            discovered = e.remove_worker(a.name, actor=machine_history.cli_actor(), source="cli")
         except ValueError as error:
             sys.exit(f"error: {error}")
         print("removed" + ("; while Tailscale still lists this device it returns as a new, disabled worker"
@@ -271,7 +272,7 @@ def cmd_machine(e, a):
         if len(d) != 1:
             sys.exit("Set the container engine separately from other worker changes.")
         try:
-            e.set_container_engine(a.name, a.container_engine)
+            e.set_container_engine(a.name, a.container_engine, actor=machine_history.cli_actor(), source="cli")
         except ValueError as error:
             sys.exit(str(error))
         print("ok")
@@ -716,7 +717,7 @@ def cmd_settings(e, a):
         if a.key in routing:
             e.set_routing_setting(a.key, value)
         else:
-            e.set_health_setting(a.key, value, a.machine)
+            e.set_health_setting(a.key, value, a.machine, actor=machine_history.cli_actor(), source="cli")
     except ValueError as error:
         sys.exit(f"error: {error}")
     print("ok")
@@ -782,10 +783,20 @@ def cmd_outbound(e, a):
             link.decline(a.name)
             print("ok")
         else:
-            link.revoke(a.name)
+            link.revoke(a.name, actor=machine_history.cli_actor(), source="cli")
             print("ok")
     except ValueError as error:
         sys.exit(f"error: {error}")
+
+
+def cmd_history(e, a):
+    if not 1 <= a.limit <= 500:
+        sys.exit("error: limit must be a whole number from 1 to 500")
+    rows = machine_history.recent(e.db, machine=a.machine, limit=a.limit)
+    _table([{"when": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"])), "machine": r["machine"],
+             "action": r["action"], "actor": r["actor"], "source": r["source"],
+             "changes": ", ".join(sorted(r["changes"]))} for r in rows],
+           ["when", "machine", "action", "actor", "source", "changes"])
 
 
 def cmd_worker(e, a):
@@ -820,6 +831,10 @@ def main(argv=None):
                     ("machines", cmd_machines, "pool machines"), ("repos", cmd_repos, "repositories"),
                     ("decisions", cmd_decisions, "recent router decisions"), ("discover", cmd_discover, "refresh accounts, repos, tailnet")):
         sub.add_parser(n, help=h).set_defaults(fn=f)
+    hi = sub.add_parser("history", help="attributed worker configuration and lifecycle changes")
+    hi.add_argument("--machine", help="only this worker")
+    hi.add_argument("--limit", type=int, default=50, help="newest N rows (1-500, default 50)")
+    hi.set_defaults(fn=cmd_history)
     ts = sub.add_parser("tailscale", help="check or connect the controller to Tailscale")
     ts.add_argument("action", choices=["status", "connect"], nargs="?", default="status")
     ts.set_defaults(fn=cmd_tailscale)

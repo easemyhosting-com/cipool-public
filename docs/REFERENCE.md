@@ -150,6 +150,7 @@ Everything in the dashboard is also in the CLI:
 | Command | Purpose |
 |---|---|
 | `serve [--bind IP] [--port N] [--live]` | Run router, dispatcher and dashboard on an IPv4 loopback address. |
+| `history [--machine NAME] [--limit N]` | Latest worker changes, newest first. Shows local time, worker, action, actor, source and changed fields. Default 50, range 1–500. |
 | `discover` | Refresh accounts, repos, tailnet machines |
 | `machine NAME --enable --slots N --class always_on\|opportunistic --ssh-user U --labels a,b --allow OWNER,OWNER/REPO --reserve-cpus CPUS\|N% --reserve-memory MIB\|N%` | Pool machines; `--allow` limits a worker to those accounts or repositories (`''` allows all). `--reserve-cpus` and `--reserve-memory` set what this worker keeps free for its host when placement is on: a fixed amount (`0.5`, `2048`) or a percentage of the machine (`25%`, at most 90%); `''` uses `[placement]` |
 | `repo OWNER/REPO --enable --priority 0-9 --max-slots N --verify-workflow\|--revoke-workflow` | Repos in the pool (9 is served first) |
@@ -498,6 +499,7 @@ credential instead of falling back to another source; `cipool auth status` shows
 | Runner containers | `cipool-<machine>-<id>`, label `cipool=1` |
 | Outbound worker connections | `outbound_*` tables in the database; the controller's key is `outbound-workers.key` beside it ([guide](OUTBOUND_WORKERS.md)) |
 | CPU and memory each runner used | `runner_measurements` table in the database, one row per runner that reported ([measured use](DOCKER.md#measured-use)) |
+| Worker changes | `machine_changes` in SQLite, including old and new values. The dashboard state API includes the latest 50 across workers. |
 | Heartbeat history | `machine_heartbeats` table in the database, one row per worker per dispatch cycle |
 | Health settings | `settings` table (`cipool settings`), per-worker overrides in `machines.health_override` |
 | Routing settings | `settings` table (`cipool settings`, dashboard Settings), `[routing]` in `config.toml` |
@@ -564,6 +566,19 @@ saved minutes across accounts. Adding individually rounded account estimates can
 per-job comparison and the estimate basis. Both surfaces use jobs recorded in accessible private repositories.
 If GitHub reports a job as finishing before it started, CIPool counts zero minutes with no timing. It retries
 collection for a finished job reported without an end time.
+
+## Worker change history
+
+Run `cipool history --machine worker-a --limit 20` to investigate a change in slots or an unexpected drain.
+Recording begins on upgrade. A successful worker write and its history commit together. Refused requests,
+unchanged fields and heartbeat or online status updates leave no entry. Reconnecting or revoking an outbound
+worker appears only when a tracked field such as architecture or enabled status changes.
+
+The source distinguishes the local CLI (OS login), dashboard (forwarded email on the configured public host,
+otherwise `local`), outbound session (worker name) and controller automation. These labels aid diagnosis.
+A trusted local process can supply them. Protect the database, backups and dashboard state as private operator
+data. History survives worker removal and has no automatic expiry. Kubernetes configuration paths appear as
+short hashes. This history covers worker configuration and lifecycle changes only.
 
 ## Worker health
 

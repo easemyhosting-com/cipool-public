@@ -602,7 +602,7 @@ class Writes(Base):
         with patch.object(self.e, "add_ssh_worker") as add:
             self.assertEqual(self.post("/api/add-worker", {"name": "w", "host": "w.test", "user": "ci", "slots": 2,
                                                            "class": "always_on"}), (200, {"ok": True}))
-        add.assert_called_once_with("w", "w.test", "ci", 2, "always_on")
+        add.assert_called_once_with("w", "w.test", "ci", 2, "always_on", actor="local", source="dashboard")
         with patch.object(self.e, "add_ssh_worker", side_effect=OSError("down")):
             status, body = self.post("/api/add-worker", {})
         self.assertEqual(status, 502)

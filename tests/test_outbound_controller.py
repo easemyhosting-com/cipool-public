@@ -217,6 +217,20 @@ class Dispatch(Controller):
         with mock.patch("cipool.live.checked_workers", return_value=("other",)):
             self.assertEqual(self.e._free_machines(), [])
 
+    def test_worker_identity_and_operator_revocation(self):
+        worker = self.connect()
+        worker.restart()
+        worker.start["arch"] = "x64"
+        worker.hello()
+        worker.code(self.link.approve(worker.request)["code"])
+        self.enable()
+        self.link.revoke("laptop", actor="operator", source="cli")
+        rows = self.db.q("SELECT action, actor, source FROM machine_changes WHERE action LIKE 'outbound-%' ORDER BY id")
+        self.assertEqual(rows, [
+            dict(action="outbound-add", actor="laptop", source="outbound"),
+            dict(action="outbound-session", actor="laptop", source="outbound"),
+            dict(action="outbound-revoke", actor="operator", source="cli")])
+
     def test_the_connection_check_reads_the_session(self):
         self.connect()
         self.assertEqual(self.e.check_machine("laptop")["status"], "ready")

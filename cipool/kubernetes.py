@@ -9,7 +9,7 @@ environment, an annotation, kubectl's argv or a log; only the runner process ins
 """
 import datetime, ipaddress, json, os, re, socket, urllib.parse
 
-from . import egress, liveuse
+from . import egress, liveuse, machine_history
 from .machines import (MAX_JOB_SECONDS, BACKENDS, LaunchRefused, NAME_RE, RUNNER_HOME_DIR, RUNNER_SCRATCH, StopUnconfirmed, WorkerBackend, _run,
                        attached_launch, tmpfs_size, validate_runner_config)
 
@@ -291,13 +291,21 @@ def sync_workers(db, workers):
                              "or use a new worker name.")
     for name, w in workers.items():
         backend = json.dumps(w, sort_keys=True)
-        db.x("""INSERT INTO machines(name,kind,host,slots,class,arch,backend) VALUES(?,?,?,?,?,?,?)
-                ON CONFLICT(name) DO UPDATE SET host=excluded.host, slots=excluded.slots, class=excluded.class,
-                  arch=excluded.arch, backend=excluded.backend""",
-             (name, KIND, f"{KIND}:{w['namespace']}", w["slots"], w["class"], w["arch"], backend))
+        machine_history.mutate(
+            db, name, "sync-kubernetes",
+            lambda c, name=name, w=w, backend=backend: c.execute(
+                """INSERT INTO machines(name,kind,host,slots,class,arch,backend) VALUES(?,?,?,?,?,?,?)
+                   ON CONFLICT(name) DO UPDATE SET host=excluded.host, slots=excluded.slots, class=excluded.class,
+                     arch=excluded.arch, backend=excluded.backend""",
+                (name, KIND, f"{KIND}:{w['namespace']}", w["slots"], w["class"], w["arch"], backend)).rowcount,
+            actor="controller", source="controller")
     for name, kind in stored.items():
         if kind == KIND and name not in workers:
-            db.x("UPDATE machines SET online=0,enabled=0 WHERE name=?", (name,))
+            machine_history.mutate(
+                db, name, "sync-kubernetes",
+                lambda c, name=name: c.execute(
+                    "UPDATE machines SET online=0,enabled=0 WHERE name=?", (name,)).rowcount,
+                actor="controller", source="controller")
 
 
 def pod_overrides(name, repo, worker, runner_cfg):

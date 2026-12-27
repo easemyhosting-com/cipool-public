@@ -172,6 +172,10 @@ the public internet), and `oauth2-proxy` lets in only the Google accounts you li
 
    `docker compose --env-file $E --profile remote up -d`
 
+Worker history records the single `X-Forwarded-Email` supplied by the sign-in proxy on the configured public
+origin. Keep user header forwarding enabled and have the proxy replace client-supplied identity headers.
+The controller uses this address only for attribution. Dashboard readers can see it in the state API.
+
 The proxy admits only the addresses in `allowed-emails`; it never admits a whole domain. `oauth2-proxy` is the
 authentication: Serve forwards tailnet requests only to it, and the dashboard still listens only on the shared
 loopback, so remote clients cannot reach it directly. Processes on that loopback (the containers in this stack)

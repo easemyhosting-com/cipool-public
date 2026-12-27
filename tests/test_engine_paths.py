@@ -2257,14 +2257,19 @@ class RemoveWorker(unittest.TestCase):
         self.assertEqual(self.kept(), (1, 1, 1))
 
     def test_a_worker_enabled_or_reserved_after_the_checks_is_kept(self):
-        real = self.db.atomic
+        from cipool import machine_history
+
+        real = machine_history.read
         changes = ("UPDATE machines SET enabled=1", "INSERT INTO runners(name,machine,state) VALUES('r','box','starting')")
         for change in changes:
             with self.subTest(change=change):
-                def atomic(statements):
-                    self.db.x(change)
-                    return real(statements)
-                with mock.patch.object(self.db, "atomic", atomic), self.assertRaises(ValueError):
+                def read(c, name):
+                    row = real(c, name)
+                    if name == "box":
+                        c.execute(change)  # lands inside the removal transaction, after the before-read
+                    return row
+
+                with mock.patch.object(machine_history, "read", side_effect=read), self.assertRaises(ValueError):
                     self.e.remove_worker("box")
                 self.assertEqual(self.kept(), (1, 1, 1))
                 self.db.x("UPDATE machines SET enabled=0")

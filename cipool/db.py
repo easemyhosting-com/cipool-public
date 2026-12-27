@@ -50,6 +50,10 @@ CREATE TABLE IF NOT EXISTS machines(
 CREATE TABLE IF NOT EXISTS machine_heartbeats(
   machine TEXT, ts REAL, ok INTEGER, load1 REAL, ram_available_mib INTEGER, detail TEXT);
 CREATE INDEX IF NOT EXISTS machine_heartbeats_machine ON machine_heartbeats(machine, ts);
+CREATE TABLE IF NOT EXISTS machine_changes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, machine TEXT NOT NULL, action TEXT NOT NULL,
+  actor TEXT NOT NULL, source TEXT NOT NULL, changes TEXT NOT NULL DEFAULT '{}');
+CREATE INDEX IF NOT EXISTS machine_changes_machine ON machine_changes(machine, id);
 CREATE TABLE IF NOT EXISTS jobs(
   id INTEGER PRIMARY KEY, run_id INTEGER, repo TEXT, workflow TEXT, job_name TEXT, labels TEXT,
   status TEXT, conclusion TEXT, runner_name TEXT, is_fork INTEGER DEFAULT 0,
@@ -261,6 +265,22 @@ class DB:
                     if {*columns, *(["state" if table == "runners" else "status"] if where else [])} <= present:
                         c.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {table}({', '.join(columns)})"
                                   + (f" WHERE {where}" if where else ""))
+                c.commit()
+            except BaseException:
+                c.rollback()
+                raise
+            finally:
+                if self._mem is None:
+                    c.close()
+
+    @contextmanager
+    def transaction(self):
+        """Run a write in one immediate transaction, holding the in-process lock and the SQLite write lock."""
+        with self._lock:
+            c = self._conn()
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                yield c
                 c.commit()
             except BaseException:
                 c.rollback()

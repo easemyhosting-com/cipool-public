@@ -1,14 +1,17 @@
 """Dashboard + JSON API. Binds to the Tailscale IP by default (never 0.0.0.0)."""
-import ipaddress, json, os, sqlite3, sys, threading, time
+import ipaddress, json, os, re, sqlite3, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import outbound
+from . import machine_history, outbound
 from .appauth import DashboardOnboarding
 from .machines import parse_allow_list, parse_extra_labels, valid_ssh_user
 from .router import FENCED, MANUAL_RESTORE, _atomic, record_manual_recovery
 from . import access, capacity, live, setup_status, sizes, telemetry
 from .github import GHError
+
+# Forwarded identity accepted only from the configured HTTPS proxy origin. Single ASCII mailbox, no display name.
+_FORWARDED_EMAIL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 
 WEB_DIST = os.path.join(os.path.dirname(__file__), "web_dist")
 LEGACY_WEB_PREFIX = "/next"                # where the dashboard lived before it became the default
@@ -114,7 +117,8 @@ def _restore_hosted(db, identity, owner, github_id):
         return _atomic(db, work)
 
 
-def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=None):
+def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=None,
+                 actor="controller", source="controller"):
     """Validate a whole change before committing it.
 
     Returns None when saved, or an error message. A disable-and-restore that disabled the repository but could not
@@ -246,9 +250,13 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=No
                 if worker_tags and not worker_tagged(dict(current), worker_tags):
                     return False
                 # The worker may have been offline during the pause. Require a fresh probe.
-                return c.execute("""UPDATE machines SET enabled=1, probe_checked_at=NULL, capacity_checked_at=NULL
+                if not c.execute("""UPDATE machines SET enabled=1, probe_checked_at=NULL, capacity_checked_at=NULL
                                     WHERE name=? AND enabled=0 AND slots>0 AND ever_enabled=1""",
-                                 (identity,)).rowcount
+                                 (identity,)).rowcount:
+                    return False
+                machine_history.record(c, identity, "resume", dict(current), machine_history.read(c, identity),
+                                       actor=actor, source=source)
+                return True
             if _atomic(db, resume):
                 return None
         return "Switch to dry run before changing the approved live scope."
@@ -311,25 +319,32 @@ def apply_change(db, kind, d, *, dashboard_connection=None, outcome=None, cfg=No
     if changes:
         assignments = ", ".join(f"{field}=?" for field in changes)
         guard_args = tag_args if tag_guard else ()
-        if kind == "machine" and "slots" in changes:
-            updated = db.x(
-                f"UPDATE {table} SET {assignments} WHERE {key}=? AND ? >= "
-                f"(SELECT COUNT(*) FROM runners WHERE machine=? AND state!='gone'){tag_guard}",
-                (*changes.values(), identity, changes["slots"], identity, *guard_args),
-            )
-            if not updated:
-                current = db.one("SELECT * FROM machines WHERE name=?", (identity,))
-                if tag_guard and current and not worker_tagged(current, worker_tags):
-                    return untagged
-                return "slots cannot be lower than the number of active runners"
+        if kind == "machine":
+            # Validate against the row, change it and record the attributed diff in one transaction.
+            with db.transaction() as c:
+                before = machine_history.read(c, identity)
+                if "slots" in changes:
+                    updated = c.execute(
+                        f"UPDATE machines SET {assignments} WHERE name=? AND ? >= "
+                        f"(SELECT COUNT(*) FROM runners WHERE machine=? AND state!='gone'){tag_guard}",
+                        (*changes.values(), identity, changes["slots"], identity, *guard_args)).rowcount
+                    if not updated:
+                        current = c.execute("SELECT * FROM machines WHERE name=?", (identity,)).fetchone()
+                        if tag_guard and current and not worker_tagged(dict(current), worker_tags):
+                            return untagged
+                        return "slots cannot be lower than the number of active runners"
+                elif tag_guard:
+                    if not c.execute(f"UPDATE machines SET {assignments} WHERE name=?{tag_guard}",
+                                     (*changes.values(), identity, *guard_args)).rowcount:
+                        return untagged
+                else:
+                    c.execute(f"UPDATE machines SET {assignments} WHERE name=?", (*changes.values(), identity))
+                machine_history.record(c, identity, "update-machine", before, machine_history.read(c, identity),
+                                       actor=actor, source=source)
         elif kind == "repo" and "github_id" in d:
             # The write is bound to the GitHub ID the operator reviewed, not only the name (checked above).
             db.x(f"UPDATE {table} SET {assignments} WHERE {key}=? AND github_id IS ?",
                  (*changes.values(), identity, d["github_id"]))
-        elif tag_guard:
-            if not db.x(f"UPDATE {table} SET {assignments} WHERE {key}=?{tag_guard}",
-                        (*changes.values(), identity, *guard_args)):
-                return untagged
         else:
             db.x(f"UPDATE {table} SET {assignments} WHERE {key}=?", (*changes.values(), identity))
     return None
@@ -383,6 +398,20 @@ def make_handler(engine, web_root=WEB_DIST):
                 return True
             # Behind an authenticating HTTPS proxy, accept exactly the configured public origin and its host.
             return bool(public_url) and host == public_host and (origin is None or origin == public_url)
+
+        def _dashboard_actor(self):
+            """The signed-in address the trusted proxy forwards on its own public origin, else local."""
+            if (public_url and self.headers.get_all("Host") == [public_host]
+                    and self.headers.get_all("Origin", [public_url]) == [public_url]):
+                values = self.headers.get_all("X-Forwarded-Email") or []
+                if len(values) == 1 and isinstance(values[0], str):
+                    email = values[0].strip()
+                    if (len(email) <= 254 and _FORWARDED_EMAIL.fullmatch(email)
+                            and ".." not in email and ".@" not in email
+                            and all(len(part) <= 63 and not part.startswith("-") and not part.endswith("-")
+                                    for part in email.split("@")[1].split("."))):
+                        return machine_history.safe_actor(email, "local")
+            return "local"
 
         def _state(self):
             state = engine.snapshot()
@@ -577,7 +606,10 @@ def make_handler(engine, web_root=WEB_DIST):
             if set(d) != fields or not all(isinstance(d[f], str) for f in fields - {"repos"}):
                 return self._send(400, '{"error":"unexpected fields"}')
             try:
-                result = getattr(engine.outbound, action)(*(d[f] for f in sorted(fields)))
+                if action == "revoke":
+                    result = engine.outbound.revoke(d["name"], actor=self._dashboard_actor(), source="dashboard")
+                else:
+                    result = getattr(engine.outbound, action)(*(d[f] for f in sorted(fields)))
             except ValueError as error:
                 return self._send(409, json.dumps({"error": str(error)}))
             self._send(200, json.dumps({"ok": True, **(result or {})}))
@@ -616,7 +648,8 @@ def make_handler(engine, web_root=WEB_DIST):
             if kind in ("add-worker", "github-app", "github-billing"):
                 try:
                     if kind == "add-worker":
-                        engine.add_ssh_worker(d.get("name"), d.get("host"), d.get("user"), d.get("slots"), d.get("class"))
+                        engine.add_ssh_worker(d.get("name"), d.get("host"), d.get("user"), d.get("slots"),
+                                              d.get("class"), actor=self._dashboard_actor(), source="dashboard")
                         result = {"ok": True}
                     elif not onboarding:
                         raise ValueError("GitHub App authentication is unavailable on this controller.")
@@ -675,7 +708,8 @@ def make_handler(engine, web_root=WEB_DIST):
                 return self._send(200, json.dumps(engine.connect_tailscale()))
             if kind == "check-machine":
                 name = d.get("name")
-                result = engine.check_machine(name) if isinstance(name, str) else None
+                result = (engine.check_machine(name, actor=self._dashboard_actor(), source="dashboard")
+                          if isinstance(name, str) else None)
                 if result is None:
                     return self._send(404, '{"error":"unknown machine"}')
                 return self._send(200, json.dumps({"connection": result}))
@@ -683,7 +717,7 @@ def make_handler(engine, web_root=WEB_DIST):
                 if set(d) != {"name"} or not isinstance(d["name"], str):
                     return self._send(400, '{"error":"expected a worker name"}')
                 try:
-                    engine.remove_worker(d["name"])
+                    engine.remove_worker(d["name"], actor=self._dashboard_actor(), source="dashboard")
                 except ValueError as error:
                     return self._send(409, json.dumps({"error": str(error)}))
                 return self._send(200, '{"ok":true}')
@@ -730,14 +764,15 @@ def make_handler(engine, web_root=WEB_DIST):
                     engine.last_live_readiness = None if decision["ready"] else decision
                     body = {"ok": True} if decision["ready"] else {"error": live.BLOCKED, "readiness": decision}
                     return self._send(200 if decision["ready"] else 409, json.dumps(body))
-                err = apply_change(engine.db, kind, d)
+                err = apply_change(engine.db, kind, d, actor=self._dashboard_actor(), source="dashboard")
                 live.waiting_alert(engine)
                 return self._send(400 if err else 200, json.dumps({"error": err} if err else {"ok": True}))
             outcome = {}
             try:
                 with engine.db.operation("mode"):
                     err = apply_change(engine.db, kind, d, dashboard_connection=engine.machine_connection,
-                                       outcome=outcome, cfg=engine.cfg)
+                                       outcome=outcome, cfg=engine.cfg,
+                                       actor=self._dashboard_actor(), source="dashboard")
             except (ValueError, TypeError):
                 err = "invalid value"
             # A committed disable whose automatic recovery was not queued is saved; `recovery: "manual"` and the

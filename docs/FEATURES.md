@@ -206,7 +206,7 @@ The CLI reports scoped readiness evidence. Settings, the API, CLI and startup sh
 
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
-| CTL-01 | Record scoped live approval and essential mutation outcomes for the canary. Extend structured audit coverage later | P0 then P1 | M | NEW | The canary evidence or audit record proves scope and result. Later coverage includes admin actions and records actor identity only when authenticated |
+| CTL-01 | Record scoped live approval and essential mutation outcomes for the canary. Extend structured audit coverage later | P0 then P1 | M | PARTIAL | Simulated worker history covers tracked configuration and lifecycle fields. The canary evidence or audit record proves scope and result. Later coverage includes admin actions and records actor identity only when authenticated |
 | CTL-03 | Re-authenticate (proxy identity) for go-live, adding a worker, invites and panic; typed text as an intent check | P1 | S | NEW | A stale session is refused, and the event is audited |
 | CTL-09 | Structured JSON logs with redaction | P2 | S | NEW | Logs carry request IDs, and redaction is tested |
 

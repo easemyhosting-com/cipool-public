@@ -203,7 +203,7 @@ flowchart TB
   peer -- "https://cipool.example.ts.net" --> tsd
   tsd -- "Serve proxy" --> auth
   auth -. "OAuth redirect" .-> google
-  auth -- "signed-in requests" --> ctl
+  auth -- "signed-in requests and operator email" --> ctl
   ctl -- "tailscale --socket" --> tsd
   priv -.->|subpath mounts, read-only| ctl
   priv -.->|auth key only| tsd
@@ -223,6 +223,9 @@ flowchart TB
   public `Host` and `Origin` so proxied browser requests pass its CSRF checks. With `CIPOOL_TS_SERVE=off` (the
   default) nothing listens on the tailnet interface. Leaving out the profile only skips `oauth2-proxy`; Serve
   follows `CIPOOL_TS_SERVE`.
+
+Worker changes and their old and new values share a SQLite transaction. The dashboard records one forwarded
+email on the configured public host for attribution. The proxy remains responsible for access control.
 
 ### Kubernetes with the Tailscale sidecar
 

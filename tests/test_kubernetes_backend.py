@@ -366,6 +366,8 @@ class Inventory(unittest.TestCase):
         k8s.sync_workers(self.db, {})
         self.assertEqual(self.db.one("SELECT enabled, online FROM machines"), {"enabled": 0, "online": 0})
 
+        self.assertEqual(len(self.db.q("SELECT id FROM machine_changes WHERE action='sync-kubernetes'")), 3)
+
     def add_runner(self, state):
         self.db.x("INSERT INTO runners(name, machine, state) VALUES(?, 'cluster-a', ?)", (POD, state))
 

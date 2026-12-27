@@ -7,7 +7,7 @@ which has no dashboard route; the dashboard accepts nothing signed by a worker.
 import fcntl, hashlib, hmac, json, os, re, secrets, socket, sqlite3, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import workerlink as wire
+from . import machine_history, workerlink as wire
 from .machines import BACKENDS, StopUnconfirmed, WorkerBackend, parse_allow_list, validate_runner_config
 
 KIND = "outbound"
@@ -199,20 +199,26 @@ class Link:
         with self._lock:
             self.db.x("DELETE FROM outbound_requests WHERE id=?", (request,))
 
-    def revoke(self, name):
+    def revoke(self, name, *, actor="controller", source="controller"):
         """Cut a worker off: its key stops working at once, and a job it runs ends when it next hears from here."""
         # "mode" also keeps out other processes: a session cannot open while its worker is revoked with the CLI. It is
         # always taken before the lock of this object.
+        now = self.now()
         with self.db.operation("mode"), self._lock:
-            row = self.db.one("SELECT 1 FROM outbound_workers WHERE name=?", (name,))
-            if not row:
-                raise ValueError("unknown outbound worker")
-            self.db.atomic([("DELETE FROM outbound_workers WHERE name=?", (name,)),
-                            ("DELETE FROM outbound_requests WHERE name=?", (name,)),
-                            ("UPDATE outbound_sessions SET expires=0 WHERE name=?", (name,)),
-                            ("UPDATE machines SET enabled=0, online=0 WHERE name=? AND kind=?", (name, KIND)),
-                            (f"""UPDATE outbound_leases SET state='stopping', changed=?
-                                 WHERE name=? AND state IN {ACTIVE} AND state!='stopping'""", (self.now(), name))])
+            with self.db.transaction() as c:
+                if not c.execute("SELECT 1 FROM outbound_workers WHERE name=?", (name,)).fetchone():
+                    raise ValueError("unknown outbound worker")
+                before = machine_history.read(c, name)
+                for sql, args in (
+                        ("DELETE FROM outbound_workers WHERE name=?", (name,)),
+                        ("DELETE FROM outbound_requests WHERE name=?", (name,)),
+                        ("UPDATE outbound_sessions SET expires=0 WHERE name=?", (name,)),
+                        ("UPDATE machines SET enabled=0, online=0 WHERE name=? AND kind=?", (name, KIND)),
+                        (f"""UPDATE outbound_leases SET state='stopping', changed=?
+                             WHERE name=? AND state IN {ACTIVE} AND state!='stopping'""", (now, name))):
+                    c.execute(sql, args)
+                machine_history.record(c, name, "outbound-revoke", before, machine_history.read(c, name),
+                                       actor=actor, source=source, ts=now)
         self._wake()
 
     def workers(self):
@@ -515,7 +521,13 @@ class Link:
                      now + hours * 3600, now)),
                    ("UPDATE machines SET online=1, last_seen=?, arch=? WHERE name=?", (now, row["arch"], name))]
         try:
-            self.db.atomic(writes)
+            with self.db.transaction() as c:
+                before = machine_history.read(c, name)
+                for sql, args in writes:
+                    c.execute(sql, args)
+                after = machine_history.read(c, name)
+                machine_history.record(c, name, "outbound-add" if before is None else "outbound-session",
+                                       before, after, actor=name, source="outbound", ts=now)
         except sqlite3.IntegrityError:
             raise wire.Refused from None  # the name was taken while this request waited
         self._expect(("session", session), ("hello", row["key"]))

@@ -188,6 +188,8 @@ esac
         self.assertIsNotNone(change())
         self.db.put(live.WORKER_POLICIES, policies)
         self.assertIsNone(change())
+        self.assertEqual(self.db.q("SELECT machine FROM machine_changes WHERE action='resume'"),
+                         [{"machine": WORKER}])
         self.assertTrue(self.db.is_live())
         self.assertIsNone(self.db.one("SELECT probe_checked_at FROM machines WHERE name=?", (WORKER,))["probe_checked_at"])
         self.assertIsNone(change(enabled=False))

@@ -43,6 +43,7 @@ class RemoteAccess(unittest.TestCase):
         self.assertIn("--http-address=127.0.0.1:4180", auth)
         self.assertIn("--authenticated-emails-file=", auth)
         self.assertIn("--request-logging=false", auth, "OAuth callback URLs carry one-use codes in the query string")
+        self.assertIn("--pass-user-headers=true", auth, "dashboard changes record the forwarded sign-in address")
         self.assertNotRegex(auth, r"(?m)^\s*- --email-domain", "a whole domain must never be admitted")
         self.assertNotIn("ports:", auth)
         self.assertNotIn("--trusted-ip", auth)

@@ -169,6 +169,8 @@ services:
       - --request-logging=false
       - --trusted-proxy-ip=127.0.0.1/32
       - --pass-host-header=true
+      # Pass the signed-in address upstream for attributed worker changes; only the configured origin is trusted.
+      - --pass-user-headers=true
       - --skip-provider-button=true
       - --cookie-name=_cipool_oauth2
       - --cookie-secure=true

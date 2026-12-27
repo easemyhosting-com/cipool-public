@@ -375,6 +375,8 @@ class AutoUnblock(unittest.TestCase):
         e.health_pass()
         enabled = {m["name"]: m["enabled"] for m in db.q("SELECT name, enabled FROM machines")}
         self.assertEqual(enabled, {"worker-a": 0, "worker-b": 1})
+        self.assertEqual(db.q("SELECT machine FROM machine_changes WHERE action='auto-drain'"),
+                         [{"machine": "worker-a"}])
         self.assertEqual((sh.cmds, gh.deleted), ([], []))
         self.assertTrue(db.one("SELECT 1 FROM alerts WHERE kind='worker-silent' AND key='worker-a'"))
         decisions = db.q("SELECT target, reason FROM decisions")
