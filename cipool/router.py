@@ -2,7 +2,7 @@
 import copy, datetime, itertools, json, math, os, threading, time, uuid
 from dataclasses import dataclass
 from .github import GHError, RateLimited, WriteRefused
-from .machines import machine_allows, machine_labels, measures_headroom
+from .machines import machine_allows, machine_labels, measures_headroom, supports_runner
 from . import kubernetes  # noqa: F401  registers the Kubernetes backend that measures_headroom reads
 from . import telemetry, usage as usage_ledger
 
@@ -380,7 +380,8 @@ class Router:
                              AND backoff_until<=? AND probe_checked_at>=?""",
                              (self.now(), self.now() - max(30, self.cfg.get("loop_interval_s", 15) * 3)))
         labels = {str(label).lower() for label in self.cfg.get("fleet_labels", FLEET_DEFAULT)}
-        machines = [m for m in machines if self.in_inventory(m) and labels <= set(machine_labels(m))
+        machines = [m for m in machines if self.in_inventory(m) and supports_runner(m, self.cfg.get("runner", {}))
+                    and labels <= set(machine_labels(m))
                     and (repo is None or machine_allows(m, repo))]
         if self.db.is_live():
             from . import live  # dispatch places nothing on a worker held out of this live session; neither do we
@@ -396,7 +397,8 @@ class Router:
     def pool_enabled(self, repo):
         """Whether an enabled worker with slots could serve this repo, whatever its health right now."""
         labels = {str(label).lower() for label in self.cfg.get("fleet_labels", FLEET_DEFAULT)}
-        return any(labels <= set(machine_labels(m)) and machine_allows(m, repo) and self.in_inventory(m)
+        return any(supports_runner(m, self.cfg.get("runner", {})) and labels <= set(machine_labels(m))
+                   and machine_allows(m, repo) and self.in_inventory(m)
                    for m in self.db.q("SELECT * FROM machines WHERE enabled=1 AND slots>0"))
 
     def without_worker(self):

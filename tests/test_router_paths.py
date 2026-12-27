@@ -1054,6 +1054,26 @@ class RouterPaths(unittest.TestCase):
         self.assertEqual(rows[0]["target"], "hosted")
         self.assertIn("pool_without_worker=never", rows[0]["reason"])
 
+    def test_disk_scratch_routing_and_dispatch_agree_on_podman(self):
+        self.db.put("pool_without_worker", "if-enabled")
+        self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}
+        self.db.x("UPDATE machines SET container_runtime='podman' WHERE name='m1'")
+        self.assertTrue(self.r.pool_online("alice/a1"))
+        self.e.cfg["runner"].update(read_only_root=True, scratch_medium="disk")
+        self.assertFalse(self.r.pool_online("alice/a1"))
+        self.assertFalse(self.r.pool_enabled("alice/a1"))
+        self.assertFalse(self.e._free_machines())
+        self.assertEqual(self.r.run(apply=True, repo_filter="alice/a1")[0]["target"], "hosted")
+        self.assertNotEqual(self.g.vars.get("alice/a1"), fleet_value())
+
+        add_machine(self.db, "m2")
+        self.db.x("UPDATE machines SET container_runtime='docker', allowed='alice/a1' WHERE name='m2'")
+        self.assertTrue(self.r.pool_online("alice/a1"))
+        self.assertTrue(self.r.pool_enabled("alice/a1"))
+        self.assertFalse(self.r.pool_enabled("bob/b1"))
+        self.assertEqual([m["name"] for m in self.e._free_machines()], ["m2"])
+        self.assertEqual(self.r.run(apply=True, repo_filter="alice/a1")[0]["target"], "fleet")
+
     def test_disabled_worker_does_not_count_as_enabled(self):
         self.db.put("pool_without_worker", "if-enabled")
         self.g.usage["alice"] = {"usageItems": [item(quantity=2000, repositoryName="a1")]}

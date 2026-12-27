@@ -1259,6 +1259,11 @@ def parse_allow_list(text):
     return tuple(entries)
 
 
+def supports_runner(machine, runner):
+    """Keep routing and dispatch aligned when Docker scratch volumes are required."""
+    return machine.get("container_runtime") != "podman" or runner.get("scratch_medium") != "disk"
+
+
 def machine_allows(m, repo):
     """Whether worker `m` may run jobs for `repo` (OWNER/REPO). A stored list that no longer parses allows nothing."""
     try:

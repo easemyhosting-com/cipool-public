@@ -14,7 +14,7 @@ from .appauth import make_tokens
 from .machines import (Executor, LaunchRefused, MAX_JOB_SECONDS, NAME_RE, StopUnconfirmed, NO_BOUND_MESSAGE, executor_for, launch_pending, pending_launch_names,
                        launch_client_pids, launch_client_alive, process_start, terminate_launch, TERMINATE_BOUND_S, while_client_running, machine_allows, machine_labels, measures_headroom, sync_machines, sync_ssh_hosts, validate_runner_config,
                        tailscale_configured, tailscale_connect, tailscale_ip, tailscale_state, validate_ssh_hosts, valid_ssh_user, _run,
-                       machine_tags, tailnet_peer, validate_worker_tags, worker_tag_guard, worker_tagged)
+                       machine_tags, supports_runner, tailnet_peer, validate_worker_tags, worker_tag_guard, worker_tagged)
 from .router import Router, routing_settings, validate_routing_config, validate_routing_setting
 
 
@@ -1077,7 +1077,7 @@ class Engine:
                       (self.now(), self.now() - max(30, self.cfg["loop_interval_s"] * 3))):
             if not worker_tagged(m, self.worker_tags):
                 continue  # a discovered peer without a worker tag is not a CIPool worker
-            if m["container_runtime"] == "podman" and self.cfg["runner"].get("scratch_medium") == "disk":
+            if not supports_runner(m, self.cfg["runner"]):
                 continue  # Docker anonymous volumes require Docker. Do not request a JIT config for this worker.
             if live_now and not live.placeable(self.db, m["name"]):
                 continue  # held back at a restart or enabled after the approval: waits for its own probe (recheck)
@@ -1475,13 +1475,15 @@ class Engine:
             worker = self.db.one("""SELECT * FROM machines m WHERE name=? AND enabled=1 AND slots>=(
                 SELECT COUNT(*) FROM runners WHERE machine=m.name AND state!='gone'
             )""", (m["name"],))
-            return bool(worker and worker_tagged(worker, self.worker_tags) and machine_allows(worker, repo)
+            return bool(worker and supports_runner(worker, self.cfg["runner"])
+                        and worker_tagged(worker, self.worker_tags) and machine_allows(worker, repo)
                         and repo_admitted() and worker_placeable() and not withdrawn())
 
         if not repo_admitted() or not worker_placeable() or not self._still_small(size, for_job, exact):
             return False
         current = self.db.one("SELECT * FROM machines WHERE name=?", (m["name"],))
-        if not current or not worker_tagged(current, self.worker_tags) or not machine_allows(current, repo):
+        if (not current or not supports_runner(current, self.cfg["runner"])
+                or not worker_tagged(current, self.worker_tags) or not machine_allows(current, repo)):
             return False
         name = re.sub(r"[^a-z0-9-]", "", f"cipool-{m['name'].lower()}")[:40] + "-" + secrets.token_hex(8)
         # A small runner carries only its job's own label, so no other job can take it. A standard one keeps the shared

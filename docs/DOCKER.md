@@ -648,7 +648,7 @@ For Docker, set `[runner] scratch_medium = "disk"` with `read_only_root = true` 
 fresh anonymous volumes. Docker copies directory contents, ownership and permissions from the image.
 Use an image with empty scratch directories, mode 1777 on `/tmp` and mode 0700 on the four runner directories
 owned by the configured UID and GID. Verify your pinned image before switching. The runner image in this
-revision sets those modes for UID and GID 1001. Other IDs require a matching custom image. Podman launches refuse disk mode. Kubernetes keeps its per-worker setting.
+revision sets those modes for UID and GID 1001. Other IDs require a matching custom image. In disk mode, routing and dispatch exclude Podman workers. Kubernetes keeps its per-worker setting.
 
 **Disk has no per-mount cap.** Docker ignores `tmpfs_size` for these volumes. Monitor free space on the
 Docker data filesystem and protect it like the runner host. Checkout data and decoded credentials can reach
