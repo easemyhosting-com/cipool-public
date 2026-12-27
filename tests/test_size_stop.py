@@ -198,16 +198,23 @@ class StopWaitingSmallRunner(Setup):
                 self.setUp()
                 before = len(self.sh.cmds)
                 name, running = self.withdrawn_while_starting(listed)
+                self.assertEqual(self.db.one("SELECT launch_until FROM runners WHERE name=?", (name,))["launch_until"],
+                                 NOW - 60, "cleanup does not renew the withdrawn launch window")
                 self.assertTrue(any(path.endswith("/actions/runners/101") for path in self.g.deleted) or not listed)
                 self.assertTrue([c for c in self.sh.cmds[before:] if "docker rm" in " ".join(c)], "container stopped")
                 self.assertEqual(self.row(name)["state"], "stopping", "the slot stays reserved while the client runs")
                 self.assertFalse(self.e._small_runner_stopping(self.job()), "its job no longer waits")
                 self.assertEqual((self.e.dispatch()[0]["action"], self.e.dispatch()[0]["size"]), ("spawn", "standard"))
-                # The client ends without a word: a container it asked for may still appear, so the slot is not free yet.
+                # The client ends on purpose (cleanup stopped it): the never-seen withdrawn runner's intentional exit
+                # opens a window from the exit, so a container it asked for may still appear before the slot is free.
                 running[0] = False
+                self.e.intentional_stops.add((name, "m1"))
+                self.e.launch_failures.put((name, "m1", 137, NOW, False))
                 self.db.x("UPDATE runners SET spawned_at=? WHERE name=?", (NOW - 300, name))
                 self.e.reap(apply=True)
                 self.assertEqual(self.row(name)["state"], "stopping")
+                self.assertEqual(self.db.one("SELECT launch_until FROM runners WHERE name=?", (name,))["launch_until"],
+                                 NOW + self.e._launch_settle_s())
                 later = NOW + 3600
                 self.e.now = lambda: later
                 self.e.reap(apply=True)

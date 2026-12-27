@@ -1730,7 +1730,16 @@ class Engine:
             # it drops the intentional mark, and the exit must keep the classification it had when it was reported.
             # An exit is marked intentional only while its client is still running, so the mark cannot appear later.
             intentional = (runner, machine) in self.intentional_stops
-            extend = not ((len(event) > 4 and event[4]) or intentional)
+            refused = len(event) > 4 and event[4]
+            # A withdrawn runner never seen online may still have a create request in flight when its client is
+            # stopped on purpose; its exit opens the window from the exit. Other intentional exits and refusals
+            # extend nothing.
+            withdrawn_never_seen = False
+            if intentional and not refused:
+                row = self.db.one("SELECT stop_reason, seen_at FROM runners WHERE name=? AND machine=?",
+                                  (runner, machine))
+                withdrawn_never_seen = bool(row and row["stop_reason"] and row["seen_at"] is None)
+            extend = not refused and (not intentional or withdrawn_never_seen)
             # A synchronous launch error (no exit code) does not prove the client exited: after the gate opened it may
             # only have been sent SIGTERM, with its reap left to a thread. Its recorded PID stays until that client is
             # reaped. attached_launch then queues a CLIENT_REAPED event, dated from the exit, before it releases the
@@ -2030,13 +2039,10 @@ class Engine:
         # _client_elsewhere also persists every queued exit: a client that exited after the pending check queued its exit
         # before releasing its mark, so a failure arriving during this pass is not deregistered on the old window.
         # A withdrawn small runner needs no registration any more: it is deleted at once, and its container is stopped. The
-        # final check below still keeps the slot until the launch has ended.
+        # final check below still keeps the slot until the launch has ended. Its launch window is not renewed here:
+        # a never-seen launch opens one from its client's intentional exit, and an already-seen runner needs none.
         current = self.db.one("SELECT stop_reason FROM runners WHERE name=?", (r["name"],))
         withdrawn = bool(current and current["stop_reason"])
-        if withdrawn and launch_pending(r["name"]):
-            # The client may still have a create request on its way, and the stop below marks its exit as intentional,
-            # which opens no window. Open one here, so a container that appears late is removed before the slot is free.
-            self._extend_launch_window(r["name"])
         if not force and not withdrawn and r["job_started_at"] is None and not r["seen_at"]:
             if launch_pending(r["name"]) or self._client_elsewhere(r["name"]):
                 return False
