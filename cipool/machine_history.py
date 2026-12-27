@@ -100,13 +100,12 @@ def read(c, name):
 
 
 def record(c, name, action, before, after, *, actor="controller", source="controller", ts=None):
-    """Insert a history row on `c` when tracked fields changed. Returns True when a row was recorded.
+    """Record a tracked change or outbound lifecycle event on `c`. Return True if recorded.
 
-    Pass the actual before and after machine rows from the same transaction. An empty diff records nothing.
+    Pass the before and after machine rows from the same transaction. Only outbound session starts and
+    revocations are recorded with an empty diff, since they change credentials even on a disabled worker.
     """
     changes = diff(before, after)
-    # Opening a session replaces credentials and revocation destroys them, even on a disabled
-    # worker. Keep that lifecycle evidence without recording key material or routine heartbeats.
     if not changes and action not in ("outbound-session", "outbound-revoke"):
         return False
     c.execute("INSERT INTO machine_changes(ts,machine,action,actor,source,changes) VALUES(?,?,?,?,?,?)",
