@@ -50,6 +50,7 @@ memory = ""                      # e.g. "4g"
 cpus = ""                        # e.g. "2"
 # Opt-in hardening (docs/DOCKER.md#runner-hardening). Off when absent; unknown [runner] keys are rejected.
 # read_only_root = true          # read-only root; tmpfs at /tmp, _work, _diag, HOME and the JIT state directory
+# scratch_medium = "memory"      # Docker only. "disk" uses anonymous volumes without a size cap
 # tmpfs_size = "1g"              # cap for each of those mounts (1m-64g); tmpfs counts against `memory`
 # network = "cipool-egress"      # Docker network you created on every worker; "host" refused, "none" breaks runners
 

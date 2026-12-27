@@ -474,7 +474,7 @@ What is still exposed, and to whom:
   runners job code can read the runner's credentials too; cipool's answer is the same: pool only trusted workflows.
 - The listener writes the decoded config (`.runner`, `.credentials`, `.credentials_rsaparams`) under
   `/home/runner`. In the image those three names are symlinks into `/home/runner/.cipool/`, which is in the
-  container's writable layer by default, or a tmpfs with [`read_only_root`](#read-only-root-filesystem). `--rm`
+  container's writable layer by default, or a private scratch mount with [`read_only_root`](#read-only-root-filesystem). `--rm`
   deletes it with the container. The config registers one ephemeral runner for one job and is worthless after that
   job.
 - Root on the worker can read everything above; the worker is trusted.
@@ -616,7 +616,8 @@ canary job before relying on them.
 ```toml
 [runner]
 read_only_root = true     # default false
-tmpfs_size = "1g"         # each writable mount's cap; 1m to 64g; needs read_only_root
+scratch_medium = "memory" # Docker. Set to "disk" for anonymous volumes
+tmpfs_size = "1g"         # each memory mount's cap; 1m to 64g; needs read_only_root
 network = "cipool-egress" # an operator-created Docker network; default: Docker's bridge
 ```
 
@@ -624,7 +625,7 @@ network = "cipool-egress" # an operator-created Docker network; default: Docker'
 
 ### Read-only root filesystem
 
-`read_only_root = true` adds `--read-only`, sets `HOME=/home/runner/_home`, and mounts a tmpfs, capped at
+`read_only_root = true` adds `--read-only`, sets `HOME=/home/runner/_home`, and by default mounts a tmpfs, capped at
 `tmpfs_size` (default `1g`) and mounted `exec,nosuid,nodev`, at each path the runner and typical jobs write:
 
 | Path | Why it must be writable |
@@ -643,6 +644,17 @@ The listener writes its config into its own install directory, and a mount over 
 runner itself, so the image makes those three files symlinks into `.cipool/` (see `runner/Dockerfile`). **It needs a
 runner image built from this version or later**; with an older image the listener fails at startup with
 "Read-only file system" and the job falls back after the spawn alert.
+
+For Docker, set `[runner] scratch_medium = "disk"` with `read_only_root = true` to move all five paths to
+fresh anonymous volumes. Docker copies directory contents, ownership and permissions from the image.
+Use an image with empty scratch directories, mode 1777 on `/tmp` and mode 0700 on the four runner directories
+owned by the configured UID and GID. Verify your pinned image before switching. The runner image in this
+revision sets those modes. Podman launches refuse disk mode. Kubernetes keeps its per-worker setting.
+
+**Disk has no per-mount cap.** Docker ignores `tmpfs_size` for these volumes. Monitor free space on the
+Docker data filesystem and protect it like the runner host. Checkout data and decoded credentials can reach
+disk. Normal exit (`--rm`), controller stop and watchdog removal (`rm -f -v`) remove anonymous volumes.
+A daemon failure can leave data behind. Check for orphaned volumes after recovery before reusing the worker.
 
 What it costs and what breaks:
 

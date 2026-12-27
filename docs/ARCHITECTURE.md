@@ -147,7 +147,7 @@ flowchart LR
   - The bootstrap script creates a dedicated `cipool` login with Docker access and installs the controller's key
     with `restrict`, limited to tailnet addresses when the controller uses Tailscale.
   - Each job runs in a fresh, non-root, digest-pinned runner container that receives its JIT config on stdin and
-    connects outbound to GitHub. Opt-in: a read-only root with size-capped tmpfs mounts (`[runner]
+    connects outbound to GitHub. Opt-in: a read-only root with capped tmpfs mounts or uncapped anonymous Docker volumes (`[runner]
     read_only_root`), and an operator-created Docker network (`[runner] network`) that host firewall rules can
     limit ([runner hardening](DOCKER.md#runner-hardening)). CIPool creates neither the network nor the rules;
     without them, runners connect out directly.
@@ -353,7 +353,7 @@ sequenceDiagram
   [CLI readiness report](REFERENCE.md#readiness-report) requires a fresh daemon check through the selected
   worker login and local Unix socket.
 - **Opt-in runner hardening, read-only root in use for real jobs ([evidence](ROADMAP.md#first-amd64-worker-2026-12-23)):** `[runner] read_only_root` makes the runner's root filesystem
-  read-only (pods get `readOnlyRootFilesystem`), with writes limited to size-capped tmpfs or `emptyDir` mounts.
+  read-only (pods get `readOnlyRootFilesystem`), with writes limited to capped tmpfs or `emptyDir` mounts, or anonymous Docker volumes without a size cap.
   `[runner] network` attaches Docker runners to a network the operator created. The egress limit itself is the
   operator's firewall (an example is in [DOCKER.md](DOCKER.md#egress-attach-runners-to-your-own-network)) or,
   on Kubernetes, the opt-in NetworkPolicy component in `deploy/kubernetes-worker/components/egress`. CIPool

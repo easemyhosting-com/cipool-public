@@ -136,7 +136,7 @@ The CLI reports scoped readiness evidence. Settings, the API, CLI and startup sh
 | ID | Task | P | Size | Status | Accept |
 |---|---|---|---|---|---|
 | FIX-07 | Enforce max_job_seconds on Docker and Podman, including restarts and timed-out cleanup | P0 | M | IMPLEMENTED · SIMULATED | Fake-clock deadline, persisted deadline after restart, unreachable worker recovery and normal drain are covered. Real Docker/Podman host behavior remains unverified |
-| FIX-08a | Verify effective aggregate scratch and memory constraints. Each current read-only mount already has a cap | P0 | M | PARTIAL | Under the chosen runtime and memory settings, inspection and a benign load verify the intended cap. Unsupported combinations fail readiness clearly |
+| FIX-08a | Verify effective aggregate scratch and memory constraints. Docker disk scratch has no per-mount cap | P0 | M | PARTIAL | Under the chosen runtime and memory settings, inspection and a benign load verify the intended cap. Unsupported combinations fail readiness clearly |
 | FIX-08b | Default memory and CPU per slot from host capacity; swap equal to memory; `nofile`/`nproc` ulimits | P0 | M | BUG | Limits are non-zero with no config. Per-worker override works |
 | ISO-05 | Free-space admission gate; bounded GC of old runner images and build cache | P1 | M | PARTIAL | A full-disk simulation pauses and recovers. Active jobs are untouched |
 

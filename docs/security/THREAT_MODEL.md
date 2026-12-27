@@ -327,7 +327,7 @@ them in the proxy instructions. A second review of the fixes found nothing major
 Added 2026-12-01 for the review's two remaining valid-hardening items. Both are off by default; with them off,
 the `docker run` command and the pod spec are unchanged (pinned by tests), and so is every finding above.
 
-- **Read-only root** (`[runner] read_only_root`). Docker: `--read-only`, and a tmpfs (`exec,nosuid,nodev`, capped
+- **Read-only root** (`[runner] read_only_root`). Docker disk scratch persists job data and JIT credentials on the trusted host until anonymous volume removal. It has no per-mount cap. Monitor host space and check for orphans after daemon failures. The default uses `--read-only` and a tmpfs (`exec,nosuid,nodev`, capped
   by `tmpfs_size`, mode 0700 owned by the runner UID; `/tmp` 1777) at `/tmp`, `/home/runner/_work`, `_diag`,
   `_home` (`HOME`) and `.cipool`. Kubernetes: `readOnlyRootFilesystem: true` with a size-limited `emptyDir`
   (memory or disk) at the same paths. *Mitigates:* a job replacing the runner binaries or its Node.js, writing
@@ -388,7 +388,7 @@ contents and its stdin bootstrap are inside the model. See [Runner image](../DOC
 - **Residual exposure.** The kernel keeps the listener's exec-time environment in `/proc/<pid>/environ`; it is
   readable by the same UID and root, not by other users. Job steps run as that UID in the same container, and the
   listener writes the decoded config (`.runner`, `.credentials`, `.credentials_rsaparams`) under `/home/runner`
-  (symlinks into `/home/runner/.cipool`, in the container's writable layer, or a tmpfs under `read_only_root`). Workflow code can therefore read the runner's own credentials, as it can on a
+  (symlinks into `/home/runner/.cipool`, in the container's writable layer, or a scratch mount under `read_only_root`). Workflow code can therefore read the runner's own credentials, as it can on a
   GitHub-hosted runner. The credentials belong to one ephemeral runner registered for one job in one repository; they
   are removed with the container (`--rm`, or `docker rm -f` by the reaper). This is acceptable only because the pool
   runs trusted workflows from opted-in private repositories.

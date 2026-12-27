@@ -829,8 +829,9 @@ claiming the same job-runtime limit. These paths are covered by simulated tests;
 has not been verified.
 
 Opt-in runner hardening, off by default: `[runner] read_only_root = true` runs runners with a read-only root
-filesystem with size-capped scratch space (`tmpfs_size`) for the workspace, `/tmp`, logs and `HOME`: tmpfs mounts on
-Docker, `emptyDir` volumes on Kubernetes (memory- or disk-backed, per worker `scratch_medium`). It needs a runner image from this version or later. `[runner] network = "<name>"` attaches Docker
+filesystem. Docker uses size-capped tmpfs mounts (`tmpfs_size`) by default for the workspace, `/tmp`, logs, credentials
+and `HOME`. With `[runner] scratch_medium = "disk"` it uses anonymous volumes without a per-mount cap.
+Kubernetes uses `emptyDir` volumes (memory- or disk-backed, per worker `scratch_medium`). It needs a runner image from this version or later. `[runner] network = "<name>"` attaches Docker
 runners to a network you created, so your firewall can limit their egress. CIPool does not manage firewall rules.
 See [Runner hardening](DOCKER.md#runner-hardening) for the rules, what breaks, and the Kubernetes
 NetworkPolicy example. Checked on a local Docker host only, never with a real job.

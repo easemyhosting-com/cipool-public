@@ -20,7 +20,7 @@ COPY --chown=root:root --chmod=0755 cipool-runner /usr/local/bin/cipool-runner
 # Read-only root support ([runner] read_only_root, docs/DOCKER.md#runner-hardening). The listener writes the decoded
 # JIT config to .runner, .credentials and .credentials_rsaparams in its install directory (/home/runner), which a
 # read-only root cannot hold, and a mount over /home/runner would hide bin/ and externals/. Those three names are
-# therefore symlinks into .cipool/, where the controller mounts a small tmpfs; cipool-runner creates the targets.
+# therefore symlinks into .cipool/, where the controller mounts a private scratch mount; cipool-runner creates the targets.
 # _work (workspace, _temp, _actions, _tool), _diag (runner logs) and _home (HOME under a read-only root) are the
 # other mount points. Without read_only_root they are ordinary directories in the container's writable layer.
 USER root
@@ -28,7 +28,7 @@ RUN set -eu; cd /home/runner; \
     mkdir .cipool _work _diag _home; \
     for f in .runner .credentials .credentials_rsaparams; do ln -s ".cipool/$f" "$f"; done; \
     chown -h 1001:1001 .cipool _work _diag _home .runner .credentials .credentials_rsaparams; \
-    chmod 0700 .cipool _home
+    chmod 0700 .cipool _home _work _diag
 
 # The base image already ends with USER runner (uid 1001). Restate it so a base change cannot silently make
 # the image root. The controller passes --user from [runner] uid/gid, which must match (1001:1001).

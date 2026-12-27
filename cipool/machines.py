@@ -17,7 +17,7 @@ def valid_ssh_user(value):
     return not value or SSH_USER_RE.fullmatch(value) is not None
 
 
-RUNNER_KEYS = ("image", "entrypoint", "uid", "gid", "memory", "cpus", "pids_limit", "read_only_root", "tmpfs_size",
+RUNNER_KEYS = ("image", "entrypoint", "uid", "gid", "memory", "cpus", "pids_limit", "read_only_root", "tmpfs_size", "scratch_medium",
                "network", "max_job_seconds", "worker_lifetime_watchdog", "worker_lifetime_grace_seconds")
 # A Docker network name the operator created on every Docker worker. No ':' (refuses container:<id>).
 NETWORK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
@@ -49,6 +49,11 @@ def validate_hardening(cfg):
     read_only = cfg.get("read_only_root", False)
     if type(read_only) is not bool:
         raise ValueError("[runner] read_only_root must be true or false")
+    medium = cfg.get("scratch_medium", "memory")
+    if medium not in ("memory", "disk"):
+        raise ValueError("[runner] scratch_medium must be memory or disk")
+    if medium == "disk" and not read_only:
+        raise ValueError("[runner] disk scratch needs read_only_root = true")
     size = cfg.get("tmpfs_size")
     if size is not None:
         match = TMPFS_SIZE_RE.fullmatch(size) if isinstance(size, str) else None
@@ -123,6 +128,12 @@ class StopUnconfirmed(RuntimeError):
     request timed out). The runner may still stop because of it, so an exit that follows can be the stop's own."""
 
 
+def _remove_command(engine, name):
+    # Remove anonymous volumes even when the controller restarted with different runner settings.
+    flags = "-f -v" if engine == "docker" else "-f"
+    return f"rm {flags} {shlex.quote(name)}"
+
+
 def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT_LATE_CREATE_SECONDS,
                            poll_s=LATE_CREATE_POLL_SECONDS):
     """Wrap `run_cmd` in POSIX sh so the worker removes container `name` after `seconds`, without GitHub.
@@ -141,12 +152,12 @@ def with_lifetime_watchdog(engine, name, run_cmd, seconds, late_create_s=DEFAULT
     removes again only when a read finds the container present or fails. Each removal is retried with backoff until the
     runtime confirms the container absent.
     """
-    target = shlex.quote(name)
+    remove = _remove_command(engine, name)
     pattern = shlex.quote("name=^" + name + "$")
     late, poll = int(late_create_s), max(1, int(poll_s))
     # One bounded removal attempt plus a bounded absence read, retried with backoff (1 s doubling to 60 s) until the
     # runtime itself reports the container absent. A runtime that is down at the deadline is retried, never abandoned.
-    confirm = (f"c() {{ d=1; while :; do b {engine} rm -f {target} >/dev/null 2>&1; "
+    confirm = (f"c() {{ d=1; while :; do b {engine} {remove} >/dev/null 2>&1; "
                f"o=$(b {engine} ps -aq --filter {pattern}) && [ -z \"$o\" ] && return 0; "
                f"sleep $d; q=0; [ $d -lt 60 ] && d=$((d*2)); done; }}")
     # The deadline (epoch second e) sets dl=1 and removes the name then; from that point it is removed again each second
@@ -1029,6 +1040,9 @@ class Executor(WorkerBackend):
         self.runtime = machine.get("container_runtime") or ""
         self.docker_binding = None
 
+    def workspace(self):
+        return "disk" if self.cfg.get("scratch_medium") == "disk" else super().workspace()
+
     def _bound_command(self, command):
         if self.docker_binding is None:
             return command
@@ -1139,16 +1153,24 @@ class Executor(WorkerBackend):
         if c.get("cpus"):
             parts += ["--cpus", str(c["cpus"])]
         if c.get("read_only_root"):
-            # Executable, like the paths they replace: jobs run tools from _work/_tool and /tmp.
-            scratch = f"rw,exec,nosuid,nodev,size={tmpfs_size(c)}"
-            parts += ["--read-only", "--env", f"HOME={RUNNER_HOME_DIR}", "--tmpfs", f"/tmp:{scratch},mode=1777"]
-            ownership = f"uid={c['uid']},gid={c['gid']}"
-            if self.engine == "podman":
-                # Podman sets tmpfs ownership to the container's --user with U.
-                parts += ["--read-only-tmpfs=false"]
-                ownership = "U"
-            for path in RUNNER_SCRATCH:
-                parts += ["--tmpfs", f"{path}:{scratch},{ownership},mode=0700"]
+            parts += ["--read-only", "--env", f"HOME={RUNNER_HOME_DIR}"]
+            if c.get("scratch_medium") == "disk":
+                if self.engine != "docker":
+                    raise ValueError("disk scratch requires Docker")
+                # No source names: Docker creates fresh volumes and copies the image directory metadata.
+                for path in ("/tmp", *RUNNER_SCRATCH):
+                    parts += ["--volume", path]
+            else:
+                # Executable, like the paths they replace: jobs run tools from _work/_tool and /tmp.
+                scratch = f"rw,exec,nosuid,nodev,size={tmpfs_size(c)}"
+                parts += ["--tmpfs", f"/tmp:{scratch},mode=1777"]
+                ownership = f"uid={c['uid']},gid={c['gid']}"
+                if self.engine == "podman":
+                    # Podman sets tmpfs ownership to the container's --user with U.
+                    parts += ["--read-only-tmpfs=false"]
+                    ownership = "U"
+                for path in RUNNER_SCRATCH:
+                    parts += ["--tmpfs", f"{path}:{scratch},{ownership},mode=0700"]
         if c.get("network"):
             # Docker workers only. "none" is accepted but leaves the runner unable to reach GitHub (docs/DOCKER.md).
             parts += ["--network", c["network"]]
@@ -1169,7 +1191,7 @@ class Executor(WorkerBackend):
 
     def stop(self, name):
         if NAME_RE.match(name):
-            r = self.container_command(f"rm -f {shlex.quote(name)}", timeout=30)
+            r = self.container_command(_remove_command(self.engine, name), timeout=30)
             if r.returncode != 0 and name in self.list():
                 raise RuntimeError(f"{self.engine} could not remove runner container")
 

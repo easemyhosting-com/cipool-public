@@ -141,8 +141,8 @@ slots, in the same rollout as `04e88b1`. All of this was observed on real servic
 - The operator had disabled the Kubernetes worker on the controller's overloaded node before this rollout.
 
 Earlier that day two jobs of a pooled repository were killed (exit 137) at the 3 GiB limit on the arm64 rootless worker.
-With a read-only root, rootless Docker counts workspace files as job memory, so a large checkout leaves less for the
-build. See per-job resource classes under [Next work](#next-work-in-priority-order).
+With the default memory scratch on a read-only root, rootless Docker counts workspace files as job memory, so a large checkout leaves less for the
+build. Docker disk scratch is opt-in. Verification on a real rootless worker with a large job remains open. See per-job resource classes under [Next work](#next-work-in-priority-order).
 
 ### Worker onboarding follow-up (2026-12-21)
 

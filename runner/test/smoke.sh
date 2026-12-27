@@ -21,7 +21,7 @@ pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1"; failures=$((failures + 1)); }
 
 mkdir -p "$work"
-trap 'rm -rf "$work"; docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
+trap 'rm -rf "$work"; docker rm -f -v "$name" >/dev/null 2>&1 || true' EXIT
 out=$work/out
 
 # The controller's flags (Executor.start), plus no network. $extra adds the read_only_root flags for one run.
@@ -82,6 +82,11 @@ extra=$RO_FLAGS
 valid_run read-only
 if grep -q '^stub: info root is read-only' "$out"; then pass "read-only: root is read-only"; else
     fail "read-only: root is read-only"; fi
+extra="--read-only --env HOME=/home/runner/_home --volume /tmp --volume /home/runner/_work
+    --volume /home/runner/_diag --volume /home/runner/_home --volume /home/runner/.cipool"
+valid_run disk
+if grep -q '^stub: info root is read-only' "$out"; then pass "disk: root is read-only"; else
+    fail "disk: root is read-only"; fi
 extra=
 
 # The runtime's stop signal reaches the listener through the wrapper, which still reports and keeps the exit status.

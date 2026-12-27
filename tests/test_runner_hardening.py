@@ -64,6 +64,33 @@ class DockerReadOnly(unittest.TestCase):
         for path in SCRATCH[1:]:
             self.assertEqual(mounts[path], "rw,exec,nosuid,nodev,size=1g,uid=1001,gid=1001,mode=0700")
 
+    def test_disk_uses_fresh_anonymous_volumes_and_removes_them(self):
+        cfg = {**CFG, "read_only_root": True, "scratch_medium": "disk"}
+        argv = docker_argv(**cfg)
+        self.assertIn("--rm", argv)
+        self.assertIn("--read-only", argv)
+        self.assertIn("HOME=/home/runner/_home", argv)
+        self.assertNotIn("--tmpfs", argv)
+        self.assertEqual(tuple(argv[i+1] for i, arg in enumerate(argv) if arg == "--volume"), SCRATCH)
+        rec = Recorder()
+        worker = machines.LocalExecutor({"kind": "local"}, {**cfg, "worker_lifetime_watchdog": True}, rec)
+        self.assertEqual(worker.workspace(), "disk")
+        worker.start("r1", "o/r", "JIT")
+        self.assertIn("docker rm -f -v r1", rec.calls[0][0][-1])
+        worker.stop("r1")
+        self.assertEqual(rec.calls[-1][0][-1], "docker rm -f -v r1")
+        self.assertEqual(docker_argv(read_only_root=True, scratch_medium="memory"), docker_argv(read_only_root=True))
+
+    def test_disk_is_docker_only(self):
+        cfg = {**CFG, "read_only_root": True, "scratch_medium": "disk"}
+        rec = Recorder()
+        with self.assertRaisesRegex(ValueError, "requires Docker"):
+            machines.LocalExecutor({"kind": "local", "container_runtime": "podman"}, cfg, rec).start("r1", "o/r", "JIT")
+        self.assertFalse(rec.calls)
+        w = {**k8s.validate_worker("c", WORKER), "machine": "c"}
+        self.assertEqual(k8s.pod_overrides("r1", "o/r", w, cfg),
+                         k8s.pod_overrides("r1", "o/r", w, {**cfg, "scratch_medium": "memory"}))
+
     def test_tmpfs_size_and_ids_follow_the_config(self):
         mounts = tmpfs_mounts(docker_argv(read_only_root=True, tmpfs_size="512m", uid=2000, gid=3000))
         self.assertIn("size=512m", mounts["/tmp"])
@@ -115,6 +142,11 @@ class Validation(unittest.TestCase):
     def test_read_only_root_must_be_a_boolean(self):
         for value in ("true", 1, None, "yes"):
             self.bad("read_only_root must be true or false", read_only_root=value)
+
+    def test_scratch_medium_validation(self):
+        for value in ("", None, False, [], "other"):
+            self.bad("scratch_medium", read_only_root=True, scratch_medium=value)
+        self.bad("needs read_only_root", scratch_medium="disk")
 
     def test_tmpfs_size_format_range_and_dependency(self):
         for value in ("1", "1G", "0g", "1.5g", "1gb", "-1g", " 1g", 1, "65g", "1023k", "", "1t"):

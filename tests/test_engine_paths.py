@@ -381,7 +381,7 @@ class LaunchMarkers(unittest.TestCase):
         unblocked = [" ".join(c) for c in self.sh.cmds[cmds_before:]]
         # After the client is reaped the runner is removed by name, not gated on a listing (a Failed pod is left out of
         # one), and the slot stays reserved for a fresh window instead of being released on that removal.
-        self.assertTrue(any("docker rm -f " + name in c for c in unblocked), "the runner is removed after the reap")
+        self.assertTrue(any("docker rm -f -v " + name in c for c in unblocked), "the runner is removed after the reap")
         after_unblock = len(self.sh.cmds)
         self.e.now = lambda: NOW + 300 + self.e._launch_settle_s() + 1
         released = []

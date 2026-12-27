@@ -358,7 +358,7 @@ class AutoUnblock(unittest.TestCase):
         e, db, gh, sh = self.setup("reap", live=True)
         e.health_pass()
         self.assertEqual(sh.containers, {"cipool-fresh"})
-        self.assertEqual([c[-1] for c in self.docker_rm(sh)], ["docker rm -f cipool-stuck"])
+        self.assertEqual([c[-1] for c in self.docker_rm(sh)], ["docker rm -f -v cipool-stuck"])
         self.assertEqual([p for p in gh.deleted], [f"/repos/{REPO}/actions/runners/7"])
         states = {r["name"]: r["state"] for r in db.q("SELECT name, state FROM runners")}
         self.assertEqual(states, {"cipool-stuck": "gone", "cipool-fresh": "busy"})

@@ -191,4 +191,4 @@ group 1, whether `gh run rerun --failed` picks up a changed `CI_RUNNER`, and the
 | The job stays queued | The repository is not enabled and verified, its variable was not written, or no compatible worker has a free slot. **Queue** shows the reason. |
 | `sudo apt-get install` fails in a job | Runners use `no-new-privileges`. Use setup actions that install into the tool cache. |
 | `container:` jobs, `services:` or `docker build` fail | Runners have no Docker socket. Keep those jobs hosted. |
-| Writes fail with "No space left on device" | Under `read_only_root`, a mount hit `tmpfs_size` or the memory limit. Raise `memory` and `tmpfs_size` together. |
+| Writes fail with "No space left on device" | For Docker disk scratch check free space on the daemon host. With memory scratch, a mount hit `tmpfs_size` or the memory limit. Raise `memory` and `tmpfs_size` together. |
