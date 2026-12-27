@@ -331,7 +331,7 @@ the `docker run` command and the pod spec are unchanged (pinned by tests), and s
   by `tmpfs_size`, mode 0700 owned by the runner UID; `/tmp` 1777) at `/tmp`, `/home/runner/_work`, `_diag`,
   `_home` (`HOME`) and `.cipool`. Kubernetes: `readOnlyRootFilesystem: true` with a size-limited `emptyDir`
   (memory or disk) at the same paths. *Mitigates:* a job replacing the runner binaries or its Node.js, writing
-  into system paths, or filling the worker's Docker storage (writes are capped per mount). *Does not mitigate:*
+  into system paths. Only memory scratch prevents workspace files from filling Docker storage. *Does not mitigate:*
   anything a job does inside the writable paths, including reading the decoded JIT config in `.cipool` (same UID,
   as before); memory pressure, since tmpfs counts against the container's memory limit (set `memory`). The image
   makes the three JIT files symlinks into `.cipool`, and the entrypoint creates their targets before the listener
@@ -354,7 +354,7 @@ the `docker run` command and the pod spec are unchanged (pinned by tests), and s
   and from the pod's node, so the kubelet, SSH and node ports there may stay reachable; that boundary needs
   host-level enforcement (node firewall rules or a CNI host-endpoint policy).
 - **Verified:** unit tests (argv, pod spec, validation); the image's smoke test with and without the read-only
-  flags; the real listener under the controller's exact read-only command with a fake config and no network, on a
+  flags, including isolated disk scratch with a stub listener and normal and forced volume removal; the real listener under the controller's exact read-only command with a fake config and no network, on a
   local arm64 Docker host. Real jobs have since run read-only under rootless Docker, behind a host
   firewall for the worker login ([evidence](../ROADMAP.md#first-amd64-worker-2026-12-23)). *Not verified:* the documented firewall
   examples as written on a real worker, and the NetworkPolicy on a cluster.

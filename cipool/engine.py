@@ -1077,6 +1077,8 @@ class Engine:
                       (self.now(), self.now() - max(30, self.cfg["loop_interval_s"] * 3))):
             if not worker_tagged(m, self.worker_tags):
                 continue  # a discovered peer without a worker tag is not a CIPool worker
+            if m["container_runtime"] == "podman" and self.cfg["runner"].get("scratch_medium") == "disk":
+                continue  # Docker anonymous volumes require Docker. Do not request a JIT config for this worker.
             if live_now and not live.placeable(self.db, m["name"]):
                 continue  # held back at a restart or enabled after the approval: waits for its own probe (recheck)
             if m["kind"] == outbound.KIND and not (self.outbound and self.outbound.ready(m["name"])):

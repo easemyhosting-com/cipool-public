@@ -4,8 +4,8 @@
 # SMOKE_IMAGE is the Dockerfile's `smoke` target (docker build --target smoke runner), which is the release image
 # with runner/test/stub-listener.sh in place of the runner listener.
 #
-# Starts the image the way cipool/machines.py Executor.start does (same flags, JIT config on stdin), once as by
-# default and once with the [runner] read_only_root flags, then checks: the stub got the config via ACTIONS_RUNNER_INPUT_JITCONFIG,
+# Starts the image the way cipool/machines.py Executor.start does (same flags, JIT config on stdin), with a writable root and
+# with both kinds of read-only scratch, then checks: the stub got the config via ACTIONS_RUNNER_INPUT_JITCONFIG,
 # no /proc/*/cmdline in the container and no host `ps` line holds it, `docker inspect` does not show it, the process
 # is non-root, the wrapper reports the container's counters on stdout and passes a stop signal on, and bad input or none in time fails closed before the listener starts. Simulated: no real runner or GitHub involved.
 set -eu
@@ -43,6 +43,23 @@ RO_FLAGS="--read-only --env HOME=/home/runner/_home --tmpfs /tmp:$scratch,mode=1
 
 # 1. Valid input: the stub must see the config and pass its checks, and the host must not see the config.
 printf '%s\n' "$FAKE_JIT" > "$work/valid"
+disk_mounts() {
+    docker inspect --format '{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' "$name" > "$work/mounts"
+    [ "$(grep -c . "$work/mounts")" = 5 ] || fail "expected five disk volumes"
+    docker exec "$name" sh -ec '
+        test "$(stat -c %a /tmp)" = 1777
+        for path in /home/runner/_work /home/runner/_diag /home/runner/_home /home/runner/.cipool; do
+            test "$(stat -c %a:%u:%g "$path")" = "700:$(id -u):$(id -g)"
+        done' || fail "disk scratch permissions"
+}
+check_removed() {
+    for attempt in 1 2 3 4 5; do
+        docker volume ls -q > "$work/remaining"
+        if ! grep -Fxq -f "$work/mounts" "$work/remaining"; then pass "$1: volumes removed"; return; fi
+        sleep 1
+    done
+    fail "$1: disk volumes remain"
+}
 valid_run() {
     label=$1
     run_runner "$user" < "$work/valid" > "$work/stdout" 2> "$out" &
@@ -53,6 +70,7 @@ valid_run() {
         sleep 0.2
     done
     if [ "$seen" = 1 ]; then
+        if [ "$label" = disk ]; then disk_mounts; fi
         if docker inspect "$name" | grep -q "$NEEDLE"; then fail "$label: docker inspect shows the config"; else
             pass "$label: docker inspect does not show the config"; fi
         if pgrep -f "$NEEDLE" >/dev/null 2>&1; then fail "$label: host ps shows the config"; else
@@ -85,6 +103,14 @@ if grep -q '^stub: info root is read-only' "$out"; then pass "read-only: root is
 extra="--read-only --env HOME=/home/runner/_home --volume /tmp --volume /home/runner/_work
     --volume /home/runner/_diag --volume /home/runner/_home --volume /home/runner/.cipool"
 valid_run disk
+check_removed "normal exit"
+# Keep a second container running until forced removal, independent of listener timing.
+# shellcheck disable=SC2086
+docker run -d --rm --name "$name" --network none --user "$user" --cap-drop ALL --security-opt no-new-privileges \
+    $extra --entrypoint /bin/sleep "$image" 60 >/dev/null
+disk_mounts
+docker rm -f -v "$name" >/dev/null
+check_removed "forced stop"
 if grep -q '^stub: info root is read-only' "$out"; then pass "disk: root is read-only"; else
     fail "disk: root is read-only"; fi
 extra=

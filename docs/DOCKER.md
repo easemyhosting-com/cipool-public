@@ -488,7 +488,7 @@ the figures in the `runner_measurements` table, one row per runner:
 | Column | Meaning |
 | --- | --- |
 | `runner`, `repo`, `machine`, `arch`, `ended_at` | Which runner, where it ran and when it ended. `runner` matches `runner_name` in `jobs` |
-| `workspace` | `memory` when the workspace is in memory (`read_only_root`, unless a Kubernetes worker sets `scratch_medium = "disk"`), otherwise `disk` |
+| `workspace` | `memory` when the workspace is in memory (`read_only_root`, unless Docker or a Kubernetes worker sets `scratch_medium = "disk"`), otherwise `disk` |
 | `memory_limit`, `cpu_limit_milli` | Limits in bytes and thousandths of a CPU. 0 means no limit |
 | `memory_peak` | Highest memory use in bytes, including page cache the kernel could have reclaimed. Needs Linux 5.19 or later |
 | `memory_shmem` | In-memory files when the job ended, in bytes: an in-memory workspace, `/tmp` and shared memory |
@@ -581,8 +581,7 @@ sh runner/test/smoke.sh cipool-runner:smoke
 The `smoke` target swaps the runner listener for `runner/test/stub-listener.sh`. The smoke test starts it with the
 controller's flags, a fake config on stdin and no network, and checks that the config arrived in
 `ACTIONS_RUNNER_INPUT_JITCONFIG`, is in no process's arguments, is not in `docker inspect` or the host's `ps`, that
-the process is uid 1001, that the usage line is correct, that a stop signal reaches the listener, that bad input fails closed, and that a runner whose stdin stays silent exits by itself. It runs the valid case twice: with the default flags and
-with the [`read_only_root`](#read-only-root-filesystem) flags, where it also checks that the root is read-only and the
+the process is uid 1001, that the usage line is correct, that a stop signal reaches the listener, that bad input fails closed, and that a runner whose stdin stays silent exits by itself. It runs the valid case with a writable root and with both memory and disk scratch under the [`read_only_root`](#read-only-root-filesystem) flags, where it also checks that the root is read-only and the
 state files, `/tmp`, `_work`, `_diag` and `HOME` are writable. It needs no GitHub token.
 
 ### Pulling from GHCR
@@ -649,7 +648,7 @@ For Docker, set `[runner] scratch_medium = "disk"` with `read_only_root = true` 
 fresh anonymous volumes. Docker copies directory contents, ownership and permissions from the image.
 Use an image with empty scratch directories, mode 1777 on `/tmp` and mode 0700 on the four runner directories
 owned by the configured UID and GID. Verify your pinned image before switching. The runner image in this
-revision sets those modes. Podman launches refuse disk mode. Kubernetes keeps its per-worker setting.
+revision sets those modes for UID and GID 1001. Other IDs require a matching custom image. Podman launches refuse disk mode. Kubernetes keeps its per-worker setting.
 
 **Disk has no per-mount cap.** Docker ignores `tmpfs_size` for these volumes. Monitor free space on the
 Docker data filesystem and protect it like the runner host. Checkout data and decoded credentials can reach
@@ -805,6 +804,10 @@ The controller image built locally for arm64 passed `deploy/docker/smoke.sh`, an
 quick start answered on loopback in a local Docker VM. The published controller image has since been
 built on GitHub-hosted runners and deployed on a real Kubernetes host ([current state](ROADMAP.md#current-state-2026-12-24)).
 Pulling it for a Docker Compose deployment is not verified.
+Disk scratch (2026-12-27, local arm64 Docker, isolated stub listener) passed the read-only smoke test.
+The five anonymous volumes had the expected ownership and modes and disappeared on normal exit and forced stop.
+Real rootless jobs with disk scratch remain unverified.
+
 Runner hardening (2026-12-01, local arm64 Docker 29, no GitHub): the image built from `runner/` passed the smoke
 test with and without the `read_only_root` flags. The real runner listener, started with the exact command
 `Executor.start` builds for `read_only_root = true`, `tmpfs_size = "512m"` and `network = "none"`, decoded and

@@ -123,7 +123,7 @@ Host worker-ci
 
 ### Recover a worker that ran out of memory
 
-With `read_only_root`, a job's workspace files count as memory, so several large jobs can exhaust the host.
+With `read_only_root` and default memory scratch, a job's workspace files count as memory, so several large jobs can exhaust the host.
 
 1. Disable the worker (`cipool machine NAME --disable`) and cancel its jobs in GitHub. The other workers stay live.
 2. If SSH does not recover, restart the host.

@@ -81,6 +81,16 @@ class DockerReadOnly(unittest.TestCase):
         self.assertEqual(rec.calls[-1][0][-1], "docker rm -f -v r1")
         self.assertEqual(docker_argv(read_only_root=True, scratch_medium="memory"), docker_argv(read_only_root=True))
 
+    def test_disk_excludes_podman_before_reserving_a_runner(self):
+        from test_cipool import make_engine, add_machine
+        engine, db, _, _ = make_engine(live=False)
+        self.addCleanup(db.close)
+        add_machine(db, "node")
+        db.x("UPDATE machines SET container_runtime='podman'")
+        self.assertTrue(engine._free_machines())
+        engine.cfg["runner"].update(read_only_root=True, scratch_medium="disk")
+        self.assertFalse(engine._free_machines())
+
     def test_disk_is_docker_only(self):
         cfg = {**CFG, "read_only_root": True, "scratch_medium": "disk"}
         rec = Recorder()
