@@ -964,6 +964,26 @@ class LifecycleFollowups(unittest.TestCase):
         self.e.reap(apply=True)
         self.assertEqual(self.g.deleted, [], "not a refusal: the registration waits for the window")
 
+    def test_an_intentional_exit_opens_a_window_only_for_a_withdrawn_runner_never_seen(self):
+        stale, exit_at = NOW - 100, NOW + 60
+        cases = (
+            ("withdrawn never seen", "withdrawn", None, True, False, exit_at + self.settle),
+            ("withdrawn seen online", "withdrawn", NOW + 10, True, False, stale),
+            ("not withdrawn", "", None, True, False, stale),
+            ("refused", "withdrawn", None, False, True, stale),
+        )
+        for label, reason, seen, intentional, refused, expected in cases:
+            with self.subTest(case=label):
+                self.db.x("UPDATE runners SET launch_until=?, stop_reason=?, seen_at=? WHERE name=?",
+                          (stale, reason, seen, self.name))
+                if intentional:
+                    self.e.intentional_stops.add((self.name, "m1"))
+                self.e.launch_failures.put((self.name, "m1", 137, exit_at, refused))
+                self.e._absorb_launch_exits()
+                self.assertEqual(self.until(), expected)
+                self.e.intentional_stops.discard((self.name, "m1"))
+                self.e._exit_events.clear()
+
     def foreign_client(self, start=None):
         process = subprocess.Popen(["sleep", "60"])
         self.addCleanup(process.wait)
@@ -1576,6 +1596,31 @@ class LaunchClientIdentity(unittest.TestCase):
         self.e._record_delayed_launch_failures()
         self.assertEqual(self.db.one("SELECT fail_count, backoff_until FROM machines"),
                          {"fail_count": 0, "backoff_until": 0})
+
+    def test_a_withdrawn_client_does_not_renew_the_launch_window(self):
+        """Repeated cleanup must not extend the window while the withdrawn launch client is still running."""
+        from cipool import machines
+        self.dispatch()
+        name = self.names[0]
+        self.assertTrue(machines.launch_pending(name))
+        self.db.x("UPDATE runners SET state='stopping', stop_reason='withdrawn' WHERE name=?", (name,))
+        original = self.db.one("SELECT launch_until FROM runners WHERE name=?", (name,))["launch_until"]
+        self.assertEqual(original, NOW + self.e._launch_settle_s())
+        self.e.now = lambda: NOW + 200
+        self.e.reap(apply=True)
+        self.e.now = lambda: NOW + 201
+        self.e.reap(apply=True)
+        self.assertEqual(self.db.one("SELECT launch_until FROM runners WHERE name=?", (name,))["launch_until"],
+                         original, "cleanup renewed the withdrawn launch window")
+        self.assertTrue(machines.launch_pending(name), "ordinary cleanup does not end the client")
+        self.assertEqual(self.db.one("SELECT state FROM runners WHERE name=?", (name,))["state"], "stopping")
+        # The original window has ended. An operator's forced unblock can now end and reap the hung client; a window
+        # renewed by cleanup would still refuse it as a launch in progress.
+        self.e.now = lambda: NOW + 300
+        message = self.e.unblock(name, force=True)
+        self.assertNotIn("launch in progress", message)
+        self.assertIn("slot stays reserved", message)
+        self.assertFalse(machines.launch_pending(name), "the operator's forced unblock reaped the client")
 
     def test_the_client_identity_is_committed_before_the_create_starts(self):
         from cipool import machines
