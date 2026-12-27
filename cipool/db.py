@@ -187,7 +187,9 @@ class DB:
                                 # A small runner's job as JSON [repo, workflow, job, architecture]; NULL for standard runners.
                                 "for_job": "TEXT",
                                 # Why CIPool is stopping a runner that has not taken a job; "" otherwise.
-                                "stop_reason": "TEXT NOT NULL DEFAULT ''"},
+                                "stop_reason": "TEXT NOT NULL DEFAULT ''",
+                                # Unlike seen_at, survives an offline poll before withdrawal.
+                                "ever_online": "INTEGER NOT NULL DEFAULT 0"},
                     # NULL marks a job recorded before these were collected; a later scan fills them in.
                     "usage_jobs": {"workflow": "TEXT", "job_name": "TEXT", "labels": "TEXT",
                                    "timing_runner": "TEXT", "run_seconds": "REAL", "queue_seconds": "REAL"},

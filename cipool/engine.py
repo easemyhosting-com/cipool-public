@@ -794,16 +794,18 @@ class Engine:
         listed = {x["name"]: x for x in self._poll_call(self.gh.runners, r["owner"], r["full_name"])}
         # A runner may be withdrawn while GitHub answers (stop_reason set). Only a job it took meanwhile ends that.
         write = """UPDATE runners SET state=CASE WHEN stop_reason!='' AND ?!='busy' THEN 'stopping' ELSE ? END,
-                     stop_reason=CASE WHEN ?='busy' THEN '' ELSE stop_reason END, runner_id=?, seen_at=? WHERE name=?"""
+                     stop_reason=CASE WHEN ?='busy' THEN '' ELSE stop_reason END, runner_id=?,
+                     ever_online=ever_online OR seen_at IS NOT NULL OR ? IS NOT NULL, seen_at=? WHERE name=?"""
         for m in mine:
             g = listed.get(m["name"])
             if g:
                 if g.get("status") == "online":
                     st = "busy" if g.get("busy") else "idle"
-                    self.db.x(write, (st, st, st, g["id"], self.now(), m["name"]))
+                    seen = self.now()
+                    self.db.x(write, (st, st, st, g["id"], seen, seen, m["name"]))
                 else:
                     state = "busy" if g.get("busy") else "starting" if m["state"] == "starting" else "stopping"
-                    self.db.x(write, (state, state, state, g["id"], None, m["name"]))
+                    self.db.x(write, (state, state, state, g["id"], None, None, m["name"]))
 
     # --- machines -----------------------------------------------------------
     def _worker_executor(self, machine, runner_cfg, *, launching=False):
@@ -1736,9 +1738,10 @@ class Engine:
             # extend nothing.
             withdrawn_never_seen = False
             if intentional and not refused:
-                row = self.db.one("SELECT stop_reason, seen_at FROM runners WHERE name=? AND machine=?",
+                row = self.db.one("SELECT stop_reason, seen_at, ever_online FROM runners WHERE name=? AND machine=?",
                                   (runner, machine))
-                withdrawn_never_seen = bool(row and row["stop_reason"] and row["seen_at"] is None)
+                withdrawn_never_seen = bool(row and row["stop_reason"] and row["seen_at"] is None
+                                                and not row["ever_online"])
             extend = not refused and (not intentional or withdrawn_never_seen)
             # A synchronous launch error (no exit code) does not prove the client exited: after the gate opened it may
             # only have been sent SIGTERM, with its reap left to a thread. Its recorded PID stays until that client is
