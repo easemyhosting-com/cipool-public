@@ -390,7 +390,7 @@ contents and its stdin bootstrap are inside the model. See [Runner image](../DOC
   listener writes the decoded config (`.runner`, `.credentials`, `.credentials_rsaparams`) under `/home/runner`
   (symlinks into `/home/runner/.cipool`, in the container's writable layer, or a scratch mount under `read_only_root`). Workflow code can therefore read the runner's own credentials, as it can on a
   GitHub-hosted runner. The credentials belong to one ephemeral runner registered for one job in one repository; they
-  are removed with the container (`--rm`, or `docker rm -f` by the reaper). This is acceptable only because the pool
+  are removed with the container (`--rm`, or `docker rm -f -v` by the reaper). This is acceptable only because the pool
   runs trusted workflows from opted-in private repositories.
 - **Privileges.** The image runs as `runner` (uid 1001). The base grants that user passwordless `sudo`, but cipool
   starts containers with `no-new-privileges` and `--cap-drop ALL`, so `sudo` fails; the wrapper never calls it and

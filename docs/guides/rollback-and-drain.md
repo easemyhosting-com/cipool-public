@@ -68,7 +68,7 @@ dry run and returns only when the scoped readiness report passes. A disabled lis
 Kubernetes worker busy with its own runner is held out of placement until its probe passes, so neither keeps the
 controller dry. If runners were still tracked, the
 `live-parked-runners` alert opens. Clean up by hand: on the worker, list containers as shown in
-[Drain a worker](#drain-a-worker) and run `docker rm -f NAME` for each, then remove the matching self-hosted
+[Drain a worker](#drain-a-worker) and run `docker rm -f -v NAME` for each, then remove the matching self-hosted
 runners under the repository's **Settings** > **Actions** > **Runners** in GitHub. The runner rows stay in
 **Stopping** until the first reap after live mode returns; no new runner starts in dry run.
 

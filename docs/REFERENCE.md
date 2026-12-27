@@ -620,7 +620,7 @@ A per-worker override (`cipool settings set KEY VALUE --machine NAME`) beats the
 (`cipool settings set KEY VALUE`), which beats `[health]` in `config.toml`, which beats the defaults. Unknown keys
 and out-of-range values are refused; an invalid `[health]` section stops the controller at startup. Changes apply
 on the next cycle without a restart. With `reap`, cipool removes only the stuck runner's own container
-(`docker rm -f` by its tracked name) and deregisters its just-in-time runner; a silent worker is drained like
+(`docker rm -f -v` by its tracked name) and deregisters its just-in-time runner; a silent worker is drained like
 **Drain worker** and an alert is raised. It never restarts Docker or reboots a host. In dry run, `reap` makes no
 change: for a stuck runner on a reachable worker it raises the alert and records one "would reap" decision row,
 because removing a container and deregistering a runner on GitHub are writes. For a silent worker, cipool drains it
