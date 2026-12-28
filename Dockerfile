@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # The static dashboard export is architecture-independent. Run Node on the builder's native platform.
-FROM --platform=$BUILDPLATFORM node:26.14.0-alpine@sha256:454d0b047f8c94058fee4e5c4c05c6ff84eb61989321c334cbb6f343f295a9eb AS web
+FROM --platform=$BUILDPLATFORM node:26.15.1-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN --mount=type=cache,id=cipool-npm,target=/root/.npm,sharing=locked \
@@ -8,7 +8,7 @@ RUN --mount=type=cache,id=cipool-npm,target=/root/.npm,sharing=locked \
 COPY web/ ./
 RUN mkdir -p ../cipool && NEXT_TELEMETRY_DISABLED=1 npm run build
 
-FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc AS build
+FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017 AS build
 WORKDIR /src
 COPY pyproject.toml LICENSE ./
 COPY cipool/ ./cipool/
@@ -19,7 +19,7 @@ RUN --mount=type=cache,id=cipool-pip,target=/root/.cache/pip,sharing=locked \
 # Tailscale CLI only. tailscaled runs in a sidecar (see deploy/docker/compose.yaml); cipool reads its socket.
 FROM tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45 AS tailscale
 
-FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc AS kubectl
+FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017 AS kubectl
 ARG TARGETARCH
 RUN <<'PYTHON'
 #!/usr/local/bin/python
@@ -46,7 +46,7 @@ with binary.open("rb") as downloaded:
 binary.chmod(0o755)
 PYTHON
 
-FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc
+FROM python:3.15-slim-bookworm@sha256:d774b04182cb28e408cc2857045ca7de23fcd4e813e901ea7c7038c0f43c8017
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates openssh-client openssl \
     && rm -rf /var/lib/apt/lists/* \

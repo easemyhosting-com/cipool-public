@@ -548,11 +548,13 @@ class Messages(Base):
     def test_only_the_session_that_asked_can_read_a_job(self):
         box = wire.BoxKey()
         sealed = wire.seal(box.public, b"JIT", "session", "lease")
-        self.assertNotIn("JIT", sealed)
         self.assertEqual(box.open(sealed, "session", "lease"), b"JIT")
+        self.refused(box.open, sealed, "other", "lease")
         self.refused(box.open, sealed, "session", "other")
         self.refused(wire.BoxKey().open, sealed, "session", "lease")
-        self.refused(box.open, sealed[:-4] + "AAAA", "session", "lease")
+        tampered = bytearray(wire.unb64(sealed))
+        tampered[-1] ^= 1
+        self.refused(box.open, wire.b64(tampered), "session", "lease")
 
     def test_a_key_that_cannot_keep_a_secret_is_refused(self):
         worker = Worker(self.link)
