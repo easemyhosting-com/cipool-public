@@ -15,7 +15,7 @@ MIB = 1024 * 1024
 # A peak at or above this share of the limit means the job reached its limit: its real need is unknown.
 NEAR_LIMIT = 0.95
 FIGURES = ("duration_s", "queue_s", "start_s", "peak_mib", "working_mib", "shmem_mib", "cpu_s", "avg_cores",
-           "throttled_pct", "setup_s", "containers_s", "checkout_s", "cache_s")
+           "throttled_pct", "swap_mib", "memory_stall_pct", "limit_hits", "setup_s", "containers_s", "checkout_s", "cache_s")
 
 
 def _ts(text):
@@ -59,13 +59,17 @@ def _derived(row):
         value = row.get(field)
         return None if value is None else round(value / MIB)
     cpu_s = None if row.get("cpu_usec") is None else row["cpu_usec"] / 1e6
-    throttled = row.get("throttled_usec")
+
+    def share(field):
+        value = row.get(field)
+        return None if value is None or not duration else round(100 * value / 1e6 / duration, 1)
     return {
         "duration_s": duration, "queue_s": row.get("queue_s"), "start_s": row.get("start_s"),
         "peak_mib": mib("memory_peak"), "working_mib": row.get("working_peak_mib"), "shmem_mib": mib("memory_shmem"),
         "cpu_s": cpu_s,
         "avg_cores": None if cpu_s is None or not duration else round(cpu_s / duration, 2),
-        "throttled_pct": None if throttled is None or not duration else round(100 * throttled / 1e6 / duration, 1),
+        "throttled_pct": share("throttled_usec"), "swap_mib": mib("swap_peak"),
+        "memory_stall_pct": share("memory_stall_usec"), "limit_hits": row.get("memory_limit_hits"),
         "setup_s": row.get("setup_s"), "containers_s": row.get("containers_s"),
         "checkout_s": row.get("checkout_s"), "cache_s": row.get("cache_s"),
     }
@@ -122,7 +126,8 @@ SELECT j.repo, COALESCE(j.workflow,'') AS workflow, COALESCE(j.job_name,'') AS j
        j.setup_seconds AS setup_s, j.containers_seconds AS containers_s, j.checkout_seconds AS checkout_s,
        j.cache_seconds AS cache_s, mc.arch AS machine_arch,
        m.runner IS NOT NULL AS measured, m.arch, m.workspace, m.memory_limit, m.memory_peak, m.memory_shmem,
-       m.oom_kills, m.cpu_limit_milli, m.cpu_usec, m.throttled_usec
+       m.oom_kills, m.cpu_limit_milli, m.cpu_usec, m.throttled_usec, m.memory_stall_usec, m.memory_limit_hits,
+       m.swap_peak
 FROM jobs j
 JOIN runners r ON r.name = j.runner_name AND r.repo = j.repo
 JOIN repos rp ON rp.full_name = j.repo AND rp.private = 1

@@ -119,6 +119,11 @@ usage_report() {
         *[!0123456789:]*|:*|*:|*:0) ;;
         *) add cpu_limit_milli "$((quota * 1000 / period))" ;;
     esac
+    # memory.pressure: `some avg10=N avg60=N avg300=N total=MICROSECONDS`. Reading it fails where the kernel has it off.
+    kind='' total=''; read -r kind _ _ _ total < "$dir/memory.pressure"
+    [ "$kind" != some ] || add memory_stall_usec "${total#total=}"
+    keyed memory_limit_hits memory.events max
+    value=''; read -r value < "$dir/memory.swap.peak"; add swap_peak "$value"
     printf '%s\n' "$report"
 }
 

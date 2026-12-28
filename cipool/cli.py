@@ -558,7 +558,8 @@ def cmd_sizing(e, a):
     _table([{"repo": j["repo"], "workflow": j["workflow"], "job": j["job"], "arch": j["arch"],
              "workspace": j["workspace"], "measured": f"{j['measured']} of {j['runs']}",
              "peak MiB": stat("peak_mib", j), "working MiB": stat("working_mib", j),
-             "in-memory files MiB": stat("shmem_mib", j), "cores": stat("avg_cores", j),
+             "in-memory files MiB": stat("shmem_mib", j), "swap MiB": stat("swap_mib", j),
+             "memory stall %": stat("memory_stall_pct", j), "limit hits": stat("limit_hits", j), "cores": stat("avg_cores", j),
              "throttled %": stat("throttled_pct", j), "run s": stat("duration_s", j), "queue s": stat("queue_s", j),
              "limit MiB": known(j["limit_mib"]) or "none", "at limit": known(j["near_limit_runs"]),
              "OOM": known(j["oom_runs"]),
@@ -566,7 +567,8 @@ def cmd_sizing(e, a):
              "approved": j.get("approved", "")}
             for j in r["jobs"]],
            ["repo", "workflow", "job", "arch", "workspace", "measured", "peak MiB", "working MiB",
-            "in-memory files MiB", "cores", "throttled %", "run s", "queue s", "limit MiB", "at limit", "OOM"]
+            "in-memory files MiB", "swap MiB", "memory stall %", "limit hits", "cores", "throttled %", "run s", "queue s",
+            "limit MiB", "at limit", "OOM"]
            + (["suggested", "approved"] if r["sizes"]["enabled"] else []))
     for j in r["jobs"]:
         if "suggestion" in j:

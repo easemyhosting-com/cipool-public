@@ -57,6 +57,15 @@ class Suggest(unittest.TestCase):
         self.assertEqual(self.suggest([run(819)] * 10)["size"], "small")
         self.assertEqual(self.suggest([run(820)] + [run()] * 9)["size"], "standard")
 
+    def test_swap_counts_as_memory_the_job_needed(self):
+        self.assertEqual(self.suggest([run(819, swap_peak=0)] * 10)["size"], "small")
+        self.assertEqual(self.suggest([run(819, swap_peak=MIB)] + [run()] * 9)["size"], "standard")
+        self.assertIn("reached its memory limit", self.suggest([run(2000, swap_peak=950 * MIB)] + [run()] * 10)["reason"])
+        self.assertIsNone(sizes.downgrade_reason([run(500, swap_peak=100 * MIB)], 1024))
+        self.assertIn("reached", sizes.downgrade_reason([run(500, swap_peak=480 * MIB)], 1024))
+        # Swap without a memory peak says too little.
+        self.assertEqual(self.suggest([run(None, swap_peak=MIB)] + [run()] * 9)["counted"], 9)
+
     def test_any_sign_of_a_kill_or_a_limit_keeps_standard(self):
         self.assertIn("out of memory", self.suggest([run(oom_kills=1)] + [run()] * 10)["reason"])
         self.assertIn("possibly killed", self.suggest([run(None, conclusion="failure")] + [run()] * 10)["reason"])

@@ -18,6 +18,9 @@ Each figure is given as median, 95th percentile and highest value, with the numb
 | Peak memory | `memory.peak` in the runner's [usage line](DOCKER.md#measured-use) | Includes page cache the kernel could have reclaimed, so it can overstate need |
 | Working memory | Process memory and in-memory files of the runner's cgroup, sampled at each worker probe | Docker and Podman workers on cgroup v2, and Kubernetes workers whose [live pod figures](#live-use-on-kubernetes) are on. Sampled, so a short peak between two probes is missed |
 | In-memory files | `memory_shmem` in the usage line, read when the job ended | An in-memory workspace, `/tmp` and shared memory |
+| Swap | `swap_peak` in the usage line | Memory the job needed beyond its peak. Docker allows as much swap as memory when the worker has swap |
+| Waited for memory | `memory_stall_usec` as a share of the run time | Higher when the job was short of memory, but filling the page cache at the limit causes some waiting too, so a small share proves nothing |
+| Hit the limit | `memory_limit_hits` in the usage line | How often the kernel had to reclaim memory at the limit. Page cache alone causes this too, so read it with the time spent waiting |
 | Average cores | `cpu_usec` in the usage line, divided by the run time (the API also gives the CPU seconds) | An average: it says nothing about bursts. The runner's own start is counted too, so a job of a few seconds reads high |
 | Throttled | `throttled_usec` as a share of the run time | Time the CPU limit held the job back |
 | Out of memory | Runs whose usage line counted an `oom_kill` | A run killed as a whole prints no line, so it shows as not reported |
@@ -28,6 +31,9 @@ Each figure is given as median, 95th percentile and highest value, with the numb
 counts in "runs" but not in "reported", and leaves each figure it lacks out of that figure's statistics. A figure no
 run reported reads "not measured". A run with no usage line takes its worker's architecture and the workspace type of
 that worker's latest measured run.
+
+**Newer figures.** Swap, waiting for memory and limit hits need a runner image built from this version and a kernel that
+provides them; until then they read "not measured". Waiting and limit hits are shown only: no size is chosen from them.
 
 **Advice only.** A job writes to the same stream as its runner and can forge its own line, so the figures never
 admit a job to a worker or change a configured limit. With [sizes](#sizes-and-worker-rules) on, they only help choose
@@ -68,6 +74,7 @@ worker keeps one standard job. On a Kubernetes worker the small limits apply to 
 **Suggest, approve, fall back.** `cipool sizing` and Recommendations → Measured use show, per job and architecture, the
 size the rule suggests and why:
 
+- A peak here is the highest memory use plus the highest swap use, where swap was reported.
 - Small only with at least `min_runs` successful measured runs among the latest `window_runs` (no older than
   `max_age_days`), when the highest peak plus `margin_percent` fits the small memory limit, and, when small has fewer
   CPUs than standard, the highest average cores plus the margin fit too.

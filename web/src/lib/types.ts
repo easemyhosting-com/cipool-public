@@ -530,7 +530,7 @@ const ComparisonSideSchema = z.object({
 const FigureSchema = z.object({ samples: z.number().int(), p50: z.number(), p95: z.number(), max: z.number() })
   .nullish().transform((v) => v ?? null);
 export const SIZING_FIGURES = ["duration_s", "queue_s", "start_s", "peak_mib", "working_mib", "shmem_mib", "cpu_s",
-  "avg_cores", "throttled_pct", "setup_s", "containers_s", "checkout_s", "cache_s"] as const;
+  "avg_cores", "throttled_pct", "swap_mib", "memory_stall_pct", "limit_hits", "setup_s", "containers_s", "checkout_s", "cache_s"] as const;
 export const SizingJobSchema = z.object({
   repo: z.string(),
   workflow: z.string(),

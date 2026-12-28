@@ -5,7 +5,8 @@ a security input or a reason to admit a job.
 """
 import re
 
-FIELDS = ("memory_limit", "memory_peak", "memory_shmem", "oom_kills", "cpu_limit_milli", "cpu_usec", "throttled_usec")
+FIELDS = ("memory_limit", "memory_peak", "memory_shmem", "oom_kills", "cpu_limit_milli", "cpu_usec", "throttled_usec",
+          "memory_stall_usec", "memory_limit_hits", "swap_peak")
 # At most 15 digits: far above any real reading, and always a valid SQLite integer.
 LINE = re.compile(rb"cipool-usage v=1((?: [a-z_]{1,32}=[0-9]{1,15}){1,16})")
 
