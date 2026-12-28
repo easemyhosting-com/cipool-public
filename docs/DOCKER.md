@@ -801,10 +801,10 @@ listener, fake config: simulated). The real runner listener in that build read a
 their stub smoke tests passed, and on `main` it published the multi-arch image to GHCR with buildx provenance and
 an SBOM. The artifact attestation step failed ("Feature not available for user-owned private repositories"), so
 the provenance is unsigned. Later published images have been pulled on real workers
-and have run real JIT jobs ([current state](ROADMAP.md#current-state-2026-12-24)).
+and have run real JIT jobs ([current state](ROADMAP.md#current-state-2026-12-28)).
 The controller image built locally for arm64 passed `deploy/docker/smoke.sh`, and the `docker run --network host`
 quick start answered on loopback in a local Docker VM. The published controller image has since been
-built on GitHub-hosted runners and deployed on a real Kubernetes host ([current state](ROADMAP.md#current-state-2026-12-24)).
+built on GitHub-hosted runners and deployed on a real Kubernetes host ([current state](ROADMAP.md#current-state-2026-12-28)).
 Pulling it for a Docker Compose deployment is not verified.
 Disk scratch (2026-12-27, local arm64 Docker, isolated stub listener) passed the read-only smoke test.
 The five anonymous volumes had the expected ownership and modes and disappeared on normal exit and forced stop.

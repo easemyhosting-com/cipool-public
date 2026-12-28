@@ -196,7 +196,7 @@ What runs today:
   handler: the parity actions above, Get started, Integrations, Recommendations, Kubernetes and Docker backends, every
   screen at 390 px with folded sections open and no sideways scroll, and the write protections (403 without
   `X-CiPool` or from another origin, 400 for a non-object body, `HEAD` only for dashboard files). Every browser write
-  is checked for the `X-CiPool` header, and any page error or console error fails the test. 35 tests in the fleet scenario.
+  is checked for the `X-CiPool` header, and any page error or console error fails the test.
 - **CI**: the `web` job runs `npm ci`, `npm audit --omit=dev`, typecheck, tests and the static build on Node
   24.22.1. The `e2e` job runs the end-to-end tests on Python 3.14 and uploads the HTML report only on failure (7
   days). The container smoke test fetches `/integrations/`.
