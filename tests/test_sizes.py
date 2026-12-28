@@ -60,9 +60,17 @@ class Suggest(unittest.TestCase):
     def test_swap_counts_as_memory_the_job_needed(self):
         self.assertEqual(self.suggest([run(819, swap_peak=0)] * 10)["size"], "small")
         self.assertEqual(self.suggest([run(819, swap_peak=MIB)] + [run()] * 9)["size"], "standard")
-        self.assertIn("reached its memory limit", self.suggest([run(2000, swap_peak=950 * MIB)] + [run()] * 10)["reason"])
+        # The reason must not say that memory alone reached the limit when only the sum did.
+        near = self.suggest([run(2000, swap_peak=950 * MIB)] + [run()] * 10)
+        self.assertEqual((near["size"], near["reason"]), ("standard",
+                         "a run came to 95% of its memory limit with swap added, so its real need is unknown"))
+        self.assertIn("reached its memory limit", self.suggest([run(2950, swap_peak=MIB)] + [run()] * 10)["reason"])
+        self.assertIn("highest peak (swap included) 401 MiB", self.suggest([run(400, swap_peak=MIB)] * 10)["reason"])
+        self.assertIn("highest peak (swap included) 820 MiB plus", self.suggest([run(819, swap_peak=MIB)] * 10)["reason"])
+        self.assertIn("highest peak 300 MiB", self.suggest([run(swap_peak=0)] * 10)["reason"])
         self.assertIsNone(sizes.downgrade_reason([run(500, swap_peak=100 * MIB)], 1024))
-        self.assertIn("reached", sizes.downgrade_reason([run(500, swap_peak=480 * MIB)], 1024))
+        self.assertIn("swap together", sizes.downgrade_reason([run(500, swap_peak=480 * MIB)], 1024))
+        self.assertEqual(sizes.downgrade_reason([run(980, swap_peak=MIB)], 1024), "it reached the small memory limit")
         # Swap without a memory peak says too little.
         self.assertEqual(self.suggest([run(None, swap_peak=MIB)] + [run()] * 9)["counted"], 9)
 

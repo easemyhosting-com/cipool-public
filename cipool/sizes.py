@@ -97,7 +97,7 @@ def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
     window_runs and max_age_days. Conservative: anything unclear keeps standard.
     """
     standard_cpus = standard_cpus or math.inf  # 0: a standard runner has no CPU limit
-    counted, highest, cores, cpu_counted = 0, 0, 0.0, 0
+    counted, highest, cores, cpu_counted, swapped = 0, 0, 0.0, 0, False
     for run in runs:
         if run.get("oom_kills"):
             return {"size": "standard", "reason": "a run ran out of memory", "counted": counted, "highest_mib": None}
@@ -112,19 +112,23 @@ def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
         if peak is None:
             continue
         if limit and peak >= NEAR_LIMIT * limit:
-            return {"size": "standard", "reason": "a run reached its memory limit, so its real need is unknown",
+            what = ("reached its memory limit" if run["memory_peak"] >= NEAR_LIMIT * limit
+                    else "came to 95% of its memory limit with swap added")
+            return {"size": "standard", "reason": f"a run {what}, so its real need is unknown",
                     "counted": counted, "highest_mib": None}
         highest = max(highest, peak)
+        swapped = swapped or bool(run.get("swap_peak"))
         cpu_counted += average is not None and run["conclusion"] == "success"
         if run["conclusion"] == "success":
             counted += 1
     highest_mib = highest // MIB
+    label = "highest peak (swap included)" if swapped else "highest peak"
     margin = 1 + opts["margin_percent"] / 100
     if counted < opts["min_runs"]:
         reason = f"{counted} of {opts['min_runs']} successful measured runs"
         return {"size": "standard", "reason": reason, "counted": counted, "highest_mib": highest_mib or None}
     if highest * margin > small_limit_mib * MIB:
-        reason = (f"highest peak {highest_mib} MiB plus {opts['margin_percent']}% does not fit "
+        reason = (f"{label} {highest_mib} MiB plus {opts['margin_percent']}% does not fit "
                   f"{small_limit_mib} MiB")
         return {"size": "standard", "reason": reason, "counted": counted, "highest_mib": highest_mib}
     if small_cpus < standard_cpus and cpu_counted < opts["min_runs"]:
@@ -133,7 +137,7 @@ def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
     if small_cpus < standard_cpus and cores * margin > small_cpus:
         reason = f"it used {cores:.2f} cores on average, too many for {small_cpus:g}"
         return {"size": "standard", "reason": reason, "counted": counted, "highest_mib": highest_mib}
-    return {"size": "small", "reason": f"highest peak {highest_mib} MiB in {counted} runs fits {small_limit_mib} MiB",
+    return {"size": "small", "reason": f"{label} {highest_mib} MiB in {counted} runs fits {small_limit_mib} MiB",
             "counted": counted, "highest_mib": highest_mib}
 
 
@@ -151,5 +155,7 @@ def downgrade_reason(runs, small_limit_mib):
         # A Kubernetes worker's own limits win over the small ones, so the limit the run had counts too.
         limit = min(small_limit_mib * MIB, run.get("memory_limit") or small_limit_mib * MIB)
         if peak is not None and peak >= NEAR_LIMIT * limit:
-            return "it reached the small memory limit"
+            if run["memory_peak"] >= NEAR_LIMIT * limit:
+                return "it reached the small memory limit"
+            return "its peak memory and peak swap together came to 95% of the small memory limit"
     return None
