@@ -52,6 +52,14 @@ class Summarize(unittest.TestCase):
         self.assertEqual(g["figures"]["throttled_pct"]["max"], 25.0)
         self.assertEqual((g["oom_runs"], g["near_limit_runs"]), (1, 1))
 
+    def test_swap_memory_stalls_and_limit_hits(self):
+        rows = [run(peak=100 * MIB, swap_peak=64 * MIB, memory_stall_usec=12_500_000, memory_limit_hits=3),
+                run(peak=100 * MIB, swap_peak=0, memory_stall_usec=0, memory_limit_hits=0), run(peak=100 * MIB)]
+        figures = sizing.summarize(rows)[0]["figures"]
+        self.assertEqual(figures["swap_mib"], {"samples": 2, "p50": 32, "p95": 60.8, "max": 64})
+        self.assertEqual((figures["memory_stall_pct"]["max"], figures["memory_stall_pct"]["samples"]), (12.5, 2))
+        self.assertEqual((figures["limit_hits"]["max"], figures["limit_hits"]["samples"]), (3, 2))
+
     def test_a_limit_of_zero_means_no_limit(self):
         g = sizing.summarize([run(peak=3000 * MIB, memory_limit=0)])[0]
         self.assertEqual((g["near_limit_runs"], g["limit_mib"]), (0, 0))
@@ -86,7 +94,8 @@ class FromTheDatabase(unittest.TestCase):
                       (runner, repo, NOW - 99, *figures.values()))
 
     def test_joins_measurements_to_their_own_repository_only(self):
-        self.job(1, "alice/app", "cipool-m1-a", memory_peak=200 * MIB, cpu_usec=50_000_000)
+        self.job(1, "alice/app", "cipool-m1-a", memory_peak=200 * MIB, cpu_usec=50_000_000, swap_peak=8 * MIB,
+                 memory_stall_usec=1_000_000, memory_limit_hits=2)
         self.job(2, "alice/app", "cipool-m1-b")
         # Another repository's runner of the same name must not be joined to alice's job.
         self.db.x("""INSERT INTO runner_measurements(runner,repo,machine,arch,workspace,ended_at,memory_peak)
@@ -95,6 +104,7 @@ class FromTheDatabase(unittest.TestCase):
         [g] = result["jobs"]
         self.assertEqual((g["repo"], g["runs"], g["measured"], g["not_reported"]), ("alice/app", 2, 1, 1))
         self.assertEqual(g["figures"]["peak_mib"]["max"], 200)
+        self.assertEqual([g["figures"][f]["max"] for f in ("swap_mib", "memory_stall_pct", "limit_hits")], [8, 1.0, 2])
         self.assertEqual(g["figures"]["queue_s"]["p50"], 100)
         self.assertEqual(g["figures"]["start_s"]["p50"], 30)
         self.assertEqual((g["figures"]["setup_s"]["p50"], g["figures"]["checkout_s"]["p50"]), (4, 7))

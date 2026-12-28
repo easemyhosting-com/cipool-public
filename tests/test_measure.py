@@ -13,9 +13,11 @@ from cipool import kubernetes, machines, measure
 from test_engine_paths import NOW, add_machine, add_repo, make_engine, queue_job
 
 LINE = (b"cipool-usage v=1 memory_peak=3006477107 memory_limit=3221225472 memory_shmem=1932735283 oom_kills=0 "
-        b"cpu_usec=155000000 throttled_usec=289000000 cpu_limit_milli=1500")
+        b"cpu_usec=155000000 throttled_usec=289000000 cpu_limit_milli=1500 memory_stall_usec=42000000 "
+        b"memory_limit_hits=17 swap_peak=1048576")
 FIGURES = {"memory_peak": 3006477107, "memory_limit": 3221225472, "memory_shmem": 1932735283, "oom_kills": 0,
-           "cpu_usec": 155000000, "throttled_usec": 289000000, "cpu_limit_milli": 1500}
+           "cpu_usec": 155000000, "throttled_usec": 289000000, "cpu_limit_milli": 1500, "memory_stall_usec": 42000000,
+           "memory_limit_hits": 17, "swap_peak": 1048576}
 
 
 class Parse(unittest.TestCase):

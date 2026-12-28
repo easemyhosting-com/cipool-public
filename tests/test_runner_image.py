@@ -206,9 +206,12 @@ class Wrapper(unittest.TestCase):
 
     COUNTERS = {"memory_peak": "3006477107\n", "memory_max": "3221225472\n",
                 "memory_stat": "anon 10\nshmem 1932735283\nshmem_thp 5\n",
-                "memory_events": "low 0\noom 3\noom_kill 2\noom_group_kill 0\n",
+                "memory_events": "low 0\nhigh 4\nmax 17\noom 3\noom_kill 2\noom_group_kill 0\n",
                 "cpu_stat": "usage_usec 155000000\nuser_usec 1\nthrottled_usec 289000000\n",
-                "cpu_max": "150000 100000\n"}
+                "cpu_max": "150000 100000\n",
+                "memory_pressure": "some avg10=0.00 avg60=1.50 avg300=0.20 total=42000000\n"
+                                   "full avg10=0.00 avg60=0.50 avg300=0.10 total=9000000\n",
+                "memory_swap.peak": "1048576\n"}
 
     def usage(self, listener="", **files):
         with open(self.listener, "w", encoding="utf-8") as file:
@@ -220,7 +223,8 @@ class Wrapper(unittest.TestCase):
         self.assertEqual(result.returncode, 7)
         self.assertEqual(result.stdout, b"cipool-usage v=1 memory_peak=3006477107 memory_limit=3221225472 "
                          b"memory_shmem=1932735283 oom_kills=2 cpu_usec=155000000 throttled_usec=289000000 "
-                         b"cpu_limit_milli=1500\n", "stdout holds only the report")
+                         b"cpu_limit_milli=1500 memory_stall_usec=42000000 memory_limit_hits=17 swap_peak=1048576\n",
+                         "stdout holds only the report")
         self.assertIn(b"listener-output", result.stderr)
         self.assertEqual(measure.parse(result.stdout)["memory_peak"], 3006477107)
 
@@ -228,6 +232,13 @@ class Wrapper(unittest.TestCase):
         result = self.usage(memory_max="max\n", cpu_max="max 100000\n", memory_peak="", cpu_stat="usage_usec x\n")
         self.assertEqual((result.returncode, result.stdout),
                          (0, b"cipool-usage v=1 memory_limit=0 cpu_limit_milli=0\n"))
+
+    def test_leaves_out_pressure_it_does_not_understand(self):
+        for pressure in ("", "full avg10=0.00 avg60=0.00 avg300=0.00 total=5\n", "some total=5\n",
+                         "some avg10=0.00 avg60=0.00 avg300=0.00 total=\n"):
+            with self.subTest(pressure=pressure):
+                result = self.usage(memory_pressure=pressure)
+                self.assertEqual((result.returncode, result.stdout), (0, b"cipool-usage v=1\n"))
 
     def test_reports_nothing_without_a_container_cgroup(self):
         path = self.cgroup(**self.COUNTERS)

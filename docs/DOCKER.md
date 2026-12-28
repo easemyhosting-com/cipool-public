@@ -494,15 +494,22 @@ the figures in the `runner_measurements` table, one row per runner:
 | `memory_shmem` | In-memory files when the job ended, in bytes: an in-memory workspace, `/tmp` and shared memory |
 | `cpu_usec`, `throttled_usec` | CPU time used, and time held back by the CPU limit, in microseconds |
 | `oom_kills` | Processes the kernel killed at the memory limit |
+| `memory_stall_usec` | Time at least one process waited for memory, in microseconds (`some` in `memory.pressure`). Needs pressure information enabled in the worker's kernel |
+| `memory_limit_hits` | How often memory use reached the limit and the kernel had to reclaim some (`max` in `memory.events`). A job that only fills the page cache also counts here |
+| `swap_peak` | Highest swap use in bytes, on top of `memory_peak`. Needs Linux 6.5 or later |
 
 `cipool sizing` and **Recommendations → Measured use** show them per job ([job sizing](SIZING.md#measured-use-per-job)).
-Nothing uses them to place jobs. They are kept as long as the job history. To read them directly, run this against
+By default nothing uses them to place jobs. With [sizes](SIZING.md#sizes-and-worker-rules) enabled, they help choose
+between the two configured sizes. They are kept as long as the job history. To read them directly, run this against
 the controller's database:
 
 ```sql
 SELECT j.repo, j.job_name, m.machine, m.memory_peak / 1048576 AS peak_mib, m.cpu_usec / 1000000 AS cpu_s
 FROM jobs j JOIN runner_measurements m ON m.runner = j.runner_name AND m.repo = j.repo;
 ```
+
+The last three figures need a runner image built from this version; an older image leaves them `NULL`. Docker lets a
+runner swap as much again as its memory limit when the worker has swap, so a 1 GiB runner can use 2 GiB in total.
 
 A figure the runner could not read is `NULL`, and a runner that reported nothing has no row; neither is ever stored as
 zero. That happens when the whole container is killed, when the controller restarts or loses its connection to the

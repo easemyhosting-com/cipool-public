@@ -441,8 +441,8 @@ already reads, or data the controller already receives.
 
 | Rank | Signal | Value | Cost |
 | --- | --- | --- | --- |
-| 1 | Memory pressure stall time (`memory.pressure`) and `memory.events` `max` | Tells a job that fills the page cache (peak at the limit, no harm) from one that is short of memory. Today such jobs are never offered small | Cheap: two more files in the usage line; a new runner image and approval |
-| 2 | Swap use (`memory.swap.peak`), and `--memory-swap` equal to `--memory` | Docker allows as much swap again when the host has swap, so a 1 GiB runner can quietly use 2 GiB and its peak hides it | Cheap to read; turning swap off for runners changes behaviour and needs the owner |
+| 1 | Memory pressure stall time (`memory.pressure`) and `memory.events` `max` | Tells a job that fills the page cache (peak at the limit, no harm) from one that is short of memory. Today such jobs are never offered small | Built 2026-12-28: recorded and shown, not used to choose a size. Needs a new runner image and approval |
+| 2 | Swap use (`memory.swap.peak`), and `--memory-swap` equal to `--memory` | Docker allows as much swap again when the host has swap, so a 1 GiB runner can quietly use 2 GiB and its peak hides it | Peak swap built 2026-12-28 and counted as needed memory by the size rule. Needs the same new image. Turning swap off for runners changes behaviour and needs the owner |
 | 3 | Disk written and workspace size (`io.stat`, `du` of the work folder at the end) | Disk-backed workspaces and full disks are the next limit once memory is right | Cheap for `io.stat`; `du` takes time on big checkouts |
 | 4 | Image pull time and cache hits per runner start | Runner start is already shown; splitting pull from registration shows whether pre-pulling helps | Moderate: timing around the container start in the controller |
 | 5 | Step times beyond set-up, checkout and cache | Shows which step a slow pool job loses time in | Free: GitHub's job list already has every step; only grouping is missing |
@@ -451,8 +451,11 @@ already reads, or data the controller already receives.
 | 8 | Host figures for Docker workers from node-exporter | Already covered by the placement sample; adds history | Low value while one Prometheus per host is not common |
 | 9 | GPU or hardware counters | No pool job needs them | Not worth it |
 
-Signals 1 and 2 come first: without them the rule cannot tell cache from need, which is the main reason a job is not
-offered small today.
+Signals 1 and 2 came first: without them the rule cannot tell cache from need, which is the main reason a job is not
+offered small today. They are built, not deployed: simulated tests, and the real counters read in a local Docker container
+(arm64, Linux 6.8). In one short run each under a 256 MiB limit, a job that only filled the page cache waited about 3% of
+its time and one short of memory about 6%, so waiting alone may not separate the two. Next: publish and approve a runner image, collect real jobs, then decide from those figures whether a job
+that reached its limit without waiting for memory may be offered small. The rule still refuses such a job.
 
 ### Outbound workers (HW-08)
 

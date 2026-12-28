@@ -27,6 +27,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- The size rule (off by default) counts a run's peak swap as memory it needed, so a job that swapped is not offered a small runner too early.
 - An idle runner is kept past `idle_timeout_s` only while a waiting job fits its labels. Before, any waiting job of its repository kept it.
 - A new runner image, or any other `[runner]` change, no longer ends live mode at the restart. The controller keeps running jobs with the settings you approved and shows the new ones in Settings, where you approve them when it suits you (`cipool mode runner` does the same). Nothing runs on settings you have not approved. The controller must first start once in live mode on this version ([details](docs/REFERENCE.md#changing-runner-while-live)).
 - The cache action keeps its benefit when a lockfile changes. The npm, pnpm and Go profiles fall back to a snapshot saved for another lockfile with the same tool versions, from the same 48-hour window, and the install downloads only what is missing. The pip and Next.js profiles still need an exact match. Restoring never saves the snapshot again. Keys now start with `cipool-v2-`, so the first job after updating the pinned action is cold.
@@ -34,6 +35,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Each runner also reports how long its job waited for memory, how often it hit its memory limit and its peak swap use. `cipool sizing` and Recommendations → Measured use show them. This needs a runner image built from this version; older images keep working and the figures read "not measured".
 - `cipool history` shows who changed a worker, when and which fields changed. The controller stores worker changes and their source in SQLite alongside the update.
 
 - Runner sizes, off by default (`[sizes] enabled`): `standard`, today's runner, and `small` with its own limits. Each worker can say which sizes it takes at once, for example `standard:1,small:1` or `small:2` (**Worker settings → Job sizes at once**, `cipool machine --accepts`). Slot, CPU and memory checks count each runner at its own size. A rule suggests small from a job's measured runs; the owner approves it per job (`cipool size`, **Use small**), and the job goes back to standard by itself at the first sign that it ran out of memory; a small runner already waiting for it is removed first, and the job waits until that is confirmed ([sizes and worker rules](docs/SIZING.md#sizes-and-worker-rules)). Only jobs under the new own-label contract run small: such a job asks for nothing but its own `cipool-job-…` label, and its small runner is registered with that label alone, so GitHub can give it to no other job. If GitHub reports other labels for the runner, nothing starts and the repository runs standard until the `small-labels` alert is resolved. `cipool workflow patch --own` writes the contract; restore the old line before rolling back to an older controller ([labels](docs/SIZING.md#labels)).

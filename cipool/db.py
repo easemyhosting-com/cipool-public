@@ -80,7 +80,8 @@ CREATE TABLE IF NOT EXISTS job_sizes(
 CREATE TABLE IF NOT EXISTS runner_measurements(
   runner TEXT PRIMARY KEY, repo TEXT NOT NULL, machine TEXT NOT NULL, arch TEXT NOT NULL, workspace TEXT NOT NULL,
   ended_at REAL NOT NULL, memory_limit INTEGER, memory_peak INTEGER, memory_shmem INTEGER, oom_kills INTEGER,
-  cpu_limit_milli INTEGER, cpu_usec INTEGER, throttled_usec INTEGER);
+  cpu_limit_milli INTEGER, cpu_usec INTEGER, throttled_usec INTEGER,
+  memory_stall_usec INTEGER, memory_limit_hits INTEGER, swap_peak INTEGER);
 CREATE TABLE IF NOT EXISTS decisions(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, owner TEXT, repo TEXT, target TEXT, reason TEXT,
   allowance REAL, used REAL, reserve REAL, remaining REAL, applied INTEGER DEFAULT 0);
@@ -224,6 +225,9 @@ class DB:
                              "setup_seconds": "REAL", "containers_seconds": "REAL", "checkout_seconds": "REAL",
                              "cache_seconds": "REAL"},
                     "alerts": {"notification_pending": "INTEGER NOT NULL DEFAULT 0"},
+                    # NULL: the runner's image or its worker's kernel did not report it.
+                    "runner_measurements": {"memory_stall_usec": "INTEGER", "memory_limit_hits": "INTEGER",
+                                            "swap_peak": "INTEGER"},
                     "usage_calibration": {"repositories": "TEXT", "count_self_hosted": "INTEGER",
                                           "billing_preweighted": "INTEGER"},
                     "usage_frozen_history": {"unknown_rechecked": "TEXT NOT NULL DEFAULT '[]'"},

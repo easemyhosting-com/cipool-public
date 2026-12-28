@@ -87,9 +87,11 @@ valid_run() {
     check_usage "$label"
 }
 # stdout must hold the usage line and nothing else, with the limits set above and non-zero use (cgroup v2, Linux 5.19+).
+# Memory pressure and peak swap (Linux 6.5+) depend on the host's kernel, so the line may lack them.
 check_usage() {
     expected='cipool-usage v=1 memory_peak=[1-9][0-9]* memory_limit=536870912 memory_shmem=[0-9]+ oom_kills=0'
     expected="$expected cpu_usec=[1-9][0-9]* throttled_usec=[0-9]+ cpu_limit_milli=1500"
+    expected="$expected( memory_stall_usec=[0-9]+)? memory_limit_hits=[0-9]+( swap_peak=[0-9]+)?"
     if [ "$(wc -l < "$work/stdout")" -eq 1 ] && grep -Eq "^$expected\$" "$work/stdout"
     then pass "$1: stdout is one usage line"; else fail "$1: stdout is one usage line"; fi
 }

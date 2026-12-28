@@ -126,6 +126,20 @@ class FileBacked(unittest.TestCase):
         reopened.x("UPDATE repos SET github_id=2 WHERE full_name='alice/app'")
         self.assertEqual(reopened.q("SELECT owner FROM usage_frozen_history"), [{"owner": "bob"}])
 
+    def test_older_measurements_gain_the_memory_signals_as_missing(self):
+        os.makedirs(os.path.dirname(self.path))
+        with closing(sqlite3.connect(self.path)) as c, c:
+            c.execute("""CREATE TABLE runner_measurements(runner TEXT PRIMARY KEY, repo TEXT NOT NULL,
+                         machine TEXT NOT NULL, arch TEXT NOT NULL, workspace TEXT NOT NULL, ended_at REAL NOT NULL,
+                         memory_limit INTEGER, memory_peak INTEGER, memory_shmem INTEGER, oom_kills INTEGER,
+                         cpu_limit_milli INTEGER, cpu_usec INTEGER, throttled_usec INTEGER)""")
+            c.execute("INSERT INTO runner_measurements(runner,repo,machine,arch,workspace,ended_at,memory_peak)"
+                      " VALUES('r1','alice/app','m1','x64','disk',1,5)")
+        for _ in range(2):  # a second start changes nothing
+            row = DB(self.path).one("SELECT * FROM runner_measurements")
+            self.assertEqual((row["memory_peak"], row["memory_stall_usec"], row["memory_limit_hits"], row["swap_peak"]),
+                             (5, None, None, None))
+
     def test_x_q_one_and_settings_on_file(self):
         d = DB(self.path)
         self.assertFalse(d.is_live())

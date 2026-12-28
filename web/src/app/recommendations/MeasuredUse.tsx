@@ -60,6 +60,9 @@ function JobRow({ job, sizeCell }: { job: SizingJob; sizeCell: React.ReactNode }
         {job.limit_mib ? <span className="block text-slate">of {num(job.limit_mib)} MiB</span> : null}
         <Cell label="Working memory" figure={f.working_mib} unit="MiB" />
         <Cell label="In-memory files" figure={f.shmem_mib} unit="MiB" />
+        <Cell label="Swap" figure={f.swap_mib} unit="MiB" />
+        <Cell label="Waited for memory" figure={f.memory_stall_pct} unit="%" />
+        <Cell label="Hit the limit" figure={f.limit_hits} unit="times" />
       </td>
       <td className="tabular px-2 py-2 text-xs">
         <Cell label="Average" figure={f.avg_cores} unit="cores" />

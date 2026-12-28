@@ -13,7 +13,7 @@ started for (see docs/SIZING.md#labels).
     min_runs = 10              # successful measured runs needed before small is suggested
     window_runs = 20           # how many of the latest runs the rule reads
     max_age_days = 60          # runs older than this are not read
-    margin_percent = 25        # the highest peak plus this margin must fit the small limit
+    margin_percent = 25        # the highest peak (swap included) plus this margin must fit the small limit
 """
 import math, re
 
@@ -83,6 +83,13 @@ def admits(rule, counts, size):
     return limits is None or counts.get(size, 0) < limits.get(size, 0)
 
 
+def _needed(run):
+    """Most memory a run may have needed, in bytes: its peak plus its swap peak, or None without a peak. The two may
+    have come at different times, so this can overstate need. Swap nobody reported adds nothing."""
+    peak = run.get("memory_peak")
+    return None if peak is None else peak + (run.get("swap_peak") or 0)
+
+
 def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
     """The size the rule suggests for one job on one architecture, as {"size", "reason", "counted", "highest_mib"}.
 
@@ -101,7 +108,7 @@ def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
         if run.get("cpu_usec") is not None and run.get("duration_s"):
             average = run["cpu_usec"] / 1e6 / run["duration_s"]
             cores = max(cores, average)  # counts even from a run that did not report its memory
-        peak, limit = run.get("memory_peak"), run.get("memory_limit")
+        peak, limit = _needed(run), run.get("memory_limit")
         if peak is None:
             continue
         if limit and peak >= NEAR_LIMIT * limit:
@@ -133,14 +140,14 @@ def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
 def downgrade_reason(runs, small_limit_mib):
     """Why a job approved as small must go back to standard, from its runs since the approval, or None.
 
-    Any out-of-memory kill, a failed run that did not report its kills (possibly killed as a whole), or a peak at 95% of the
-    small limit is enough."""
+    Any out-of-memory kill, a failed run that did not report its kills (possibly killed as a whole), or a peak (swap
+    included) at 95% of the small limit is enough."""
     for run in runs:
         if run.get("oom_kills"):
             return "it ran out of memory in a small runner"
         if run.get("oom_kills") is None and run["conclusion"] != "success":
             return "a failed run in a small runner did not report kills: possibly killed"
-        peak = run.get("memory_peak")
+        peak = _needed(run)
         # A Kubernetes worker's own limits win over the small ones, so the limit the run had counts too.
         limit = min(small_limit_mib * MIB, run.get("memory_limit") or small_limit_mib * MIB)
         if peak is not None and peak >= NEAR_LIMIT * limit:
