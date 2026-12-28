@@ -22,8 +22,8 @@ screen, but it does not support the onboarding we need:
 | Topic | Proposal |
 |---|---|
 | Repository shape | Monorepo. Keep the Python package where it is and add `web/` for the dashboard. |
-| UI stack | Next.js 16.4.6, React 19.3.1, TypeScript 7.0.2, Tailwind CSS 4.3.3, zod 4.6.7 and lucide-react 1.61.0, exact pins. Next.js is 16.4.6 rather than the 16.4.2 used elsewhere because 16.0.0–16.4.4 carry moderate advisories (fixed in 16.4.6). |
-| Node image | `node:24.22.1-alpine`, digest-pinned, used only in the build stage. |
+| UI stack | Next.js, React, TypeScript, Tailwind CSS, Zod and lucide-react. See [web/package.json](../web/package.json) for exact versions, including Playwright and the other test tools. |
+| Node image | The [Dockerfile](../Dockerfile) pins the Node Alpine image by digest for the dashboard build stage. |
 | Serving model | Next.js static export (`output: "export"`), copied into the Python package and served by the controller. |
 | Backend | The existing Python controller. No Node process at runtime. |
 | API | Versioned JSON endpoints under `/api/v1`, with the current `/api/*` routes kept until the old UI is removed. |
@@ -67,7 +67,7 @@ web/                       Next.js app (served at the site root, trailing slashe
   src/test/fixtures/       real responses captured from tests/preview_dashboard.py fleet
   e2e/                     Playwright tests against the preview controller (npm run test:e2e)
   package.json             exact pins, no ranges
-Dockerfile                 node:24.22.1-alpine build stage runs `npm run build`; the runtime image has no Node
+Dockerfile                 The Node build stage runs `npm run build`. The runtime image has no Node.
 .gitleaks-dir.toml         directory scan rules that skip generated build output
 ```
 
@@ -191,7 +191,7 @@ What runs today:
   Activity and Settings have page tests that render the captured fleet snapshot and check each write's endpoint,
   body and `X-CiPool` header, and the rejected-change and load-error states. The App creation tests check the
   `github-app` call, the form post of the manifest to GitHub, and the error path. Only `fetch` and Next's router hooks are stubbed.
-- **End to end** (`cd web && npm run test:e2e`, Playwright 1.65.1, Chromium only, simulated): builds the export,
+- **End to end** (`cd web && npm run test:e2e`, Playwright, Chromium only, simulated): builds the export,
   starts `tests/preview_dashboard.py fleet` with a throwaway database and drives every screen through the real
   handler: the parity actions above, Get started, Integrations, Recommendations, Kubernetes and Docker backends, every
   screen at 390 px with folded sections open and no sideways scroll, and the write protections (403 without
