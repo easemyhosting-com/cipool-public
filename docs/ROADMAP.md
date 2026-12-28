@@ -104,8 +104,8 @@ under four hours on 2026-12-24 and 2026-12-25 and started 18 runners.
 
 - The node's five-minute load was 2-5 before, 22-60 during and 4-5 after.
 - The cluster service crashed seven times in and just after that period. The log before the crash that was read shows slow
-  datastore writes and API timeouts. With the worker off, it crashed once in three days, while another self-hosted runner
-  was active on the node.
+  datastore writes and API timeouts. With the worker off, it crashed once in three days, at a load of
+  about 10, with another self-hosted runner active on the node around that time.
 - Runner pods are the strongest suspect. This is a correlation, not a proven cause. One runner may use 1.5 CPUs and 3 GiB,
   most of what the node has, and an outage takes the controller down too.
 
@@ -337,7 +337,8 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    second job. Only containers placement still counts as active are measured. Routing still counts an idle worker
    whose other services leave no memory for one runner as online. Changing that would send such a repository's jobs to
    hosted runners while minutes remain, so it waits for an owner decision.
-   Also consider disk-backed workspaces for Docker workers, which Kubernetes workers already have. A macOS worker stays registered with no slots.
+   Disk-backed workspaces for Docker workers are deployed but switched off: verify them with a large job on a real
+   rootless worker. A macOS worker stays registered with no slots.
 8. **Docker workers in live mode.** A rootless Docker worker ran a real job on 2026-12-21 ([current state](#current-state-2026-12-28)). The full readiness check pulls the exact digest on the verified rootless daemon. Still open for release gate 1: refusal of a replaced or wrong daemon and a context change on a real worker (simulated coverage only), and the [onboarding follow-up](#worker-onboarding-follow-up-2026-12-21).
 9. **Per-job resource classes.** Every pool runner gets the same 3 GiB / 1–1.5 CPU, so a repository's heaviest job
    (for example a Next.js build with its TypeScript pass, Postgres and Playwright in one job) can be killed by the pod
@@ -356,7 +357,9 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 12. **Contributor tooling.** The `uv` pilot is complete. The [Ruff and Pyright pilot](#contributor-tooling-and-release-operations) checks `cipool/bootstrap.py`, `cipool/capacity.py` and `cipool/preview.py`. Expand coverage one module at a time.
 13. **Measure each job's CPU and memory, then place by size** (HW-09). Job times are already recorded for hosted and pool
    runs. Recording CPU and memory is deployed, and real jobs are recorded on Docker and Kubernetes workers since 2026-12-24.
-   The figures are shown since 2026-12-28. Next, let small jobs use workers that cannot fit a standard runner.
+   The figures are shown since 2026-12-28. Small
+   runner sizes are deployed but switched off. Next, verify the own-label contract on GitHub, then let small jobs use
+   workers that cannot fit a standard runner.
    See [job sizing from measured use](#job-sizing-from-measured-use).
 
 ### Job sizing from measured use
