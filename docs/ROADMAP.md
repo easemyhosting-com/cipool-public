@@ -1,6 +1,6 @@
 # CIPool roadmap
 
-Public source baseline `a6fcca7`, checked 2026-12-28. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2026-12-28) and [Next work](#next-work-in-priority-order) first.
+Public source baseline `db53501`, checked 2026-12-29. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2026-12-28) and [Next work](#next-work-in-priority-order) first.
 
 **Commit IDs.** On 2026-12-15 `main`'s history was rewritten to remove personal addresses from commit metadata; file contents are unchanged. IDs cited here that were on `main` have been updated to the rewritten commits. IDs from review rounds on feature branches (for example `11e1a59`, `752216c`, `29b4be0`) were never on `main`; they no longer resolve and are kept only as labels for those rounds.
 
@@ -65,8 +65,9 @@ fallback when no worker is online. Merged and deployed by 2026-12-15: #41 (`pool
 package), #44 (Kubernetes readiness profile, several workers), #45 (egress gate), #46 (several repositories, fair slot
 sharing, onboarding skill), #47 (live retry after a restart refused for unknown checks), #48 (`cipool compare`, usage
 ledger fix), #50 (runner 2.339.0). Since then an amd64 rootless Docker worker was added with two slots, now one
-([details](#first-amd64-worker-2026-12-23)). The deployed controller is `a6fcca7`, since 2026-12-28
-([release check](#controller-release-check-2026-12-28)). The previous release, `d5d53bf`, brought #104
+([details](#first-amd64-worker-2026-12-23)). The deployed controller is `db53501`, since 2026-12-29
+([release check](#controller-and-runner-release-check-2026-12-29)), after `a6fcca7`
+([release check](#controller-release-check-2026-12-28)). The release before those, `d5d53bf`, brought #104
 (peak memory and CPU per job, repository launch alerts), #105 (queue priority and worker choice) and #106 (the pool stays
 live while a new runner image waits for approval). Outbound workers (HW-08, #107 and #108) are
 deployed but switched off.
@@ -103,11 +104,26 @@ deployed but switched off.
 - Alerts in that time: 167 `stuck-job` (queued over 15 minutes, waiting for a free slot), 21 `poll-failed` and 1
   `spawn-failed`. All cleared by themselves; the `poll-failed` and `spawn-failed` ones within 45 seconds.
 - The third worker took no job at first: it was about 80 MiB short of the runner size plus the 1024 MiB reserve. Its reserve
-  is now 768 MiB, changed while live (2026-12-29). No job has run there since the change yet.
+  is now 768 MiB, changed while live (2026-12-29), and it has completed jobs since.
 
-**Scheduled runs on the pool: simulated only.** The event name, head repository and default branch were confirmed on a real
-scheduled run that used a hosted runner. Still to verify: a scheduled job that completes on a pool runner once a controller
-with this change is deployed.
+### Controller and runner release check (2026-12-29)
+
+`db53501` replaced `a6fcca7`, with a new runner image (#126 memory signals, #127 scheduled runs). Observed on the deployed
+controller:
+
+- The two Docker workers were drained first; the Kubernetes worker kept taking jobs. The controller returned to live
+  by itself in about a minute and started a job on the approved runner image.
+- The new runner image was then approved while live, in under a minute. The pool stayed live.
+- Within ten minutes each of the three workers had finished a real job on the new image: four runners, all jobs successful,
+  with memory waiting, limit hits and peak swap recorded for each. The longest wait was 0.2 seconds, with no limit hit, no
+  swap and no out-of-memory kill. Only `stuck-job` alerts (jobs queued over
+  15 minutes) were open.
+- After the first router cycle (341 seconds), routing, repository limits, and worker and account settings matched the backup
+  taken before the release.
+- **Still to verify:** non-zero limit hits and swap on a real job.
+
+**Scheduled runs on the pool: deployed, simulated only.** The event name, head repository and default branch were confirmed
+on a real scheduled run that used a hosted runner. Still to verify: a scheduled job that completes on a pool runner.
 
 ### Worker on the controller's node (2026-12-28)
 
@@ -331,14 +347,15 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 4. **Worker sizing guidance.** The [Kubernetes sizing guide](KUBERNETES.md#size-a-worker-from-observed-jobs) covers CPU and memory limits, kubelet reservations and keeping heavy jobs hosted. Pool jobs ran 3.4-10.5x slower on 2 vCPU nodes.
    Docker workers are covered in [size a Docker worker](DOCKER.md#size-a-docker-worker-for-placement). A deployed Docker
    worker that shares its host with other services ran out of memory under pool jobs without placement. With placement on,
-   its available memory stays below one runner plus the reserve, so it is online but takes no jobs. The Workers page now
-   explains the shortfall, and each worker can set its own reserve as a fixed amount or a percentage. Per-worker runner
+   its available memory stayed below one runner plus the reserve most of the time, so it was online but took few jobs.
+   Since its reserve was lowered on 2026-12-29 it takes jobs, but its other services still leave it just short at times.
+   The Workers page explains the shortfall, and each worker can set its own reserve as a fixed amount or a percentage. Per-worker runner
    sizes (a larger runner on a larger host) remain open; see per-job resource classes below.
    Use the Recommendations page or CLI to compare measured job times across workers and spot runs approaching
    40 minutes. Before using history to influence placement, verify enough samples for the same job and worker
    configuration. Any time-based preference applies only among workers that meet the job's existing labels,
    access restrictions and capacity requirements.
-5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. The image built from that source was approved on 2026-12-24 and runs real jobs. For each later release: publish after the pin lands, repin the deployment, rerun readiness and [approve the new image](REFERENCE.md#changing-runner-while-live). The pool keeps running on the approved one until then.
+5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. An image built from that source was approved on 2026-12-24 and ran real jobs; the current image, built from `db53501`, was approved on 2026-12-29. For each later release: publish after the pin lands, repin the deployment, rerun readiness and [approve the new image](REFERENCE.md#changing-runner-while-live). The pool keeps running on the approved one until then.
 6. **Phase 1 real-service checks.** The [offline rehearsals](#offline-rehearsals-2026-12-18) cover the local fixture, delayed-write recovery after restart and active drain. Verify the remote fixture and rehearse recovery and Kubernetes drain under owner supervision.
 7. **More Docker workers.** The first amd64 worker joined on 2026-12-23 and ran out of memory with two slots
    ([evidence](#first-amd64-worker-2026-12-23)). It now runs one. Next: complete a build and a browser job on it.
@@ -369,7 +386,7 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 12. **Contributor tooling.** The `uv` pilot is complete. The [Ruff and Pyright pilot](#contributor-tooling-and-release-operations) checks `cipool/bootstrap.py`, `cipool/capacity.py` and `cipool/preview.py`. Expand coverage one module at a time.
 13. **Measure each job's CPU and memory, then place by size** (HW-09). Job times are already recorded for hosted and pool
    runs. Recording CPU and memory is deployed, and real jobs are recorded on Docker and Kubernetes workers since 2026-12-24.
-   The figures are shown since 2026-12-28. Small
+   The figures are shown since 2026-12-28, with memory waiting, limit hits and peak swap since 2026-12-29. Small
    runner sizes are deployed but switched off. Next, verify the own-label contract on GitHub, then let small jobs use
    workers that cannot fit a standard runner.
    See [job sizing from measured use](#job-sizing-from-measured-use).
@@ -448,13 +465,13 @@ A learned rule cannot promise that last point: a job that suddenly needs more me
 the rule reacts (in the simulation, about 15 extra kills per 1,000 small starts on a "spiky" mix). The owner should
 set a number instead, for example fewer than 1 in 200 small starts.
 
-**What else to measure.** Ranked by value for sizing against cost. The first two are built. Cheap means a file the
+**What else to measure.** Ranked by value for sizing against cost. The first two are deployed. Cheap means a file the
 runner's shell already reads, or data the controller already receives.
 
 | Rank | Signal | Value | Cost |
 | --- | --- | --- | --- |
-| 1 | Memory pressure stall time (`memory.pressure`) and `memory.events` `max` | Tells a job that fills the page cache (peak at the limit, no harm) from one that is short of memory. Today such jobs are never offered small | Built 2026-12-28: recorded and shown, not used to choose a size. Needs a new runner image and approval |
-| 2 | Swap use (`memory.swap.peak`), and `--memory-swap` equal to `--memory` | Docker allows as much swap again when the host has swap, so a 1 GiB runner can quietly use 2 GiB and its peak hides it | Peak swap built 2026-12-28 and counted as needed memory by the size rule. Needs the same new image. Turning swap off for runners changes behaviour and needs the owner |
+| 1 | Memory pressure stall time (`memory.pressure`) and `memory.events` `max` | Tells a job that fills the page cache (peak at the limit, no harm) from one that is short of memory. Today such jobs are never offered small | Deployed 2026-12-29: recorded and shown, not used to choose a size |
+| 2 | Swap use (`memory.swap.peak`), and `--memory-swap` equal to `--memory` | Docker allows as much swap again when the host has swap, so a 1 GiB runner can quietly use 2 GiB and its peak hides it | Peak swap deployed 2026-12-29 and counted as needed memory by the size rule (off). Turning swap off for runners changes behaviour and needs the owner |
 | 3 | Disk written and workspace size (`io.stat`, `du` of the work folder at the end) | Disk-backed workspaces and full disks are the next limit once memory is right | Cheap for `io.stat`; `du` takes time on big checkouts |
 | 4 | Image pull time and cache hits per runner start | Runner start is already shown; splitting pull from registration shows whether pre-pulling helps | Moderate: timing around the container start in the controller |
 | 5 | Step times beyond set-up, checkout and cache | Shows which step a slow pool job loses time in | Free: GitHub's job list already has every step; only grouping is missing |
@@ -464,9 +481,9 @@ runner's shell already reads, or data the controller already receives.
 | 9 | GPU or hardware counters | No pool job needs them | Not worth it |
 
 Signals 1 and 2 came first: without them the rule cannot tell cache from need, which is the main reason a job is not
-offered small today. They are built, not deployed: simulated tests, and the real counters read in a local Docker container
-(arm64, Linux 6.8). In one short run each under a 256 MiB limit, a job that only filled the page cache waited about 3% of
-its time and one short of memory about 6%, so waiting alone may not separate the two. Next: publish and approve a runner image, collect real jobs, then decide from those figures whether a job
+offered small today. They are deployed since 2026-12-29 and recorded for real jobs on all three workers. Before that, the
+real counters were read in a local Docker container (arm64, Linux 6.8). In one short run each under a 256 MiB limit, a job that only filled the page cache waited about 3% of
+its time and one short of memory about 6%, so waiting alone may not separate the two. Next: collect real jobs, then decide from those figures whether a job
 that reached its limit without waiting for memory may be offered small. The rule still refuses such a job.
 
 ### Outbound workers (HW-08)

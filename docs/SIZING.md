@@ -32,7 +32,7 @@ counts in "runs" but not in "reported", and leaves each figure it lacks out of t
 run reported reads "not measured". A run with no usage line takes its worker's architecture and the workspace type of
 that worker's latest measured run.
 
-**Newer figures.** Swap, waiting for memory and limit hits need a runner image built from this version and a kernel that
+**Newer figures.** Swap, waiting for memory and limit hits need a runner image built from `104aa29` or later and a kernel that
 provides them; until then they read "not measured". Waiting and limit hits are shown only: no size is chosen from them.
 
 **Advice only.** A job writes to the same stream as its runner and can forge its own line, so the figures never

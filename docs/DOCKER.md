@@ -508,7 +508,7 @@ SELECT j.repo, j.job_name, m.machine, m.memory_peak / 1048576 AS peak_mib, m.cpu
 FROM jobs j JOIN runner_measurements m ON m.runner = j.runner_name AND m.repo = j.repo;
 ```
 
-The last three figures need a runner image built from this version; an older image leaves them `NULL`. Docker lets a
+The last three figures need a runner image built from `104aa29` or later; an older image leaves them `NULL`. Docker lets a
 runner swap as much again as its memory limit when the worker has swap, so a 1 GiB runner can use 2 GiB in total.
 
 A figure the runner could not read is `NULL`, and a runner that reported nothing has no row; neither is ever stored as
