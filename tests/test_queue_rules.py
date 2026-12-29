@@ -349,6 +349,12 @@ jobs:
                 self.assertEqual(maint.patch(older, exact=True)[0], exact)
                 self.assertEqual(maint.patch(older, own=True)[0], own)
                 self.assertEqual(maint.patch(exact.replace(maint.EVENTS, events), own=True)[0], own)
+                self.assertEqual(maint.patch(exact.replace(maint.EVENTS, events), exact=True)[0], exact)
+                self.assertEqual(maint.patch(own.replace(maint.EVENTS, events), own=True)[0], own)
+                self.assertEqual(maint.patch(older)[0], older if "schedule" in events else standard)
+        self.assertEqual(maint.patch(own, exact=True), (own, []), "never back to the shared labels")
+        for text, options in ((standard, {}), (exact, {"exact": True}), (own, {"own": True})):
+            self.assertEqual(maint.patch(text, **options), (text, []), "idempotent")
 
 
 class WorkerTimes(unittest.TestCase):

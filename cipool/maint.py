@@ -5,8 +5,7 @@ from . import live
 from .machines import Executor, executor_for, validate_runner_config
 
 # The events CIPool starts runners for (engine.TRUSTED_EVENTS), as a workflow tests them, and the other forms in use:
-# without `schedule`, from before scheduled runs were pooled, and the onboarding skill's. `workflow patch --exact` and
-# `--own` upgrade lines with any of them.
+# without `schedule`, from before scheduled runs were pooled, and the onboarding skill's. patch() recognises them all.
 EVENTS = "contains(fromJSON('[\"push\",\"workflow_dispatch\",\"schedule\"]'), github.event_name)"
 OTHER_EVENTS = ("contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name)",
               "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')",
@@ -86,8 +85,12 @@ def _any_events(pattern):
 
 
 STANDARD = re.compile(_any_events(re.escape(CONTRACT)).replace("%s", '"(ubuntu-[a-z0-9.]+)"'))
-EXACT = re.compile(_any_events(re.escape(EXACT_CONTRACT)).replace(re.escape("%s"), "([A-Za-z0-9_-]+)", 1)
-                   .replace(re.escape("'%s'"), "'\"(ubuntu-[a-z0-9.]+)\"'"))
+def _with_job(contract):
+    return re.compile(_any_events(re.escape(contract)).replace(re.escape("%s"), "([A-Za-z0-9_-]+)", 1)
+                      .replace(re.escape("'%s'"), "'\"(ubuntu-[a-z0-9.]+)\"'"))
+
+
+EXACT, OWN = _with_job(EXACT_CONTRACT), _with_job(OWN_CONTRACT)
 
 
 def classify(line):
@@ -114,8 +117,9 @@ def lint(text):
 def patch(text, exact=False, own=False):
     """Replace plain `runs-on: ubuntu-*` with the routing contract. Returns (new_text, changed_line_numbers).
 
-    exact uses EXACT_CONTRACT, and also upgrades lines that already hold the standard contract. A runs-on line whose
-    job ID cannot be read is left alone."""
+    exact uses EXACT_CONTRACT and own uses OWN_CONTRACT. Each also upgrades lines that hold an earlier contract, or its own
+    without `schedule`; without either, standard lines gain `schedule`. A runs-on line whose job ID cannot be read is left
+    alone by exact and own."""
     out, changed = [], []
     parents = []  # (indent, key) of the mappings around the current line
     for i, line in enumerate(text.splitlines(), 1):
@@ -129,14 +133,18 @@ def patch(text, exact=False, own=False):
         runner = None
         if kind == "hosted-linux":
             runner = m.group(2).strip().strip("'\"")
-        elif kind == "routed" and (exact or own):
-            standard = STANDARD.fullmatch(m.group(2)) or (own and EXACT.fullmatch(m.group(2)))
-            runner = standard and standard.group(standard.lastindex)
+        elif kind == "routed":
+            forms = (STANDARD, EXACT, OWN) if own else (STANDARD, EXACT) if exact else (STANDARD,)
+            held = next(filter(None, (form.fullmatch(m.group(2)) for form in forms)), None)
+            if held and (exact or own or "schedule" not in m.group(2)):
+                runner = held.group(held.lastindex)
         if runner and (exact or own):
             job = parents[1][1] if len(parents) == 2 and parents[0] == (0, "jobs") else None
             if job and JOB_ID.fullmatch(job):
-                line = m.group(1) + (OWN_CONTRACT if own else EXACT_CONTRACT) % (job, json.dumps(runner))
-                changed.append(i)
+                new = m.group(1) + (OWN_CONTRACT if own else EXACT_CONTRACT) % (job, json.dumps(runner))
+                if new != line:
+                    changed.append(i)
+                line = new
         elif runner:
             line = m.group(1) + CONTRACT % json.dumps(runner)
             changed.append(i)

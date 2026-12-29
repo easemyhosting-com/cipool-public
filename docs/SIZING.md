@@ -24,7 +24,7 @@ Each figure is given as median, 95th percentile and highest value, with the numb
 | Average cores | `cpu_usec` in the usage line, divided by the run time (the API also gives the CPU seconds) | An average: it says nothing about bursts. The runner's own start is counted too, so a job of a few seconds reads high |
 | Throttled | `throttled_usec` as a share of the run time | Time the CPU limit held the job back |
 | Out of memory | Runs whose usage line counted an `oom_kill` | A run killed as a whole prints no line, so it shows as not reported |
-| Reached its limit | Runs whose peak reached 95% of the memory limit | Their real need is unknown |
+| Reached its limit | Runs whose peak reached at least 95% of the memory limit | Their real need is unknown |
 | Set-up, containers, checkout and cache | Step times in GitHub's job list, which CIPool already reads | Matched by step name: "Set up job", "Initialize containers", and any step whose name contains `checkout` or `cache`. A renamed step is missed |
 
 **Missing is never zero.** A run without a usage line (killed, an older runner image, cgroup v1, a controller restart)
@@ -79,14 +79,14 @@ size the rule suggests and why:
   `max_age_days`), when the highest peak plus `margin_percent` fits the small memory limit, and, when small has fewer
   CPUs than standard, the highest average cores plus the margin fit too.
 - Standard at once for any out-of-memory kill, a failed run that did not report its kills (possibly killed as a whole), or a peak
-  at 95% of the limit (its real need is unknown). The highest value is used, not the 95th percentile: with 10 to 20 runs
+  at 95% or more of the limit (its real need is unknown). The highest value is used, not the 95th percentile: with 10 to 20 runs
   the 95th percentile hides the one heavy run.
 
 The owner then chooses per job: **Use small** on the page, `cipool size REPO WORKFLOW JOB small`, or
 `POST /api/v1/job-size`. The controller refuses small unless the rule suggests it at that moment, and records the
 evidence and the architecture: a small job runs only on workers of that architecture. The page and the optional `arch`
 of the request name the one to approve; the command takes the architecture of the latest runs that qualify. **Use standard** always works.
-At the first out-of-memory kill in a small runner, a failed small run with no figures, or a small peak at 95% of the
+At the first out-of-memory kill in a small runner, a failed small run with no figures, or a small peak at 95% or more of the
 limit, the job goes back to standard before the next placement, without asking, and the `size-reverted` alert says why.
 Small then needs new runs and a new approval.
 
