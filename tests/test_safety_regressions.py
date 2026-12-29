@@ -40,7 +40,7 @@ class LiveSafety(unittest.TestCase):
         self.assertEqual(self.e.dispatch(apply=True), [])
 
     def test_fork_path_regression_matrix(self):
-        """Only push and workflow_dispatch runs whose head is the repository itself get a pool runner."""
+        """Only push, workflow_dispatch and schedule runs whose head is the repository itself get a pool runner."""
         cases = [
             ("push", "alice/canary", True),
             ("workflow_dispatch", "Alice/Canary", True),  # GitHub names compare case-insensitively
@@ -55,7 +55,9 @@ class LiveSafety(unittest.TestCase):
             ("issue_comment", "alice/canary", False),
             ("workflow_run", "alice/canary", False),
             ("repository_dispatch", "alice/canary", False),
-            ("schedule", "alice/canary", False),
+            ("schedule", "alice/canary", True),  # always the default branch's own workflow
+            ("schedule", "evil/canary", False),
+            ("schedule", None, False),
             ("merge_group", "alice/canary", False),
             ("PUSH", "alice/canary", False),  # event names are exact; anything unexpected fails closed
             (None, "alice/canary", False),

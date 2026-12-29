@@ -113,7 +113,7 @@ def suggest(runs, opts, small_limit_mib, small_cpus, standard_cpus):
             continue
         if limit and peak >= NEAR_LIMIT * limit:
             what = ("reached its memory limit" if run["memory_peak"] >= NEAR_LIMIT * limit
-                    else "came to 95% of its memory limit with swap added")
+                    else "came to at least 95% of its memory limit with swap added")
             return {"size": "standard", "reason": f"a run {what}, so its real need is unknown",
                     "counted": counted, "highest_mib": None}
         highest = max(highest, peak)
@@ -145,7 +145,7 @@ def downgrade_reason(runs, small_limit_mib):
     """Why a job approved as small must go back to standard, from its runs since the approval, or None.
 
     Any out-of-memory kill, a failed run that did not report its kills (possibly killed as a whole), or a peak (swap
-    included) at 95% of the small limit is enough."""
+    included) at 95% or more of the small limit is enough."""
     for run in runs:
         if run.get("oom_kills"):
             return "it ran out of memory in a small runner"
@@ -157,5 +157,5 @@ def downgrade_reason(runs, small_limit_mib):
         if peak is not None and peak >= NEAR_LIMIT * limit:
             if run["memory_peak"] >= NEAR_LIMIT * limit:
                 return "it reached the small memory limit"
-            return "its peak memory and peak swap together came to 95% of the small memory limit"
+            return "its peak memory and peak swap together came to at least 95% of the small memory limit"
     return None

@@ -134,7 +134,7 @@ CIPool therefore starts a small runner only for a job under the **own-label cont
 label and nothing else:
 
 ```yaml
-runs-on: ${{ fromJSON((contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && format('["cipool-job-{0}-{1}-test-{2}"]', github.run_id, github.run_attempt, strategy.job-index)) || '"ubuntu-latest"') }}
+runs-on: ${{ fromJSON((contains(fromJSON('["push","workflow_dispatch","schedule"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && format('["cipool-job-{0}-{1}-test-{2}"]', github.run_id, github.run_attempt, strategy.job-index)) || '"ubuntu-latest"') }}
 ```
 
 `cipool workflow patch FILE --own` writes it (add `--write` to save); it also upgrades lines with the standard or the

@@ -63,7 +63,7 @@ class Suggest(unittest.TestCase):
         # The reason must not say that memory alone reached the limit when only the sum did.
         near = self.suggest([run(2000, swap_peak=950 * MIB)] + [run()] * 10)
         self.assertEqual((near["size"], near["reason"]), ("standard",
-                         "a run came to 95% of its memory limit with swap added, so its real need is unknown"))
+                         "a run came to at least 95% of its memory limit with swap added, so its real need is unknown"))
         self.assertIn("reached its memory limit", self.suggest([run(2950, swap_peak=MIB)] + [run()] * 10)["reason"])
         self.assertIn("highest peak (swap included) 401 MiB", self.suggest([run(400, swap_peak=MIB)] * 10)["reason"])
         self.assertIn("highest peak (swap included) 820 MiB plus", self.suggest([run(819, swap_peak=MIB)] * 10)["reason"])

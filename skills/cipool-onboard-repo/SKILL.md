@@ -45,19 +45,20 @@ until their workflows, worker compatibility, and access scope have been reviewed
 The account installation and billing steps are documented in the
 [GitHub App and billing guide](https://github.com/easemyhosting-com/cipool-public/blob/main/docs/guides/github-app-and-billing.md).
 
-Only private repositories are pooled, and CIPool provisions runners only for push and `workflow_dispatch` jobs
-from the repository itself. GitHub may still hand any matching queued job to a runner that already exists, so keep
+Only private repositories are pooled, and CIPool provisions runners only for push, `workflow_dispatch` and
+`schedule` jobs from the repository itself (controllers released before scheduled runs were pooled start none for
+`schedule`, so update the controller first). GitHub may still hand any matching queued job to a runner that already exists, so keep
 pull request and fork jobs off the pool labels in every workflow (step 1) and use GitHub's own fork-PR approval
 settings.
 
 ## 1. Make the workflow read `CI_RUNNER`
 
-Each job that may run on the pool uses this `runs-on`. It sends push and `workflow_dispatch` jobs to `CI_RUNNER`
+Each job that may run on the pool uses this `runs-on`. It sends push, `workflow_dispatch` and `schedule` jobs to `CI_RUNNER`
 when CIPool has set it to a JSON label list, and everything else, or an unset variable, to the hosted runner. Change
 the fallback label to the one the job uses today.
 
 ```yaml
-runs-on: ${{ fromJSON(((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '"ubuntu-24.04"') }}
+runs-on: ${{ fromJSON(((github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '"ubuntu-24.04"') }}
 ```
 
 If the operator wants priority and worker choices to apply to one exact job or PR, use `cipool workflow patch PATH --exact`
@@ -67,7 +68,7 @@ leaves such jobs waiting.
 Do not route `pull_request` jobs, including same-repository ones, to the pool: CIPool starts no runner for them, so
 such a job waits unless GitHub hands it to a runner started for another job.
 `cipool workflow lint PATH` lists each job's `runs-on` as routed, routable or left alone, and
-`cipool workflow patch PATH --write` rewrites plain `ubuntu-*` jobs to an equivalent push/dispatch form. Keep on
+`cipool workflow patch PATH --write` rewrites plain `ubuntu-*` jobs to an equivalent form. Keep on
 hosted runners any job that needs a Docker daemon (`services:`, `container:`, `docker build`), secrets the shared
 workers must not see, or more CPU, memory or disk than a runner pod gets. Leave those jobs with a static hosted
 `runs-on`. If `actionlint` checks the repository, add the pool labels (`self-hosted`, `fleet`) to its
