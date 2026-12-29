@@ -4,18 +4,25 @@ import difflib, json, re, shlex
 from . import live
 from .machines import Executor, executor_for, validate_runner_config
 
-CONTRACT = "${{ fromJSON((contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '%s') }}"
+# The events CIPool starts runners for (engine.TRUSTED_EVENTS), as a workflow tests them, and the other forms in use:
+# without `schedule`, from before scheduled runs were pooled, and the onboarding skill's. `workflow patch --exact` and
+# `--own` upgrade lines with any of them.
+EVENTS = "contains(fromJSON('[\"push\",\"workflow_dispatch\",\"schedule\"]'), github.event_name)"
+OTHER_EVENTS = ("contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name)",
+              "(github.event_name == 'push' || github.event_name == 'workflow_dispatch')",
+              "(github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')")
+CONTRACT = "${{ fromJSON((" + EVENTS + " && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '%s') }}"
 
 # The same contract plus a label only this job asks for, so CIPool can start a runner that no other job can take. It names
 # the run, its attempt, the job and the matrix copy. github.job is not available in runs-on, so the job ID is written out.
-EXACT_CONTRACT = ("${{ fromJSON((contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name) && "
+EXACT_CONTRACT = ("${{ fromJSON((" + EVENTS + " && "
                   "startsWith(vars.CI_RUNNER, '[') && format('[\"{0}\",\"cipool-job-{1}-{2}-%s-{3}\"]', "
                   "join(fromJSON(vars.CI_RUNNER), '\",\"'), github.run_id, github.run_attempt, strategy.job-index)) || '%s') }}")
 
 
 # The own-label contract: on the pool the job asks for nothing but its own label, so a small runner registered with only
 # that label can be taken by no other job (docs/SIZING.md#labels). Needs a controller that knows the contract.
-OWN_CONTRACT = ("${{ fromJSON((contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name) && "
+OWN_CONTRACT = ("${{ fromJSON((" + EVENTS + " && "
                 "startsWith(vars.CI_RUNNER, '[') && format('[\"cipool-job-{0}-{1}-%s-{2}\"]', "
                 "github.run_id, github.run_attempt, strategy.job-index)) || '%s') }}")
 
@@ -73,14 +80,13 @@ RUNS_ON = re.compile(r"^(\s*runs-on:\s*)(.*?)\s*$")
 
 KEY = re.compile(r"""^( *)(["']?)([^\s"':#-][^"':#]*?)\2 *:(?:\s|$)""")
 JOB_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,99}")  # longer ones would not fit queue_rules.EXACT_LABEL
-# The standard contract, also with the event test written as two comparisons, as the onboarding skill does.
-STANDARD = re.compile(re.escape(CONTRACT).replace("%s", '"(ubuntu-[a-z0-9.]+)"').replace(
-    re.escape("contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name)"),
-    "(?:" + re.escape("contains(fromJSON('[\"push\",\"workflow_dispatch\"]'), github.event_name)") + "|"
-    + re.escape("(github.event_name == 'push' || github.event_name == 'workflow_dispatch')") + ")"))
+# Contract lines that patching may upgrade, with any of the event tests CIPool or the onboarding skill has written.
+def _any_events(pattern):
+    return pattern.replace(re.escape(EVENTS), "(?:" + "|".join(map(re.escape, (EVENTS, *OTHER_EVENTS))) + ")")
 
 
-EXACT = re.compile(re.escape(EXACT_CONTRACT).replace(re.escape("%s"), "([A-Za-z0-9_-]+)", 1)
+STANDARD = re.compile(_any_events(re.escape(CONTRACT)).replace("%s", '"(ubuntu-[a-z0-9.]+)"'))
+EXACT = re.compile(_any_events(re.escape(EXACT_CONTRACT)).replace(re.escape("%s"), "([A-Za-z0-9_-]+)", 1)
                    .replace(re.escape("'%s'"), "'\"(ubuntu-[a-z0-9.]+)\"'"))
 
 

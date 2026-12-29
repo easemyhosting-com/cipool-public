@@ -445,7 +445,10 @@ See [rollback](guides/rollback-and-drain.md#roll-back-a-repository) for restorin
 
 ## How it works
 
-1. **Workflow contract**. The example in `templates/ci.yml` routes trusted `push` and `workflow_dispatch` events.
+1. **Workflow contract**. The example in `templates/ci.yml` routes trusted `push`, `workflow_dispatch` and `schedule` events.
+   Workflows written before scheduled runs were pooled list only the first two, so their scheduled jobs always use a
+   hosted runner, even with no minutes left. Add `schedule` to the list after updating CIPool: an older controller
+   starts no runner for those jobs and leaves them waiting.
    Other events and an unset variable use the hosted fallback. Review every workflow that can request pool labels before
    marking a repository verified. An available runner can match work independently of cipool's poller.
 2. **Router** (every 10 min): remaining = allowance minus hosted minutes on private repos (with Windows 2x and macOS 10x).
@@ -769,7 +772,7 @@ starts, but another matching job of that repository may take it. Queue marks suc
 To reserve each runner for its job, give every pooled job its own label:
 
 ```yaml
-runs-on: ${{ fromJSON((contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && format('["{0}","cipool-job-{1}-{2}-test-{3}"]', join(fromJSON(vars.CI_RUNNER), '","'), github.run_id, github.run_attempt, strategy.job-index)) || '"ubuntu-latest"') }}
+runs-on: ${{ fromJSON((contains(fromJSON('["push","workflow_dispatch","schedule"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && format('["{0}","cipool-job-{1}-{2}-test-{3}"]', join(fromJSON(vars.CI_RUNNER), '","'), github.run_id, github.run_attempt, strategy.job-index)) || '"ubuntu-latest"') }}
 ```
 
 Replace `test` with the job's ID, or preview the change with `cipool workflow patch FILE --exact` and apply it with

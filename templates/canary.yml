@@ -6,7 +6,7 @@ permissions: {}
 
 jobs:
   canary:
-    runs-on: ${{ fromJSON((contains(fromJSON('["push","workflow_dispatch"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON((contains(fromJSON('["push","workflow_dispatch","schedule"]'), github.event_name) && startsWith(vars.CI_RUNNER, '[') && vars.CI_RUNNER) || '"ubuntu-latest"') }}
     timeout-minutes: 5
     steps:
       - name: Observe assignment and allow time to drain

@@ -78,7 +78,7 @@ unchanged.
 
 | Item | Outcome |
 |---|---|
-| Fork/PR misclassification (top risk 2, engine) | Fail-closed, now pinned by tests: only `push` and `workflow_dispatch` runs whose head is the repository itself are trusted; a run seen without `event`, and a completed-job refetch without it, keep or default to untrusted. |
+| Fork/PR misclassification (top risk 2, engine) | Fail-closed, now pinned by tests: only `push`, `workflow_dispatch` and `schedule` runs whose head is the repository itself are trusted (GitHub runs `schedule` only from the default branch); a run seen without `event`, and a completed-job refetch without it, keep or default to untrusted. |
 | `connectionHelp` via innerHTML (server) | Settled by reading: fixed strings, the escaped machine name and a number only. |
 | Absolute URLs in `GH.request` (github) | Settled by reading: no caller passes an API-returned URL. |
 | `appauth.py` JWT and key handling | Read in full. The JWT lives 10 minutes and is signed by `openssl` from the key path. Fixed: App files (`app.json`, the private key, per-account sign-ins) that other users can read are now refused, with the same rule as token files, and installation lookups reject owner names that are not GitHub logins before any request. |

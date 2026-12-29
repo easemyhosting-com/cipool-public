@@ -58,6 +58,9 @@ DEFAULTS = {
     "stop_grace_s": 20,
     "runner": {"image": "", "entrypoint": "", "uid": 1000, "gid": 1000, "memory": "", "cpus": ""},
 }
+# Runs that may get a pool runner when their head is the repository itself. GitHub runs `schedule` only from the default
+# branch's own workflow file. Pull request events stay out: their code may not be reviewed yet.
+TRUSTED_EVENTS = ("push", "workflow_dispatch", "schedule")
 ACTIVE = ("starting", "idle", "busy", "stopping", "orphan")
 # runners.launch_outcome. FAILED is a definitive launch failure: the launch's own preflight refused before any client
 # or container started anything. Cleanup may deregister such a runner inside its launch window. An empty runtime listing
@@ -624,7 +627,7 @@ class Engine:
 
     def _upsert_job(self, repo, run, j):
         head = (run.get("head_repository") or {}).get("full_name")
-        trusted = run.get("event") in ("push", "workflow_dispatch") and isinstance(head, str) and head.lower() == repo.lower()
+        trusted = run.get("event") in TRUSTED_EVENTS and isinstance(head, str) and head.lower() == repo.lower()
         fork = int(not trusted)
         self.db.x("""INSERT INTO jobs(id,run_id,repo,workflow,job_name,labels,status,conclusion,runner_name,is_fork,
                        created_at,started_at,completed_at,html_url,seen_at,head_branch,pr_number)

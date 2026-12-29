@@ -11,7 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
-from cipool import maint, queue_rules, recommend
+from cipool import engine, maint, queue_rules, recommend
 from test_cipool import NOW, add_machine, add_repo, make_engine, queue_job
 
 FLEET = ("self-hosted", "fleet")
@@ -335,6 +335,20 @@ jobs:
         text, changed = maint.patch("jobs:\n  test:\n    " + line, exact=True)
         self.assertEqual(changed, [3])
         self.assertIn("""|| '"ubuntu-24.04"')""", text)
+
+    def test_patch_routes_scheduled_runs_and_upgrades_every_older_event_test(self):
+        listed = maint.EVENTS.split("'")[1]
+        self.assertEqual(tuple(json.loads(listed)), engine.TRUSTED_EVENTS)
+        standard = maint.patch(self.WORKFLOW)[0]
+        self.assertIn(maint.EVENTS, standard)
+        exact, own = maint.patch(self.WORKFLOW, exact=True)[0], maint.patch(self.WORKFLOW, own=True)[0]
+        for events in maint.OTHER_EVENTS:
+            with self.subTest(events=events):
+                older = standard.replace(maint.EVENTS, events)
+                self.assertNotEqual(older, standard)
+                self.assertEqual(maint.patch(older, exact=True)[0], exact)
+                self.assertEqual(maint.patch(older, own=True)[0], own)
+                self.assertEqual(maint.patch(exact.replace(maint.EVENTS, events), own=True)[0], own)
 
 
 class WorkerTimes(unittest.TestCase):

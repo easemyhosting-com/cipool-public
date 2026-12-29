@@ -95,7 +95,15 @@ deployed but switched off.
   the release. No new alert opened, and all three enabled workers were online.
 - `cipool history` and `cipool sizing` answer. Worker change history and measured use per job are now deployed. Runner sizes,
   worker rules, live Kubernetes use, disk scratch for Docker workers and outbound workers are deployed but switched off.
-- **Still to verify:** a real job on each worker on this version. No pool job ran in the first 77 minutes.
+- **Real jobs on each worker, 2026-12-28 18:53 to 2026-12-29 15:58 UTC:** 124 pool jobs of one repository ran on the three
+  workers (57 and 58 on the first two, 9 on the third). 115 succeeded, 5 failed and 4 were cancelled. All 124 runners ended,
+  freed their slot and left a measurement row, with no out-of-memory kill. No failure came
+  from the pool: one dependency scan found an advisory, two jobs failed in the repository's own database migration step,
+  and two were its summary job reporting an earlier result.
+- Alerts in that time: 167 `stuck-job` (queued over 15 minutes, waiting for a free slot), 21 `poll-failed` and 1
+  `spawn-failed`. All cleared by themselves; the `poll-failed` and `spawn-failed` ones within 45 seconds.
+- The third worker took no job at first: it was about 80 MiB short of the runner size plus the 1024 MiB reserve. Its reserve
+  is now 768 MiB, changed while live (2026-12-29). No job has run there since the change yet.
 
 ### Worker on the controller's node (2026-12-28)
 
@@ -436,8 +444,8 @@ A learned rule cannot promise that last point: a job that suddenly needs more me
 the rule reacts (in the simulation, about 15 extra kills per 1,000 small starts on a "spiky" mix). The owner should
 set a number instead, for example fewer than 1 in 200 small starts.
 
-**What else to measure (not built).** Ranked by value for sizing against cost. Cheap means a file the runner's shell
-already reads, or data the controller already receives.
+**What else to measure.** Ranked by value for sizing against cost. The first two are built. Cheap means a file the
+runner's shell already reads, or data the controller already receives.
 
 | Rank | Signal | Value | Cost |
 | --- | --- | --- | --- |
