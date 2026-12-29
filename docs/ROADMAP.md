@@ -105,6 +105,10 @@ deployed but switched off.
 - The third worker took no job at first: it was about 80 MiB short of the runner size plus the 1024 MiB reserve. Its reserve
   is now 768 MiB, changed while live (2026-12-29). No job has run there since the change yet.
 
+**Scheduled runs on the pool: simulated only.** The event name, head repository and default branch were confirmed on a real
+scheduled run that used a hosted runner. Still to verify: a scheduled job that completes on a pool runner once a controller
+with this change is deployed.
+
 ### Worker on the controller's node (2026-12-28)
 
 Read-only review of the Kubernetes worker that shares a 2-CPU node without swap with the controller. It was enabled for
