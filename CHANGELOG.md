@@ -27,7 +27,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
-- Scheduled workflow runs can use the pool. Before, CIPool started runners only for `push` and `workflow_dispatch`, so a scheduled job always needed a hosted runner and failed when the account had no minutes left. `cipool workflow patch` and the templates now include `schedule`. Existing workflows keep their behaviour until you add it to their `runs-on`; update CIPool first ([details](docs/REFERENCE.md#how-it-works)).
+- Scheduled workflow runs can use the pool. Before, CIPool started runners only for `push` and `workflow_dispatch`, so a scheduled job always needed a hosted runner and failed when the account had no minutes left. `cipool workflow patch` and the templates now include `schedule`. Workflows with a CIPool `runs-on` line keep their behaviour until you add it there; update CIPool first. Scheduled jobs that already ask for the pool's labels, which waited before, now get runners ([details](docs/REFERENCE.md#how-it-works)).
 - The size rule (off by default) counts a run's peak swap as memory it needed, so a job that swapped is not offered a small runner too early.
 - An idle runner is kept past `idle_timeout_s` only while a waiting job fits its labels. Before, any waiting job of its repository kept it.
 - A new runner image, or any other `[runner]` change, no longer ends live mode at the restart. The controller keeps running jobs with the settings you approved and shows the new ones in Settings, where you approve them when it suits you (`cipool mode runner` does the same). Nothing runs on settings you have not approved. The controller must first start once in live mode on this version ([details](docs/REFERENCE.md#changing-runner-while-live)).

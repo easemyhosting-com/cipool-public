@@ -447,8 +447,9 @@ See [rollback](guides/rollback-and-drain.md#roll-back-a-repository) for restorin
 
 1. **Workflow contract**. The example in `templates/ci.yml` routes trusted `push`, `workflow_dispatch` and `schedule` events.
    Workflows written before scheduled runs were pooled list only the first two, so their scheduled jobs always use a
-   hosted runner, even with no minutes left. After updating CIPool, run `cipool workflow patch FILE` (with
-   `--exact` or `--own` if the file uses that contract) to add `schedule`. Update first: an older controller starts no
+   hosted runner, even with no minutes left. After updating CIPool, preview the change with
+   `cipool workflow patch FILE` (with `--exact` or `--own` if the file uses that contract), then repeat the command with
+   `--write` to add `schedule`. Update first: an older controller starts no
    runner for those jobs and leaves them waiting.
    Other events and an unset variable use the hosted fallback. Review every workflow that can request pool labels before
    marking a repository verified. An available runner can match work independently of cipool's poller.
