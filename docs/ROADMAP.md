@@ -388,7 +388,8 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    runs. Recording CPU and memory is deployed, and real jobs are recorded on Docker and Kubernetes workers since 2026-12-24.
    The figures are shown since 2026-12-28, with memory waiting, limit hits and peak swap since 2026-12-29. Small
    runner sizes are deployed but switched off. Next, select a measured job and seek owner approval for a small-runner
-   canary. Check placement when only a small runner fits, then verify fallback to standard.
+   canary. Verify on GitHub that a competing job cannot take an own-label runner that lacks a label the job
+   requires. Check placement when only a small runner fits, then verify fallback to standard.
    See [job sizing from measured use](#job-sizing-from-measured-use).
 
 ### Job sizing from measured use

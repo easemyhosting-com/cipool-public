@@ -177,8 +177,10 @@ and name matched that registration.
   not run again. In a simulated controller poll, recording both copies made the historical duplicate-label
   check keep that job on standard even in a later run.
 
-This checked GitHub's label handling. Small-runner placement and fallback by the controller still need a live
-canary with owner approval. See also the [runner cleanup observation](DOCKER.md#read-only-root-filesystem).
+The check confirmed registration and assignment to matching jobs. It did not test whether GitHub keeps a
+competing job off a runner that lacks a label the job requires. That safeguard still relies on GitHub's
+documented matching rule. Small-runner placement and fallback by the controller still need a live canary
+with owner approval. See also the [runner cleanup observation](DOCKER.md#read-only-root-filesystem).
 
 ## Live use on Kubernetes
 
