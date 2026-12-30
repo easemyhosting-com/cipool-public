@@ -1162,9 +1162,18 @@ class Engine:
             return False
         if self._labels_alert(job["repo"]):
             return False
+        # A partial re-run can copy a completed job under a new ID. Ignore a pair only when both
+        # records identify the same execution on one of this repository's single-use runners.
         return not self.db.one("""SELECT 1 FROM jobs a JOIN jobs b ON b.repo=a.repo AND b.run_id=a.run_id
                                     AND b.id!=a.id AND b.labels=a.labels
                                   WHERE a.repo=? AND a.workflow IS ? AND a.job_name IS ? AND a.labels LIKE '%cipool-job-%'
+                                    AND NOT EXISTS (
+                                      SELECT 1 FROM runners r WHERE r.repo=a.repo AND r.name=a.runner_name
+                                        AND r.name=b.runner_name AND r.name!=''
+                                        AND a.status='completed' AND b.status='completed'
+                                        AND a.workflow=b.workflow AND a.job_name=b.job_name
+                                        AND a.started_at=b.started_at AND a.completed_at=b.completed_at
+                                        AND a.conclusion=b.conclusion)
                                   LIMIT 1""", (job["repo"], job.get("workflow"), job.get("job_name")))
 
     def _commitments(self, machine):

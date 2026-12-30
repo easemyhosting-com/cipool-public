@@ -120,7 +120,7 @@ def summarize(rows):
 
 
 QUERY = """
-SELECT j.repo, COALESCE(j.workflow,'') AS workflow, COALESCE(j.job_name,'') AS job, j.conclusion, j.completed_at,
+SELECT j.id, j.runner_name, j.repo, COALESCE(j.workflow,'') AS workflow, COALESCE(j.job_name,'') AS job, j.conclusion, j.completed_at,
        j.completed_at - j.started_at AS duration_s, j.started_at - j.created_at AS queue_s,
        j.started_at - r.spawned_at AS start_s, r.machine, r.working_peak_mib, r.size AS runner_size, r.state AS runner_state,
        j.setup_seconds AS setup_s, j.containers_seconds AS containers_s, j.checkout_seconds AS checkout_s,
@@ -148,7 +148,18 @@ def figures(db, start, end, owner=None, killed=False):
     if owner is not None:
         query += " AND rp.owner = ?"
         args.append(owner)
-    rows = db.q(query, tuple(args))
+    # A partial re-run can list a completed job under a new ID. Each pool runner executes just one
+    # job. Count it once before summarizing or taking the latest window, even without a usage line.
+    # Prefer a non-success if records disagree, otherwise keep the original (lowest ID).
+    def preference(row):
+        return row["conclusion"] == "success", row["id"]
+
+    by_runner = {}
+    for row in db.q(query, tuple(args)):
+        previous = by_runner.get(row["runner_name"])
+        if previous is None or preference(row) < preference(previous):
+            by_runner[row["runner_name"]] = row
+    rows = list(by_runner.values())
     workspace = {m["machine"]: m["workspace"] for m in db.q(
         # SQLite takes the other columns from the row that holds the maximum.
         "SELECT machine, workspace, MAX(ended_at) FROM runner_measurements GROUP BY machine")}

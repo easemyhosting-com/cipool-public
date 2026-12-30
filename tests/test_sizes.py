@@ -143,6 +143,39 @@ class Engine(unittest.TestCase):
     def group(self, job="test"):
         return next(g for g in self.e.sizing(days=30)["jobs"] if g["job"] == job)
 
+    def copy_job(self, jid, new_id):
+        self.db.x("""INSERT INTO jobs(id,run_id,repo,workflow,job_name,labels,status,conclusion,runner_name,
+                     created_at,started_at,completed_at)
+                     SELECT ?,run_id,repo,workflow,job_name,labels,status,conclusion,runner_name,
+                            created_at,started_at,completed_at FROM jobs WHERE id=?""", (new_id, jid))
+
+    def test_partial_rerun_cannot_supply_a_missing_measurement(self):
+        self.history(9)
+        self.copy_job(1008, 2000)
+        self.copy_job(1008, 2001)
+        group = self.group()
+        self.assertEqual((group["runs"], group["measured"], group["figures"]["peak_mib"]["samples"]), (9, 9, 9))
+        with self.assertRaisesRegex(ValueError, "9 of 10"):
+            self.e.set_job_size("alice/app", "CI", "test", "small")
+        # A real retry in the same run uses a fresh runner.
+        self.history(1, start=9)
+        self.db.x("UPDATE jobs SET run_id=508 WHERE id=1009")
+        self.assertEqual(self.group()["suggestion"]["size"], "small")
+
+    def test_copies_cannot_push_a_kill_out_of_the_window(self):
+        self.history(1, peak_mib=1024, oom_kills=1)
+        self.history(19, start=1)
+        self.copy_job(1019, 2000)
+        self.assertIn("out of memory", self.group()["suggestion"]["reason"])
+
+    def test_conflicting_result_keeps_failure_without_measurements(self):
+        self.history(1, peak_mib=None)
+        self.copy_job(1000, 2000)
+        self.db.x("UPDATE jobs SET conclusion='failure' WHERE id=2000")
+        group = self.group()
+        self.assertEqual((group["runs"], group["not_reported"], group["failed"]), (1, 1, 1))
+        self.assertIn("possibly killed", group["suggestion"]["reason"])
+
     def test_suggestion_appears_with_sizes_on(self):
         self.history(10)
         self.assertEqual(self.group()["suggestion"]["size"], "small")

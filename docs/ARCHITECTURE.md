@@ -115,7 +115,8 @@ flowchart LR
     clears those ranges on a repository scope change in the same transaction that records the change.
     `cipool recommend` and `GET /api/v1/recommendations` read the ledger to suggest which jobs suit the
     pool; they change nothing. `cipool sizing` and `GET /api/v1/sizing` join finished pool jobs to their runners'
-    measured use ([job sizing](SIZING.md)); they change nothing either.
+    measured use ([job sizing](SIZING.md)). They count each single-use runner once across copied job records
+    and leave the stored GitHub job history intact.
     Before each `CI_RUNNER` write (PATCH or POST), eligibility is checked again after the GitHub credential resolves, because an App token renewal can take minutes, and again just before the request is sent. Verified by simulated tests only.
   - Metrics are served on `127.0.0.1:9464` by default: HTTP request counts and durations with fixed route labels,
     and label-free router gauges and counters for ledger sync time against the write window (slow-scan condition).

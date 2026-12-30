@@ -330,6 +330,7 @@ or Kubernetes exec. Use `--ssh HOST --systemd` with the shipped host unit. For C
 the controller container. Verify that `status` shows the expected inventory before making changes.
 In the dashboard, open **Recommendations → Hosted versus pool** to see job timings and the
 basis for the savings estimate shown on Overview. **Recommendations → Measured use** shows what each job used.
+After a partial re-run, [sizing](SIZING.md#measured-use-per-job) counts a job again only if it ran on another pool runner.
 **Today:** *Partial.* Unauthenticated requests are rejected in a real deployment, but a full sign-in is unverified. Workstation command dispatch has simulated coverage. Native Windows and deployed service access remain unverified.
 **Complete when:** authentication is required, refresh preserves edits and errors show the next action on desktop and phone.
 **Epics:** F14, F01
