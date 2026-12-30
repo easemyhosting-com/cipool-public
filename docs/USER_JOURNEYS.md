@@ -159,7 +159,7 @@ Routing returns to hosted at rollover, and the ledger restarts.
 
 ### J-13 · A busy pool or an urgent repository (Operator)
 The queue groups waiting and running jobs by profile, repository and pull request, and shows each job's wait reason, logs and typical time on GitHub and on the pool. Search matches `#123` and branch names. Put a profile, repository or pull request first until undone, or one job for an hour. Prefer or require a worker at any level. At equal priority the dispatcher favors repositories with fewer tracked runners. GitHub chooses among matching jobs unless the repository uses [per-job labels](REFERENCE.md#exact-job-targeting).
-**Today:** *Simulated.* Choices, worker placement and per-job labels are covered with a simulated GitHub and simulated workers; GitHub's handling of the per-job label is unverified. Equal-priority repositories share slots in the offline rehearsal. Validate real contention separately. [Stale queue records](ROADMAP.md#read-only-deployment-check-2026-12-19) can inflate displayed demand.
+**Today:** GitHub assigned [own-label jobs](SIZING.md#github-label-check-2026-12-30) to the expected isolated runners in a private test. Priority choices, placement by size and the `--exact` contract with shared labels have simulated coverage only. Equal-priority repositories share slots in the offline rehearsal. Validate real contention separately. [Stale queue records](ROADMAP.md#read-only-deployment-check-2026-12-19) can inflate displayed demand.
 **Complete when:** two approved accounts share the pool under contention, as the roadmap's Phase 2 requires.
 **Epics:** F18
 

@@ -336,7 +336,7 @@ The Docker recovery command below has simulated coverage only.
 Each item names what done looks like. Keep evidence levels separate (simulated, checked against the code, real).
 
 1. **Verify on real services what is simulated.** Two repositories queuing at once against two one-slot workers (each gets a runner; neither waits for the other's whole burst). `cipool compare` against GitHub's job durations and billing for a month.
-   Also check [per-job labels](REFERENCE.md#exact-job-targeting) on a disposable repository: GitHub evaluates the `runs-on` expression with and without a matrix, the reserved runner takes only its job, and a re-run gets its own runner. Priority and worker choices have simulated coverage only.
+   The [own-label check](SIZING.md#github-label-check-2026-12-30) covered GitHub assignment with and without a matrix, reusable calls and a single-job re-run. Still to verify: [`--exact` with shared labels](REFERENCE.md#exact-job-targeting) and competing jobs. Priority and worker choices have simulated coverage only.
    **Deployment check, 2026-12-17:** the reachable Docker controller reports dry run, an empty queue and no running jobs. Its deployed image predates `cipool compare`. The available Kubernetes worker credentials cannot list nodes or pods, so this inspection could not verify worker readiness, fairness, or busy-runner restart recovery. No production state was changed; all three real-service checks remain open.
 2. **Savings shown to the operator.** Implemented in the checkout. The Overview uses the same month-to-date estimate
    as `cipool compare`. Recommendations shows timing and estimated savings per job, including when pool time is
@@ -387,8 +387,8 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 13. **Measure each job's CPU and memory, then place by size** (HW-09). Job times are already recorded for hosted and pool
    runs. Recording CPU and memory is deployed, and real jobs are recorded on Docker and Kubernetes workers since 2026-12-24.
    The figures are shown since 2026-12-28, with memory waiting, limit hits and peak swap since 2026-12-29. Small
-   runner sizes are deployed but switched off. Next, verify the own-label contract on GitHub, then let small jobs use
-   workers that cannot fit a standard runner.
+   runner sizes are deployed but switched off. Next, select a measured job and seek owner approval for a small-runner
+   canary. Check placement when only a small runner fits, then verify fallback to standard.
    See [job sizing from measured use](#job-sizing-from-measured-use).
 
 ### Job sizing from measured use
@@ -439,11 +439,15 @@ disk-backed workspace and more CPU would probably help that job more than a high
    of an out-of-memory kill moves it back to standard without asking ([sizes and worker rules](SIZING.md#sizes-and-worker-rules)).
    Large is left out: in the simulation a job moved to a size no worker could hold waited up to a day. Worker rules
    such as `standard:1,small:1` and `small:2`, and per-runner limits in every slot, CPU and memory check, are built.
-   Simulated tests only.
-4. **Place (built 2026-12-25, off by default; simulated tests only).** A job approved small runs in a small runner
+   A read-only check on 2026-12-30 applied the deployed rule to real measurements. Five ARM64 job groups
+   qualified for 1 GiB with a 25% margin, each with 14–20 successful measured runs. Only 2–5 runs per group
+   reported swap. No job was approved or resized.
+4. **Place (built 2026-12-25, off by default; controller placement simulated only).** A job approved small runs in a small runner
    only under the own-label contract, registered with that one label and checked against GitHub's response
-   ([labels](SIZING.md#labels)). Still to verify on GitHub: the labels a JIT runner reports, that a job asking only for
-   its own label runs, reusable-workflow job names, and re-runs. The original plan follows.
+   ([labels](SIZING.md#labels)). The [private GitHub check](SIZING.md#github-label-check-2026-12-30) passed
+   on isolated standard-size runners. Investigate the [listener's post-job exit](DOCKER.md#read-only-root-filesystem)
+   without weakening the read-only root. Check whether copied job records on partial re-runs cause unnecessary
+   standard fallback under the historical duplicate-label rule. The original plan follows.
    Let a job opt into a class with a label, and check a worker's headroom against that class. Prefer the
    worker with the best measured time among those that fit. A label added to the small runner is not enough: GitHub gives
    a runner [any matching job](REFERENCE.md#known-limitations), and a runner's extra labels exclude nothing, so a small
