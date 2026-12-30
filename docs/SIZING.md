@@ -174,7 +174,8 @@ and name matched that registration.
   requested the same label even though they never waited together. This is why the caller name matters.
 - Re-running just the non-matrix job kept the run ID and changed the attempt in its label from `1` to `2`.
   GitHub also listed the other jobs under attempt two with new job IDs and their original labels. Those jobs did
-  not run again.
+  not run again. In a simulated controller poll, recording both copies made the historical duplicate-label
+  check keep that job on standard even in a later run.
 
 This checked GitHub's label handling. Small-runner placement and fallback by the controller still need a live
 canary with owner approval. See also the [runner cleanup observation](DOCKER.md#read-only-root-filesystem).

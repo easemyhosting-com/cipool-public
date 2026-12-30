@@ -440,14 +440,16 @@ disk-backed workspace and more CPU would probably help that job more than a high
    Large is left out: in the simulation a job moved to a size no worker could hold waited up to a day. Worker rules
    such as `standard:1,small:1` and `small:2`, and per-runner limits in every slot, CPU and memory check, are built.
    A read-only check on 2026-12-30 applied the deployed rule to real measurements. Five ARM64 job groups
-   qualified for 1 GiB with a 25% margin, each with 14–20 successful measured runs. Only 2–5 runs per group
-   reported swap. No job was approved or resized.
+   qualified for 1 GiB with a 25% margin. Some job records shared a runner measurement. Counting each runner
+   once in a separate check changed one qualifying count from 18 to 17. All five still qualified with 14–20
+   successful measured runs each, of which only 2–5 per group reported swap. No job was approved or resized.
 4. **Place (built 2026-12-25, off by default; controller placement simulated only).** A job approved small runs in a small runner
    only under the own-label contract, registered with that one label and checked against GitHub's response
    ([labels](SIZING.md#labels)). The [private GitHub check](SIZING.md#github-label-check-2026-12-30) passed
    on isolated standard-size runners. Investigate the [listener's post-job exit](DOCKER.md#read-only-root-filesystem)
-   without weakening the read-only root. Check whether copied job records on partial re-runs cause unnecessary
-   standard fallback under the historical duplicate-label rule. The original plan follows.
+   without weakening the read-only root. In a simulation of a partial re-run, a copied job triggered standard
+   fallback on the next run. Distinguish copies from separate executions when counting measurements and
+   checking for label collisions. Keep the safeguard for repeated reusable workflow calls. The original plan follows.
    Let a job opt into a class with a label, and check a worker's headroom against that class. Prefer the
    worker with the best measured time among those that fit. A label added to the small runner is not enough: GitHub gives
    a runner [any matching job](REFERENCE.md#known-limitations), and a runner's extra labels exclude nothing, so a small
