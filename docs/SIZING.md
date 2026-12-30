@@ -9,6 +9,11 @@ How CIPool measures what pool jobs use, and how that is shown. Planned and open 
 window, grouped by repository, workflow, job name, architecture and workspace type. Matrix copies have their own job
 names, so they stay apart. The dashboard shows the same table under **Recommendations → Measured use**. It is read-only.
 
+**Partial re-runs.** GitHub can give a completed job a new ID when only a different job ran again.
+Each pool runner executes one job, so sizing counts each runner once, even when it reported no usage.
+This happens before the rule selects its latest runs. If results disagree, a non-success takes precedence.
+A job that actually runs again uses a fresh runner and counts separately.
+
 Each figure is given as median, 95th percentile and highest value, with the number of runs that reported it:
 
 | Figure | Source | Notes |
@@ -151,7 +156,7 @@ The guarantee fails closed to standard:
 | GitHub registers the small runner with other labels than the one asked for, or does not list them | Starts nothing, marks the registration for cleanup, opens a `small-labels` alert for the repository, and runs its jobs standard until the alert is resolved |
 | Two waiting jobs ask for the same label (a reusable workflow called twice in one run) | Standard |
 | A job named `caller / job` (a reusable workflow call) | Standard |
-| Two jobs of a recorded run of the repository ever asked for the same label | Standard for that job |
+| Two jobs of a recorded run asked for the same label and CIPool cannot confirm they are copies | Standard for that job |
 | No worker of the job's measured architecture takes a small job now | Standard, wherever it fits |
 
 A standard runner started for an own-label job keeps the shared labels and adds the job's label, so that job fits it
@@ -174,8 +179,11 @@ and name matched that registration.
   requested the same label even though they never waited together. This is why the caller name matters.
 - Re-running just the non-matrix job kept the run ID and changed the attempt in its label from `1` to `2`.
   GitHub also listed the other jobs under attempt two with new job IDs and their original labels. Those jobs did
-  not run again. In a simulated controller poll, recording both copies made the historical duplicate-label
-  check keep that job on standard even in a later run.
+  not run again. In a simulated poll, the controller previously treated these copies as a label collision
+  and kept the job on standard in later runs. It now ignores a pair for this check only when both records
+  show the same completed execution on a known pool runner for that repository. The run, labels, workflow,
+  job name, start and finish times and conclusion must match. Missing runner or timing evidence keeps
+  the fallback in place. This change has simulated coverage only.
 
 The check confirmed registration and assignment to matching jobs. It did not test whether GitHub keeps a
 competing job off a runner that lacks a label the job requires. That safeguard still relies on GitHub's

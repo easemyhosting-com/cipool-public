@@ -119,6 +119,33 @@ class OwnLabelContract(Setup):
         self.db.x("DELETE FROM jobs WHERE id=300")
         self.assertTrue(self.e._small_allowed(job))
 
+    def test_partial_rerun_copies_do_not_disqualify_the_next_run(self):
+        self.queue(1, [own(1)])
+        self.db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at)
+                     VALUES('cipool-m1-original','m1','alice/app','gone',?)""", (NOW - 300,))
+        start, end = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - n)) for n in (50, 25))
+        # A partial re-run lists an unchanged completed job under a new ID each time.
+        for jid in (300, 301, 302):
+            self.queue(jid, [own(77)], run_id=77)
+            self.g.jobs_[77][-1].update(status="completed", conclusion="success", runner_name="cipool-m1-original",
+                                       started_at=start, completed_at=end)
+            self.e.collect()
+            self.g.jobs_[77].clear()
+        self.assertEqual(len(self.db.q("SELECT id FROM jobs WHERE run_id=77")), 3)
+        self.assertEqual(self.e.dispatch()[0]["size"], "small")
+
+        # A different execution or uncertain identity must still force standard.
+        for field, value in (("runner_name", "cipool-m1-old-1"), ("runner_name", None), ("started_at", None),
+                             ("completed_at", NOW), ("job_name", "build"), ("workflow", "Other"),
+                             ("conclusion", "failure"), ("status", "in_progress")):
+            with self.subTest(field=field):
+                original = self.db.one("SELECT * FROM jobs WHERE id=300")[field]
+                self.db.x(f"UPDATE jobs SET {field}=? WHERE id=300", (value,))
+                self.assertEqual(self.e.dispatch()[0]["size"], "standard")
+                self.db.x(f"UPDATE jobs SET {field}=? WHERE id=300", (original,))
+        self.db.x("UPDATE jobs SET runner_name='unknown' WHERE run_id=77")
+        self.assertEqual(self.e.dispatch()[0]["size"], "standard")
+
     def test_extra_labels_in_the_registration_fail_closed_to_standard(self):
         self.g.jit_extra_labels = ["self-hosted"]  # as if GitHub added default labels to the runner
         self.queue(1, [own(1)])
