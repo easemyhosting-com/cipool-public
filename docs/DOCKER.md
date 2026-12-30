@@ -651,6 +651,12 @@ runner itself, so the image makes those three files symlinks into `.cipool/` (se
 runner image built from this version or later**; with an older image the listener fails at startup with
 "Read-only file system" and the job falls back after the spawn alert.
 
+In a private [label check](SIZING.md#github-label-check-2026-12-30) with runner 2.339.1, GitHub recorded
+success before the listener exited with code 2. On the re-run, the listener tried to delete the
+`/home/runner/.credentials` symlink during local cleanup. The target is writable, but the directory holding
+the symlink is read-only. The disposable container and its tmpfs were removed and no registration remained.
+Check the GitHub job conclusion and cleanup separately. A startup error before assignment is a different failure.
+
 For Docker, set `[runner] scratch_medium = "disk"` with `read_only_root = true` to move all five paths to
 fresh anonymous volumes. Docker copies directory contents, ownership and permissions from the image.
 Use an image with empty scratch directories, mode 1777 on `/tmp` and mode 0700 on the four runner directories

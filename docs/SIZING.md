@@ -162,10 +162,22 @@ Restore the standard contract (`cipool workflow patch` without `--own` does not 
 going back to an older version. Runs already queued keep the old line, and so does a re-run of them: let them finish, or
 cancel them and start new runs from the corrected commit.
 
-**Not verified on GitHub.** The rule above is GitHub's documented matching applied to CIPool's labels in simulated
-tests. Before relying on it, check on a private test repository that a just-in-time runner registered with one custom
-label reports exactly that label, that a job asking only for that label is accepted and runs, how jobs of a reusable
-workflow are named, and that re-running a job evaluates `runs-on` again.
+### GitHub label check (2026-12-30)
+
+A manual dispatch in a private test repository used the `--own` expression above. Five jobs and one single-job
+re-run succeeded on separate standard-size, non-root Docker runners outside the live pool. For each execution,
+GitHub reported only the requested label in both the JIT response and the online runner list. The job's runner ID
+and name matched that registration.
+
+- The job without a matrix got index `0`. Two matrix copies got distinct labels ending in `-0` and `-1`.
+- Two successive calls to the same reusable workflow appeared as `first / inner` and `second / inner`. They
+  requested the same label even though they never waited together. This is why the caller name matters.
+- Re-running just the non-matrix job kept the run ID and changed the attempt in its label from `1` to `2`.
+  GitHub also listed the other jobs under attempt two with new job IDs and their original labels. Those jobs did
+  not run again.
+
+This checked GitHub's label handling. Small-runner placement and fallback by the controller still need a live
+canary with owner approval. See also the [runner cleanup observation](DOCKER.md#read-only-root-filesystem).
 
 ## Live use on Kubernetes
 
