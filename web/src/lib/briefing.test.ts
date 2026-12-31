@@ -176,7 +176,9 @@ describe("in the cycles after a launch", () => {
     expect(slotCells(s.machines[0]!, s).map((c) => c.note)).toEqual(["Starting"]);
     // The controller keeps a job covered while a lost launch is unresolved, for minutes: say where the runner is.
     const gone = { ...s, machines: s.machines.map((m) => ({ ...m, online: 0 as const, runners: [runner("r1", { state: "stopping" })] })) };
-    expect(waitingJobs(gone)[0]).toMatchObject({ starts: "covered", reason: "Its runner is on box, which cannot be reached" });
+    const removed = { ...s, machines: s.machines.map((m) => ({ ...m, in_inventory: false })) };
+    for (const state of [gone, removed])
+      expect(waitingJobs(state)[0]).toMatchObject({ starts: "covered", reason: "Its runner is on box, which cannot be reached" });
     expect(slotCells(gone.machines[0]!, gone).map((c) => c.note)).toEqual(["Outcome unknown"]);
   });
 });
