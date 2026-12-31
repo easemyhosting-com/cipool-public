@@ -87,3 +87,12 @@ test("each Overview layout is chosen in Settings, kept after a reload and fits e
     }
   }
 });
+
+test("the Slot board puts the queue beside the slots from laptop width", async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await page.goto("/");
+  const queue = await page.getByRole("region", { name: "Next in queue" }).boundingBox();
+  const slots = await page.getByRole("region", { name: "Slots" }).boundingBox();
+  expect(slots!.y).toBe(queue!.y);
+  expect(slots!.x).toBeGreaterThan(queue!.x + queue!.width);
+});

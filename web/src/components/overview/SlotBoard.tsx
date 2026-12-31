@@ -59,7 +59,7 @@ function Cell({ cell }: { cell: SlotCell }) {
 function Lane({ worker, state }: { worker: Machine; state: FleetState }) {
   const cells = slotCells(worker, state);
   return (
-    <li className={`grid gap-2 rounded-[14px] border bg-surface p-2 lg:grid-cols-[190px_minmax(0,1fr)] ${needsLook(worker, state) ? "border-orange" : "border-line"}`}>
+    <li className={`grid gap-2 rounded-[14px] border bg-surface p-2 lg:grid-cols-[140px_minmax(0,1fr)] xl:grid-cols-[190px_minmax(0,1fr)] ${needsLook(worker, state) ? "border-orange" : "border-line"}`}>
       <div className="flex min-w-0 flex-col items-start gap-1 px-2 py-1.5">
         <h3 className="text-[15px]"><WorkerLink worker={worker} /></h3>
         <WorkerStatus worker={worker} state={state} />
@@ -67,7 +67,7 @@ function Lane({ worker, state }: { worker: Machine; state: FleetState }) {
         {worker.class === "opportunistic" ? <p className="text-[13px] text-slate">Opportunistic · used last</p> : null}
       </div>
       <ul aria-label={`${worker.runners.length} of ${worker.slots} slots in use on ${worker.name}`}
-        className="grid grid-cols-2 gap-1.5 sm:grid-cols-[repeat(auto-fill,minmax(150px,1fr))]">
+        className="grid grid-cols-2 gap-1.5 sm:grid-cols-[repeat(auto-fill,minmax(120px,1fr))] xl:grid-cols-[repeat(auto-fill,minmax(150px,1fr))]">
         {cells.length ? cells.map((cell) => <Cell key={cell.key} cell={cell} />)
           : <li className={`${CELL} justify-center border-2 border-dashed border-field text-slate`}>Zero slots</li>}
       </ul>
@@ -107,7 +107,7 @@ export function SlotBoard({ state }: { state: FleetState }) {
         <Savings state={state} />
       </section>
 
-      <div className="grid items-start gap-6 xl:grid-cols-[minmax(290px,350px)_minmax(0,1fr)]">
+      <div className="grid items-start gap-6 lg:grid-cols-[250px_minmax(0,1fr)] xl:grid-cols-[350px_minmax(0,1fr)]">
         <section aria-labelledby="queue" className="flex min-w-0 flex-col gap-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h2 id="queue" className="text-lg font-semibold tracking-[-0.015em]">Next in queue</h2>
