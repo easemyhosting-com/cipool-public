@@ -50,7 +50,7 @@ export function shownWorkers(state: FleetState): Machine[] {
 export function freshPlan(state: FleetState): PlanRow[] {
   if (state.plan_checked_at === null || state.now - state.plan_checked_at > state.freshness_s) return [];
   const able = new Set(state.machines.filter((m) => takesJobs(m, state)).map((m) => m.name));
-  // A runner that was already started keeps starting while its worker drains, but not once the worker is gone.
+  // A started runner stays until the next plan while its worker drains (that plan then withdraws it), not once the worker is gone.
   const online = new Set(state.machines.filter((m) => m.online).map((m) => m.name));
   return state.plan.filter((row) => !row.machine || (row.action === "spawn" && !row.launched ? able : online).has(row.machine));
 }
@@ -136,7 +136,7 @@ export interface WaitingJob {
   /** Place in the dispatch order, from 1. */
   place: number;
   reason: string;
-  /** room: the plan would start it. covered: a runner that can take it was started or is idle. no: it cannot start yet. */
+  /** room: the plan would start it. covered: a runner that can take it was started or is idle. no: no runner is planned for it. */
   starts: "room" | "covered" | "no";
   /** The worker the plan chose, or "". */
   machine: string;

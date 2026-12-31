@@ -135,7 +135,7 @@ describe("Slot board", () => {
       plan: [{ job_id: 1, action: "covered", machine: "box", reason: "a runner for this repo is already starting, stopping, or idle" }] };
     render(<OverviewPage />);
     expect(within(await screen.findByRole("list", { name: "Runner assigned or starting" })).getAllByRole("listitem")).toHaveLength(1);
-    expect(screen.queryByRole("list", { name: "Cannot start yet" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Not starting yet" })).not.toBeInTheDocument();
   });
 
   it("folds a long to-do list but keeps every item with its own link", async () => {
