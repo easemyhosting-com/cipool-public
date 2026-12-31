@@ -85,6 +85,15 @@ describe("usePoll", () => {
     expect(result.current.data).toBe("new");
   });
 
+  it("ignores an older answer that arrives after a newer request failed", async () => {
+    const requests: { resolve: (value: string) => void; reject: (reason: Error) => void }[] = [];
+    const { result } = renderHook(() => usePoll(() => new Promise<string>((resolve, reject) => requests.push({ resolve, reject })), 60000));
+    act(() => { void result.current.refresh(); });
+    await act(async () => requests[1]!.reject(new Error("controller stopped")));
+    await act(async () => requests[0]!.resolve("old"));
+    expect(result.current).toMatchObject({ data: null, error: "controller stopped" });
+  });
+
   it("stops polling after unmount", async () => {
     vi.useFakeTimers();
     const load = vi.fn(async () => 1);

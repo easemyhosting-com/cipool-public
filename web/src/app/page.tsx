@@ -36,7 +36,7 @@ export default function OverviewPage() {
   }
 
   const known = data ? verdict(data) : null;
-  const status = known && error ? { title: "The controller did not answer.", detail: `When last read: ${known.title} ${known.detail}` } : known;
+  const status = known && error ? { title: "The current state is unknown.", detail: `When last read: ${known.title} ${known.detail}` } : known;
   return (
     <div className={`mx-auto flex w-full min-w-0 flex-col gap-6 px-4 py-6 sm:px-9 sm:py-9 ${layout === "briefing" ? "max-w-[1080px]" : "max-w-[1600px]"}`}>
       <header className="flex flex-wrap items-start justify-between gap-4">
@@ -44,7 +44,7 @@ export default function OverviewPage() {
           <h1 className="text-2xl leading-tight font-extrabold tracking-[-0.025em] wrap-anywhere sm:text-4xl sm:leading-[1.1]">
             {status ? <><span className="sr-only">Overview: </span>{status.title}</> : "Overview"}
           </h1>
-          {status ? <p className="mt-1.5 text-lg text-slate">{status.detail}</p> : null}
+          {status ? <p className="mt-1.5 text-lg wrap-anywhere text-slate">{status.detail}</p> : null}
         </div>
         <Button onClick={() => void rediscover()} disabled={busy}>
           <RefreshCw className={`size-[15px] ${busy ? "animate-spin" : ""}`} aria-hidden="true" /> {busy ? "Refreshing…" : "Refresh inventory"}
@@ -62,7 +62,7 @@ export default function OverviewPage() {
                 : <span><strong className="text-dry">Dry run.</strong> CIPool starts no runners and writes no GitHub routing variables. Local settings are saved.</span>}
             </p>
           ) : null}
-          {layout === "briefing" ? <Briefing state={data} /> : <SlotBoard state={data} />}
+          {layout === "briefing" ? <Briefing state={data} unread={Boolean(error)} /> : <SlotBoard state={data} unread={Boolean(error)} />}
           <p className="text-[13px] text-slate">Prefer another view? <Link href="/settings/#layout" className={LINK}>Change the layout</Link></p>
         </>
       ) : null}

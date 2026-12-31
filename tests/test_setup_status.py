@@ -292,6 +292,12 @@ class Onboarding(unittest.TestCase):
         self.assertEqual(self.states(s)["go_live"], ss.LOCKED)
         self.assertEqual(self.states(s, cfg(runner=PINNED))["go_live"], ss.ACTIVE)
 
+    def test_a_mode_switch_keeps_the_routing_review_done(self):
+        s = snapshot(True, owners=("acme",), signed=("acme",), repos=[repo("acme/api")], machines=[machine("box")])
+        self.assertNotEqual(self.states(s, cfg(runner=PINNED))["review_routing"], ss.DONE)
+        # Right after a switch there is no plan for the new mode yet, but one has been reviewed.
+        self.assertEqual(self.states({**s, "plan_made": True}, cfg(runner=PINNED))["review_routing"], ss.DONE)
+
     def test_unverified_workflow_blocks_routing_review(self):
         s = snapshot(True, owners=("acme",), signed=("acme",), repos=[repo("acme/api", verified=0)],
                      machines=[machine("box")], plan_checked_at=1.0)
