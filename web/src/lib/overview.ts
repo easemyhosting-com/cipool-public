@@ -44,8 +44,9 @@ const ALERT_PAGES: Record<string, { href: string; label: string }> = {
 export function alertLink(alert: Alert, machines: Machine[]): { href: string; label: string } | null {
   const page = ALERT_PAGES[alert.kind];
   if (page) return page;
-  if (!alert.key || !machines.some((m) => m.name === alert.key && m.in_inventory)) return null;
-  const check = alert.kind === "machine-down" || alert.kind === "worker-offline";
+  const worker = machines.find((m) => m.name === alert.key && m.in_inventory);
+  if (!worker || !alert.key) return null;
+  const check = worker.kind !== "outbound" && (alert.kind === "machine-down" || alert.kind === "worker-offline"); // outbound workers have no check button
   return { href: `/workers/#worker-${encodeURIComponent(alert.key)}`, label: check ? "Open worker connection check" : `Open ${alert.key}` };
 }
 
