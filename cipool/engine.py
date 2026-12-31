@@ -888,6 +888,10 @@ class Engine:
         for name, m in away.items():
             settings = health.values(self.cfg, table, health.parse_override(m["health_override"]))
             if self.now() - self.away_since[name][1] >= settings["stale_heartbeat_s"]:
+                # Read again: a notification for an earlier worker can take seconds, and this one may be back since.
+                if not self.db.one("""SELECT 1 FROM machines WHERE name=? AND enabled=1 AND class='always_on' AND online=0
+                                      AND last_seen IS ?""", (name, m["last_seen"])):
+                    continue
                 why = "not connected" if m["kind"] == outbound.KIND else "not reachable through Tailscale"
                 self.db.raise_alert("worker-offline", name, f"{name}: {why}. It takes no jobs until it is back.", self.notify)
 

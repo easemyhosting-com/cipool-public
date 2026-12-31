@@ -2433,6 +2433,22 @@ class Reconcile(unittest.TestCase):
         self.assertEqual(after(15), [])
         self.assertEqual(len(sent), 1)
 
+    def test_a_worker_that_returns_while_another_is_notified_raises_no_alert(self):
+        e, db, _, _ = make_engine()
+        sent = []
+
+        def notify(kind, key, _detail):  # slow: the other worker is back before it ends
+            sent.append(key)
+            db.x("UPDATE machines SET online=1, last_seen=? WHERE name!=?", (NOW + 301, key))
+        e.notify = notify
+        for name in ("m1", "m2"):
+            add_machine(db, name, online=0, kind="ssh")
+        for at in (NOW, NOW + 300):
+            e.now = lambda at=at: at
+            e.reconcile_machines()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual([r["key"] for r in db.q("SELECT key FROM alerts WHERE resolved_at IS NULL")], sent)
+
     def test_the_offline_alert_closes_when_it_no_longer_applies(self):
         for change in ("UPDATE machines SET online=1", "UPDATE machines SET enabled=0",
                        "UPDATE machines SET class='opportunistic'", "DELETE FROM machines"):

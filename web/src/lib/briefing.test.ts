@@ -159,11 +159,11 @@ describe("after a live launch", () => {
   it("keeps the started job while its worker drains, but plans nothing more there", () => {
     const draining = { ...s, machines: s.machines.map((m) => ({ ...m, enabled: 0 as const })) };
     expect(waitingJobs(draining).map((w) => w.starts)).toEqual(["covered", "no"]);
-    expect(waitingJobs({ ...draining, machines: draining.machines.map((m) => ({ ...m, online: 0 as const })) })[0]!.starts).toBe("no");
+    expect(waitingJobs({ ...draining, machines: draining.machines.map((m) => ({ ...m, online: 0 as const })) })[0]!.reason).toBe("Its runner is on box, which cannot be reached");
   });
   it("does not say there is room for it", () => {
     expect(waitingJobs(s).map((w) => [w.reason, w.starts])).toEqual([["A runner is starting on box", "covered"], ["Would start a runner on box", "room"]]);
-    expect(byReason(waitingJobs(s)).map((g) => g.reason)).toEqual(["Runner assigned or starting", "Would start a runner"]);
+    expect(byReason(waitingJobs(s)).map((g) => g.reason)).toEqual(["Covered by an existing runner", "Would start a runner"]);
   });
 });
 
@@ -172,11 +172,11 @@ describe("in the cycles after a launch", () => {
     const s = fleet({ machines: [machine({ slots: 1, runners: [runner("r1", { state: "starting" })] })], queue: [job({ id: 1 })],
       plan: [{ job_id: 1, action: "covered", machine: "box", reason: "a runner for this repo is already starting, stopping, or idle" }] });
     expect(waitingJobs(s)[0]!.starts).toBe("covered");
-    expect(byReason(waitingJobs(s)).map((g) => g.reason)).toEqual(["Runner assigned or starting"]);
+    expect(byReason(waitingJobs(s)).map((g) => g.reason)).toEqual(["Covered by an existing runner"]);
     expect(slotCells(s.machines[0]!, s).map((c) => c.note)).toEqual(["Starting"]);
-    // Once the worker is gone the outcome is unknown, so the queue stops promising the runner too.
-    const gone = { ...s, machines: s.machines.map((m) => ({ ...m, online: 0 as const })) };
-    expect(waitingJobs(gone)[0]).toMatchObject({ starts: "no", reason: "Waiting for a fresh dispatch plan" });
+    // The controller keeps a job covered while a lost launch is unresolved, for minutes: say where the runner is.
+    const gone = { ...s, machines: s.machines.map((m) => ({ ...m, online: 0 as const, runners: [runner("r1", { state: "stopping" })] })) };
+    expect(waitingJobs(gone)[0]).toMatchObject({ starts: "covered", reason: "Its runner is on box, which cannot be reached" });
     expect(slotCells(gone.machines[0]!, gone).map((c) => c.note)).toEqual(["Outcome unknown"]);
   });
 });
