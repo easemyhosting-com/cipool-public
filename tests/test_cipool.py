@@ -280,14 +280,15 @@ class Dispatcher(unittest.TestCase):
         self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "wait")
         self.db.x("UPDATE machines SET enabled=1")
         self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "covered")
-        self.db.put("apply", "0")
-        self.assertEqual(self.e.snapshot()["plan"], [], "a live plan must not be shown as a dry-run one")
         # A dispatch during the read must not lend its newer time to the plan already read.
         made, health = self.e.planned, self.e.health
         with patch.object(self.e, "health", side_effect=lambda: (setattr(self.e, "planned", ([], False, NOW + 600)), health())[1]):
             snapshot = self.e.snapshot()
-        self.assertEqual((snapshot["plan"], snapshot["plan_checked_at"]), ([], made[2]))
+        self.assertEqual((snapshot["plan"], snapshot["plan_checked_at"]), (made[0], made[2]))
         self.e.planned = made
+        self.db.put("apply", "0")
+        snapshot = self.e.snapshot()
+        self.assertEqual((snapshot["plan"], snapshot["plan_checked_at"]), ([], None), "a live plan is no dry-run plan")
         with patch.object(self.db, "is_live", side_effect=[True, False, False, False]):  # switched during the read
             snapshot = self.e.snapshot()
         self.assertEqual((snapshot["live"], len(snapshot["plan"])), (True, 1))

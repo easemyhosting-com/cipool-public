@@ -15,7 +15,7 @@ import { usePoll } from "@/lib/usePoll";
 export default function OverviewPage() {
   const { data: latest, error, loading, refresh } = usePoll(api.state);
   // After a failed refresh the last state stays on screen, but its plan no longer says what happens next.
-  const data = latest && error ? { ...latest, plan: [] } : latest;
+  const data = latest && error ? { ...latest, plan: [], plan_checked_at: null } : latest;
   const layout = useOverviewLayout();
   const [busy, setBusy] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);

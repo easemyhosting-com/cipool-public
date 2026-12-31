@@ -58,7 +58,7 @@ describe.each<[OverviewLayout, string]>([["board", "Next in queue"], ["briefing"
     render(<OverviewPage />);
     expect(screen.getByText("Loading the overview…")).toBeInTheDocument();
     expect(await screen.findByRole("heading", { level: 1, name: /^Overview:\s*CIPool is working without gone\.$/ })).toBeInTheDocument();
-    expect(screen.getByText("1 of 4 slots in use. 2 jobs waiting.")).toBeInTheDocument();
+    expect(screen.getByText("1 of 4 enabled slots in use. 2 jobs waiting.")).toBeInTheDocument();
     expect(screen.queryByText(/CIPool starts no runners/)).not.toBeInTheDocument();
   });
 
@@ -155,8 +155,14 @@ describe("Slot board", () => {
     expect(cells.map((c) => c.textContent)).toEqual(["lintacme/busy1m running", "Nexttestacme/first"]);
   });
 
+  it("does not promise a next plan when the current one has nothing for these jobs", async () => {
+    body = { ...emptyFleet, machines: [box()], queue: [job({ is_fork: 1 })], plan: [] };
+    render(<OverviewPage />);
+    expect(within(await screen.findByRole("list", { name: "Not starting yet" })).getByText("Event is not eligible for pool dispatch")).toBeInTheDocument();
+  });
+
   it("shows five waiting jobs and links to the rest", async () => {
-    body = { ...emptyFleet, machines: [box()], queue: Array.from({ length: 7 }, (_, i) => job({ id: i + 1 })) };
+    body = { ...emptyFleet, plan_checked_at: null, machines: [box()], queue: Array.from({ length: 7 }, (_, i) => job({ id: i + 1 })) };
     render(<OverviewPage />);
     expect(within(await screen.findByRole("list", { name: "Waiting for the next plan" })).getAllByRole("listitem")).toHaveLength(5);
     expect(screen.getByRole("link", { name: "2 more in the queue" })).toHaveAttribute("href", "/queue/");

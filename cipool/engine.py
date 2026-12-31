@@ -2916,9 +2916,9 @@ class Engine:
             "queue_rules": sorted((r for r in rules.values() if r["scope"] != "job"),
                                   key=lambda r: (r["target"], r["branch"])),
             "recent": done,
-            # A plan made before a mode change says nothing about what happens now.
+            # A plan made before a mode change says nothing about what happens now: report that there is none yet.
             "plan": plan if plan_live == live_now else [],
-            "plan_checked_at": planned_at,
+            "plan_checked_at": planned_at if plan_live == live_now else None,
             "freshness_s": max(30, self.cfg["loop_interval_s"] * 3),
             "placement_enabled": self.placement_budget is not None,
             "placement": None if self.placement_budget is None else dict(zip(
