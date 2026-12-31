@@ -151,13 +151,13 @@ export interface WaitingJob {
 /** Queued pool jobs in dispatch order, each with the reason it waits. */
 export function waitingJobs(state: FleetState): WaitingJob[] {
   const plan = freshPlan(state);
-  const online = new Set(state.machines.filter((m) => m.online).map((m) => m.name));
+  const reached = new Set(state.machines.filter((m) => m.online && m.in_inventory).map((m) => m.name));
   return queuedPoolJobs(state).map((job, i) => {
     const row = plan.find((p) => p.job_id === job.id);
     const machine = row?.machine ?? "";
     const eligible = !job.is_fork && job.can_prioritize; // as waitReason says; it can change after the plan was made
     const starts = !row || !eligible ? "no" : hasRunner(row) ? "covered" : row.action === "spawn" ? "room" : "no";
-    const lost = starts === "covered" && machine && !online.has(machine);
+    const lost = starts === "covered" && machine && !reached.has(machine);
     return { job, place: i + 1, reason: lost ? `Its runner is on ${machine}, which cannot be reached` : waitReason(job, plan), starts, machine };
   });
 }

@@ -250,7 +250,7 @@ class Engine:
         self.now = now or time.time
         self.router = Router(db, self.gh, self.cfg, self.notify, self.now, in_inventory=self.machine_admissible)
         self.last_plan = []
-        self.last_plan_live = False  # whether that plan was carried out or only computed
+        self.planned = ([], False)  # that plan, and whether it was carried out: one value, so a reader gets both
         self.plan_checked_at = None
         self.placement_budget = capacity.limits(self.cfg.get("placement", {}))
         self.last_live_readiness = None
@@ -1491,7 +1491,7 @@ class Engine:
                             self._penalize(m["name"], isinstance(e, LaunchRefused))
             plan.append(item)
         self.last_plan = plan
-        self.last_plan_live = apply
+        self.planned = (plan, apply)
         self.plan_checked_at = self.now()
         return plan
 
@@ -2896,6 +2896,7 @@ class Engine:
                           "pool_minutes", "pool_jobs", "pool_saved_usd"):
                 owner[field] = summary.get(field)
         live_now = self.db.is_live()  # read once: the plan below must belong to the mode shown
+        plan, plan_live = self.planned
         return {
             "now": now, "live": live_now, "version": "0.0.1", "health": self.health(),
             "controller": selfstats.read(self.db, now),
@@ -2919,7 +2920,7 @@ class Engine:
                                   key=lambda r: (r["target"], r["branch"])),
             "recent": done,
             # A plan made before a mode change says nothing about what happens now.
-            "plan": self.last_plan if self.last_plan_live == live_now else [],
+            "plan": plan if plan_live == live_now else [],
             "plan_checked_at": self.plan_checked_at,
             "freshness_s": max(30, self.cfg["loop_interval_s"] * 3),
             "placement_enabled": self.placement_budget is not None,
