@@ -263,7 +263,7 @@ class Engine:
         except ValueError as error:
             self.live_blocker = str(error)
         self.connection_checks = {}
-        self.away_since = {}  # always-on workers out of reach: (last enable or class change, when first seen away)
+        self.away_since = {}  # always-on workers out of reach: (what restarts the time, when first seen away)
         self.pod_waits = {}  # Kubernetes worker -> {pod name: why it is not running}, from its last good probe
         self.errors = {}
         self.loop_health = {}
@@ -871,13 +871,14 @@ class Engine:
 
         Only for workers whose connection is reported to CIPool (Tailscale peers and outbound ones): while they are away
         no probe runs, so none can fail and raise machine-down. An opportunistic worker may go away at any time. The time
-        counts from when this process first saw the worker away, so a restart or a pause starts it again, also a pause
-        that began and ended between two passes."""
+        counts from when this process first saw the worker away, so a restart, a pause or a return starts it again,
+        also when it began and ended between two passes."""
         away = {m["name"]: m for m in self.db.q("""SELECT * FROM machines WHERE enabled=1 AND class='always_on' AND online=0
                                                    AND kind NOT IN ('static-ssh','manual',?)""", (kubernetes.KIND,))
                 if worker_tagged(m, self.worker_tags)}
-        changed = {name: self.db.one("""SELECT MAX(id) id FROM machine_changes WHERE machine=?
-            AND (changes LIKE '%"enabled"%' OR changes LIKE '%"class"%')""", (name,))["id"] for name in away}
+        # last_seen moves only while the worker is connected.
+        changed = {name: (m["last_seen"], self.db.one("""SELECT MAX(id) id FROM machine_changes WHERE machine=?
+            AND (changes LIKE '%"enabled"%' OR changes LIKE '%"class"%')""", (name,))["id"]) for name, m in away.items()}
         paused = {name for name, (change, _) in self.away_since.items() if name in away and change != changed[name]}
         self.away_since = {name: (changed[name], self.now()) if name in paused
                            else self.away_since.get(name, (changed[name], self.now())) for name in away}
@@ -1438,7 +1439,7 @@ class Engine:
                 item.update(action="wait", reason="the small runner started for it is being removed; it starts "
                                                   "standard once that is confirmed")
             elif j["id"] in covering:
-                item.update(action="covered", reason="a runner for this repo is already starting, stopping, or idle")
+                item.update(action="covered", machine=covering[j["id"]]["machine"], reason="a runner for this repo is already starting, stopping, or idle")
             elif j["max_slots"] and active_by_repo.get(repo, 0) >= j["max_slots"]:
                 item.update(action="wait", reason=f"repo cap of {j['max_slots']} slots reached")
             else:
@@ -2890,8 +2891,9 @@ class Engine:
             for field in ("hosted_minutes", "hosted_jobs", "unknown_minutes", "hosted_usd",
                           "pool_minutes", "pool_jobs", "pool_saved_usd"):
                 owner[field] = summary.get(field)
+        live_now = self.db.is_live()  # read once: the plan below must belong to the mode shown
         return {
-            "now": now, "live": self.db.is_live(), "version": "0.0.1", "health": self.health(),
+            "now": now, "live": live_now, "version": "0.0.1", "health": self.health(),
             "controller": selfstats.read(self.db, now),
             "live_blocker": self.live_blocker,
             "owners": owners,
@@ -2913,7 +2915,7 @@ class Engine:
                                   key=lambda r: (r["target"], r["branch"])),
             "recent": done,
             # A plan made before a mode change says nothing about what happens now.
-            "plan": self.last_plan if self.last_plan_live == self.db.is_live() else [],
+            "plan": self.last_plan if self.last_plan_live == live_now else [],
             "plan_checked_at": self.plan_checked_at,
             "freshness_s": max(30, self.cfg["loop_interval_s"] * 3),
             "placement_enabled": self.placement_budget is not None,

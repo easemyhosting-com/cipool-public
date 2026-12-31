@@ -2424,6 +2424,15 @@ class Reconcile(unittest.TestCase):
         self.assertEqual([after(15), after(299), after(1)], [[], [], ["m1"]])
         self.assertEqual(len(sent), 2)
 
+    def test_a_return_between_two_passes_starts_the_offline_time_again(self):
+        db, _, sent, after = self.offline_worker()
+        self.assertEqual([after(0), after(285)], [[], []])
+        db.x("UPDATE machines SET last_seen=?", (NOW + 295,))  # the inventory saw it back, then away again
+        self.assertEqual([after(15), after(299), after(1)], [[], [], ["m1"]])
+        db.x("UPDATE machines SET last_seen=?", (NOW + 601,))
+        self.assertEqual(after(15), [])
+        self.assertEqual(len(sent), 1)
+
     def test_the_offline_alert_closes_when_it_no_longer_applies(self):
         for change in ("UPDATE machines SET online=1", "UPDATE machines SET enabled=0",
                        "UPDATE machines SET class='opportunistic'", "DELETE FROM machines"):

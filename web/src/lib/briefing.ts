@@ -50,9 +50,9 @@ export function shownWorkers(state: FleetState): Machine[] {
 export function freshPlan(state: FleetState): PlanRow[] {
   if (state.plan_checked_at === null || state.now - state.plan_checked_at > state.freshness_s) return [];
   const able = new Set(state.machines.filter((m) => takesJobs(m, state)).map((m) => m.name));
-  // A runner that was already started keeps starting while its worker drains.
+  // A runner that was already started keeps starting while its worker drains, but not once the worker is gone.
   const online = new Set(state.machines.filter((m) => m.online).map((m) => m.name));
-  return state.plan.filter((row) => row.action !== "spawn" || !row.machine || (row.launched ? online : able).has(row.machine));
+  return state.plan.filter((row) => !row.machine || (row.action === "spawn" && !row.launched ? able : online).has(row.machine));
 }
 
 /** One sentence on how CIPool is doing, and the figures behind it. */
