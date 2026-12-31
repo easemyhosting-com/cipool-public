@@ -16,7 +16,7 @@ export interface Todo {
 
 const NO_TAG = "No worker tag";
 
-/** A worker's condition on the Overview. The status, the order, the title sentence and the slots all use this one. */
+/** A worker's condition on the Overview. The status, the order and the to-do list all use this one. */
 export function workerCondition(m: Machine, state: FleetState): Label {
   if (m.stuck_runners.length) return { label: "Runner needs attention", tone: "warn" };
   const status = machineState(m, state, state.placement_enabled);
@@ -27,6 +27,11 @@ export function workerCondition(m: Machine, state: FleetState): Label {
   }
   if (m.enabled && !m.tagged) return { label: NO_TAG, tone: "warn" };
   return status;
+}
+
+/** Whether new jobs can start here. A stuck runner needs a look but does not stop jobs in the worker's other slots. */
+export function takesJobs(m: Machine, state: FleetState): boolean {
+  return Boolean(m.online && m.enabled && m.tagged) && machineState(m, state, state.placement_enabled).tone === "ok";
 }
 
 /** True when the operator should look at this worker. */
@@ -53,13 +58,13 @@ export function verdict(state: FleetState): { title: string; detail: string } {
     return { title: "CIPool is not set up yet.", detail: "Connect GitHub, then add a worker. It stays in dry run until you approve live mode." };
   const enabled = state.machines.filter((m) => m.enabled);
   if (!enabled.length) return { title: "No worker can run jobs.", detail: `${jobs} Enable or add a worker to give the pool its first slot.` };
-  const ready = enabled.filter((m) => workerCondition(m, state).tone === "ok");
+  const ready = enabled.filter((m) => takesJobs(m, state));
   const slots = enabled.reduce((n, m) => n + m.slots, 0);
   const used = enabled.reduce((n, m) => n + m.runners.length, 0);
   const detail = `${used} of ${plural(slots, "slot")} in use. ${jobs}`;
   if (!state.live) return { title: "CIPool is planning only.", detail };
   if (!ready.length) return { title: "No worker is available.", detail };
-  const missing = enabled.filter((m) => needsLook(m, state));
+  const missing = enabled.filter((m) => !takesJobs(m, state) && needsLook(m, state));
   if (missing.length)
     return { title: `CIPool is working without ${missing.length === 1 ? missing[0]!.name : plural(missing.length, "worker")}.`, detail };
   return { title: "CIPool is working.", detail };
@@ -169,7 +174,7 @@ export function slotCells(m: Machine, state: FleetState): SlotCell[] {
     return { kind: "runner", key: r.name, title: job?.job_name || job?.workflow || "Runner", repo: job?.repo ?? r.repo, note, unsure: !m.online };
   });
   let free = Math.max(0, m.slots - m.runners.length);
-  const ready = m.online && m.enabled && m.tagged && machineState(m, state, state.placement_enabled).tone === "ok";
+  const ready = takesJobs(m, state);
   if (ready) {
     const queue = new Map(queuedPoolJobs(state).map((j) => [j.id, j] as const));
     for (const row of freshPlan(state)) {

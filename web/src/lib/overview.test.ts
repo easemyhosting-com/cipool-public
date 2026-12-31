@@ -60,7 +60,10 @@ describe("alerts", () => {
     const kinds = new Set<string>();
     for (const file of readdirSync(dir).filter((name) => name.endsWith(".py"))) {
       const source = readFileSync(resolve(dir, file), "utf8");
-      for (const [, kind, constant] of source.matchAll(/raise_alert\(\s*(?:"([a-z-]+)"|([A-Z_]+))/g)) {
+      const calls = [...source.matchAll(/raise_alert\(\s*(?:"([a-z-]+)"|([A-Z_]+))/g)];
+      // A call this pattern cannot read must fail here, not pass unseen.
+      expect(calls.length, file).toBe(source.match(/(?<!def )raise_alert\(/g)?.length ?? 0);
+      for (const [, kind, constant] of calls) {
         kinds.add(kind ?? source.match(new RegExp(`^${constant} = "([a-z-]+)"`, "m"))?.[1] ?? `unknown constant ${constant}`);
       }
     }
