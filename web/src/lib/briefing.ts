@@ -48,7 +48,7 @@ export function shownWorkers(state: FleetState): Machine[] {
 
 /** Whether the controller planned recently enough for the plan to say what happens next. */
 export function planIsFresh(state: FleetState): boolean {
-  return state.plan_checked_at !== null && state.now - state.plan_checked_at <= state.freshness_s && state.plan.length > 0;
+  return state.plan_checked_at !== null && state.now - state.plan_checked_at <= state.freshness_s;
 }
 
 /** Whether a runner already exists for the row's job: "launched" in the cycle that started it, "covered" in later ones. */
@@ -72,7 +72,7 @@ export function verdict(state: FleetState): { title: string; detail: string } {
   const ready = enabled.filter((m) => takesJobs(m, state));
   const slots = enabled.reduce((n, m) => n + m.slots, 0);
   const used = enabled.reduce((n, m) => n + m.runners.length, 0);
-  const detail = `${used} of ${plural(slots, "slot")} in use. ${jobs}`;
+  const detail = `${used} of ${plural(slots, "enabled slot")} in use. ${jobs}`;
   if (!state.live) return { title: "CIPool is planning only.", detail };
   if (!ready.length) return { title: "No worker is available.", detail };
   const missing = enabled.filter((m) => !takesJobs(m, state) && needsLook(m, state));
@@ -156,9 +156,11 @@ export function waitingJobs(state: FleetState): WaitingJob[] {
     const row = plan.find((p) => p.job_id === job.id);
     const machine = row?.machine ?? "";
     const eligible = !job.is_fork && job.can_prioritize; // as waitReason says; it can change after the plan was made
-    const starts = !row || !eligible ? "no" : hasRunner(row) ? "covered" : row.action === "spawn" ? "room" : "no";
+    const starts = row && hasRunner(row) ? "covered" : eligible && row?.action === "spawn" ? "room" : "no";
     const lost = starts === "covered" && machine && !reached.has(machine);
-    return { job, place: i + 1, reason: lost ? `Its runner is on ${machine}, which cannot be reached` : waitReason(job, plan), starts, machine };
+    const reason = lost ? `Its runner is on ${machine}, which cannot be reached`
+      : waitReason(starts === "covered" ? { ...job, is_fork: 0, can_prioritize: true } : job, plan); // its runner exists either way
+    return { job, place: i + 1, reason, starts, machine };
   });
 }
 
@@ -170,7 +172,9 @@ export function byReason(jobs: WaitingJob[]): { reason: string; jobs: WaitingJob
   const groups = new Map<string, WaitingJob[]>();
   for (const waiting of jobs) {
     const reason = { room: "Would start a runner", covered: COVERED, no: waiting.reason }[waiting.starts];
-    groups.set(reason, [...(groups.get(reason) ?? []), waiting]);
+    const group = groups.get(reason);
+    if (group) group.push(waiting);
+    else groups.set(reason, [waiting]);
   }
   return [...groups].map(([reason, grouped]) => ({ reason, jobs: grouped }));
 }

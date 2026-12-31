@@ -26,7 +26,7 @@ describe("verdict", () => {
 
   it("counts slots by runner and waiting jobs", () => {
     const s = fleet({ machines: [machine({ slots: 2, runners: [runner("r1")] }), machine({ name: "off", enabled: 0, slots: 8 })], queue: [job()] });
-    expect(verdict(s).detail).toBe("1 of 2 slots in use. 1 job waiting.");
+    expect(verdict(s).detail).toBe("1 of 2 enabled slots in use. 1 job waiting.");
   });
 });
 
@@ -176,6 +176,9 @@ describe("in the cycles after a launch", () => {
     expect(slotCells(s.machines[0]!, s).map((c) => c.note)).toEqual(["Starting"]);
     // The controller keeps a job covered while a lost launch is unresolved, for minutes: say where the runner is.
     const gone = { ...s, machines: s.machines.map((m) => ({ ...m, online: 0 as const, runners: [runner("r1", { state: "stopping" })] })) };
+    // The runner exists even if the job stopped being eligible since.
+    expect(waitingJobs({ ...s, queue: [job({ id: 1, can_prioritize: false })] })[0]).toMatchObject({
+      starts: "covered", reason: "a runner for this repo is already starting, stopping, or idle" });
     const removed = { ...s, machines: s.machines.map((m) => ({ ...m, in_inventory: false })) };
     for (const state of [gone, removed])
       expect(waitingJobs(state)[0]).toMatchObject({ starts: "covered", reason: "Its runner is on box, which cannot be reached" });
