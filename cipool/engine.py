@@ -250,8 +250,8 @@ class Engine:
         self.now = now or time.time
         self.router = Router(db, self.gh, self.cfg, self.notify, self.now, in_inventory=self.machine_admissible)
         self.last_plan = []
-        self.planned = ([], False)  # that plan, and whether it was carried out: one value, so a reader gets both
-        self.plan_checked_at = None
+        # That plan, whether it was carried out, and when it was made: one value, so a reader never mixes two plans.
+        self.planned = ([], False, None)
         self.placement_budget = capacity.limits(self.cfg.get("placement", {}))
         self.last_live_readiness = None
         self.live_blocker = None
@@ -887,13 +887,11 @@ class Engine:
                 self.db.resolve_alert("worker-offline", alert["key"])
         for name, m in away.items():
             settings = health.values(self.cfg, table, health.parse_override(m["health_override"]))
-            if self.now() - self.away_since[name][1] >= settings["stale_heartbeat_s"]:
-                # Read again: a notification for an earlier worker can take seconds, and this one may be back since.
-                if not self.db.one("""SELECT 1 FROM machines WHERE name=? AND enabled=1 AND class='always_on' AND online=0
-                                      AND last_seen IS ?""", (name, m["last_seen"])):
-                    continue
-                why = "not connected" if m["kind"] == outbound.KIND else "not reachable through Tailscale"
-                self.db.raise_alert("worker-offline", name, f"{name}: {why}. It takes no jobs until it is back.", self.notify)
+            if self.now() - self.away_since[name][1] < settings["stale_heartbeat_s"]:
+                continue
+            why = "not connected" if m["kind"] == outbound.KIND else "not reachable through Tailscale"
+            if self.db.raise_alert("worker-offline", name, f"{name}: {why}. It takes no jobs until it is back.", self.notify):
+                return  # sending can take seconds, and the others may be back since: the next pass reads them again
 
     def _probe_worker(self, m):
         """Read one worker's runtime, runners and capacity. Returns the readings, or {"failure": reason}."""
@@ -1440,7 +1438,7 @@ class Engine:
             repo = j["repo"]
             item = {"job_id": j["id"], "repo": repo, "job": j["job_name"], "priority": j["priority"], "action": "", "machine": "", "reason": ""}
             if self._small_runner_stopping(j):
-                item.update(action="wait", reason="the small runner started for it is being removed; it starts "
+                item.update(action="wait", reason="the small runner started for it is being removed; it can start "
                                                   "standard once that is confirmed")
             elif j["id"] in covering:
                 item.update(action="covered", machine=covering[j["id"]]["machine"], reason="a runner for this repo is already starting, stopping, or idle")
@@ -1491,8 +1489,7 @@ class Engine:
                             self._penalize(m["name"], isinstance(e, LaunchRefused))
             plan.append(item)
         self.last_plan = plan
-        self.planned = (plan, apply)
-        self.plan_checked_at = self.now()
+        self.planned = (plan, apply, self.now())
         return plan
 
     def _spawn(self, m, owner, repo, can_apply=None, github_id=None, exact=None, size="standard", for_job=None):
@@ -2862,10 +2859,11 @@ class Engine:
                            or queue_rules.own_label_only(json.loads(job["labels"] or "[]")))
             job["exact"] = job["exact"] is not None and own_labels[job["repo"], job["exact"]] <= 1
             job["can_prioritize"] = in_scope and job["id"] in demand
+        plan, plan_live, planned_at = self.planned
         # Preserve the dispatcher's fair-share ordering within each priority tier.
         # A boost or undo takes effect in the display even before the next dispatch.
-        if self.plan_checked_at is not None and now - self.plan_checked_at <= max(30, self.cfg["loop_interval_s"] * 3):
-            rank = {item["job_id"]: i for i, item in enumerate(self.last_plan)}
+        if planned_at is not None and now - planned_at <= max(30, self.cfg["loop_interval_s"] * 3):
+            rank = {item["job_id"]: i for i, item in enumerate(plan)}
             eligible = sorted((j for j in queue if j["can_prioritize"]),
                               key=lambda j: (-j["boost"], -j["priority"], rank.get(j["id"], len(rank))))
             ordered = iter(eligible)
@@ -2896,7 +2894,6 @@ class Engine:
                           "pool_minutes", "pool_jobs", "pool_saved_usd"):
                 owner[field] = summary.get(field)
         live_now = self.db.is_live()  # read once: the plan below must belong to the mode shown
-        plan, plan_live = self.planned
         return {
             "now": now, "live": live_now, "version": "0.0.1", "health": self.health(),
             "controller": selfstats.read(self.db, now),
@@ -2921,7 +2918,7 @@ class Engine:
             "recent": done,
             # A plan made before a mode change says nothing about what happens now.
             "plan": plan if plan_live == live_now else [],
-            "plan_checked_at": self.plan_checked_at,
+            "plan_checked_at": planned_at,
             "freshness_s": max(30, self.cfg["loop_interval_s"] * 3),
             "placement_enabled": self.placement_budget is not None,
             "placement": None if self.placement_budget is None else dict(zip(
