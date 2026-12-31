@@ -275,6 +275,11 @@ class Dispatcher(unittest.TestCase):
         # Later cycles report the same start as covered, until GitHub assigns the job.
         covered = self.e.dispatch(apply=True)[0]
         self.assertEqual((covered["action"], covered["machine"]), ("covered", "home"))
+        # Draining withdraws a runner that has no job yet, so the next plan has the job wait again.
+        self.db.x("UPDATE machines SET enabled=0")
+        self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "wait")
+        self.db.x("UPDATE machines SET enabled=1")
+        self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "covered")
         self.db.put("apply", "0")
         self.assertEqual(self.e.snapshot()["plan"], [], "a live plan must not be shown as a dry-run one")
         with patch.object(self.db, "is_live", side_effect=[True, False, False, False]):  # switched during the read
