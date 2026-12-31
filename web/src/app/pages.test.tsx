@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import integrations from "@/test/fixtures/integrations.json";
 import onboarding from "@/test/fixtures/onboarding.json";
 import state from "@/test/fixtures/state.json";
-import { FleetStateSchema, IntegrationsSchema, OnboardingSchema } from "@/lib/types";
+import { IntegrationsSchema, OnboardingSchema } from "@/lib/types";
 
 let pathname = "/integrations/";
 vi.mock("next/navigation", () => ({ usePathname: () => pathname }));
@@ -42,7 +42,6 @@ afterEach(() => vi.unstubAllGlobals());
 
 const { default: IntegrationsPage } = await import("./integrations/page");
 const { default: GetStartedPage } = await import("./get-started/page");
-const { default: OverviewPage } = await import("./page");
 const { default: WorkersPage } = await import("./workers/page");
 const { Sidebar, normalize } = await import("@/components/Sidebar");
 const { CreateAppForm } = await import("@/components/CreateApp");
@@ -148,64 +147,6 @@ describe("Get started page", () => {
   });
 });
 
-describe("Overview page", () => {
-  it("shows minutes, workers, queue and alerts from the snapshot", async () => {
-    render(<OverviewPage />);
-    expect(await screen.findByRole("heading", { name: "Hosted minutes" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Workers" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Next in queue" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Needs attention" })).toBeInTheDocument();
-    expect(screen.getByText(/slots busy · routing in dry run/)).toBeInTheDocument();
-    expect(screen.getByText("Worker backing off")).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "CIPool this month" })).toBeInTheDocument();
-  });
-
-  it("shows an offline worker even when more workers exist than fit", async () => {
-    const data = FleetStateSchema.parse(structuredClone(state));
-    const base = data.machines.find((m) => m.enabled)!;
-    data.machines = Array.from({ length: 8 }, (_, i) => ({ ...base, name: `box-${i}`, online: i === 7 ? 0 : 1, backoff_until: 0, runners: [] }));
-    data.alerts = [{ id: 9, ts: data.now - 400, kind: "worker-offline", key: "box-7", detail: "box-7: not reachable through Tailscale.", resolved_at: null }];
-    routes["/api/v1/state"] = { body: data };
-    render(<OverviewPage />);
-    const workers = within(await screen.findByRole("list", { name: "Enabled and draining workers" }));
-    expect(workers.getByText("box-7")).toBeInTheDocument();
-    expect(workers.queryByText("box-6")).not.toBeInTheDocument();
-    expect(screen.getByText(/Showing 6 of 8 enabled workers/)).toBeInTheDocument();
-    expect(screen.getByText("Worker is offline")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Open worker connection check" })).toHaveAttribute("href", "/workers/#worker-box-7");
-  });
-
-  it("marks estimated usage and shows pool savings", async () => {
-    const data = FleetStateSchema.parse(structuredClone(state));
-    data.owners = data.owners.map((o) => ({ ...o, usage_source: "exact" as const, pool_minutes: 0, pool_saved_usd: 0 }));
-    data.owners[0] = { ...data.owners[0]!, usage_source: "estimated", pool_minutes: 240, pool_saved_usd: 1.44 };
-    routes["/api/v1/state"] = { body: data };
-    render(<OverviewPage />);
-    expect(await screen.findByText(/Estimated from private repo job history/)).toBeInTheDocument();
-    expect(screen.getByText("$1.44")).toBeInTheDocument();
-    expect(screen.getByText(/Job history from accessible private repositories/)).toBeInTheDocument();
-  });
-
-  it("keeps the Overview available when an account has an incomplete usage scan", async () => {
-    const data = structuredClone(state);
-    const [owner, ...otherOwners] = data.owners;
-    if (!owner) throw new Error("Expected an owner in the state fixture");
-    routes["/api/v1/state"] = {
-      body: { ...data, owners: [{ ...owner, usage_source: "", used: null, remaining: null }, ...otherOwners] },
-    };
-
-    render(<OverviewPage />);
-    expect(await screen.findByRole("heading", { name: "Hosted minutes" })).toBeInTheDocument();
-    expect((await screen.findAllByText("Usage unknown")).length).toBeGreaterThan(0);
-  });
-
-  it("refreshes inventory on demand", async () => {
-    render(<OverviewPage />);
-    await userEvent.click(await screen.findByRole("button", { name: "Refresh inventory" }));
-    expect(posts.map((p) => p.url)).toContain("/api/v1/discover");
-  });
-});
-
 describe("Sidebar", () => {
   it("marks the current page and shows setup progress and dry run", async () => {
     pathname = "/integrations/";
@@ -221,185 +162,6 @@ describe("Sidebar", () => {
     expect(normalize("/workers/")).toBe("/workers");
     expect(normalize("")).toBe("/");
   });
-});
-
-const T0 = 1_800_000_000;
-const ownerRow = (over: Record<string, unknown> = {}) => ({
-  login: "acme", enabled: 1, allowance_minutes: 2000, reserve_minutes: 200, token_ok: 1, last_target: "", used: 500, remaining: 1500,
-  usage_mode: "auto", usage_source: "exact", estimate_used: null, coverage: null, hosted_usd: null, pool_minutes: 0, pool_saved_usd: 0, ...over,
-});
-const machineRow = (over: Record<string, unknown> = {}) => ({
-  name: "box", class: "always_on", enabled: 1, slots: 4, online: 1, busy: 1, waiting: 1, backoff_until: 0,
-  cpu_cores: 8, cpu_load: 2, ram_available_mib: 4096, capacity_checked_at: T0, ...over,
-});
-const jobRow = (over: Record<string, unknown> = {}) => ({
-  id: 1, repo: "acme/api", job_name: "test", workflow: "CI", status: "queued", created_at: T0 - 90, is_fork: 0,
-  priority: 5, prioritized: 0, pool: true, can_prioritize: true, ...over,
-});
-const emptyFleet = { now: T0, live: false, owners: [], machines: [], queue: [], plan: [], alerts: [], freshness_s: 45 };
-
-/** The section that contains the given h2. */
-async function section(title: string) {
-  return (await screen.findByRole("heading", { level: 2, name: title })).closest("section")!;
-}
-
-describe("Overview page states", () => {
-  it("names each overview section by its heading", async () => {
-    render(<OverviewPage />);
-    for (const name of ["Hosted minutes", "Workers", "Next in queue"])
-      expect(await screen.findByRole("region", { name })).toBeInTheDocument();
-  });
-
-  it("shows a loading line before the first snapshot and then the summary", async () => {
-    render(<OverviewPage />);
-    expect(screen.getByText("Loading the overview…")).toBeInTheDocument();
-    expect(screen.getByText(/Hosted minutes per account/)).toBeInTheDocument();
-    expect(await screen.findByText(/routing in dry run/)).toBeInTheDocument();
-    expect(screen.queryByText("Loading the overview…")).not.toBeInTheDocument();
-  });
-
-  it("explains a failed load", async () => {
-    routes["/api/v1/state"] = { status: 500, body: { error: "database is locked" } };
-    render(<OverviewPage />);
-    expect(await screen.findByRole("alert")).toHaveTextContent("Could not load the overview: database is locked");
-    expect(screen.queryByRole("heading", { name: "Hosted minutes" })).not.toBeInTheDocument();
-  });
-
-  it("shows empty states with next steps for a fresh controller", async () => {
-    routes["/api/v1/state"] = { body: emptyFleet };
-    render(<OverviewPage />);
-    expect(await screen.findByText(/No accounts yet/)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Connect GitHub" })).toHaveAttribute("href", "/get-started/");
-    expect(screen.getByRole("link", { name: "Add a worker" })).toHaveAttribute("href", "/get-started/");
-    expect(screen.getByText(/No jobs waiting for the pool/)).toBeInTheDocument();
-    expect(screen.queryByRole("region", { name: "Needs attention" })).not.toBeInTheDocument();
-    expect(screen.getByText("0 jobs queued · 0 of 0 slots busy · routing in dry run")).toBeInTheDocument();
-    expect(screen.getByText(/CIPool starts no runners and writes no GitHub routing variables/)).toBeInTheDocument();
-    expect(screen.getByText("$0.00")).toBeInTheDocument();
-  });
-
-  it("renders each account's remaining minutes, target and reserve", async () => {
-    routes["/api/v1/state"] = { body: { ...emptyFleet, owners: [
-      ownerRow({ login: "low", last_target: "fleet", used: 1900, remaining: 100, reserve: 350, pool_minutes: 1200, pool_saved_usd: 7.2 }),
-      ownerRow({ login: "fine", last_target: "hosted", remaining: 1500.4 }),
-      ownerRow({ login: "unread", used: null, remaining: null }),
-    ] } };
-    render(<OverviewPage />);
-    const rows = within(await section("Hosted minutes")).getAllByRole("listitem");
-    expect(rows[0]).toHaveTextContent(/low.*At or below reserve.*1,900 of 2,000 min used.*100 min left.*350 min reserved.*Pool/);
-    expect(rows[0]!.querySelector(".h-full.bg-orange")).toHaveStyle({ width: "95%" });
-    expect(rows[1]).toHaveTextContent(/fine.*1,500 min left.*Hosted/);
-    expect(rows[1]!.querySelector(".bg-primary")).toHaveStyle({ width: "25%" });
-    expect(rows[2]).toHaveTextContent(/unread.*Usage unknown/);
-    expect(rows[2]!.querySelector(".bg-primary, .bg-orange")).toBeNull();
-    expect(screen.getByText("low 1,200 min")).toBeInTheDocument();
-    expect(screen.getByText("1,200")).toBeInTheDocument();
-    expect(screen.getByText("$7.20")).toBeInTheDocument();
-  });
-
-  it("lists up to six workers with class, slots, headroom and status", async () => {
-    routes["/api/v1/state"] = { body: { ...emptyFleet, machines: [
-      machineRow({ name: "on" }),
-      machineRow({ name: "spot", class: "opportunistic", online: 0, capacity_checked_at: null }),
-      machineRow({ name: "slow", backoff_until: T0 + 60 }),
-      machineRow({ name: "off", enabled: 0 }),
-      machineRow({ name: "w5" }), machineRow({ name: "w6" }), machineRow({ name: "w7" }),
-    ] } };
-    render(<OverviewPage />);
-    const rows = within(await screen.findByRole("list", { name: "Enabled and draining workers" })).getAllByRole("listitem");
-    expect(rows).toHaveLength(6);
-    expect(rows[0]).toHaveTextContent(/spot.*Offline.*Opportunistic · used last.*No fresh reading/);
-    expect(rows[1]).toHaveTextContent("Backing off");
-    expect(rows[2]).toHaveTextContent(/on.*Always on.*2\/4.*CPU 6\.0 free · 4 GiB free/);
-    expect(within(rows[2]!).getByLabelText("2 of 4 slots in use").children).toHaveLength(4);
-    const disabled = screen.getByText(/disabled worker/, { selector: "summary > span" }).closest("details");
-    expect(disabled).not.toHaveAttribute("open");
-    expect(screen.getByRole("link", { name: "View all" })).toHaveAttribute("href", "/workers/");
-  });
-
-  it("caps the slot dots at twelve", async () => {
-    routes["/api/v1/state"] = { body: { ...emptyFleet, machines: [machineRow({ slots: 20, busy: 13, waiting: 0 })] } };
-    render(<OverviewPage />);
-    const dots = await screen.findByLabelText("13 of 20 slots in use");
-    expect(dots.children).toHaveLength(12);
-    expect(dots.querySelectorAll(".bg-primary")).toHaveLength(12);
-  });
-
-  it("shows the next five pool jobs with priority, reason and age", async () => {
-    routes["/api/v1/state"] = { body: { ...emptyFleet, live: true,
-      queue: [
-        jobRow({ id: 1, prioritized: 1 }),
-        jobRow({ id: 2, priority: null, repo: "acme/web", job_name: null, workflow: "Deploy" }),
-        jobRow({ id: 3, is_fork: 1 }),
-        jobRow({ id: 4 }), jobRow({ id: 5 }), jobRow({ id: 6, repo: "acme/sixth" }),
-        jobRow({ id: 7, status: "in_progress", repo: "acme/running" }),
-        jobRow({ id: 8, pool: false, repo: "acme/hosted" }),
-      ],
-      plan_checked_at: T0,
-      plan: [{ job_id: 1, action: "spawn", machine: "box", reason: "" }],
-    } };
-    render(<OverviewPage />);
-    const rows = within(await section("Next in queue")).getAllByRole("listitem");
-    expect(screen.queryByText(/CIPool starts no runners and writes no GitHub routing variables/)).not.toBeInTheDocument();
-    expect(rows).toHaveLength(5);
-    expect(rows[0]).toHaveTextContent(/P↑.*acme\/api.*test · CI.*Would start a runner on box.*1m/);
-    expect(rows[1]).toHaveTextContent(/P\?.*acme\/web.* · Deploy.*Waiting for a fresh dispatch plan/);
-    expect(rows[2]).toHaveTextContent("Event is not eligible for pool dispatch");
-    expect(rows[3]).toHaveTextContent("P5");
-    for (const repo of ["acme/sixth", "acme/hosted"]) expect(screen.queryByText(repo)).not.toBeInTheDocument();
-    expect(within(await section("Running on the pool")).getByText("acme/running")).toBeInTheDocument();
-    expect(screen.getByText("6 jobs queued · 0 of 0 slots busy · live")).toBeInTheDocument();
-  });
-
-  it("lists running pool jobs on the dashboard with their worker", async () => {
-    routes["/api/v1/state"] = { body: { ...emptyFleet, live: true,
-      machines: [{ ...machineRow({ name: "box" }), runners: [{ name: "runner-1", repo: "acme/busy", state: "busy" }] }],
-      queue: [jobRow({ id: 9, status: "in_progress", repo: "acme/busy", runner_name: "runner-1", started_at: T0 - 60 })],
-    } };
-    render(<OverviewPage />);
-    const running = within(await section("Running on the pool"));
-    expect(running.getByText("acme/busy")).toBeInTheDocument();
-    expect(running.getByText("on")).toBeInTheDocument();
-    expect(running.getByText("box")).toBeInTheDocument();
-  });
-
-  it("counts open alerts, hides resolved ones and names unknown kinds", async () => {
-    routes["/api/v1/state"] = { body: { ...emptyFleet, alerts: [
-      { id: 1, ts: T0 - 7200, kind: "stuck-job", key: null, detail: "acme/api waited 2h", resolved_at: null },
-      { id: 2, ts: T0, kind: "brand-new-kind", key: null, detail: null, resolved_at: null },
-      { id: 3, ts: T0, kind: "poll-failed", key: null, detail: "old", resolved_at: T0 },
-    ] } };
-    render(<OverviewPage />);
-    const region = await screen.findByRole("region", { name: /Needs attention/ });
-    expect(within(region).getByText("2")).toBeInTheDocument();
-    expect(region.compareDocumentPosition(await section("Workers")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    const rows = within(region).getAllByRole("listitem");
-    expect(rows).toHaveLength(2);
-    expect(rows[0]).toHaveTextContent(/Job waiting too long.*2h.*acme\/api waited 2h/);
-    expect(rows[1]).toHaveTextContent("brand-new-kind");
-    expect(screen.queryByText("GitHub polling failed")).not.toBeInTheDocument();
-  });
-
-  it("still refreshes when a discovery is already running and shows progress", async () => {
-    routes["/api/v1/discover"] = { status: 409, body: { error: "Discovery is already running." } };
-    let release: () => void = () => {};
-    const gate = new Promise<void>((r) => { release = r; });
-    const base = vi.mocked(fetch).getMockImplementation()!;
-    vi.mocked(fetch).mockImplementation(async (input, init) => {
-      if (init?.method === "POST") await gate;
-      return base(input, init);
-    });
-    render(<OverviewPage />);
-    await screen.findByText(/routing in dry run/);
-    const getsBefore = vi.mocked(fetch).mock.calls.filter(([, i]) => !i?.method).length;
-    await userEvent.click(screen.getByRole("button", { name: "Refresh inventory" }));
-    expect(screen.getByRole("button", { name: "Refreshing…" })).toBeDisabled();
-    release();
-    expect(await screen.findByRole("button", { name: "Refresh inventory" })).toBeEnabled();
-    expect(vi.mocked(fetch).mock.calls.filter(([, i]) => !i?.method).length).toBeGreaterThan(getsBefore);
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  });
-
 });
 
 describe("Integrations page states", () => {

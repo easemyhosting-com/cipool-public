@@ -79,7 +79,13 @@ change.
 
 The dashboard uses Harbor Navy in light and dark, following the system appearance. The source tree includes the design system in `DESIGN.md` and brand guide in `BRAND.md`. The static build ships Bricolage Grotesque and Red Hat Mono locally.
 
-Overview puts hosted minutes and the effective reserve first, then open alerts, workers, and pool jobs. Disabled workers collapse under a count. Draining workers stay visible while CIPool tracks runners on them. Usage and the last checked routing target are shown separately. Activity distinguishes routing previews from confirmed writes. The dashboard starts a background job with
+Overview has two layouts, chosen in **Settings → Overview layout** and saved in the browser like the theme. Both open with
+one status sentence and **What must I do?**: open alerts, then conditions that raise none, such as unknown usage. **Slot
+board** (default) shows hosted minutes, then the queue in dispatch order beside the workers, with one box per slot.
+**Briefing** groups waiting jobs by reason, then lists workers and savings. `web/src/lib/briefing.ts` derives the content
+for both, so they cannot disagree; the layouts only arrange it. Changes are made on the linked pages, which are the same
+in both. Workers that need a look come first. Disabled workers collapse under a count. Draining workers stay visible while
+CIPool tracks runners on them. Usage and the last checked routing target are shown separately. Activity distinguishes routing previews from confirmed writes. The dashboard starts a background job with
 `POST /api/v1/router-preview` and reads its status and latest result with `GET /api/v1/router-preview`.
 The job shares the existing router operation lock with scheduled routing. The legacy synchronous
 `POST /api/v1/router` still returns the preview rows directly.
@@ -108,7 +114,7 @@ Implemented endpoints. Integration and onboarding status values come from the sn
 
 Accounts carry `usage_mode` (`auto` or `estimate`), `usage_source` (`exact`, `estimated`, or an empty string when usage is unknown), and this month's
 `pool_minutes` and `pool_saved_usd` from the usage ledger. The GitHub panel switches an account's mode through
-`POST /api/v1/owner`, and Overview shows an "Estimated" label and a "CIPool this month" savings line.
+`POST /api/v1/owner`, and Overview says that the figure is estimated and shows the savings this month.
 
 Before GitHub authorization, **View App permissions** discloses the exact GitHub App permission labels, levels,
 purposes, repository/account/organization scope, and the human approval step. **View billing permission** beside

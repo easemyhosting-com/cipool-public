@@ -1,0 +1,188 @@
+// What the Overview says in both layouts: the status sentence, the to-do list, wait reasons and slot contents.
+import { machineState, runnerHosts, runningPoolJobs, type Label } from "./operations";
+import { age, ALERT_TITLES, alertLink, minutesRow, openAlerts, queuedPoolJobs, waitReason } from "./overview";
+import { plural } from "./status";
+import type { FleetState, Job, Machine, PlanRow } from "./types";
+
+type Link = { href: string; label: string };
+
+export interface Todo {
+  id: string;
+  title: string;
+  detail: string;
+  age: number | null;
+  link: Link;
+}
+
+/** Workers whose owner may switch them off at any time: being away is not a problem unless they hold a runner. */
+const mayBeAway = (m: Machine) => m.kind === "outbound" || m.class === "opportunistic";
+
+/** A worker's condition on the Overview. The status, the order, the title sentence and the slots all use this one. */
+export function workerCondition(m: Machine, state: FleetState): Label {
+  if (m.stuck_runners.length) return { label: "Runner needs attention", tone: "warn" };
+  const status = machineState(m, state, state.placement_enabled);
+  if (m.enabled && m.in_inventory && !m.online && mayBeAway(m))
+    return m.runners.length ? { label: "Away with a runner", tone: "warn" } : { label: "Away", tone: "neutral" };
+  if (m.enabled && !m.tagged) return { label: "No worker tag", tone: "warn" };
+  return status;
+}
+
+/** True when the operator should look at this worker. */
+export function needsLook(m: Machine, state: FleetState): boolean {
+  return workerCondition(m, state).tone === "warn";
+}
+
+/** Enabled and draining workers, those that need a look first. */
+export function shownWorkers(state: FleetState): Machine[] {
+  return state.machines.filter((m) => m.enabled || m.runners.length)
+    .sort((a, b) => Number(needsLook(b, state)) - Number(needsLook(a, state)));
+}
+
+/** The dispatch plan, or no plan when it is too old to describe what happens next. */
+export function freshPlan(state: FleetState): PlanRow[] {
+  return state.plan_checked_at !== null && state.now - state.plan_checked_at <= state.freshness_s ? state.plan : [];
+}
+
+/** One sentence on how CIPool is doing, and the figures behind it. */
+export function verdict(state: FleetState): { title: string; detail: string } {
+  const waiting = queuedPoolJobs(state).length;
+  const jobs = `${plural(waiting, "job")} waiting.`;
+  if (!state.owners.length && !state.machines.length)
+    return { title: "CIPool is not set up yet.", detail: "Connect GitHub, then add a worker. It stays in dry run until you approve live mode." };
+  const enabled = state.machines.filter((m) => m.enabled);
+  if (!enabled.length) return { title: "No worker can run jobs.", detail: `${jobs} Enable or add a worker to give the pool its first slot.` };
+  const ready = enabled.filter((m) => workerCondition(m, state).tone === "ok");
+  const slots = enabled.reduce((n, m) => n + m.slots, 0);
+  const used = enabled.reduce((n, m) => n + m.runners.length, 0);
+  const detail = `${used} of ${plural(slots, "slot")} in use. ${jobs}`;
+  if (!state.live) return { title: "CIPool is planning only.", detail };
+  if (!ready.length) return { title: "No worker is available.", detail };
+  const missing = enabled.filter((m) => needsLook(m, state));
+  if (missing.length)
+    return { title: `CIPool is working without ${missing.length === 1 ? missing[0]!.name : plural(missing.length, "worker")}.`, detail };
+  return { title: "CIPool is working.", detail };
+}
+
+/** Everything that asks the operator to act: open alerts, then conditions that raise none. */
+export function todos(state: FleetState): Todo[] {
+  const alerts = openAlerts(state);
+  const list: Todo[] = alerts.map((alert) => ({
+    id: `alert-${alert.id}`, title: ALERT_TITLES[alert.kind] ?? alert.kind, detail: alert.detail,
+    age: state.now - alert.ts, link: alertLink(alert, state.machines) ?? { href: "/activity/#alerts", label: "Open in Activity" },
+  }));
+  if (!state.owners.length)
+    list.push({ id: "connect", title: "Connect GitHub", detail: "CIPool then reads hosted minutes and finds your repositories.", age: null, link: { href: "/get-started/", label: "Open Get started" } });
+  if (!state.machines.length)
+    list.push({ id: "add-worker", title: "Add a worker", detail: "Pool jobs need at least one computer to run on.", age: null, link: { href: "/get-started/", label: "Open worker setup" } });
+  for (const r of state.outbound.requests)
+    list.push({ id: `request-${r.id}`, title: `${r.name} asks to connect`, detail: "Approve only if the worker shows the same four words.", age: null, link: { href: "/workers/", label: "Review request" } });
+  const hosts = runnerHosts(state.machines);
+  const untracked = runningPoolJobs(state).filter((j) => !hosts.has(j.runner_name));
+  if (untracked.length)
+    list.push({
+      id: "untracked", title: `${plural(untracked.length, "job")} on an untracked runner`,
+      detail: `No worker lists the runner of ${untracked.slice(0, 3).map((j) => `${j.job_name || j.workflow} (${j.repo})`).join(", ")}${untracked.length > 3 ? ` and ${untracked.length - 3} more` : ""}.`,
+      age: null, link: { href: "/queue/", label: "Open queue" },
+    });
+  for (const m of state.machines) {
+    const link = { href: `/workers/#worker-${encodeURIComponent(m.name)}`, label: `Open ${m.name}` };
+    for (const r of m.stuck_runners)
+      if (!alerts.some((a) => a.key === r.name))
+        list.push({ id: `stuck-${r.name}`, title: `A runner on ${m.name} is stuck`, detail: `${r.name}: ${r.reason}`, age: null, link });
+    if (m.enabled && !m.tagged)
+      list.push({ id: `tag-${m.name}`, title: `${m.name} is enabled without a worker tag`, detail: "No new runners start on it. Tag it in Tailscale or drain it.", age: null, link });
+    else if (m.enabled && !m.online && (m.runners.length || !mayBeAway(m)) && !alerts.some((a) => a.key === m.name))
+      list.push({
+        id: `offline-${m.name}`, title: `${m.name} is offline`,
+        detail: m.runners.length ? `It still holds ${plural(m.runners.length, "runner")}, so the outcome is unknown.` : "It takes no jobs until it is back.",
+        age: m.last_seen === null ? null : state.now - m.last_seen, link,
+      });
+  }
+  for (const o of state.owners)
+    if (o.used === null && !alerts.some((a) => a.kind === "usage-unreadable" && a.key === o.login))
+      list.push({
+        id: `usage-${o.login}`, title: `Usage unknown for ${o.login}`, detail: "CIPool cannot tell how many hosted minutes are left.",
+        age: null, link: { href: "/accounts/", label: "Open Accounts" },
+      });
+  return list;
+}
+
+export interface WaitingJob {
+  job: Job;
+  /** Place in the dispatch order, from 1. */
+  place: number;
+  reason: string;
+  starts: boolean;
+}
+
+/** Queued pool jobs in dispatch order, each with the reason it waits. */
+export function waitingJobs(state: FleetState): WaitingJob[] {
+  const plan = freshPlan(state);
+  return queuedPoolJobs(state).map((job, i) => {
+    const reason = waitReason(job, plan);
+    return { job, place: i + 1, reason, starts: reason.startsWith("Would start") };
+  });
+}
+
+/** Waiting jobs grouped by reason, in the order the reasons first appear. */
+export function byReason(jobs: WaitingJob[]): { reason: string; jobs: WaitingJob[] }[] {
+  const groups = new Map<string, WaitingJob[]>();
+  for (const waiting of jobs) {
+    const reason = waiting.starts ? "Would start a runner" : waiting.reason;
+    groups.set(reason, [...(groups.get(reason) ?? []), waiting]);
+  }
+  return [...groups].map(([reason, grouped]) => ({ reason, jobs: grouped }));
+}
+
+export type SlotCell =
+  | { kind: "runner"; key: string; title: string; repo: string; note: string; unsure: boolean }
+  | { kind: "next"; key: string; title: string; repo: string; note: string }
+  | { kind: "free"; key: string; note: string };
+
+/** More free slots than this are shown as one box with a count. */
+const FREE_BOXES = 4;
+
+/** What is in each of a worker's slots: its runners, then jobs the plan places there, then free slots. */
+export function slotCells(m: Machine, state: FleetState): SlotCell[] {
+  const jobs = new Map(runningPoolJobs(state).map((j) => [j.runner_name, j] as const));
+  const cells: SlotCell[] = m.runners.map((r) => {
+    const job = jobs.get(r.name);
+    const note = !m.online ? "Outcome unknown"
+      : r.state === "starting" ? "Starting"
+      : r.state === "stopping" ? "Stopping"
+      : job ? (job.started_at ? `${age(state.now - job.started_at)} running` : "Running")
+      : r.state === "busy" ? "Running" : "Waiting for a job";
+    return { kind: "runner", key: r.name, title: job?.job_name || job?.workflow || "Runner", repo: job?.repo ?? r.repo, note, unsure: !m.online };
+  });
+  let free = Math.max(0, m.slots - m.runners.length);
+  const ready = m.online && m.enabled && m.tagged && machineState(m, state, state.placement_enabled).tone === "ok";
+  if (ready) {
+    const queue = new Map(queuedPoolJobs(state).map((j) => [j.id, j] as const));
+    for (const row of freshPlan(state)) {
+      const job = row.action === "spawn" && row.machine === m.name ? queue.get(row.job_id) : undefined;
+      if (!job || !free) continue;
+      free -= 1;
+      cells.push({ kind: "next", key: `next-${job.id}`, title: job.job_name || job.workflow, repo: job.repo, note: state.live ? "Next" : "Would start" });
+    }
+  }
+  const note = !ready ? "Unavailable" : m.fit && !m.fit.fits ? "Free slot, but not enough CPU or memory" : "Free slot";
+  if (free > FREE_BOXES) cells.push({ kind: "free", key: "free", note: `${free} × ${note}` });
+  else for (let i = 0; i < free; i++) cells.push({ kind: "free", key: `free-${i}`, note });
+  return cells;
+}
+
+/** Hosted minutes in words, for both layouts. */
+export function minutesText(owner: FleetState["owners"][number]) {
+  const row = minutesRow(owner);
+  const n = (value: number) => Math.round(value).toLocaleString();
+  return {
+    ...row,
+    low: row.remaining !== null && row.remaining <= row.reserve,
+    left: row.remaining === null ? "Usage unknown" : row.remaining < 0 ? `${n(-row.remaining)} min over allowance` : `${n(row.remaining)} min left`,
+    used: owner.used === null ? null : `${n(owner.used)} of ${n(owner.allowance_minutes)} min used`,
+    reserved: `${n(row.reserve)} min reserved`,
+    sourceNote: row.source === "estimated" ? "Estimated from private repo job history"
+      : row.source === "exact" ? "Account billing; public usage may be partly unattributed" : null,
+    reserveStart: owner.allowance_minutes > 0 ? Math.max(0, Math.min(100, 100 * (1 - row.reserve / owner.allowance_minutes))) : null,
+  };
+}

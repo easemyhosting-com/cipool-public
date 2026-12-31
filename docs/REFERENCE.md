@@ -639,7 +639,7 @@ action and is refused in dry run.
 
 ## Fleet dashboard and capacity
 
-The dashboard opens at `/`: Overview, Queue, Workers, Repositories, Accounts, Activity, Recommendations, Get
+The dashboard opens at `/`, in the [layout](UI_ARCHITECTURE.md) chosen under Settings (Slot board or Briefing): Overview, Queue, Workers, Repositories, Accounts, Activity, Recommendations, Get
 started, Integrations and Settings. Workers covers drain and resume, connection checks, slots, class, allow-list and
 adding a worker, and shows how each worker runs jobs (Docker on the controller host, Docker over SSH, or Kubernetes
 with its namespace, where headroom is not measured); Queue groups waiting and running jobs by profile, repository and PR, and covers priority and worker choices at each level; Repositories covers enabling a repository and its priority and
