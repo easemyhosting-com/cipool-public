@@ -141,10 +141,24 @@ describe("waiting jobs", () => {
   });
   it.each([["gone offline", [machine({ online: 0 })]], ["been removed", []]])("drops a planned start on a worker that has %s since", (_, machines) => {
     const s = fleet({ queue, plan, machines });
-    expect(waitingJobs(s).map((w) => [w.reason, w.starts])[1]).toEqual(["Waiting for a fresh dispatch plan", false]);
+    expect(waitingJobs(s).map((w) => [w.reason, w.starts])[1]).toEqual(["Waiting for a fresh dispatch plan", "no"]);
   });
   it("does not use a stale plan", () => {
     expect(waitingJobs(fleet({ queue, plan, plan_checked_at: 900 })).map((w) => w.reason)).toEqual(Array(3).fill("Waiting for a fresh dispatch plan"));
+  });
+});
+
+describe("after a live launch", () => {
+  // The controller's own answer right after it started a runner: the job is still queued on GitHub.
+  const launched = { job_id: 1, action: "spawn", machine: "box", reason: "compatible capacity", launched: true };
+  const s = fleet({ machines: [machine({ slots: 2, runners: [runner("r1", { state: "starting" })] })], queue: [job({ id: 1 }), job({ id: 2 })],
+    plan: [launched, { job_id: 2, action: "spawn", machine: "box", reason: "compatible capacity" }] });
+  it("shows the job once, in the slot of its starting runner", () => {
+    expect(slotCells(s.machines[0]!, s).map((c) => [c.kind, c.note])).toEqual([["runner", "Starting"], ["next", "Next"]]);
+  });
+  it("does not say there is room for it", () => {
+    expect(waitingJobs(s).map((w) => [w.reason, w.starts])).toEqual([["A runner is starting on box", "starting"], ["Would start a runner on box", "room"]]);
+    expect(byReason(waitingJobs(s)).map((g) => g.reason)).toEqual(["A runner is starting", "Would start a runner"]);
   });
 });
 
@@ -160,6 +174,9 @@ describe("slotCells", () => {
   });
   it("does not claim to know the outcome on an offline worker, or offer its slots", () => {
     expect(notes(machine({ slots: 2, online: 0, runners: [runner("r1")] }))).toEqual([["runner", "Outcome unknown"], ["free", "Unavailable"]]);
+  });
+  it("does not claim to know a runner on a worker that left the inventory", () => {
+    expect(notes(machine({ slots: 1, in_inventory: false, runners: [runner("r1")] }))).toEqual([["runner", "Outcome unknown"]]);
   });
   it("says when a free slot has no room", () => {
     const fit = { cpu_free: 1, memory_free_mib: 1, cpu_needed: 1, memory_needed_mib: 3072, reserve_cpus: 0, reserve_memory_mib: 0, memory_held_mib: 0, fits: false };

@@ -283,6 +283,8 @@ export const PlanRowSchema = z.object({
   action: z.string(),
   machine: z.string().optional(),
   reason: z.string(),
+  /** True once the runner of a "spawn" row was started: it is then in a slot, while GitHub still lists the job as queued. */
+  launched: z.boolean().optional(),
 });
 export const AlertSchema = z.object({
   id: z.number().int(),

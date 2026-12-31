@@ -260,6 +260,19 @@ class Dispatcher(unittest.TestCase):
     def spawn_names(self):
         return [c for c in self.sh.cmds if "docker run" in " ".join(c)]
 
+    def test_the_plan_says_which_runners_were_started(self):
+        queue_job(self.g, "alice/hi", 1)
+        self.e.collect()
+        self.assertNotIn("launched", self.e.dispatch(apply=False)[0])
+        with patch.object(self.e, "_spawn", return_value=False):  # admission changed at the last moment
+            self.assertNotIn("launched", self.e.dispatch(apply=True)[0])
+        row = self.e.dispatch(apply=True)[0]
+        self.assertEqual((row["action"], row["launched"]), ("spawn", True))
+        # GitHub still lists the job as queued: the snapshot must tell it apart from one that has yet to start.
+        snapshot = self.e.snapshot()
+        self.assertEqual([(j["id"], j["status"]) for j in snapshot["queue"]], [(1, "queued")])
+        self.assertTrue(snapshot["plan"][0]["launched"])
+
     def test_priority_wins_the_single_slot(self):
         queue_job(self.g, "alice/lo", 1, created=NOW - 600)   # older but low priority
         queue_job(self.g, "alice/hi", 2, created=NOW - 30)
