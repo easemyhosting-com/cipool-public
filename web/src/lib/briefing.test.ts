@@ -96,7 +96,7 @@ describe("workers", () => {
       machine({ name: "a" }), machine({ name: "off", enabled: 0 }), machine({ name: "laptop", online: 0, class: "opportunistic" }),
       machine({ name: "bad", backoff_until: 2000 }), machine({ name: "draining", enabled: 0, runners: [runner("r")] }),
     ] });
-    expect(shownWorkers(s).map((m) => m.name)).toEqual(["bad", "draining", "a", "laptop"]);
+    expect(shownWorkers(s).map((m) => m.name)).toEqual(["bad", "a", "laptop", "draining"]);
   });
   const stuck = { name: "r", machine: "box", repo: "acme/api", state: "busy", reason: "busy too long", auto_unblock: "off" };
   it.each<[string, boolean, Parameters<typeof machine>[0]]>([
@@ -157,8 +157,18 @@ describe("after a live launch", () => {
     expect(slotCells(s.machines[0]!, s).map((c) => [c.kind, c.note])).toEqual([["runner", "Starting"], ["next", "Next"]]);
   });
   it("does not say there is room for it", () => {
-    expect(waitingJobs(s).map((w) => [w.reason, w.starts])).toEqual([["A runner is starting on box", "starting"], ["Would start a runner on box", "room"]]);
-    expect(byReason(waitingJobs(s)).map((g) => g.reason)).toEqual(["A runner is starting", "Would start a runner"]);
+    expect(waitingJobs(s).map((w) => [w.reason, w.starts])).toEqual([["A runner is starting on box", "covered"], ["Would start a runner on box", "room"]]);
+    expect(byReason(waitingJobs(s)).map((g) => g.reason)).toEqual(["Runner assigned or starting", "Would start a runner"]);
+  });
+});
+
+describe("in the cycles after a launch", () => {
+  it("keeps the job under its runner, never under cannot start", () => {
+    const s = fleet({ machines: [machine({ slots: 1, runners: [runner("r1", { state: "starting" })] })], queue: [job({ id: 1 })],
+      plan: [{ job_id: 1, action: "covered", machine: "", reason: "a runner for this repo is already starting, stopping, or idle" }] });
+    expect(waitingJobs(s)[0]!.starts).toBe("covered");
+    expect(byReason(waitingJobs(s)).map((g) => g.reason)).toEqual(["Runner assigned or starting"]);
+    expect(slotCells(s.machines[0]!, s).map((c) => c.note)).toEqual(["Starting"]);
   });
 });
 

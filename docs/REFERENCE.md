@@ -594,7 +594,7 @@ A runner is **stuck** when its container has run longer than `stuck_runner_s` wi
 worker has had no successful heartbeat for `stale_heartbeat_s` (reason `worker silent`).
 
 An enabled `always_on` worker that CIPool cannot reach through Tailscale, or an outbound one that is not connected, for
-`stale_heartbeat_s` raises a `worker-offline` alert. A controller restart starts that time again. The alert closes when the worker is back, disabled, removed or made `opportunistic`. A computer
+`stale_heartbeat_s` raises a `worker-offline` alert. A controller restart or disabling the worker starts that time again. The alert closes when the worker is back, disabled, removed or made `opportunistic`. A computer
 that sleeps or leaves should use the `opportunistic` class, which raises none. Overview lists workers that need a look
 first.
 
