@@ -57,6 +57,7 @@ describe("alerts", () => {
     expect(alertLink(alert("machine-down", "box"), fleet)?.href).toBe("/workers/#worker-box");
     expect(alertLink(alert("machine-down", "gone"), fleet)).toBeNull();
     expect(alertLink(alert("runner-update-waiting", "controller"), fleet)?.href).toBe("/settings/#mode");
+    expect(alertLink(alert("worker-offline", "pc"), [machine({ name: "pc", kind: "outbound" })])?.label).toBe("Open pc");
     expect(alertLink(alert("worker-silent", "box"), fleet)).toEqual({ href: "/workers/#worker-box", label: "Open box" });
     expect(alertLink(alert("live-refused", "controller"), fleet)?.href).toBe("/settings/#mode");
     expect(alertLink(alert("usage-unreadable", "acme"), fleet)?.href).toBe("/accounts/");

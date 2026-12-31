@@ -262,6 +262,7 @@ class Engine:
         except ValueError as error:
             self.live_blocker = str(error)
         self.connection_checks = {}
+        self.away_since = {}  # always-on workers out of reach: when this process first saw each one away
         self.pod_waits = {}  # Kubernetes worker -> {pod name: why it is not running}, from its last good probe
         self.errors = {}
         self.loop_health = {}
@@ -845,7 +846,6 @@ class Engine:
                 self._heartbeat(m["name"], settings, False, "offline" if not reachable else "backoff")
                 continue
             due.append((m, settings, static, m["container_runtime"]))
-        self._check_offline(table)
 
         def probe_worker(item):
             started = self.now()
@@ -862,27 +862,27 @@ class Engine:
             if not probe["failure"]:
                 answered[item[0]["name"]] = (took, probe["checked_at"])
         self._parallel(probe_worker, due, record)
+        self._check_offline(table)
         return answered
 
     def _check_offline(self, table):
         """Keep one worker-offline alert per always-on worker that has been out of reach for stale_heartbeat_s.
 
         Only for workers whose connection is reported to CIPool (Tailscale peers and outbound ones): while they are away
-        no probe runs, so none can fail and raise machine-down. An opportunistic worker may go away at any time."""
+        no probe runs, so none can fail and raise machine-down. An opportunistic worker may go away at any time. The time
+        counts from when this process first saw the worker away, so a restart or a pause starts it again."""
         away = {m["name"]: m for m in self.db.q("""SELECT * FROM machines WHERE enabled=1 AND class='always_on' AND online=0
-                                                   AND kind NOT IN ('static-ssh','manual',?)""", (kubernetes.KIND,))}
+                                                   AND kind NOT IN ('static-ssh','manual',?)""", (kubernetes.KIND,))
+                if worker_tagged(m, self.worker_tags)}
+        self.away_since = {name: self.away_since.get(name, self.now()) for name in away}
         for alert in self.db.q("SELECT key FROM alerts WHERE kind='worker-offline' AND resolved_at IS NULL"):
             if alert["key"] not in away:
                 self.db.resolve_alert("worker-offline", alert["key"])
         for name, m in away.items():
-            # A failed probe or a backoff is not time offline: the worker was still connected then.
-            since = self.db.one("""SELECT MIN(ts) ts FROM machine_heartbeats WHERE machine=? AND ts > COALESCE(
-                (SELECT MAX(ts) FROM machine_heartbeats WHERE machine=? AND detail IS NOT 'offline'), 0)""", (name, name))["ts"]
             settings = health.values(self.cfg, table, health.parse_override(m["health_override"]))
-            if since is None or self.now() - since < settings["stale_heartbeat_s"]:
-                continue
-            why = "not connected" if m["kind"] == outbound.KIND else "not reachable through Tailscale"
-            self.db.raise_alert("worker-offline", name, f"{name}: {why}. It takes no jobs until it is back.", self.notify)
+            if self.now() - self.away_since[name] >= settings["stale_heartbeat_s"]:
+                why = "not connected" if m["kind"] == outbound.KIND else "not reachable through Tailscale"
+                self.db.raise_alert("worker-offline", name, f"{name}: {why}. It takes no jobs until it is back.", self.notify)
 
     def _probe_worker(self, m):
         """Read one worker's runtime, runners and capacity. Returns the readings, or {"failure": reason}."""
@@ -1088,9 +1088,8 @@ class Engine:
         load, ram = (sample[1], sample[3]) if sample else (None, None)
         self.db.x("""INSERT INTO machine_heartbeats(machine,ts,ok,load1,ram_available_mib,detail)
                      VALUES(?,?,?,?,?,?)""", (machine, self.now(), int(ok), load, ram, detail))
-        # Kept past the stale limit too, or a longer limit than the retention could never be reached.
-        keep_s = max(settings["heartbeat_retention_h"] * 3600, settings["stale_heartbeat_s"] + 3600)
-        self.db.x("DELETE FROM machine_heartbeats WHERE machine=? AND ts<?", (machine, self.now() - keep_s))
+        self.db.x("DELETE FROM machine_heartbeats WHERE machine=? AND ts<?",
+                  (machine, self.now() - settings["heartbeat_retention_h"] * 3600))
 
     # --- dispatcher ---------------------------------------------------------
     def _free_machines(self):

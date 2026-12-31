@@ -5,7 +5,7 @@ from unittest import mock
 
 from test_cipool import NOW, FakeShell, add_machine, add_repo, make_engine, queue_job
 from test_machines_paths import _end_tracked_client
-from cipool import engine, health
+from cipool import engine
 from cipool.db import DB
 from cipool.engine import Engine, Service, load_config, percentile
 from cipool.github import GHError
@@ -2365,15 +2365,51 @@ class Reconcile(unittest.TestCase):
         self.assertIn("not reachable through Tailscale", sent[0][2])
         self.assertEqual(sh.cmds, [])  # still never probed
 
-    def test_the_offline_time_counts_from_when_the_worker_was_last_connected(self):
-        for ok, detail in ((1, "ok"), (0, "backoff"), (0, health.PROBE_FAILED)):
-            with self.subTest(detail):
+    def test_only_time_seen_away_counts_as_offline(self):
+        # Back for a while, disabled meanwhile, or failing its probes while still connected: each starts the count again.
+        for change, undo in (("online=1", "online=0"), ("enabled=0", "enabled=1"),
+                             ("online=1, backoff_until=1e12", "online=0, backoff_until=0")):
+            with self.subTest(change):
                 db, _, _, after = self.offline_worker()
                 after(0)
-                db.x("INSERT INTO machine_heartbeats(machine,ts,ok,detail) VALUES('m1',?,?,?)", (NOW + 200, ok, detail))
-                self.assertEqual(after(210), [])
-                self.assertEqual(after(299), [])
-                self.assertEqual(after(1), ["m1"])
+                db.x(f"UPDATE machines SET {change}")
+                self.assertEqual(after(7200), [])
+                db.x(f"UPDATE machines SET {undo}")
+                self.assertEqual([after(15), after(299), after(1)], [[], [], ["m1"]])
+
+    def test_an_open_offline_alert_survives_a_restart_and_a_new_one_starts_the_count_again(self):
+        e, db, _, _ = make_engine()
+        clock, sent = [NOW], []
+        add_machine(db, "m1", online=0, kind="ssh")
+
+        def restarted():
+            e.away_since = {}
+            e.now, e.notify = lambda: clock[0], lambda *alert: sent.append(alert)
+        restarted()
+        for seconds in (0, 60):
+            clock[0] += seconds
+            e.reconcile_machines()
+        restarted()
+        clock[0] += 600
+        e.reconcile_machines()
+        self.assertEqual(sent, [])
+        clock[0] += 300
+        e.reconcile_machines()
+        restarted()
+        e.reconcile_machines()
+        self.assertEqual(len(sent), 1)
+        self.assertTrue(db.one("SELECT 1 FROM alerts WHERE kind='worker-offline' AND resolved_at IS NULL"))
+
+    def test_an_untagged_peer_raises_no_offline_alert(self):
+        # Placement skips it anyway, so "until it is back" would be untrue.
+        e, db, _, _ = make_engine()
+        e.worker_tags = ["tag:cipool-worker"]
+        add_machine(db, "m1", online=0, kind="ssh")
+        db.x("UPDATE machines SET node_id='n1', tags='[]'")
+        for at in (NOW, NOW + 600):
+            e.now = lambda at=at: at
+            e.reconcile_machines()
+        self.assertIsNone(db.one("SELECT 1 FROM alerts"))
 
     def test_the_offline_alert_closes_when_it_no_longer_applies(self):
         for change in ("UPDATE machines SET online=1", "UPDATE machines SET enabled=0",
@@ -2384,13 +2420,6 @@ class Reconcile(unittest.TestCase):
                 self.assertEqual(after(300), ["m1"])
                 db.x(change)
                 self.assertEqual(after(15), [])
-
-    def test_an_offline_worker_alerts_when_the_limit_is_longer_than_the_heartbeat_history(self):
-        db, _, _, after = self.offline_worker()
-        db.put("heartbeat_retention_h", "1")
-        db.put("stale_heartbeat_s", "7200")
-        self.assertEqual([after(seconds) for seconds in (0, *[600] * 11)], [[]] * 12)
-        self.assertEqual(after(600), ["m1"])
 
     def test_a_configured_worker_that_left_the_config_raises_no_offline_alert(self):
         for kind in ("static-ssh", "kubernetes"):
