@@ -120,7 +120,10 @@ controller:
   15 minutes) were open.
 - After the first router cycle (341 seconds), routing, repository limits, and worker and account settings matched the backup
   taken before the release.
-- **Still to verify:** non-zero limit hits and swap on a real job.
+- **Limit hits on real jobs (read 2026-12-31):** 104 runners had left the new figures. Two reached their memory limit, once
+  and twice. Both ran the same browser test job on the Kubernetes worker, waited under 0.5 seconds for memory and
+  succeeded. None used swap and none was killed for memory.
+- **Still to verify:** swap use on a real job.
 
 **Scheduled runs on the pool: deployed, simulated only.** The event name, head repository and default branch were confirmed
 on a real scheduled run that used a hosted runner. Still to verify: a scheduled job that completes on a pool runner.
@@ -207,6 +210,10 @@ not answer. Its saved static SSH entry was missing from the active configuration
 dashboard path and distinguish stale inventory from connection, login and runtime failures. Let
 operators select a visible Tailscale peer, verify its identity and retry setup without duplicate
 registration. Keep admission explicit. End-to-end dashboard recovery remains unverified.
+
+An idle worker that went offline in Tailscale raised no alert. In source, an `always_on` worker now raises
+[`worker-offline`](REFERENCE.md#worker-health) after five minutes, and Overview lists it first (simulated tests only).
+Still to verify: a real worker that goes offline and comes back.
 
 ## Phase 0 · Prepare a safe dry run and fix confirmed failures
 

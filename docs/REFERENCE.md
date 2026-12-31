@@ -482,7 +482,7 @@ See [rollback](guides/rollback-and-drain.md#roll-back-a-repository) for restorin
    no privileged mode, dashboard bound to loopback, writes check the request origin and header. Remote operators use authenticated SSH forwarding
    or the optional tailnet sign-in proxy. Workers can be limited to chosen accounts or repositories, and extra runner labels cannot claim
    cipool's own or GitHub-hosted labels.
-5. **Alerts** (dashboard, plus ntfy if configured): stuck job, all machines down, machine down, runner start failed, usage unreadable, variable write failed.
+5. **Alerts** (dashboard, plus ntfy if configured): stuck job, all machines down, machine down, always-on worker offline, runner start failed, usage unreadable, variable write failed.
 
 ## Credentials
 
@@ -592,6 +592,11 @@ Each dispatch cycle records a heartbeat per enabled worker from the existing Doc
 `silent` and `stuck_runners` per machine, plus top-level `stuck_runners` and `health_settings`) show the result.
 A runner is **stuck** when its container has run longer than `stuck_runner_s` with no completed job, or when its
 worker has had no successful heartbeat for `stale_heartbeat_s` (reason `worker silent`).
+
+An enabled `always_on` worker that CIPool cannot reach through Tailscale, or an outbound one that is not connected, for
+`stale_heartbeat_s` raises a `worker-offline` alert. The alert closes when the worker is back or disabled. A computer
+that sleeps or leaves should use the `opportunistic` class, which raises none. Overview lists workers that need a look
+first.
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|

@@ -84,7 +84,7 @@ The controller is operated by one trusted owner and does not provide tenant isol
 3. Confirm the host fingerprint through a trusted channel, then pin it.
 4. Run `cipool readiness --repo OWNER/REPO --worker WORKER --probe-worker`. Confirm the host key, fresh rootless runtime and disk results. Run the [egress probe](REFERENCE.md#worker-egress-probe) with approved fixtures before setting slots and scope and enabling the worker.
 
-**Today:** *Partial.* The bootstrap and checks run on real hosts. Rootless is opt-in. The operator creates the network and firewall rules. The CLI egress probe has simulated coverage, with real worker verification pending. The connection check uses the configured OpenSSH connection, including aliases and custom ports in simulated checks. Real host and proxy verification remains open.
+**Today:** *Partial.* The bootstrap and checks run on real hosts. Rootless is opt-in. The operator creates the network and firewall rules. The CLI egress probe has simulated coverage, with real worker verification pending. The connection check uses the configured OpenSSH connection, including aliases and custom ports in simulated checks. Real host and proxy verification remains open. An always-on worker that stays offline raises an [alert](REFERENCE.md#worker-health) (simulated tests only).
 **Complete when:** the dashboard tells apart an offline peer, a DNS or port problem, a changed host key, a failed login, a runtime failure, and a worker that is connected but not live-ready. The first rootless Linux profile is live-ready only with verified effective limits and a passing isolation check.
 **Epics:** F04, F06, F08, F10, F12
 

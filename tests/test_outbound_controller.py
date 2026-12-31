@@ -105,7 +105,7 @@ class Dispatch(Controller):
             self.clock += 15
             self.e.tick()
         self.assertEqual(self.e.last_plan[0]["action"], "wait")
-        self.assertEqual(self.db.q("SELECT kind FROM alerts WHERE kind='machine-down'"), [])
+        self.assertEqual(self.db.q("SELECT kind FROM alerts WHERE kind IN ('machine-down','worker-offline')"), [])
 
     def test_a_power_cut_during_a_job_does_not_hold_the_slot(self):
         worker = self.connect()
