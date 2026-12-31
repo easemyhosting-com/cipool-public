@@ -23,6 +23,20 @@ export function workerStatus(m: Machine, now: number): WorkerStatus {
   return m.online ? "online" : "offline";
 }
 
+/** Workers that need a look first, so a shortened list never hides one. */
+export function problemsFirst(machines: Machine[], now: number): Machine[] {
+  const healthy = (m: Machine) => Number(workerStatus(m, now) === "online");
+  return [...machines].sort((a, b) => healthy(a) - healthy(b));
+}
+
+/** Where an alert is acted on, when a page other than Activity has the control. */
+export function alertLink(alert: Alert, machines: Machine[]): { href: string; label: string } | null {
+  if (alert.kind === "runner-update-waiting") return { href: "/settings/#mode", label: "Review the new runner settings" };
+  const worker = alert.kind === "machine-down" || alert.kind === "worker-offline";
+  if (!worker || !machines.some((m) => m.name === alert.key && m.in_inventory)) return null;
+  return { href: `/workers/#worker-${encodeURIComponent(alert.key ?? "")}`, label: "Open worker connection check" };
+}
+
 /** Kubernetes workers report no CPU or memory headroom: the cluster scheduler places pods. */
 export function measuresHeadroom(m: Pick<Machine, "kind" | "backend">): boolean {
   return m.backend ? m.backend.measures_headroom : m.kind !== "kubernetes";
@@ -76,6 +90,7 @@ export const ALERT_TITLES: Record<string, string> = {
   "worker-silent": "Worker heartbeat is overdue",
   "stuck-job": "Job waiting too long",
   "machine-down": "Worker backing off",
+  "worker-offline": "Worker is offline",
   "runner-update-waiting": "New runner settings wait for approval",
   "all-machines-down": "No workers available",
   "fleet-offline": "Pool offline",
@@ -85,6 +100,17 @@ export const ALERT_TITLES: Record<string, string> = {
   "variable-write": "Routing variable not written",
   "poll-failed": "GitHub polling failed",
   "service-error": "Controller loop failed",
+  "job-deadline": "Runner passed its time limit",
+  "hosted-recovery": "Hosted routing not restored",
+  "routing-write-ambiguous": "Routing change not confirmed",
+  "live-refused": "Live mode did not start",
+  "live-deferred-workers": "Workers held back from live jobs",
+  "live-parked-runners": "Runners need manual cleanup",
+  "small-labels": "Small runner labels are shared",
+  "size-reverted": "Job moved back to a standard runner",
+  "outbound-code": "Too many wrong pairing codes",
+  "outbound-second-start": "Worker started twice",
+  "demo-sha": "Demo Lab merge not sent",
 };
 
 /** Minutes CIPool ran on the pool this month, and what they would have cost on hosted Linux runners. */

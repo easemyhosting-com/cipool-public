@@ -843,8 +843,11 @@ class Engine:
             reachable = self._machine_in_inventory(m) if static else m["online"]
             if not reachable or m["backoff_until"] > self.now():
                 self._heartbeat(m["name"], settings, False, "offline" if not reachable else "backoff")
+                if not reachable:
+                    self._alert_offline(m, settings)
                 continue
             due.append((m, settings, static, m["container_runtime"]))
+        self._resolve_offline()
 
         def probe_worker(item):
             started = self.now()
@@ -862,6 +865,25 @@ class Engine:
                 answered[item[0]["name"]] = (took, probe["checked_at"])
         self._parallel(probe_worker, due, record)
         return answered
+
+    def _alert_offline(self, m, settings):
+        """Alert once an always-on worker has been out of reach for stale_heartbeat_s. It is not probed meanwhile, so no
+        probe failure reports it. An opportunistic worker may go offline at any time."""
+        if not m["enabled"] or m["class"] != "always_on":
+            return
+        since = self.db.one("""SELECT MIN(ts) ts FROM machine_heartbeats WHERE machine=? AND ts > COALESCE(
+            (SELECT MAX(ts) FROM machine_heartbeats WHERE machine=? AND ok=1), 0)""", (m["name"], m["name"]))["ts"]
+        if since is None or self.now() - since < settings["stale_heartbeat_s"]:
+            return
+        why = "not connected" if m["kind"] == outbound.KIND else "not reachable through Tailscale"
+        self.db.raise_alert("worker-offline", m["name"], f"{m['name']}: {why}. It takes no jobs until it is back.",
+                            self.notify)
+
+    def _resolve_offline(self):
+        """Close the offline alert of a worker that is back, was disabled or removed, or may now go offline."""
+        for alert in self.db.q("""SELECT key FROM alerts WHERE kind='worker-offline' AND resolved_at IS NULL AND key NOT IN (
+                SELECT name FROM machines WHERE enabled=1 AND class='always_on' AND online=0)"""):
+            self.db.resolve_alert("worker-offline", alert["key"])
 
     def _probe_worker(self, m):
         """Read one worker's runtime, runners and capacity. Returns the readings, or {"failure": reason}."""
@@ -2698,7 +2720,7 @@ class Engine:
         # Checked in the delete itself, so a concurrent enable or launch cannot land in between. The cleanup commits with
         # it and does nothing when the worker stays.
         gone = "NOT EXISTS (SELECT 1 FROM machines WHERE name=?)"
-        kinds = ("machine-down", "spawn-failed", "worker-silent", "outbound-second-start", "outbound-code",
+        kinds = ("machine-down", "worker-offline", "spawn-failed", "worker-silent", "outbound-second-start", "outbound-code",
                  "unidentified-containers", "unidentified-pods")
         # An outbound worker's key goes with it, also while the feature is off, or the key would work again later.
         forget = [(f"DELETE FROM {table} WHERE name=? AND {gone}", (name, name)) for table in (

@@ -160,6 +160,21 @@ describe("Overview page", () => {
     expect(screen.getByRole("heading", { name: "CIPool this month" })).toBeInTheDocument();
   });
 
+  it("shows an offline worker even when more workers exist than fit", async () => {
+    const data = FleetStateSchema.parse(structuredClone(state));
+    const base = data.machines.find((m) => m.enabled)!;
+    data.machines = Array.from({ length: 8 }, (_, i) => ({ ...base, name: `box-${i}`, online: i === 7 ? 0 : 1, backoff_until: 0, runners: [] }));
+    data.alerts = [{ id: 9, ts: data.now - 400, kind: "worker-offline", key: "box-7", detail: "box-7: not reachable through Tailscale.", resolved_at: null }];
+    routes["/api/v1/state"] = { body: data };
+    render(<OverviewPage />);
+    const workers = within(await screen.findByRole("list", { name: "Enabled and draining workers" }));
+    expect(workers.getByText("box-7")).toBeInTheDocument();
+    expect(workers.queryByText("box-6")).not.toBeInTheDocument();
+    expect(screen.getByText(/Showing 6 of 8 enabled workers/)).toBeInTheDocument();
+    expect(screen.getByText("Worker is offline")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open worker connection check" })).toHaveAttribute("href", "/workers/#worker-box-7");
+  });
+
   it("marks estimated usage and shows pool savings", async () => {
     const data = FleetStateSchema.parse(structuredClone(state));
     data.owners = data.owners.map((o) => ({ ...o, usage_source: "exact" as const, pool_minutes: 0, pool_saved_usd: 0 }));
@@ -293,10 +308,10 @@ describe("Overview page states", () => {
     render(<OverviewPage />);
     const rows = within(await screen.findByRole("list", { name: "Enabled and draining workers" })).getAllByRole("listitem");
     expect(rows).toHaveLength(6);
-    expect(rows[0]).toHaveTextContent(/on.*Always on.*2\/4.*CPU 6\.0 free · 4 GiB free/);
-    expect(within(rows[0]!).getByLabelText("2 of 4 slots in use").children).toHaveLength(4);
-    expect(rows[1]).toHaveTextContent(/spot.*Offline.*Opportunistic · used last.*No fresh reading/);
-    expect(rows[2]).toHaveTextContent("Backing off");
+    expect(rows[0]).toHaveTextContent(/spot.*Offline.*Opportunistic · used last.*No fresh reading/);
+    expect(rows[1]).toHaveTextContent("Backing off");
+    expect(rows[2]).toHaveTextContent(/on.*Always on.*2\/4.*CPU 6\.0 free · 4 GiB free/);
+    expect(within(rows[2]!).getByLabelText("2 of 4 slots in use").children).toHaveLength(4);
     const disabled = screen.getByText(/disabled worker/, { selector: "summary > span" }).closest("details");
     expect(disabled).not.toHaveAttribute("open");
     expect(screen.getByRole("link", { name: "View all" })).toHaveAttribute("href", "/workers/");

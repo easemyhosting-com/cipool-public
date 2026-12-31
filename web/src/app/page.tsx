@@ -9,12 +9,14 @@ import { ApiError, api } from "@/lib/api";
 import { machineState, runnerHosts, runningPoolJobs } from "@/lib/operations";
 import {
   ALERT_TITLES,
+  alertLink,
   age,
   headroom,
   measuresHeadroom,
   minutesRow,
   openAlerts,
   poolTotals,
+  problemsFirst,
   queuedPoolJobs,
   summary,
   waitReason,
@@ -176,7 +178,7 @@ export default function OverviewPage() {
   const hosts = data ? runnerHosts(data.machines) : new Map<string, string>();
   const planFresh = data?.plan_checked_at != null && now - data.plan_checked_at <= data.freshness_s;
   const alerts = data ? openAlerts(data) : [];
-  const active = data?.machines.filter((worker) => worker.enabled) ?? [];
+  const active = problemsFirst(data?.machines.filter((worker) => worker.enabled) ?? [], now);
   const draining = data?.machines.filter((worker) => !worker.enabled && worker.runners.length) ?? [];
   const disabled = data?.machines.filter((worker) => !worker.enabled && !worker.runners.length) ?? [];
 
@@ -225,21 +227,24 @@ export default function OverviewPage() {
                 <Link href="/activity/#alerts" className="text-[13px] font-semibold text-primary underline underline-offset-2">Open alerts</Link>
               </div>
               <ul className="divide-y divide-line">
-                {alerts.slice(0, 6).map((alert) => (
-                  <li key={alert.id} className="py-2">
-                    <div className="flex justify-between gap-3">
-                      <h3 className="text-[15px] font-semibold">{ALERT_TITLES[alert.kind] ?? alert.kind}</h3>
-                      <span className="shrink-0 font-mono text-[13px] text-slate">{age(now - alert.ts)}</span>
-                    </div>
-                    <p className="break-words text-[13px] text-slate">{alert.detail}</p>
-                    {alert.kind === "machine-down" && data.machines.some((worker) => worker.name === alert.key && worker.in_inventory) ? (
-                      <Link href={`/workers/#worker-${encodeURIComponent(alert.key ?? "")}`}
-                        className="mt-1 inline-block text-[13px] font-semibold text-primary underline underline-offset-2">
-                        Open worker connection check
-                      </Link>
-                    ) : null}
-                  </li>
-                ))}
+                {alerts.slice(0, 6).map((alert) => {
+                  const link = alertLink(alert, data.machines);
+                  return (
+                    <li key={alert.id} className="py-2">
+                      <div className="flex justify-between gap-3">
+                        <h3 className="text-[15px] font-semibold">{ALERT_TITLES[alert.kind] ?? alert.kind}</h3>
+                        <span className="shrink-0 font-mono text-[13px] text-slate">{age(now - alert.ts)}</span>
+                      </div>
+                      <p className="break-words text-[13px] text-slate">{alert.detail}</p>
+                      {link ? (
+                        <Link href={link.href}
+                          className="mt-1 inline-block text-[13px] font-semibold text-primary underline underline-offset-2">
+                          {link.label}
+                        </Link>
+                      ) : null}
+                    </li>
+                  );
+                })}
               </ul>
             </section>
           ) : null}
@@ -249,6 +254,9 @@ export default function OverviewPage() {
               <ul aria-label="Enabled and draining workers" className="grid gap-3 min-[650px]:grid-cols-[repeat(auto-fit,minmax(min(100%,280px),1fr))]">
                 {[...draining, ...active.slice(0, 6)].map((worker) => <WorkerCard key={worker.name} worker={worker} state={data} />)}
               </ul>
+            ) : null}
+            {active.length > 6 ? (
+              <p className="mt-3 text-[13px] text-slate">Showing 6 of {active.length} enabled workers, those that need a look first.</p>
             ) : null}
             {disabled.length ? (
               <details className={`group ${CARD} ${active.length || draining.length ? "mt-3" : ""}`}>

@@ -2341,6 +2341,57 @@ class Reconcile(unittest.TestCase):
         e.reconcile_machines()
         self.assertEqual(sh.cmds, [])
 
+    def offline_worker(self, **machine):
+        """An engine with one unreachable worker, and passes that move the clock on before each reconcile."""
+        e, db, _, sh = make_engine()
+        clock, sent = [NOW], []
+        e.now = lambda: clock[0]
+        e.notify = lambda *alert: sent.append(alert)
+        add_machine(db, "m1", online=0, kind="ssh", **machine)
+
+        def after(seconds):
+            clock[0] += seconds
+            e.reconcile_machines()
+            return [r["key"] for r in db.q("SELECT key FROM alerts WHERE kind='worker-offline' AND resolved_at IS NULL")]
+        return db, sh, sent, after
+
+    def test_an_always_on_worker_that_stays_offline_alerts_once(self):
+        db, sh, sent, after = self.offline_worker()
+        self.assertEqual(after(0), [])
+        self.assertEqual(after(299), [])
+        self.assertEqual(after(1), ["m1"])
+        self.assertEqual(after(60), ["m1"])
+        self.assertEqual([s[:2] for s in sent], [("worker-offline", "m1")])
+        self.assertIn("not reachable through Tailscale", sent[0][2])
+        self.assertEqual(sh.cmds, [])  # still never probed
+
+    def test_the_offline_time_counts_from_the_last_good_heartbeat(self):
+        db, _, _, after = self.offline_worker()
+        after(0)
+        db.x("INSERT INTO machine_heartbeats(machine,ts,ok,detail) VALUES('m1',?,1,'ok')", (NOW + 200,))
+        self.assertEqual(after(210), [])
+        self.assertEqual(after(299), [])
+        self.assertEqual(after(1), ["m1"])
+
+    def test_the_offline_alert_closes_when_it_no_longer_applies(self):
+        for change in ("UPDATE machines SET online=1", "UPDATE machines SET enabled=0",
+                       "UPDATE machines SET class='opportunistic'", "DELETE FROM machines"):
+            with self.subTest(change):
+                db, _, _, after = self.offline_worker()
+                after(0)
+                self.assertEqual(after(300), ["m1"])
+                db.x(change)
+                self.assertEqual(after(15), [])
+
+    def test_workers_that_may_be_away_raise_no_offline_alert(self):
+        for machine in ({"cls": "opportunistic"}, {"enabled": 0}):
+            with self.subTest(machine):
+                db, _, _, after = self.offline_worker(**machine)
+                db.x("""INSERT INTO runners(name,machine,repo,state,spawned_at)
+                        VALUES('r1','m1','alice/app','busy',?)""", (NOW,))
+                after(0)
+                self.assertEqual(after(3600), [])
+
     def test_probe_failure_backoff_and_alert_threshold(self):
         sh = ScriptShell(); sh.ping_fail = True
         e, db, *_ = engine_with(sh)

@@ -1,8 +1,10 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import state from "@/test/fixtures/state.json";
 import { job, machine, owner } from "@/test/factories";
 import { FleetStateSchema } from "./types";
-import { age, headroom, minutesRow, openAlerts, poolTotals, queuedPoolJobs, summary, waitReason, workerStatus } from "./overview";
+import { age, alertLink, ALERT_TITLES, headroom, minutesRow, openAlerts, poolTotals, problemsFirst, queuedPoolJobs, summary, waitReason, workerStatus } from "./overview";
 
 describe("minutesRow", () => {
   it("maps routing targets", () => {
@@ -36,6 +38,38 @@ describe("workerStatus", () => {
     expect(workerStatus(machine({ backoff_until: 20 }), 10)).toBe("backoff");
     expect(workerStatus(machine({ backoff_until: 5 }), 10)).toBe("online");
     expect(workerStatus(machine({ online: 0 }), 10)).toBe("offline");
+  });
+});
+
+describe("problemsFirst", () => {
+  it("puts offline and backing-off workers first and keeps the order otherwise", () => {
+    const fleet = [machine({ name: "a" }), machine({ name: "b", online: 0 }), machine({ name: "c" }), machine({ name: "d", backoff_until: 20 })];
+    expect(problemsFirst(fleet, 10).map((m) => m.name)).toEqual(["b", "d", "a", "c"]);
+    expect(fleet.map((m) => m.name)).toEqual(["a", "b", "c", "d"]);
+  });
+});
+
+describe("alerts", () => {
+  const alert = (kind: string, key: string | null) => ({ id: 1, ts: 0, kind, key, detail: "", resolved_at: null });
+  it("links an alert to the page that can act on it", () => {
+    const fleet = [machine({ name: "box" }), machine({ name: "gone", in_inventory: false })];
+    expect(alertLink(alert("worker-offline", "box"), fleet)?.href).toBe("/workers/#worker-box");
+    expect(alertLink(alert("machine-down", "box"), fleet)?.href).toBe("/workers/#worker-box");
+    expect(alertLink(alert("machine-down", "gone"), fleet)).toBeNull();
+    expect(alertLink(alert("runner-update-waiting", "controller"), fleet)?.href).toBe("/settings/#mode");
+    expect(alertLink(alert("stuck-job", "1"), fleet)).toBeNull();
+  });
+  it("names every alert the controller raises", () => {
+    const dir = resolve(process.cwd(), "../cipool");
+    const kinds = new Set<string>();
+    for (const file of readdirSync(dir).filter((name) => name.endsWith(".py"))) {
+      const source = readFileSync(resolve(dir, file), "utf8");
+      for (const [, kind, constant] of source.matchAll(/raise_alert\(\s*(?:"([a-z-]+)"|([A-Z_]+))/g)) {
+        kinds.add(kind ?? source.match(new RegExp(`^${constant} = "([a-z-]+)"`, "m"))?.[1] ?? `unknown constant ${constant}`);
+      }
+    }
+    expect(kinds.size).toBeGreaterThan(20);
+    expect([...kinds].filter((kind) => !(kind in ALERT_TITLES))).toEqual([]);
   });
 });
 

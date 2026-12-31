@@ -310,7 +310,7 @@ export default function SettingsPage() {
           On Windows use <code className="font-mono">py</code> in place of <code className="font-mono">python</code>.
           Check the connection with one of these commands.
         </p>
-        <pre className="overflow-x-auto rounded-lg bg-surface p-3 text-xs leading-5"><code>{`cipool remote --ssh ci-host --systemd -- status
+        <pre tabIndex={0} aria-label="Workstation commands" role="region" className="overflow-x-auto rounded-lg bg-surface p-3 text-xs leading-5"><code>{`cipool remote --ssh ci-host --systemd -- status
 cipool remote --kube-context production -- status
 cipool remote --k3s k3s-host -- status`}</code></pre>
         <p className="text-xs leading-5 text-slate">
@@ -329,7 +329,7 @@ cipool remote --k3s k3s-host -- status`}</code></pre>
           <section aria-labelledby="mode" className="flex flex-col gap-3">
             <div className="flex flex-wrap items-center gap-2.5">
               <h2 id="mode" className="text-lg font-semibold tracking-[-0.015em]">Controller mode</h2>
-              <StatusPill tone={data.live ? "ok" : "warn"}>{data.live ? "Live" : "Dry run"}</StatusPill>
+              <StatusPill tone={data.live ? "ok" : "dry"}>{data.live ? "Live" : "Dry run"}</StatusPill>
             </div>
             <Mode data={data} action={action} approval={approval} />
           </section>
