@@ -2433,21 +2433,38 @@ class Reconcile(unittest.TestCase):
         self.assertEqual(after(15), [])
         self.assertEqual(len(sent), 1)
 
-    def test_a_worker_that_returns_while_another_is_notified_raises_no_alert(self):
-        e, db, _, _ = make_engine()
-        sent = []
+    def test_nothing_that_changes_while_one_worker_is_notified_raises_a_false_alert(self):
+        def pause(db, name):
+            for enabled in (0, 1):
+                machine_history.mutate(db, name, "test", lambda c, on=enabled: c.execute(
+                    "UPDATE machines SET enabled=? WHERE name=?", (on, name)).rowcount)
+        for change in (lambda db, name: db.x("UPDATE machines SET online=1, last_seen=? WHERE name=?", (NOW + 301, name)),
+                       lambda db, name: db.x("UPDATE machines SET tags='[]' WHERE name=?", (name,)), pause):
+            e, db, _, _ = make_engine()
+            e.worker_tags = ["tag:cipool-worker"]
+            sent, clock = [], [NOW]
 
-        def notify(kind, key, _detail):  # slow: the other worker is back before it ends
-            sent.append(key)
-            db.x("UPDATE machines SET online=1, last_seen=? WHERE name!=?", (NOW + 301, key))
-        e.notify = notify
-        for name in ("m1", "m2"):
+            def notify(_kind, key, _detail, db=db, sent=sent, change=change):  # slow: the other changes before it ends
+                if not sent:
+                    change(db, "m1" if key == "m2" else "m2")
+                sent.append(key)
+            e.notify, e.now = notify, lambda clock=clock: clock[0]
+            for name in ("m1", "m2"):
+                add_machine(db, name, online=0, kind="ssh")
+            db.x("UPDATE machines SET node_id=name, tags='[\"tag:cipool-worker\"]'")
+            for seconds in (0, 300, 15, 15):
+                clock[0] += seconds
+                e.reconcile_machines()
+            self.assertEqual(len(sent), 1)
+
+    def test_every_worker_that_stays_away_is_reported(self):
+        e, db, _, _ = make_engine()
+        for name in ("m1", "m2", "m3"):
             add_machine(db, name, online=0, kind="ssh")
-        for at in (NOW, NOW + 300):
+        for at in (NOW, NOW + 300, NOW + 315, NOW + 330):
             e.now = lambda at=at: at
             e.reconcile_machines()
-        self.assertEqual(len(sent), 1)
-        self.assertEqual([r["key"] for r in db.q("SELECT key FROM alerts WHERE resolved_at IS NULL")], sent)
+        self.assertEqual(db.one("SELECT COUNT(*) n FROM alerts WHERE kind='worker-offline' AND resolved_at IS NULL")["n"], 3)
 
     def test_the_offline_alert_closes_when_it_no_longer_applies(self):
         for change in ("UPDATE machines SET online=1", "UPDATE machines SET enabled=0",
@@ -2867,7 +2884,7 @@ class TickAndStats(unittest.TestCase):
         with db.operation("dispatch"):
             e.tick()
         self.assertEqual(sh.cmds, [])
-        self.assertIsNone(e.plan_checked_at)
+        self.assertIsNone(e.planned[2])
 
     def test_tick_live_reaps_and_skips_inventory_when_discovery_busy(self):
         e, db, g, sh = make_engine()
@@ -2877,7 +2894,7 @@ class TickAndStats(unittest.TestCase):
             e.tick()
         self.assertFalse(any(c[-2:] == ["status", "--json"] for c in sh.cmds))
         self.assertEqual(db.one("SELECT state FROM runners")["state"], "gone")
-        self.assertEqual(e.plan_checked_at, NOW)
+        self.assertEqual(e.planned[2], NOW)
 
     def test_stats_ignore_rows_without_created_at(self):
         e, db, *_ = make_engine()
