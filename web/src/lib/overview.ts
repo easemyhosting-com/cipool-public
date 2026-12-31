@@ -30,7 +30,9 @@ const ALERT_PAGES: Record<string, { href: string; label: string }> = {
   "live-parked-runners": { href: "/workers/", label: "Open workers" },
   "all-machines-down": { href: "/workers/", label: "Open workers" },
   "outbound-second-start": { href: "/workers/", label: "Review connection requests" },
+  "fleet-offline": { href: "/workers/", label: "Open workers" },
   "usage-unreadable": { href: "/accounts/", label: "Open accounts" },
+  "ledger-sync-slow": { href: "/accounts/", label: "Open accounts" },
   "stuck-job": { href: "/queue/", label: "Open queue" },
 };
 

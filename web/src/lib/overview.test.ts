@@ -54,6 +54,9 @@ describe("alerts", () => {
     expect(alertLink(alert("live-refused", "controller"), fleet)?.href).toBe("/settings/#mode");
     expect(alertLink(alert("usage-unreadable", "acme"), fleet)?.href).toBe("/accounts/");
     expect(alertLink(alert("poll-failed", "acme/api"), fleet)).toBeNull();
+    // These name an account, which may share its name with a worker.
+    expect(alertLink(alert("ledger-sync-slow", "box"), fleet)?.href).toBe("/accounts/");
+    expect(alertLink(alert("fleet-offline", "box"), fleet)?.href).toBe("/workers/");
   });
   it("names every alert the controller raises", () => {
     const dir = resolve(process.cwd(), "../cipool");
