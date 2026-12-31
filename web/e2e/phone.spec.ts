@@ -104,8 +104,12 @@ test("both Overview layouts wrap long names at 320 px", async ({ page }) => {
     if (!answers) return route.abort();
     const response = await route.fetch();
     const body = await response.json();
-    body.live = true; // the title then names a worker that is missing
-    body.machines = body.machines.filter((m: { name: string }) => m.name !== "laptop");
+    // Its own workers, whatever earlier tests changed: one is missing, so the title names it.
+    body.live = true;
+    body.machines.forEach((m: object, i: number) => Object.assign(m, {
+      enabled: 1, online: i ? 1 : 0, class: "always_on", in_inventory: true, tagged: true, slots: 2, backoff_until: 0,
+      stuck_runners: [], probe_checked_at: body.now, capacity_checked_at: body.now,
+    }));
     for (const m of body.machines) m.name = `${m.name}-${long}`;
     for (const j of body.queue) Object.assign(j, { job_name: long, repo: `${j.repo}-${long}` });
     for (const o of body.owners) o.login = `${o.login}-${long}`;
@@ -120,7 +124,7 @@ test("both Overview layouts wrap long names at 320 px", async ({ page }) => {
     await page.locator("main details").evaluateAll((all) => all.forEach((d) => d.setAttribute("open", "")));
     await test.step(layout, () => noHorizontalScroll(page));
     answers = false; // the title moves into the paragraph below it
-    await expect(page.getByText(/^When last read: CIPool is working without builder-/)).toBeVisible();
+    await expect(page.getByText(/^When last read: CIPool is working without .*averylongname/)).toBeVisible();
     await test.step(`${layout}, controller not answering`, () => noHorizontalScroll(page));
     answers = true;
   }
