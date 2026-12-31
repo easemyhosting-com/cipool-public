@@ -105,7 +105,23 @@ class Dispatch(Controller):
             self.clock += 15
             self.e.tick()
         self.assertEqual(self.e.last_plan[0]["action"], "wait")
+        self.clock += 600  # well past the time after which an always-on worker is reported
+        self.e.tick()
         self.assertEqual(self.db.q("SELECT kind FROM alerts WHERE kind IN ('machine-down','worker-offline')"), [])
+
+    def test_an_outbound_worker_marked_always_on_is_reported_when_it_stays_away(self):
+        self.connect()
+        self.enable()
+        self.db.x("UPDATE machines SET class='always_on' WHERE kind='outbound'")
+        self.clock += outbound.SILENT_S + 1
+        self.e.tick()
+        self.clock += 299
+        self.e.tick()
+        self.assertEqual(self.db.q("SELECT kind FROM alerts WHERE kind='worker-offline'"), [])
+        self.clock += 1
+        self.e.tick()
+        alert = self.db.one("SELECT detail FROM alerts WHERE kind='worker-offline' AND resolved_at IS NULL")
+        self.assertIn("not connected", alert["detail"])
 
     def test_a_power_cut_during_a_job_does_not_hold_the_slot(self):
         worker = self.connect()
