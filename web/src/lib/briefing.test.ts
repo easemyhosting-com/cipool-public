@@ -48,6 +48,12 @@ describe("todos", () => {
     expect(todos(s)[3]).toMatchObject({ age: 110, link: { href: "/workers/#worker-gone" } });
   });
 
+  it("asks for a worker when every one is disabled, as the title does", () => {
+    const s = fleet({ machines: [machine({ enabled: 0 })] });
+    expect(verdict(s).title).toBe("No worker can run jobs.");
+    expect(todos(s).map((t) => t.title)).toEqual(["Enable a worker"]);
+  });
+
   it("lists running jobs whose runner no worker holds", () => {
     const s = fleet({ machines: [machine({ runners: [runner("r1")] })], queue: [
       job({ id: 1, status: "in_progress", runner_name: "r1" }), job({ id: 2, status: "in_progress", runner_name: "lost", job_name: "build" }),
@@ -81,6 +87,10 @@ describe("workers", () => {
     ["Runner needs attention", true, { stuck_runners: [stuck] }],
     ["No worker tag", true, { tagged: false }],
     ["Offline", true, { online: 0 }],
+    ["Away", false, { online: 0, class: "opportunistic", tagged: false }],
+    ["Away with a runner", true, { online: 0, class: "opportunistic", tagged: false, runners: [runner("r")] }],
+    ["Removed from inventory", false, { online: 0, in_inventory: false }],
+    ["Runner needs attention", true, { online: 0, stuck_runners: [stuck] }],
     ["Ready", false, {}],
   ])("%s (needs a look: %s)", (label, look, over) => {
     const m = machine(over);

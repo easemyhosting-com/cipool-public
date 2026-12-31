@@ -17,13 +17,15 @@ export interface Todo {
 /** Workers whose owner may switch them off at any time: being away is not a problem unless they hold a runner. */
 const mayBeAway = (m: Machine) => m.kind === "outbound" || m.class === "opportunistic";
 
+const NO_TAG = "No worker tag";
+
 /** A worker's condition on the Overview. The status, the order, the title sentence and the slots all use this one. */
 export function workerCondition(m: Machine, state: FleetState): Label {
   if (m.stuck_runners.length) return { label: "Runner needs attention", tone: "warn" };
   const status = machineState(m, state, state.placement_enabled);
   if (m.enabled && m.in_inventory && !m.online && mayBeAway(m))
     return m.runners.length ? { label: "Away with a runner", tone: "warn" } : { label: "Away", tone: "neutral" };
-  if (m.enabled && !m.tagged) return { label: "No worker tag", tone: "warn" };
+  if (m.enabled && !m.tagged) return { label: NO_TAG, tone: "warn" };
   return status;
 }
 
@@ -74,6 +76,8 @@ export function todos(state: FleetState): Todo[] {
     list.push({ id: "connect", title: "Connect GitHub", detail: "CIPool then reads hosted minutes and finds your repositories.", age: null, link: { href: "/get-started/", label: "Open Get started" } });
   if (!state.machines.length)
     list.push({ id: "add-worker", title: "Add a worker", detail: "Pool jobs need at least one computer to run on.", age: null, link: { href: "/get-started/", label: "Open worker setup" } });
+  else if (!state.machines.some((m) => m.enabled))
+    list.push({ id: "enable-worker", title: "Enable a worker", detail: "Every worker is disabled, so no pool job can start.", age: null, link: { href: "/workers/", label: "Open workers" } });
   for (const r of state.outbound.requests)
     list.push({ id: `request-${r.id}`, title: `${r.name} asks to connect`, detail: "Approve only if the worker shows the same four words.", age: null, link: { href: "/workers/", label: "Review request" } });
   const hosts = runnerHosts(state.machines);
@@ -89,9 +93,10 @@ export function todos(state: FleetState): Todo[] {
     for (const r of m.stuck_runners)
       if (!alerts.some((a) => a.key === r.name))
         list.push({ id: `stuck-${r.name}`, title: `A runner on ${m.name} is stuck`, detail: `${r.name}: ${r.reason}`, age: null, link });
-    if (m.enabled && !m.tagged)
+    const condition = workerCondition(m, state);
+    if (condition.label === NO_TAG)
       list.push({ id: `tag-${m.name}`, title: `${m.name} is enabled without a worker tag`, detail: "No new runners start on it. Tag it in Tailscale or drain it.", age: null, link });
-    else if (m.enabled && !m.online && (m.runners.length || !mayBeAway(m)) && !alerts.some((a) => a.key === m.name))
+    else if (condition.tone === "warn" && !m.online && !m.stuck_runners.length && !alerts.some((a) => a.key === m.name))
       list.push({
         id: `offline-${m.name}`, title: `${m.name} is offline`,
         detail: m.runners.length ? `It still holds ${plural(m.runners.length, "runner")}, so the outcome is unknown.` : "It takes no jobs until it is back.",
