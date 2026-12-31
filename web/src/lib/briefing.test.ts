@@ -172,6 +172,14 @@ describe("slotCells", () => {
     expect(notes(m, { queue, plan, live: false })[2]).toEqual(["next", "Would start"]);
     expect(slotCells(m, fleet({ machines: [m], queue }))[0]).toMatchObject({ title: "lint", repo: "acme/api" });
   });
+  it("does not plan a job that lost its eligibility after the plan was made", () => {
+    const plan = [{ job_id: 6, action: "spawn", machine: "box", reason: "" }];
+    for (const change of [{ can_prioritize: false }, { is_fork: 1 as const }]) {
+      const over = { queue: [job({ id: 6, ...change })], plan };
+      expect(notes(machine({ slots: 1 }), over)).toEqual([["free", "Free slot"]]);
+      expect(waitingJobs(fleet(over))[0]!.starts).toBe("no");
+    }
+  });
   it("does not claim to know the outcome on an offline worker, or offer its slots", () => {
     expect(notes(machine({ slots: 2, online: 0, runners: [runner("r1")] }))).toEqual([["runner", "Outcome unknown"], ["free", "Unavailable"]]);
   });

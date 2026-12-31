@@ -40,7 +40,7 @@ export default function OverviewPage() {
     <div className={`mx-auto flex w-full min-w-0 flex-col gap-6 px-4 py-6 sm:px-9 sm:py-9 ${layout === "briefing" ? "max-w-[1080px]" : "max-w-[1600px]"}`}>
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0 flex-[1_1_320px]">
-          <h1 className="text-2xl leading-tight font-extrabold tracking-[-0.025em] break-words sm:text-4xl sm:leading-[1.1]">
+          <h1 className="text-2xl leading-tight font-extrabold tracking-[-0.025em] wrap-anywhere sm:text-4xl sm:leading-[1.1]">
             {status ? <><span className="sr-only">Overview: </span>{status.title}</> : "Overview"}
           </h1>
           {status ? <p className="mt-1.5 text-lg text-slate">{status.detail}</p> : null}

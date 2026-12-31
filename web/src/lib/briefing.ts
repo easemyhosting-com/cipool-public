@@ -135,6 +135,8 @@ export interface WaitingJob {
   reason: string;
   /** room: the plan would start it. starting: its runner was started. no: it cannot start yet. */
   starts: "room" | "starting" | "no";
+  /** The worker the plan chose, or "". */
+  machine: string;
 }
 
 /** Queued pool jobs in dispatch order, each with the reason it waits. */
@@ -142,9 +144,9 @@ export function waitingJobs(state: FleetState): WaitingJob[] {
   const plan = freshPlan(state);
   return queuedPoolJobs(state).map((job, i) => {
     const row = plan.find((p) => p.job_id === job.id);
-    const reason = waitReason(job, plan);
-    const starts = !reason.startsWith("Would start") && !reason.startsWith("A runner is starting") ? "no" : row?.launched ? "starting" : "room";
-    return { job, place: i + 1, reason, starts };
+    const eligible = !job.is_fork && job.can_prioritize; // as waitReason says; it can change after the plan was made
+    const starts = !eligible || row?.action !== "spawn" ? "no" : row.launched ? "starting" : "room";
+    return { job, place: i + 1, reason: waitReason(job, plan), starts, machine: row?.machine ?? "" };
   });
 }
 
@@ -182,10 +184,8 @@ export function slotCells(m: Machine, state: FleetState): SlotCell[] {
   let free = Math.max(0, m.slots - m.runners.length);
   const ready = takesJobs(m, state);
   if (ready) {
-    const queue = new Map(queuedPoolJobs(state).map((j) => [j.id, j] as const));
-    for (const row of freshPlan(state)) {
-      const job = row.action === "spawn" && !row.launched && row.machine === m.name ? queue.get(row.job_id) : undefined;
-      if (!job || !free) continue;
+    for (const { job, starts, machine } of waitingJobs(state)) {
+      if (starts !== "room" || machine !== m.name || !free) continue;
       free -= 1;
       cells.push({ kind: "next", key: `next-${job.id}`, title: job.job_name || job.workflow, repo: job.repo, note: state.live ? "Next" : "Would start" });
     }
