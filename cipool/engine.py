@@ -875,8 +875,9 @@ class Engine:
             if alert["key"] not in away:
                 self.db.resolve_alert("worker-offline", alert["key"])
         for name, m in away.items():
+            # A failed probe or a backoff is not time offline: the worker was still connected then.
             since = self.db.one("""SELECT MIN(ts) ts FROM machine_heartbeats WHERE machine=? AND ts > COALESCE(
-                (SELECT MAX(ts) FROM machine_heartbeats WHERE machine=? AND ok=1), 0)""", (name, name))["ts"]
+                (SELECT MAX(ts) FROM machine_heartbeats WHERE machine=? AND detail IS NOT 'offline'), 0)""", (name, name))["ts"]
             settings = health.values(self.cfg, table, health.parse_override(m["health_override"]))
             if since is None or self.now() - since < settings["stale_heartbeat_s"]:
                 continue

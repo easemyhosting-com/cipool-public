@@ -5,7 +5,7 @@ from unittest import mock
 
 from test_cipool import NOW, FakeShell, add_machine, add_repo, make_engine, queue_job
 from test_machines_paths import _end_tracked_client
-from cipool import engine
+from cipool import engine, health
 from cipool.db import DB
 from cipool.engine import Engine, Service, load_config, percentile
 from cipool.github import GHError
@@ -2365,13 +2365,15 @@ class Reconcile(unittest.TestCase):
         self.assertIn("not reachable through Tailscale", sent[0][2])
         self.assertEqual(sh.cmds, [])  # still never probed
 
-    def test_the_offline_time_counts_from_the_last_good_heartbeat(self):
-        db, _, _, after = self.offline_worker()
-        after(0)
-        db.x("INSERT INTO machine_heartbeats(machine,ts,ok,detail) VALUES('m1',?,1,'ok')", (NOW + 200,))
-        self.assertEqual(after(210), [])
-        self.assertEqual(after(299), [])
-        self.assertEqual(after(1), ["m1"])
+    def test_the_offline_time_counts_from_when_the_worker_was_last_connected(self):
+        for ok, detail in ((1, "ok"), (0, "backoff"), (0, health.PROBE_FAILED)):
+            with self.subTest(detail):
+                db, _, _, after = self.offline_worker()
+                after(0)
+                db.x("INSERT INTO machine_heartbeats(machine,ts,ok,detail) VALUES('m1',?,?,?)", (NOW + 200, ok, detail))
+                self.assertEqual(after(210), [])
+                self.assertEqual(after(299), [])
+                self.assertEqual(after(1), ["m1"])
 
     def test_the_offline_alert_closes_when_it_no_longer_applies(self):
         for change in ("UPDATE machines SET online=1", "UPDATE machines SET enabled=0",
