@@ -57,7 +57,10 @@ describe("alerts", () => {
     expect(alertLink(alert("machine-down", "box"), fleet)?.href).toBe("/workers/#worker-box");
     expect(alertLink(alert("machine-down", "gone"), fleet)).toBeNull();
     expect(alertLink(alert("runner-update-waiting", "controller"), fleet)?.href).toBe("/settings/#mode");
-    expect(alertLink(alert("stuck-job", "1"), fleet)).toBeNull();
+    expect(alertLink(alert("worker-silent", "box"), fleet)).toEqual({ href: "/workers/#worker-box", label: "Open box" });
+    expect(alertLink(alert("live-refused", "controller"), fleet)?.href).toBe("/settings/#mode");
+    expect(alertLink(alert("usage-unreadable", "acme"), fleet)?.href).toBe("/accounts/");
+    expect(alertLink(alert("poll-failed", "acme/api"), fleet)).toBeNull();
   });
   it("names every alert the controller raises", () => {
     const dir = resolve(process.cwd(), "../cipool");

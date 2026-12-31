@@ -2383,6 +2383,30 @@ class Reconcile(unittest.TestCase):
                 db.x(change)
                 self.assertEqual(after(15), [])
 
+    def test_an_offline_worker_alerts_when_the_limit_is_longer_than_the_heartbeat_history(self):
+        db, _, _, after = self.offline_worker()
+        db.put("heartbeat_retention_h", "1")
+        db.put("stale_heartbeat_s", "7200")
+        self.assertEqual([after(seconds) for seconds in (0, *[600] * 11)], [[]] * 12)
+        self.assertEqual(after(600), ["m1"])
+
+    def test_a_configured_worker_that_left_the_config_raises_no_offline_alert(self):
+        for kind in ("static-ssh", "kubernetes"):
+            for online in (0, 1):
+                with self.subTest(kind=kind, online=online):
+                    db, _, sent, after = self.offline_worker()
+                    db.x("UPDATE machines SET kind=?, online=?", (kind, online))
+                    self.assertEqual([after(200) for _ in range(5)], [[]] * 5)
+                    self.assertEqual([s for s in sent if s[0] == "worker-offline"], [])
+
+    def test_a_worker_that_returns_during_the_pass_raises_no_offline_alert(self):
+        db, _, sent, after = self.offline_worker()
+        after(0)
+        # The inventory sync runs on another thread: here it lands after the pass has read the workers.
+        with mock.patch("cipool.engine.Engine._heartbeat", lambda *_: db.x("UPDATE machines SET online=1")):
+            self.assertEqual(after(300), [])
+        self.assertEqual(sent, [])
+
     def test_workers_that_may_be_away_raise_no_offline_alert(self):
         for machine in ({"cls": "opportunistic"}, {"enabled": 0}):
             with self.subTest(machine):

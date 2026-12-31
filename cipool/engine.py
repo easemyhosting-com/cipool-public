@@ -843,11 +843,9 @@ class Engine:
             reachable = self._machine_in_inventory(m) if static else m["online"]
             if not reachable or m["backoff_until"] > self.now():
                 self._heartbeat(m["name"], settings, False, "offline" if not reachable else "backoff")
-                if not reachable:
-                    self._alert_offline(m, settings)
                 continue
             due.append((m, settings, static, m["container_runtime"]))
-        self._resolve_offline()
+        self._check_offline(table)
 
         def probe_worker(item):
             started = self.now()
@@ -866,24 +864,24 @@ class Engine:
         self._parallel(probe_worker, due, record)
         return answered
 
-    def _alert_offline(self, m, settings):
-        """Alert once an always-on worker has been out of reach for stale_heartbeat_s. It is not probed meanwhile, so no
-        probe failure reports it. An opportunistic worker may go offline at any time."""
-        if not m["enabled"] or m["class"] != "always_on":
-            return
-        since = self.db.one("""SELECT MIN(ts) ts FROM machine_heartbeats WHERE machine=? AND ts > COALESCE(
-            (SELECT MAX(ts) FROM machine_heartbeats WHERE machine=? AND ok=1), 0)""", (m["name"], m["name"]))["ts"]
-        if since is None or self.now() - since < settings["stale_heartbeat_s"]:
-            return
-        why = "not connected" if m["kind"] == outbound.KIND else "not reachable through Tailscale"
-        self.db.raise_alert("worker-offline", m["name"], f"{m['name']}: {why}. It takes no jobs until it is back.",
-                            self.notify)
+    def _check_offline(self, table):
+        """Keep one worker-offline alert per always-on worker that has been out of reach for stale_heartbeat_s.
 
-    def _resolve_offline(self):
-        """Close the offline alert of a worker that is back, was disabled or removed, or may now go offline."""
-        for alert in self.db.q("""SELECT key FROM alerts WHERE kind='worker-offline' AND resolved_at IS NULL AND key NOT IN (
-                SELECT name FROM machines WHERE enabled=1 AND class='always_on' AND online=0)"""):
-            self.db.resolve_alert("worker-offline", alert["key"])
+        Only for workers whose connection is reported to CIPool (Tailscale peers and outbound ones): while they are away
+        no probe runs, so none can fail and raise machine-down. An opportunistic worker may go away at any time."""
+        away = {m["name"]: m for m in self.db.q("""SELECT * FROM machines WHERE enabled=1 AND class='always_on' AND online=0
+                                                   AND kind NOT IN ('static-ssh','manual',?)""", (kubernetes.KIND,))}
+        for alert in self.db.q("SELECT key FROM alerts WHERE kind='worker-offline' AND resolved_at IS NULL"):
+            if alert["key"] not in away:
+                self.db.resolve_alert("worker-offline", alert["key"])
+        for name, m in away.items():
+            since = self.db.one("""SELECT MIN(ts) ts FROM machine_heartbeats WHERE machine=? AND ts > COALESCE(
+                (SELECT MAX(ts) FROM machine_heartbeats WHERE machine=? AND ok=1), 0)""", (name, name))["ts"]
+            settings = health.values(self.cfg, table, health.parse_override(m["health_override"]))
+            if since is None or self.now() - since < settings["stale_heartbeat_s"]:
+                continue
+            why = "not connected" if m["kind"] == outbound.KIND else "not reachable through Tailscale"
+            self.db.raise_alert("worker-offline", name, f"{name}: {why}. It takes no jobs until it is back.", self.notify)
 
     def _probe_worker(self, m):
         """Read one worker's runtime, runners and capacity. Returns the readings, or {"failure": reason}."""
@@ -1089,8 +1087,9 @@ class Engine:
         load, ram = (sample[1], sample[3]) if sample else (None, None)
         self.db.x("""INSERT INTO machine_heartbeats(machine,ts,ok,load1,ram_available_mib,detail)
                      VALUES(?,?,?,?,?,?)""", (machine, self.now(), int(ok), load, ram, detail))
-        self.db.x("DELETE FROM machine_heartbeats WHERE machine=? AND ts<?",
-                  (machine, self.now() - settings["heartbeat_retention_h"] * 3600))
+        # Kept past the stale limit too, or a longer limit than the retention could never be reached.
+        keep_s = max(settings["heartbeat_retention_h"] * 3600, settings["stale_heartbeat_s"] + 3600)
+        self.db.x("DELETE FROM machine_heartbeats WHERE machine=? AND ts<?", (machine, self.now() - keep_s))
 
     # --- dispatcher ---------------------------------------------------------
     def _free_machines(self):
