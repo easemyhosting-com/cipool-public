@@ -20,6 +20,7 @@ const NO_TAG = "No worker tag";
 export function workerCondition(m: Machine, state: FleetState): Label {
   if (m.stuck_runners.length) return { label: "Runner needs attention", tone: "warn" };
   const status = machineState(m, state, state.placement_enabled);
+  if (!m.enabled && m.runners.length && m.online) return { label: status.label, tone: "neutral" }; // draining as asked
   if (m.enabled && m.in_inventory && !m.online) {
     // An opportunistic worker may go away at any time: not a problem unless it holds a runner.
     if (m.class === "opportunistic") return m.runners.length ? { label: "Away with a runner", tone: "warn" } : { label: "Away", tone: "neutral" };
@@ -133,8 +134,8 @@ export interface WaitingJob {
   /** Place in the dispatch order, from 1. */
   place: number;
   reason: string;
-  /** room: the plan would start it. starting: its runner was started. no: it cannot start yet. */
-  starts: "room" | "starting" | "no";
+  /** room: the plan would start it. covered: a runner that can take it was started or is idle. no: it cannot start yet. */
+  starts: "room" | "covered" | "no";
   /** The worker the plan chose, or "". */
   machine: string;
 }
@@ -145,16 +146,20 @@ export function waitingJobs(state: FleetState): WaitingJob[] {
   return queuedPoolJobs(state).map((job, i) => {
     const row = plan.find((p) => p.job_id === job.id);
     const eligible = !job.is_fork && job.can_prioritize; // as waitReason says; it can change after the plan was made
-    const starts = !eligible || row?.action !== "spawn" ? "no" : row.launched ? "starting" : "room";
+    // The controller says "launched" in the cycle that started the runner and "covered" in every later one.
+    const covered = row?.launched || row?.action === "covered";
+    const starts = !eligible ? "no" : covered ? "covered" : row?.action === "spawn" ? "room" : "no";
     return { job, place: i + 1, reason: waitReason(job, plan), starts, machine: row?.machine ?? "" };
   });
 }
+
+export const COVERED = "Runner assigned or starting";
 
 /** Waiting jobs grouped by reason, in the order the reasons first appear. */
 export function byReason(jobs: WaitingJob[]): { reason: string; jobs: WaitingJob[] }[] {
   const groups = new Map<string, WaitingJob[]>();
   for (const waiting of jobs) {
-    const reason = { room: "Would start a runner", starting: "A runner is starting", no: waiting.reason }[waiting.starts];
+    const reason = { room: "Would start a runner", covered: COVERED, no: waiting.reason }[waiting.starts];
     groups.set(reason, [...(groups.get(reason) ?? []), waiting]);
   }
   return [...groups].map(([reason, grouped]) => ({ reason, jobs: grouped }));

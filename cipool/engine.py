@@ -250,6 +250,7 @@ class Engine:
         self.now = now or time.time
         self.router = Router(db, self.gh, self.cfg, self.notify, self.now, in_inventory=self.machine_admissible)
         self.last_plan = []
+        self.last_plan_live = False  # whether that plan was carried out or only computed
         self.plan_checked_at = None
         self.placement_budget = capacity.limits(self.cfg.get("placement", {}))
         self.last_live_readiness = None
@@ -262,7 +263,7 @@ class Engine:
         except ValueError as error:
             self.live_blocker = str(error)
         self.connection_checks = {}
-        self.away_since = {}  # always-on workers out of reach: when this process first saw each one away
+        self.away_since = {}  # always-on workers out of reach: (last enable or class change, when first seen away)
         self.pod_waits = {}  # Kubernetes worker -> {pod name: why it is not running}, from its last good probe
         self.errors = {}
         self.loop_health = {}
@@ -870,17 +871,22 @@ class Engine:
 
         Only for workers whose connection is reported to CIPool (Tailscale peers and outbound ones): while they are away
         no probe runs, so none can fail and raise machine-down. An opportunistic worker may go away at any time. The time
-        counts from when this process first saw the worker away, so a restart or a pause starts it again."""
+        counts from when this process first saw the worker away, so a restart or a pause starts it again, also a pause
+        that began and ended between two passes."""
         away = {m["name"]: m for m in self.db.q("""SELECT * FROM machines WHERE enabled=1 AND class='always_on' AND online=0
                                                    AND kind NOT IN ('static-ssh','manual',?)""", (kubernetes.KIND,))
                 if worker_tagged(m, self.worker_tags)}
-        self.away_since = {name: self.away_since.get(name, self.now()) for name in away}
+        changed = {name: self.db.one("""SELECT MAX(id) id FROM machine_changes WHERE machine=?
+            AND (changes LIKE '%"enabled"%' OR changes LIKE '%"class"%')""", (name,))["id"] for name in away}
+        paused = {name for name, (change, _) in self.away_since.items() if name in away and change != changed[name]}
+        self.away_since = {name: (changed[name], self.now()) if name in paused
+                           else self.away_since.get(name, (changed[name], self.now())) for name in away}
         for alert in self.db.q("SELECT key FROM alerts WHERE kind='worker-offline' AND resolved_at IS NULL"):
-            if alert["key"] not in away:
+            if alert["key"] not in away or alert["key"] in paused:
                 self.db.resolve_alert("worker-offline", alert["key"])
         for name, m in away.items():
             settings = health.values(self.cfg, table, health.parse_override(m["health_override"]))
-            if self.now() - self.away_since[name] >= settings["stale_heartbeat_s"]:
+            if self.now() - self.away_since[name][1] >= settings["stale_heartbeat_s"]:
                 why = "not connected" if m["kind"] == outbound.KIND else "not reachable through Tailscale"
                 self.db.raise_alert("worker-offline", name, f"{name}: {why}. It takes no jobs until it is back.", self.notify)
 
@@ -1480,6 +1486,7 @@ class Engine:
                             self._penalize(m["name"], isinstance(e, LaunchRefused))
             plan.append(item)
         self.last_plan = plan
+        self.last_plan_live = apply
         self.plan_checked_at = self.now()
         return plan
 
@@ -2904,7 +2911,9 @@ class Engine:
             "machines": machines, "queue": queue, "unmonitored_queue": unmonitored,
             "queue_rules": sorted((r for r in rules.values() if r["scope"] != "job"),
                                   key=lambda r: (r["target"], r["branch"])),
-            "recent": done, "plan": self.last_plan,
+            "recent": done,
+            # A plan made before a mode change says nothing about what happens now.
+            "plan": self.last_plan if self.last_plan_live == self.db.is_live() else [],
             "plan_checked_at": self.plan_checked_at,
             "freshness_s": max(30, self.cfg["loop_interval_s"] * 3),
             "placement_enabled": self.placement_budget is not None,

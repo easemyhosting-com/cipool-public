@@ -130,6 +130,14 @@ describe.each<[OverviewLayout, string]>([["board", "Next in queue"], ["briefing"
 });
 
 describe("Slot board", () => {
+  it("lists a job whose runner is on its way under its own heading", async () => {
+    body = { ...emptyFleet, live: true, machines: [box({ slots: 1, runners: [{ name: "r1", repo: "acme/api", state: "starting" }] })], queue: [job()],
+      plan: [{ job_id: 1, action: "covered", machine: "", reason: "a runner for this repo is already starting, stopping, or idle" }] };
+    render(<OverviewPage />);
+    expect(within(await screen.findByRole("list", { name: "Runner assigned or starting" })).getAllByRole("listitem")).toHaveLength(1);
+    expect(screen.queryByRole("list", { name: "Cannot start yet" })).not.toBeInTheDocument();
+  });
+
   it("folds a long to-do list but keeps every item with its own link", async () => {
     body = { ...emptyFleet, machines: [box()], owners: [owner({ login: "carol", used: null })],
       alerts: Array.from({ length: 5 }, (_, i) => ({ id: i, ts: T0, kind: "poll-failed", key: `acme/r${i}`, detail: "", resolved_at: null })) };

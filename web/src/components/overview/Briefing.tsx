@@ -75,7 +75,10 @@ export function Briefing({ state }: { state: FleetState }) {
           <ul aria-label="Enabled and draining workers" className="divide-y divide-line">
             {workers.map((m) => (
               <li key={m.name} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 py-2.5 md:grid-cols-[minmax(0,1.1fr)_170px_minmax(0,1fr)_minmax(0,1.5fr)]">
-                <h3 className="text-[15px]"><WorkerLink worker={m} /></h3>
+                <div className="min-w-0">
+                  <h3 className="text-[15px]"><WorkerLink worker={m} /></h3>
+                  {m.class === "opportunistic" ? <p className="text-[13px] text-slate">Opportunistic · used last</p> : null}
+                </div>
                 <span><WorkerStatus worker={m} state={state} /></span>
                 <Slots worker={m} />
                 <span className="text-right text-[13px] text-slate md:text-left">{reading(m, state)}</span>

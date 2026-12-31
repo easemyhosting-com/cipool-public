@@ -5,7 +5,7 @@ from unittest import mock
 
 from test_cipool import NOW, FakeShell, add_machine, add_repo, make_engine, queue_job
 from test_machines_paths import _end_tracked_client
-from cipool import engine
+from cipool import engine, machine_history
 from cipool.db import DB
 from cipool.engine import Engine, Service, load_config, percentile
 from cipool.github import GHError
@@ -2410,6 +2410,19 @@ class Reconcile(unittest.TestCase):
             e.now = lambda at=at: at
             e.reconcile_machines()
         self.assertIsNone(db.one("SELECT 1 FROM alerts"))
+
+    def test_a_pause_between_two_passes_starts_the_offline_time_again(self):
+        def pause(db):
+            for enabled in (0, 1):
+                machine_history.mutate(db, "m1", "test", lambda c, on=enabled: c.execute(
+                    "UPDATE machines SET enabled=? WHERE name='m1'", (on,)).rowcount)
+        db, _, sent, after = self.offline_worker()
+        self.assertEqual([after(0), after(299)], [[], []])
+        pause(db)
+        self.assertEqual([after(15), after(299), after(1)], [[], [], ["m1"]])
+        pause(db)  # an open alert closes, and opens again only after the full time
+        self.assertEqual([after(15), after(299), after(1)], [[], [], ["m1"]])
+        self.assertEqual(len(sent), 2)
 
     def test_the_offline_alert_closes_when_it_no_longer_applies(self):
         for change in ("UPDATE machines SET online=1", "UPDATE machines SET enabled=0",
