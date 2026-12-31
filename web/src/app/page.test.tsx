@@ -213,7 +213,11 @@ describe("Refresh inventory", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Could not refresh, showing the last state");
     expect(screen.queryByRole("list", { name: "Would start now" })).not.toBeInTheDocument();
     expect(screen.getAllByText("Waiting for a fresh dispatch plan")).toHaveLength(2);
-    expect(screen.getByText(/CIPool starts no runners and writes no GitHub/)).toBeInTheDocument();
+    // Nothing that can have changed since is stated as current, the mode included.
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("The controller did not answer.");
+    expect(screen.getByText(/^When last read: CIPool is planning only\./)).toBeInTheDocument();
+    expect(screen.getByText("Dry run when last read.")).toBeInTheDocument();
+    expect(screen.queryByText(/CIPool starts no runners/)).not.toBeInTheDocument();
   });
 
   it("shows progress and accepts a discovery that is already running", async () => {

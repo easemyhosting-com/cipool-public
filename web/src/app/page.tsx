@@ -35,7 +35,8 @@ export default function OverviewPage() {
     }
   }
 
-  const status = data ? verdict(data) : null;
+  const known = data ? verdict(data) : null;
+  const status = known && error ? { title: "The controller did not answer.", detail: `When last read: ${known.title} ${known.detail}` } : known;
   return (
     <div className={`mx-auto flex w-full min-w-0 flex-col gap-6 px-4 py-6 sm:px-9 sm:py-9 ${layout === "briefing" ? "max-w-[1080px]" : "max-w-[1600px]"}`}>
       <header className="flex flex-wrap items-start justify-between gap-4">
@@ -57,7 +58,8 @@ export default function OverviewPage() {
           {!data.live ? (
             <p className="flex items-start gap-2.5 rounded-[10px] border border-dry-line bg-dry-wash px-4 py-3 text-[15px]">
               <Diamond className="mt-1 size-4 shrink-0 text-dry" aria-hidden="true" />
-              <span><strong className="text-dry">Dry run.</strong> CIPool starts no runners and writes no GitHub routing variables. Local settings are saved.</span>
+              {error ? <span><strong className="text-dry">Dry run when last read.</strong> The mode may have changed since.</span>
+                : <span><strong className="text-dry">Dry run.</strong> CIPool starts no runners and writes no GitHub routing variables. Local settings are saved.</span>}
             </p>
           ) : null}
           {layout === "briefing" ? <Briefing state={data} /> : <SlotBoard state={data} />}

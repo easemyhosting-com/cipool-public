@@ -39,6 +39,21 @@ describe("usePoll", () => {
     expect(result.current.data).toBe(2);
   });
 
+  it("asks at once when a hidden tab is shown again, and not when it is hidden", async () => {
+    vi.useFakeTimers();
+    const load = vi.fn(async () => 1);
+    const { unmount } = renderHook(() => usePoll(load, 60000));
+    await act(async () => {});
+    for (const [state, calls] of [["hidden", 1], ["visible", 2]] as const) {
+      setVisibility(state);
+      await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+      expect(load).toHaveBeenCalledTimes(calls);
+    }
+    unmount();
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps the last good data when a later load fails, then clears the error on recovery", async () => {
     let fail: unknown = null;
     const load = vi.fn(async () => {
