@@ -23,12 +23,6 @@ export function workerStatus(m: Machine, now: number): WorkerStatus {
   return m.online ? "online" : "offline";
 }
 
-/** Workers that need a look first, so a shortened list never hides one. */
-export function problemsFirst(machines: Machine[], now: number): Machine[] {
-  const healthy = (m: Machine) => Number(workerStatus(m, now) === "online");
-  return [...machines].sort((a, b) => healthy(a) - healthy(b));
-}
-
 const ALERT_PAGES: Record<string, { href: string; label: string }> = {
   "runner-update-waiting": { href: "/settings/#mode", label: "Review the new runner settings" },
   "live-refused": { href: "/settings/#mode", label: "Open controller mode" },
@@ -85,14 +79,6 @@ export function age(seconds: number): string {
   if (s < 3600) return `${Math.floor(s / 60)}m`;
   if (s < 86400) return `${Math.floor(s / 3600)}h`;
   return `${Math.floor(s / 86400)}d`;
-}
-
-export function summary(state: FleetState): string {
-  const enabled = state.machines.filter((m) => m.enabled);
-  const slots = enabled.reduce((n, m) => n + m.slots, 0);
-  const busy = enabled.reduce((n, m) => n + m.busy, 0);
-  const queued = queuedPoolJobs(state).length;
-  return `${queued} ${queued === 1 ? "job" : "jobs"} queued · ${busy} of ${slots} slots busy · ${state.live ? "live" : "routing in dry run"}`;
 }
 
 export const ALERT_TITLES: Record<string, string> = {

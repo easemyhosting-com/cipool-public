@@ -9,7 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Fixed
 
 - An always-on worker that goes offline in Tailscale now raises a `worker-offline` alert after `stale_heartbeat_s` (5 minutes by default). Before, an idle one could stay offline without any alert. Set the `opportunistic` class on a computer that may sleep or leave ([worker health](docs/REFERENCE.md#worker-health)).
-- Overview lists workers that need a look first and says when it does not show them all. Every alert now has a plain title, and alerts link to the page where you act on them. Settings no longer shows dry run in the warning color, and its command example can be scrolled with the keyboard.
+- Overview lists workers that need a look first. Every alert now has a plain title, and alerts link to the page where you act on them. Settings no longer shows dry run in the warning color, and its command example can be scrolled with the keyboard.
 - Outbound workers (off by default): messages from unknown senders are answered from memory instead of the database, and the nginx example counts an IPv6 /64 as one client. If you use that example, copy the new version.
 - Placement no longer starts a runner that would fit only while the running jobs stay small. It now sets every active runner's full memory limit aside next to what the host's other services use, and the Workers page says how much that is. A Docker worker with two or more slots may take fewer jobs at once ([sizing](docs/DOCKER.md#size-a-docker-worker-for-placement)).
 - A controller that is restarted again while its startup checks run no longer forgets that it was live. Before, the second start came up in dry run without an alert and needed the approval phrase again.
@@ -38,6 +38,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 
+- Overview has two new layouts, chosen in Settings and saved in the browser. **Slot board** (default) shows the queue beside the workers, with one box per slot. **Briefing** answers four questions: what to do, what is waiting and why, who is working, and what you save. Both start with one status sentence and a list of what needs you.
 - Each runner also reports how long its job waited for memory, how often it hit its memory limit and its peak swap use. `cipool sizing` and Recommendations → Measured use show them. This needs a runner image built from this version; older images keep working and the figures read "not measured".
 - `cipool history` shows who changed a worker, when and which fields changed. The controller stores worker changes and their source in SQLite alongside the update.
 

@@ -69,3 +69,21 @@ test("Overview follows system appearance and keeps its measures in view", async 
   await page.emulateMedia({ colorScheme: "light" });
   await expect(page.locator("html")).toHaveCSS("background-color", "rgb(241, 244, 248)");
 });
+
+test("each Overview layout is chosen in Settings, kept after a reload and fits every width", async ({ page }) => {
+  for (const [name, own] of [["Briefing", "Who is working?"], ["Slot board", "Slots"]] as const) {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto("/");
+    await page.getByRole("link", { name: "Change the layout" }).click();
+    await expect(page).toHaveURL(/\/settings\/#layout$/);
+    await page.getByRole("radio", { name }).check();
+    await page.goto("/");
+    await page.reload();
+    await expect(page.getByRole("heading", { level: 2, name: own, exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 2, name: /^What must I do\?/ })).toBeVisible();
+    for (const width of [320, 390, 760, 1024, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      await test.step(`${name} fits ${width} px`, () => noHorizontalScroll(page));
+    }
+  }
+});

@@ -2,6 +2,7 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/Button";
+import { LayoutControl } from "@/components/LayoutControl";
 import { Fact, FeedbackLine, INPUT, PAGE, useAction } from "@/components/Operations";
 import { Banner, PageHeader } from "@/components/PageHeader";
 import { StatusPill } from "@/components/StatusPill";
@@ -304,6 +305,8 @@ export default function SettingsPage() {
       {loading && !data ? <p className="text-sm text-slate">Loading settings…</p> : null}
       <FeedbackLine feedback={action.feedback} />
       <FeedbackLine feedback={approval.feedback} />
+      <Section id="layout" title="Overview layout"><LayoutControl /></Section>
+
       <Section id="workstation" title="Workstation connection">
         <p className="text-[13px] leading-5">
           In a CIPool checkout on your workstation, run <code className="font-mono">python -m pip install .</code>.

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import state from "@/test/fixtures/state.json";
 import { job, machine, owner } from "@/test/factories";
 import { FleetStateSchema } from "./types";
-import { age, alertLink, ALERT_TITLES, headroom, minutesRow, openAlerts, poolTotals, problemsFirst, queuedPoolJobs, summary, waitReason, workerStatus } from "./overview";
+import { age, alertLink, ALERT_TITLES, headroom, minutesRow, openAlerts, poolTotals, queuedPoolJobs, waitReason, workerStatus } from "./overview";
 
 describe("minutesRow", () => {
   it("maps routing targets", () => {
@@ -38,14 +38,6 @@ describe("workerStatus", () => {
     expect(workerStatus(machine({ backoff_until: 20 }), 10)).toBe("backoff");
     expect(workerStatus(machine({ backoff_until: 5 }), 10)).toBe("online");
     expect(workerStatus(machine({ online: 0 }), 10)).toBe("offline");
-  });
-});
-
-describe("problemsFirst", () => {
-  it("puts offline and backing-off workers first and keeps the order otherwise", () => {
-    const fleet = [machine({ name: "a" }), machine({ name: "b", online: 0 }), machine({ name: "c" }), machine({ name: "d", backoff_until: 20 })];
-    expect(problemsFirst(fleet, 10).map((m) => m.name)).toEqual(["b", "d", "a", "c"]);
-    expect(fleet.map((m) => m.name)).toEqual(["a", "b", "c", "d"]);
   });
 });
 
@@ -115,9 +107,6 @@ describe("fleet summaries from a real snapshot", () => {
   it("counts only queued pool jobs", () => {
     expect(queuedPoolJobs(fleet).every((j) => j.status === "queued" && j.pool)).toBe(true);
   });
-  it("summarizes queue, slots and mode", () => {
-    expect(summary(fleet)).toMatch(/^\d+ jobs? queued · \d+ of \d+ slots busy · routing in dry run$/);
-  });
   it("lists only unresolved alerts", () => {
     expect(openAlerts(fleet).every((a) => a.resolved_at === null)).toBe(true);
   });
@@ -126,13 +115,6 @@ describe("fleet summaries from a real snapshot", () => {
 describe("edge wording", () => {
   it("drops the machine suffix when a spawn row has no machine", () => {
     expect(waitReason(job(), [{ job_id: 1, action: "spawn", reason: "" }])).toBe("Would start a runner");
-  });
-  it("uses the singular for one job and names live routing", () => {
-    const fleet = FleetStateSchema.parse(state);
-    fleet.live = true;
-    fleet.queue = [job()];
-    fleet.machines = [machine({ slots: 4, busy: 2 }), machine({ name: "off", enabled: 0, slots: 8, busy: 3 })];
-    expect(summary(fleet)).toBe("1 job queued · 2 of 4 slots busy · live");
   });
   it("uses the fleet estimate before account rounding, including zero", () => {
     const fleet = FleetStateSchema.parse({ ...state, pool_saved_usd: 0.01 });

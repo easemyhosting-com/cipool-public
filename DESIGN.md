@@ -48,13 +48,20 @@ Use **Would switch to pool** for a routing preview and **Switched to pool** afte
 - Borders over shadows. Cards are surface plus a 1px line. No shadows.
 
 ## Overview layout
-1. Persistent dry-run banner (dry-run color), only in Dry run mode.
-2. Status sentence, one line.
-3. Quota gauges, one per GitHub account. Mark the effective reserve for each account. Show the routing decision separately from gauge severity.
-4. Needs attention strip, full width, only when non-empty. Includes the fix as a button.
-5. Workers as cards: slot indicators, CPU headroom bar, available memory in GiB, and a status label. A memory percentage needs a total-memory reading.
-6. Disabled workers in one collapsed row ("4 disabled workers").
-7. Queue: priority first, then oldest.
+Both layouts start with:
+1. Status sentence as the page title, with slots in use and jobs waiting below it.
+2. Persistent dry-run banner (dry-run color), only in Dry run mode.
+3. "What must I do?": every item has a link to where it is done. It stays visible when there is nothing to do.
+
+**Slot board** (default):
+
+4. Quota gauges, one per GitHub account, with the effective reserve marked. Show the routing decision separately from gauge severity.
+5. Queue in dispatch order, split into jobs that can start and jobs that cannot, each with its reason.
+6. One lane per worker and one box per slot: brand border and tint for a runner, dashed dry-run color for a planned job, dashed gray for free. Workers that need a look come first, with a warn border.
+
+**Briefing**: "What is waiting, and why?", "Who is working?" and "What am I saving?", as plain rows without cards.
+
+Disabled workers fold into one row in both.
 
 Sidebar 232px on desktop. Below 760px, the sidebar collapses to a top bar and cards stack to one column.
 
