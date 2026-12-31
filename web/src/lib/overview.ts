@@ -29,12 +29,24 @@ export function problemsFirst(machines: Machine[], now: number): Machine[] {
   return [...machines].sort((a, b) => healthy(a) - healthy(b));
 }
 
-/** Where an alert is acted on, when a page other than Activity has the control. */
+const ALERT_PAGES: Record<string, { href: string; label: string }> = {
+  "runner-update-waiting": { href: "/settings/#mode", label: "Review the new runner settings" },
+  "live-refused": { href: "/settings/#mode", label: "Open controller mode" },
+  "live-deferred-workers": { href: "/workers/", label: "Open workers" },
+  "live-parked-runners": { href: "/workers/", label: "Open workers" },
+  "all-machines-down": { href: "/workers/", label: "Open workers" },
+  "outbound-second-start": { href: "/workers/", label: "Review connection requests" },
+  "usage-unreadable": { href: "/accounts/", label: "Open accounts" },
+  "stuck-job": { href: "/queue/", label: "Open queue" },
+};
+
+/** Where an alert is acted on, when a page other than Activity has the control: by kind, or the worker it names. */
 export function alertLink(alert: Alert, machines: Machine[]): { href: string; label: string } | null {
-  if (alert.kind === "runner-update-waiting") return { href: "/settings/#mode", label: "Review the new runner settings" };
-  const worker = alert.kind === "machine-down" || alert.kind === "worker-offline";
-  if (!worker || !machines.some((m) => m.name === alert.key && m.in_inventory)) return null;
-  return { href: `/workers/#worker-${encodeURIComponent(alert.key ?? "")}`, label: "Open worker connection check" };
+  const page = ALERT_PAGES[alert.kind];
+  if (page) return page;
+  if (!alert.key || !machines.some((m) => m.name === alert.key && m.in_inventory)) return null;
+  const check = alert.kind === "machine-down" || alert.kind === "worker-offline";
+  return { href: `/workers/#worker-${encodeURIComponent(alert.key)}`, label: check ? "Open worker connection check" : `Open ${alert.key}` };
 }
 
 /** Kubernetes workers report no CPU or memory headroom: the cluster scheduler places pods. */
