@@ -156,6 +156,11 @@ describe("after a live launch", () => {
   it("shows the job once, in the slot of its starting runner", () => {
     expect(slotCells(s.machines[0]!, s).map((c) => [c.kind, c.note])).toEqual([["runner", "Starting"], ["next", "Next"]]);
   });
+  it("keeps the started job while its worker drains, but plans nothing more there", () => {
+    const draining = { ...s, machines: s.machines.map((m) => ({ ...m, enabled: 0 as const })) };
+    expect(waitingJobs(draining).map((w) => w.starts)).toEqual(["covered", "no"]);
+    expect(waitingJobs({ ...draining, machines: draining.machines.map((m) => ({ ...m, online: 0 as const })) })[0]!.starts).toBe("no");
+  });
   it("does not say there is room for it", () => {
     expect(waitingJobs(s).map((w) => [w.reason, w.starts])).toEqual([["A runner is starting on box", "covered"], ["Would start a runner on box", "room"]]);
     expect(byReason(waitingJobs(s)).map((g) => g.reason)).toEqual(["Runner assigned or starting", "Would start a runner"]);
