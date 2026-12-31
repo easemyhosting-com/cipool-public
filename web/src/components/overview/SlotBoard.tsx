@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { TriangleAlert } from "lucide-react";
-import { needsLook, shownWorkers, slotCells, todos, waitingJobs, type SlotCell, type WaitingJob } from "@/lib/briefing";
+import { freshPlan, needsLook, shownWorkers, slotCells, todos, waitingJobs, type SlotCell, type WaitingJob } from "@/lib/briefing";
 import { age, type FleetState, type Machine } from "@/lib/overview";
 import { DisabledWorkers, Disclosure, LINK, Meter, NoAccounts, NoWorkers, reading, Savings, TodoRow, WorkerLink, WorkerStatus } from "./shared";
 
@@ -102,7 +102,7 @@ export function SlotBoard({ state }: { state: FleetState }) {
       <section aria-labelledby="minutes" className="flex flex-col gap-3">
         <h2 id="minutes" className="text-lg font-semibold tracking-[-0.015em]">Hosted minutes</h2>
         {state.owners.length ? (
-          <ul className="grid gap-x-8 gap-y-4 sm:grid-cols-[repeat(auto-fit,minmax(260px,1fr))]">{state.owners.map((o) => <Meter key={o.login} owner={o} />)}</ul>
+          <ul aria-label="Hosted minutes" className="grid gap-x-8 gap-y-4 sm:grid-cols-[repeat(auto-fit,minmax(260px,1fr))]">{state.owners.map((o) => <Meter key={o.login} owner={o} />)}</ul>
         ) : <NoAccounts />}
         <Savings state={state} />
       </section>
@@ -116,7 +116,7 @@ export function SlotBoard({ state }: { state: FleetState }) {
           {jobs.length ? (
             <>
               <Tickets title={state.live ? "Room for these now" : "Would start now"} jobs={jobs.filter((w) => w.starts)} now={state.now} />
-              <Tickets title="Cannot start yet" jobs={jobs.filter((w) => !w.starts)} now={state.now} />
+              <Tickets title={freshPlan(state).length ? "Cannot start yet" : "Waiting for the next plan"} jobs={jobs.filter((w) => !w.starts)} now={state.now} />
             </>
           ) : <p className="text-[15px]">No jobs waiting for the pool. Jobs that request pool runners appear here.</p>}
         </section>

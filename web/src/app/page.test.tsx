@@ -98,7 +98,8 @@ describe.each<[OverviewLayout, string]>([["board", "Next in queue"], ["briefing"
   it("shows each account's minutes, reserve and route, and the savings", async () => {
     body = busyFleet();
     render(<OverviewPage />);
-    const low = (await screen.findByRole("heading", { level: 3, name: "low" })).closest("li")!;
+    const minutes = within(await screen.findByRole("list", { name: "Hosted minutes" }));
+    const low = minutes.getByRole("heading", { level: 3, name: "low" }).closest("li")!;
     expect(low).toHaveTextContent(/100 min left.*At or below reserve.*1,900 of 2,000 min used, 350 min reserved.*Last checked route: Pool.*1,200 min on the pool/);
     expect(low.querySelector(".h-full.bg-orange")).toHaveStyle({ width: "95%" });
     const unread = screen.getByRole("heading", { level: 3, name: "unread" }).closest("li")!;
@@ -149,7 +150,7 @@ describe("Slot board", () => {
   it("shows five waiting jobs and links to the rest", async () => {
     body = { ...emptyFleet, machines: [box()], queue: Array.from({ length: 7 }, (_, i) => job({ id: i + 1 })) };
     render(<OverviewPage />);
-    expect(within(await screen.findByRole("list", { name: "Cannot start yet" })).getAllByRole("listitem")).toHaveLength(5);
+    expect(within(await screen.findByRole("list", { name: "Waiting for the next plan" })).getAllByRole("listitem")).toHaveLength(5);
     expect(screen.getByRole("link", { name: "2 more in the queue" })).toHaveAttribute("href", "/queue/");
   });
 });
