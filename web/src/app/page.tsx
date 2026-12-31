@@ -13,7 +13,9 @@ import { useOverviewLayout } from "@/lib/layout";
 import { usePoll } from "@/lib/usePoll";
 
 export default function OverviewPage() {
-  const { data, error, loading, refresh } = usePoll(api.state);
+  const { data: latest, error, loading, refresh } = usePoll(api.state);
+  // After a failed refresh the last state stays on screen, but its plan no longer says what happens next.
+  const data = latest && error ? { ...latest, plan: [] } : latest;
   const layout = useOverviewLayout();
   const [busy, setBusy] = useState(false);
   const [refreshError, setRefreshError] = useState<string | null>(null);
@@ -52,7 +54,7 @@ export default function OverviewPage() {
       {loading && !data ? <p className="text-sm text-slate">Loading the overview…</p> : null}
       {data ? (
         <>
-          {!data.live && !error ? (
+          {!data.live ? (
             <p className="flex items-start gap-2.5 rounded-[10px] border border-dry-line bg-dry-wash px-4 py-3 text-[15px]">
               <Diamond className="mt-1 size-4 shrink-0 text-dry" aria-hidden="true" />
               <span><strong className="text-dry">Dry run.</strong> CIPool starts no runners and writes no GitHub routing variables. Local settings are saved.</span>

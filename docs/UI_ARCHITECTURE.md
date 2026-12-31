@@ -81,7 +81,8 @@ The dashboard uses Harbor Navy in light and dark, following the system appearanc
 
 Overview has two layouts, chosen in **Settings → Overview layout** and saved in the browser like the theme. Both open with
 one status sentence and **What must I do?**: open alerts, then conditions that raise none, such as unknown usage. **Slot
-board** (default) shows hosted minutes, then the queue in dispatch order beside the workers, with one box per slot.
+board** (default) shows hosted minutes, then the queue in dispatch order beside the workers, with one box per slot;
+more than four free slots share a box.
 **Briefing** groups waiting jobs by reason, then lists workers and savings. `web/src/lib/briefing.ts` derives the content
 for both, so they cannot disagree; the layouts only arrange it. Changes are made on the linked pages, which are the same
 in both. Workers that need a look come first. Disabled workers collapse under a count. Draining workers stay visible while

@@ -2738,6 +2738,7 @@ class Engine:
             machine_history.record(c, name, "remove-worker", before, None, actor=actor, source=source, ts=self.now())
         self.connection_checks.pop(name, None)
         self.pod_waits.pop(name, None)
+        self.away_since.pop(name, None)
         return tailnet_peer(machine)
 
     def worker_bootstrap(self, system, source=None):
