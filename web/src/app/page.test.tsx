@@ -120,6 +120,17 @@ describe.each<[OverviewLayout, string]>([["board", "Next in queue"], ["briefing"
     expect(screen.getByText(/CIPool starts no runners and writes no GitHub routing variables/)).toBeInTheDocument();
   });
 
+  it("asks to check the controller instead of saying nothing is needed after a failed refresh", async () => {
+    body = { ...emptyFleet, owners: [owner()], machines: [box()] };
+    render(<OverviewPage />);
+    expect(within(await region("What must I do?")).getByText(/^Nothing\./)).toBeInTheDocument();
+    discover = async () => { status = 500; body = { error: "controller stopped" }; return new Response("{}", { status: 409 }); };
+    await userEvent.click(screen.getByRole("button", { name: "Refresh inventory" }));
+    const todo = within(await region("What must I do?"));
+    expect(await todo.findByRole("link", { name: "Open Settings" })).toHaveAttribute("href", "/settings/#workstation");
+    expect(todo.queryByText(/^Nothing\./)).not.toBeInTheDocument();
+  });
+
   it("explains a failed load", async () => {
     status = 500;
     body = { error: "database is locked" };
@@ -214,7 +225,7 @@ describe("Refresh inventory", () => {
     expect(screen.queryByRole("list", { name: "Would start now" })).not.toBeInTheDocument();
     expect(screen.getAllByText("Waiting for a fresh dispatch plan")).toHaveLength(2);
     // Nothing that can have changed since is stated as current, the mode included.
-    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("The controller did not answer.");
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("The current state is unknown.");
     expect(screen.getByText(/^When last read: CIPool is planning only\./)).toBeInTheDocument();
     expect(screen.getByText("Dry run when last read.")).toBeInTheDocument();
     expect(screen.queryByText(/CIPool starts no runners/)).not.toBeInTheDocument();

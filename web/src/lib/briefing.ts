@@ -81,8 +81,8 @@ export function verdict(state: FleetState): { title: string; detail: string } {
   return { title: "CIPool is working.", detail };
 }
 
-/** Everything that asks the operator to act: open alerts, then conditions that raise none. */
-export function todos(state: FleetState): Todo[] {
+/** Everything that asks the operator to act: open alerts, then conditions that raise none. `unread`: the last refresh failed. */
+export function todos(state: FleetState, unread = false): Todo[] {
   const alerts = openAlerts(state);
   // By kind too: an account and a worker can share a name.
   const raised = (key: string, ...kinds: string[]) => alerts.some((a) => a.key === key && kinds.includes(a.kind));
@@ -90,6 +90,11 @@ export function todos(state: FleetState): Todo[] {
     id: `alert-${alert.id}`, title: ALERT_TITLES[alert.kind] ?? alert.kind, detail: alert.detail,
     age: state.now - alert.ts, link: alertLink(alert, state.machines) ?? { href: "/activity/#alerts", label: "Open in Activity" },
   }));
+  if (unread)
+    list.unshift({
+      id: "controller", title: "Check the controller", detail: "Its current state could not be read. The commands are in Settings, under Workstation connection.",
+      age: null, link: { href: "/settings/#workstation", label: "Open Settings" },
+    });
   if (!state.owners.length)
     list.push({ id: "connect", title: "Connect GitHub", detail: "CIPool then reads hosted minutes and finds your repositories.", age: null, link: { href: "/get-started/", label: "Open Get started" } });
   if (!state.machines.length)

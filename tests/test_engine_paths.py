@@ -9,6 +9,7 @@ from cipool import engine, machine_history
 from cipool.db import DB
 from cipool.engine import Engine, Service, load_config, percentile
 from cipool.github import GHError
+from cipool.machines import sync_machines
 
 LINUX_SAMPLE = "linux 8\n0.5 0.5 0.5 1/1 1\nMemTotal: 16777216\nMemAvailable: 8388608\n"
 
@@ -2465,6 +2466,26 @@ class Reconcile(unittest.TestCase):
             e.now = lambda at=at: at
             e.reconcile_machines()
         self.assertEqual(db.one("SELECT COUNT(*) n FROM alerts WHERE kind='worker-offline' AND resolved_at IS NULL")["n"], 3)
+
+    def test_inventory_refreshes_do_not_reset_the_offline_time(self):
+        e, db, _, _ = make_engine()
+        peer = {"HostName": "m1", "DNSName": "m1.example.ts.net.", "OS": "linux", "ID": "n1", "Online": True, "TailscaleIPs": ["192.0.2.1"]}
+        status = {"BackendState": "Running", "Self": {"HostName": "c", "DNSName": "c.example.ts.net.", "OS": "linux", "ID": "n0"},
+                  "Peer": {"k": peer}}
+
+        def tick(at):  # the inventory is read before every pass, as in Engine.tick
+            e.now = lambda: at
+            with mock.patch("cipool.machines.time.time", return_value=at):
+                sync_machines(db, lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=json.dumps(status), stderr=""), self_worker=False)
+            e._check_offline({})
+            return bool(db.one("SELECT 1 FROM alerts WHERE kind='worker-offline' AND resolved_at IS NULL"))
+        tick(NOW - 60)
+        db.x("UPDATE machines SET enabled=1, slots=1, class='always_on' WHERE name='m1'")
+        peer["Online"] = False
+        self.assertEqual([tick(NOW + 15 * i) for i in range(20)], [False] * 20)
+        self.assertTrue(tick(NOW + 300))
+        peer["Online"] = True
+        self.assertFalse(tick(NOW + 315))
 
     def test_the_offline_alert_closes_when_it_no_longer_applies(self):
         for change in ("UPDATE machines SET online=1", "UPDATE machines SET enabled=0",

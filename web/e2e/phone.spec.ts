@@ -99,9 +99,13 @@ test("the Slot board puts the queue beside the slots from laptop width", async (
 
 test("both Overview layouts wrap long names at 320 px", async ({ page }) => {
   const long = "averylongnamewithoutanyplacetobreak".repeat(3); // no hyphens: a browser breaks lines there
+  let answers = true;
   await page.route("**/api/v1/state", async (route) => {
+    if (!answers) return route.abort();
     const response = await route.fetch();
     const body = await response.json();
+    body.live = true; // the title then names a worker that is missing
+    body.machines = body.machines.filter((m: { name: string }) => m.name !== "laptop");
     for (const m of body.machines) m.name = `${m.name}-${long}`;
     for (const j of body.queue) Object.assign(j, { job_name: long, repo: `${j.repo}-${long}` });
     for (const o of body.owners) o.login = `${o.login}-${long}`;
@@ -115,6 +119,10 @@ test("both Overview layouts wrap long names at 320 px", async ({ page }) => {
     await expect(page.getByRole("heading", { level: 2, name: own, exact: true })).toBeVisible();
     await page.locator("main details").evaluateAll((all) => all.forEach((d) => d.setAttribute("open", "")));
     await test.step(layout, () => noHorizontalScroll(page));
+    answers = false; // the title moves into the paragraph below it
+    await expect(page.getByText(/^When last read: CIPool is working without builder-/)).toBeVisible();
+    await test.step(`${layout}, controller not answering`, () => noHorizontalScroll(page));
+    answers = true;
   }
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });

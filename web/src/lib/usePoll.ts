@@ -30,6 +30,7 @@ export function usePoll<T>(load: () => Promise<T>, intervalMs = 4000): Poll<T> {
       setError(null);
     } catch (e) {
       if (outdated()) return;
+      shown.current = request;
       setError(e instanceof Error ? e.message : "Could not reach the controller.");
     } finally {
       setLoading(false);

@@ -30,8 +30,8 @@ function Slots({ worker }: { worker: Machine }) {
   );
 }
 
-export function Briefing({ state }: { state: FleetState }) {
-  const todo = todos(state);
+export function Briefing({ state, unread }: { state: FleetState; unread: boolean }) {
+  const todo = todos(state, unread);
   const waiting = byReason(waitingJobs(state));
   const workers = shownWorkers(state);
   const running = workers.flatMap((m) => slotCells(m, state).flatMap((cell) => (cell.kind === "runner" ? [{ ...cell, worker: m.name }] : [])));

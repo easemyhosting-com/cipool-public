@@ -75,8 +75,8 @@ function Lane({ worker, state }: { worker: Machine; state: FleetState }) {
   );
 }
 
-export function SlotBoard({ state }: { state: FleetState }) {
-  const todo = todos(state);
+export function SlotBoard({ state, unread }: { state: FleetState; unread: boolean }) {
+  const todo = todos(state, unread);
   const jobs = waitingJobs(state);
   const workers = shownWorkers(state);
   return (
