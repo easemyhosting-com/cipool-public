@@ -45,11 +45,11 @@ export function shownWorkers(state: FleetState): Machine[] {
     .sort((a, b) => Number(needsLook(b, state)) - Number(needsLook(a, state)));
 }
 
-/** The dispatch plan without starts on a worker that has stopped taking jobs since; no plan when it is too old. */
+/** The dispatch plan without starts on a worker that no longer takes jobs; no plan when it is too old. */
 export function freshPlan(state: FleetState): PlanRow[] {
   if (state.plan_checked_at === null || state.now - state.plan_checked_at > state.freshness_s) return [];
-  const gone = new Set(state.machines.filter((m) => !takesJobs(m, state)).map((m) => m.name));
-  return state.plan.filter((row) => row.action !== "spawn" || !row.machine || !gone.has(row.machine));
+  const able = new Set(state.machines.filter((m) => takesJobs(m, state)).map((m) => m.name));
+  return state.plan.filter((row) => row.action !== "spawn" || !row.machine || able.has(row.machine));
 }
 
 /** One sentence on how CIPool is doing, and the figures behind it. */

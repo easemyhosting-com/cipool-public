@@ -5,7 +5,7 @@ export const LAYOUT_STORAGE_KEY = "cipool.overview";
 export type OverviewLayout = "board" | "briefing";
 
 export const LAYOUTS: { value: OverviewLayout; label: string; description: string }[] = [
-  { value: "board", label: "Slot board", description: "The queue in running order beside the workers. Each box is one slot and the job in it." },
+  { value: "board", label: "Slot board", description: "The queue in running order beside the workers. Boxes show each slot and the job in it." },
   { value: "briefing", label: "Briefing", description: "Four questions in order: what to do, what is waiting and why, who is working, and what you save." },
 ];
 

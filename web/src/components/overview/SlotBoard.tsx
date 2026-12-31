@@ -123,7 +123,7 @@ export function SlotBoard({ state }: { state: FleetState }) {
         <section aria-labelledby="slots" className="flex min-w-0 flex-col gap-3">
           <div className="flex flex-wrap items-baseline gap-x-2.5">
             <h2 id="slots" className="text-lg font-semibold tracking-[-0.015em]">Slots</h2>
-            <span className="text-[13px] text-slate">Each box is one slot, shared by every account</span>
+            <span className="text-[13px] text-slate">Each box is one slot, or a group of free ones. Every account shares them.</span>
           </div>
           {workers.length ? <ul aria-label="Enabled and draining workers" className="flex flex-col gap-2">{workers.map((m) => <Lane key={m.name} worker={m} state={state} />)}</ul> : null}
           {!state.machines.length ? <NoWorkers /> : null}

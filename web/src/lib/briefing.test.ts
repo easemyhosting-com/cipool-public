@@ -139,8 +139,8 @@ describe("waiting jobs", () => {
       ["No free slot on a compatible worker", [1, 3]], ["Would start a runner", [2]],
     ]);
   });
-  it("drops a planned start on a worker that has gone offline since", () => {
-    const s = fleet({ queue, plan, machines: [machine({ online: 0 })] });
+  it.each([["gone offline", [machine({ online: 0 })]], ["been removed", []]])("drops a planned start on a worker that has %s since", (_, machines) => {
+    const s = fleet({ queue, plan, machines });
     expect(waitingJobs(s).map((w) => [w.reason, w.starts])[1]).toEqual(["Waiting for a fresh dispatch plan", false]);
   });
   it("does not use a stale plan", () => {
