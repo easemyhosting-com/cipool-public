@@ -35,6 +35,7 @@ const ALERT_PAGES: Record<string, { href: string; label: string }> = {
   "ledger-sync-slow": { href: "/accounts/", label: "Open accounts" },
   "hosted-recovery": { href: "/repositories/", label: "Open repositories" },
   "routing-write-ambiguous": { href: "/repositories/", label: "Open repositories" },
+  "size-reverted": { href: "/recommendations/#measured-use", label: "Open measured use" },
   "stuck-job": { href: "/queue/", label: "Open queue" },
 };
 

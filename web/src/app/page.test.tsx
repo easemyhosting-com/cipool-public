@@ -134,7 +134,7 @@ describe("Slot board", () => {
     body = { ...emptyFleet, live: true, machines: [box({ slots: 1, runners: [{ name: "r1", repo: "acme/api", state: "starting" }] })], queue: [job()],
       plan: [{ job_id: 1, action: "covered", machine: "box", reason: "a runner for this repo is already starting, stopping, or idle" }] };
     render(<OverviewPage />);
-    expect(within(await screen.findByRole("list", { name: "Runner assigned or starting" })).getAllByRole("listitem")).toHaveLength(1);
+    expect(within(await screen.findByRole("list", { name: "Covered by an existing runner" })).getAllByRole("listitem")).toHaveLength(1);
     expect(screen.queryByRole("list", { name: "Not starting yet" })).not.toBeInTheDocument();
   });
 

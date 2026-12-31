@@ -46,13 +46,19 @@ export function shownWorkers(state: FleetState): Machine[] {
     .sort((a, b) => Number(needsLook(b, state)) - Number(needsLook(a, state)));
 }
 
-/** The dispatch plan without starts on a worker that no longer takes jobs; no plan when it is too old. */
+/** Whether the controller planned recently enough for the plan to say what happens next. */
+export function planIsFresh(state: FleetState): boolean {
+  return state.plan_checked_at !== null && state.now - state.plan_checked_at <= state.freshness_s && state.plan.length > 0;
+}
+
+/** Whether a runner already exists for the row's job: "launched" in the cycle that started it, "covered" in later ones. */
+const hasRunner = (row: PlanRow) => Boolean(row.launched) || row.action === "covered";
+
+/** The dispatch plan without new starts on a worker that no longer takes jobs; no plan when it is too old. */
 export function freshPlan(state: FleetState): PlanRow[] {
-  if (state.plan_checked_at === null || state.now - state.plan_checked_at > state.freshness_s) return [];
+  if (!planIsFresh(state)) return [];
   const able = new Set(state.machines.filter((m) => takesJobs(m, state)).map((m) => m.name));
-  // A started runner stays until the next plan while its worker drains (that plan then withdraws it), not once the worker is gone.
-  const online = new Set(state.machines.filter((m) => m.online).map((m) => m.name));
-  return state.plan.filter((row) => !row.machine || (row.action === "spawn" && !row.launched ? able : online).has(row.machine));
+  return state.plan.filter((row) => row.action !== "spawn" || hasRunner(row) || !row.machine || able.has(row.machine));
 }
 
 /** One sentence on how CIPool is doing, and the figures behind it. */
@@ -136,7 +142,7 @@ export interface WaitingJob {
   /** Place in the dispatch order, from 1. */
   place: number;
   reason: string;
-  /** room: the plan would start it. covered: a runner that can take it was started or is idle. no: no runner is planned for it. */
+  /** room: the plan would start it. covered: a runner already exists for it. no: no runner is planned for it. */
   starts: "room" | "covered" | "no";
   /** The worker the plan chose, or "". */
   machine: string;
@@ -145,17 +151,19 @@ export interface WaitingJob {
 /** Queued pool jobs in dispatch order, each with the reason it waits. */
 export function waitingJobs(state: FleetState): WaitingJob[] {
   const plan = freshPlan(state);
+  const online = new Set(state.machines.filter((m) => m.online).map((m) => m.name));
   return queuedPoolJobs(state).map((job, i) => {
     const row = plan.find((p) => p.job_id === job.id);
+    const machine = row?.machine ?? "";
     const eligible = !job.is_fork && job.can_prioritize; // as waitReason says; it can change after the plan was made
-    // The controller says "launched" in the cycle that started the runner and "covered" in every later one.
-    const covered = row?.launched || row?.action === "covered";
-    const starts = !eligible ? "no" : covered ? "covered" : row?.action === "spawn" ? "room" : "no";
-    return { job, place: i + 1, reason: waitReason(job, plan), starts, machine: row?.machine ?? "" };
+    const starts = !row || !eligible ? "no" : hasRunner(row) ? "covered" : row.action === "spawn" ? "room" : "no";
+    const lost = starts === "covered" && machine && !online.has(machine);
+    return { job, place: i + 1, reason: lost ? `Its runner is on ${machine}, which cannot be reached` : waitReason(job, plan), starts, machine };
   });
 }
 
-export const COVERED = "Runner assigned or starting";
+/** True for a runner that is starting, idle, stopping or out of reach: only its existence is certain. */
+export const COVERED = "Covered by an existing runner";
 
 /** Waiting jobs grouped by reason, in the order the reasons first appear. */
 export function byReason(jobs: WaitingJob[]): { reason: string; jobs: WaitingJob[] }[] {
