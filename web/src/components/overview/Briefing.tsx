@@ -55,8 +55,8 @@ export function Briefing({ state }: { state: FleetState }) {
                 <li key={reason} className="flex gap-4 py-2.5">
                   <span className="w-8 shrink-0 text-right font-mono text-lg font-bold">{jobs.length}</span>
                   <div className="min-w-0 flex-1">
-                    <h3 className="text-[15px] font-semibold">{reason}</h3>
-                    <p className="font-mono text-[13px] break-words text-slate">{repos.slice(0, 3).join(", ")}{repos.length > 3 ? ` and ${repos.length - 3} more` : ""}</p>
+                    <h3 className="text-[15px] font-semibold wrap-anywhere">{reason}</h3>
+                    <p className="font-mono text-[13px] wrap-anywhere text-slate">{repos.slice(0, 3).join(", ")}{repos.length > 3 ? ` and ${repos.length - 3} more` : ""}</p>
                   </div>
                   <span className="shrink-0 font-mono text-[13px] text-slate">oldest {age(state.now - Math.min(...jobs.map((w) => w.job.created_at)))}</span>
                 </li>
@@ -89,8 +89,8 @@ export function Briefing({ state }: { state: FleetState }) {
             <ul aria-label="Runners" className="pl-6">
               {running.map((r) => (
                 <li key={r.key} className="flex flex-wrap gap-x-3 py-1 text-[13px]">
-                  <strong className="font-semibold">{r.title}</strong><span className="font-mono break-all">{r.repo}</span>
-                  <span>on {r.worker}</span><span className="font-mono">{r.note}</span>
+                  <strong className="min-w-0 font-semibold wrap-anywhere">{r.title}</strong><span className="font-mono break-all">{r.repo}</span>
+                  <span className="min-w-0 wrap-anywhere">on {r.worker}</span><span className="font-mono">{r.note}</span>
                 </li>
               ))}
             </ul>

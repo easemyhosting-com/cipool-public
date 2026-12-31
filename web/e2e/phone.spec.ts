@@ -96,3 +96,25 @@ test("the Slot board puts the queue beside the slots from laptop width", async (
   expect(slots!.y).toBe(queue!.y);
   expect(slots!.x).toBeGreaterThan(queue!.x + queue!.width);
 });
+
+test("both Overview layouts wrap long names at 320 px", async ({ page }) => {
+  const long = "a-very-long-name-without-any-space-".repeat(4);
+  await page.route("**/api/v1/state", async (route) => {
+    const response = await route.fetch();
+    const body = await response.json();
+    for (const m of body.machines) m.name = `${m.name}-${long}`;
+    for (const j of body.queue) Object.assign(j, { job_name: long, repo: `${j.repo}-${long}` });
+    for (const o of body.owners) o.login = `${o.login}-${long}`;
+    await route.fulfill({ response, json: body });
+  });
+  await page.setViewportSize({ width: 320, height: 800 });
+  for (const [layout, own] of [["board", "Slots"], ["briefing", "Who is working?"]] as const) {
+    await page.goto("/");
+    await page.evaluate((value) => localStorage.setItem("cipool.overview", value), layout);
+    await page.reload();
+    await expect(page.getByRole("heading", { level: 2, name: own, exact: true })).toBeVisible();
+    await page.locator("main details").evaluateAll((all) => all.forEach((d) => d.setAttribute("open", "")));
+    await test.step(layout, () => noHorizontalScroll(page));
+  }
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});

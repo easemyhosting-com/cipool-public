@@ -21,13 +21,13 @@ export function TodoRow({ todo }: { todo: Todo }) {
   return (
     <li className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5 py-2.5">
       <div className="min-w-0 flex-[1_1_260px]">
-        <h3 className="text-[15px] font-semibold break-words">
+        <h3 className="text-[15px] font-semibold wrap-anywhere">
           {todo.title}
           {todo.age !== null ? <span className="font-mono text-[13px] font-normal text-slate"> {age(todo.age)}</span> : null}
         </h3>
-        <p className="text-[13px] break-words">{todo.detail}</p>
+        <p className="text-[13px] wrap-anywhere">{todo.detail}</p>
       </div>
-      <Link href={todo.link.href} className={`text-[13px] ${LINK}`}>{todo.link.label}</Link>
+      <Link href={todo.link.href} className={`min-w-0 text-[13px] wrap-anywhere ${LINK}`}>{todo.link.label}</Link>
     </li>
   );
 }

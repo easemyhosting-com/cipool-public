@@ -12,7 +12,7 @@ function Ticket({ waiting: { job, place, reason }, now }: { waiting: WaitingJob;
       <span className="w-5 shrink-0 font-mono text-[13px] text-slate"><span className="sr-only">Place </span>{place}</span>
       <div className="min-w-0 flex-1">
         <div className="flex items-baseline justify-between gap-3">
-          <h4 className="min-w-0 text-[15px] font-semibold break-words">{job.job_name || job.workflow}</h4>
+          <h4 className="min-w-0 text-[15px] font-semibold wrap-anywhere">{job.job_name || job.workflow}</h4>
           <span className="shrink-0 font-mono text-[13px]">{age(now - job.created_at)}<span className="sr-only"> waiting</span></span>
         </div>
         <p className="text-[13px] break-all">
@@ -20,7 +20,7 @@ function Ticket({ waiting: { job, place, reason }, now }: { waiting: WaitingJob;
           <span className="text-slate">{job.pr_number ? `PR #${job.pr_number}` : job.head_branch}</span>
           {job.prioritized ? <span className="font-semibold"> · Prioritized</span> : null}
         </p>
-        <p className="text-[13px] break-words">{reason}</p>
+        <p className="text-[13px] wrap-anywhere">{reason}</p>
       </div>
     </li>
   );
@@ -49,7 +49,7 @@ function Cell({ cell }: { cell: SlotCell }) {
   return (
     <li className={`${CELL} ${look}`}>
       {cell.kind === "next" ? <span>{cell.note}</span> : null}
-      <strong className="font-semibold break-words">{cell.title}</strong>
+      <strong className="font-semibold wrap-anywhere">{cell.title}</strong>
       <span className="font-mono break-all">{cell.repo}</span>
       {cell.kind === "runner" ? <span className="font-mono">{cell.note}</span> : null}
     </li>
