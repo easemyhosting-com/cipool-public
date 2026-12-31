@@ -273,9 +273,13 @@ class Dispatcher(unittest.TestCase):
         self.assertEqual([(j["id"], j["status"]) for j in snapshot["queue"]], [(1, "queued")])
         self.assertTrue(snapshot["plan"][0]["launched"])
         # Later cycles report the same start as covered, until GitHub assigns the job.
-        self.assertEqual(self.e.dispatch(apply=True)[0]["action"], "covered")
+        covered = self.e.dispatch(apply=True)[0]
+        self.assertEqual((covered["action"], covered["machine"]), ("covered", "home"))
         self.db.put("apply", "0")
         self.assertEqual(self.e.snapshot()["plan"], [], "a live plan must not be shown as a dry-run one")
+        with patch.object(self.db, "is_live", side_effect=[True, False, False, False]):  # switched during the read
+            snapshot = self.e.snapshot()
+        self.assertEqual((snapshot["live"], len(snapshot["plan"])), (True, 1))
 
     def test_priority_wins_the_single_slot(self):
         queue_job(self.g, "alice/lo", 1, created=NOW - 600)   # older but low priority

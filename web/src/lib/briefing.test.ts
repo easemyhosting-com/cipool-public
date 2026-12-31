@@ -170,10 +170,14 @@ describe("after a live launch", () => {
 describe("in the cycles after a launch", () => {
   it("keeps the job under its runner, never under cannot start", () => {
     const s = fleet({ machines: [machine({ slots: 1, runners: [runner("r1", { state: "starting" })] })], queue: [job({ id: 1 })],
-      plan: [{ job_id: 1, action: "covered", machine: "", reason: "a runner for this repo is already starting, stopping, or idle" }] });
+      plan: [{ job_id: 1, action: "covered", machine: "box", reason: "a runner for this repo is already starting, stopping, or idle" }] });
     expect(waitingJobs(s)[0]!.starts).toBe("covered");
     expect(byReason(waitingJobs(s)).map((g) => g.reason)).toEqual(["Runner assigned or starting"]);
     expect(slotCells(s.machines[0]!, s).map((c) => c.note)).toEqual(["Starting"]);
+    // Once the worker is gone the outcome is unknown, so the queue stops promising the runner too.
+    const gone = { ...s, machines: s.machines.map((m) => ({ ...m, online: 0 as const })) };
+    expect(waitingJobs(gone)[0]).toMatchObject({ starts: "no", reason: "Waiting for a fresh dispatch plan" });
+    expect(slotCells(gone.machines[0]!, gone).map((c) => c.note)).toEqual(["Outcome unknown"]);
   });
 });
 
