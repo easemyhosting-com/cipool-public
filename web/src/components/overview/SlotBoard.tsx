@@ -115,8 +115,9 @@ export function SlotBoard({ state }: { state: FleetState }) {
           </div>
           {jobs.length ? (
             <>
-              <Tickets title={state.live ? "Room for these now" : "Would start now"} jobs={jobs.filter((w) => w.starts)} now={state.now} />
-              <Tickets title={freshPlan(state).length ? "Cannot start yet" : "Waiting for the next plan"} jobs={jobs.filter((w) => !w.starts)} now={state.now} />
+              <Tickets title="Runner starting" jobs={jobs.filter((w) => w.starts === "starting")} now={state.now} />
+              <Tickets title={state.live ? "Room for these now" : "Would start now"} jobs={jobs.filter((w) => w.starts === "room")} now={state.now} />
+              <Tickets title={freshPlan(state).length ? "Cannot start yet" : "Waiting for the next plan"} jobs={jobs.filter((w) => w.starts === "no")} now={state.now} />
             </>
           ) : <p className="text-[15px]">No jobs waiting for the pool. Jobs that request pool runners appear here.</p>}
         </section>

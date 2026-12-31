@@ -133,15 +133,18 @@ export interface WaitingJob {
   /** Place in the dispatch order, from 1. */
   place: number;
   reason: string;
-  starts: boolean;
+  /** room: the plan would start it. starting: its runner was started. no: it cannot start yet. */
+  starts: "room" | "starting" | "no";
 }
 
 /** Queued pool jobs in dispatch order, each with the reason it waits. */
 export function waitingJobs(state: FleetState): WaitingJob[] {
   const plan = freshPlan(state);
   return queuedPoolJobs(state).map((job, i) => {
+    const row = plan.find((p) => p.job_id === job.id);
     const reason = waitReason(job, plan);
-    return { job, place: i + 1, reason, starts: reason.startsWith("Would start") };
+    const starts = !reason.startsWith("Would start") && !reason.startsWith("A runner is starting") ? "no" : row?.launched ? "starting" : "room";
+    return { job, place: i + 1, reason, starts };
   });
 }
 
@@ -149,7 +152,7 @@ export function waitingJobs(state: FleetState): WaitingJob[] {
 export function byReason(jobs: WaitingJob[]): { reason: string; jobs: WaitingJob[] }[] {
   const groups = new Map<string, WaitingJob[]>();
   for (const waiting of jobs) {
-    const reason = waiting.starts ? "Would start a runner" : waiting.reason;
+    const reason = { room: "Would start a runner", starting: "A runner is starting", no: waiting.reason }[waiting.starts];
     groups.set(reason, [...(groups.get(reason) ?? []), waiting]);
   }
   return [...groups].map(([reason, grouped]) => ({ reason, jobs: grouped }));
@@ -168,19 +171,20 @@ export function slotCells(m: Machine, state: FleetState): SlotCell[] {
   const jobs = new Map(runningPoolJobs(state).map((j) => [j.runner_name, j] as const));
   const cells: SlotCell[] = m.runners.map((r) => {
     const job = jobs.get(r.name);
-    const note = !m.online ? "Outcome unknown"
+    const unsure = !m.online || !m.in_inventory; // no longer read, so what it shows may be old
+    const note = unsure ? "Outcome unknown"
       : r.state === "starting" ? "Starting"
       : r.state === "stopping" ? "Stopping"
       : job ? (job.started_at ? `${age(state.now - job.started_at)} running` : "Running")
       : r.state === "busy" ? "Running" : "Waiting for a job";
-    return { kind: "runner", key: r.name, title: job?.job_name || job?.workflow || "Runner", repo: job?.repo ?? r.repo, note, unsure: !m.online };
+    return { kind: "runner", key: r.name, title: job?.job_name || job?.workflow || "Runner", repo: job?.repo ?? r.repo, note, unsure };
   });
   let free = Math.max(0, m.slots - m.runners.length);
   const ready = takesJobs(m, state);
   if (ready) {
     const queue = new Map(queuedPoolJobs(state).map((j) => [j.id, j] as const));
     for (const row of freshPlan(state)) {
-      const job = row.action === "spawn" && row.machine === m.name ? queue.get(row.job_id) : undefined;
+      const job = row.action === "spawn" && !row.launched && row.machine === m.name ? queue.get(row.job_id) : undefined;
       if (!job || !free) continue;
       free -= 1;
       cells.push({ kind: "next", key: `next-${job.id}`, title: job.job_name || job.workflow, repo: job.repo, note: state.live ? "Next" : "Would start" });

@@ -54,6 +54,8 @@ describe("alerts", () => {
     expect(alertLink(alert("live-refused", "controller"), fleet)?.href).toBe("/settings/#mode");
     expect(alertLink(alert("usage-unreadable", "acme"), fleet)?.href).toBe("/accounts/");
     expect(alertLink(alert("poll-failed", "acme/api"), fleet)).toBeNull();
+    // Confirm hosted, which ends both recoveries, is on Repositories.
+    for (const kind of ["hosted-recovery", "routing-write-ambiguous"]) expect(alertLink(alert(kind, "acme/api"), fleet)?.href).toBe("/repositories/");
     // These name an account, which may share its name with a worker.
     expect(alertLink(alert("ledger-sync-slow", "box"), fleet)?.href).toBe("/accounts/");
     expect(alertLink(alert("fleet-offline", "box"), fleet)?.href).toBe("/workers/");

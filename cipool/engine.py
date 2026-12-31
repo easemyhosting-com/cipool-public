@@ -1461,6 +1461,7 @@ class Engine:
                                            for_job=[repo, j.get("workflow") or "", j.get("job_name") or "", arch]):
                                 self.db.resolve_alert("spawn-failed", m["name"])
                                 self.db.resolve_alert("spawn-failed", repo)  # raised below for a GitHub error
+                                item["launched"] = True  # GitHub lists the job as queued until this runner takes it
                             else:
                                 item.update(action="wait", reason="admission changed before runner launch")
                         except RateLimited:

@@ -33,6 +33,8 @@ const ALERT_PAGES: Record<string, { href: string; label: string }> = {
   "fleet-offline": { href: "/workers/", label: "Open workers" },
   "usage-unreadable": { href: "/accounts/", label: "Open accounts" },
   "ledger-sync-slow": { href: "/accounts/", label: "Open accounts" },
+  "hosted-recovery": { href: "/repositories/", label: "Open repositories" },
+  "routing-write-ambiguous": { href: "/repositories/", label: "Open repositories" },
   "stuck-job": { href: "/queue/", label: "Open queue" },
 };
 
@@ -66,6 +68,7 @@ export function waitReason(job: Job, plan: PlanRow[]): string {
   const p = plan.find((row) => row.job_id === job.id);
   if (job.is_fork) return "Event is not eligible for pool dispatch";
   if (!job.can_prioritize) return "Repository or job eligibility is not confirmed";
+  if (p?.launched) return p.machine ? `A runner is starting on ${p.machine}` : "A runner is starting";
   if (p?.action === "spawn") return p.machine ? `Would start a runner on ${p.machine}` : "Would start a runner";
   if (p) return p.reason.replaceAll("compatible machine", "compatible worker");
   return "Waiting for a fresh dispatch plan";
