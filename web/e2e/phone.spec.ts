@@ -98,6 +98,7 @@ test("the Slot board puts the queue beside the slots from laptop width", async (
 });
 
 test("both Overview layouts wrap long names at 320 px", async ({ page }) => {
+  test.skip(process.env.CIPOOL_E2E_SCENARIO === "empty", "Long names require workers.");
   const long = "averylongnamewithoutanyplacetobreak".repeat(3); // no hyphens: a browser breaks lines there
   let answers = true;
   await page.route("**/api/v1/state", async (route) => {
