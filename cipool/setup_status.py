@@ -233,7 +233,7 @@ def onboarding(snapshot, cfg):
         ("add_worker", "Add a worker", bool(enabled_workers)),
         ("review_routing", "Review workflows and routing",
          bool(enabled_private_repos) and all(r.get("workflow_verified") for r in enabled_private_repos)
-         and snapshot.get("plan_checked_at") is not None),
+         and bool(snapshot.get("plan_made") or snapshot.get("plan_checked_at") is not None)),
         ("go_live", "Go live on one canary repo", bool(snapshot.get("live"))),
     ]
     summaries = {

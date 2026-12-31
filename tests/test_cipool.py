@@ -289,6 +289,7 @@ class Dispatcher(unittest.TestCase):
         self.db.put("apply", "0")
         snapshot = self.e.snapshot()
         self.assertEqual((snapshot["plan"], snapshot["plan_checked_at"]), ([], None), "a live plan is no dry-run plan")
+        self.assertTrue(snapshot["plan_made"])
         with patch.object(self.db, "is_live", side_effect=[True, False, False, False]):  # switched during the read
             snapshot = self.e.snapshot()
         self.assertEqual((snapshot["live"], len(snapshot["plan"])), (True, 1))

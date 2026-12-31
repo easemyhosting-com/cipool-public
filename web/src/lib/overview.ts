@@ -39,11 +39,14 @@ const ALERT_PAGES: Record<string, { href: string; label: string }> = {
   "stuck-job": { href: "/queue/", label: "Open queue" },
 };
 
+/** Alerts whose key is a worker's name. spawn-failed can also name a repository, which has a slash. */
+const WORKER_ALERTS = new Set(["machine-down", "worker-offline", "worker-silent", "unidentified-containers", "unidentified-pods", "spawn-failed", "outbound-code"]);
+
 /** Where an alert is acted on, when a page other than Activity has the control: by kind, or the worker it names. */
 export function alertLink(alert: Alert, machines: Machine[]): { href: string; label: string } | null {
   const page = ALERT_PAGES[alert.kind];
   if (page) return page;
-  const worker = machines.find((m) => m.name === alert.key && m.in_inventory);
+  const worker = WORKER_ALERTS.has(alert.kind) && machines.find((m) => m.name === alert.key && m.in_inventory);
   if (!worker || !alert.key) return null;
   const check = worker.kind !== "outbound" && (alert.kind === "machine-down" || alert.kind === "worker-offline"); // outbound workers have no check button
   return { href: `/workers/#worker-${encodeURIComponent(alert.key)}`, label: check ? "Open worker connection check" : `Open ${alert.key}` };

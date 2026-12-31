@@ -8,7 +8,7 @@ export interface Poll<T> {
   refresh: () => Promise<void>;
 }
 
-/** Poll a loader every `intervalMs` while the tab is visible. Keeps the last good data on errors. */
+/** Poll a loader every `intervalMs` while the tab is visible, and at once when it becomes visible again. Keeps the last good data on errors. */
 export function usePoll<T>(load: () => Promise<T>, intervalMs = 4000): Poll<T> {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -38,10 +38,15 @@ export function usePoll<T>(load: () => Promise<T>, intervalMs = 4000): Poll<T> {
 
   useEffect(() => {
     void refresh();
-    const timer = setInterval(() => {
+    const poll = () => {
       if (document.visibilityState === "visible") void refresh();
-    }, intervalMs);
-    return () => clearInterval(timer);
+    };
+    const timer = setInterval(poll, intervalMs);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
   }, [refresh, intervalMs]);
 
   return { data, error, loading, refresh };

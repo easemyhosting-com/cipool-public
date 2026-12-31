@@ -829,6 +829,7 @@ class Engine:
     def reconcile_machines(self):
         """Probe workers at the same time and record each as it answers, so a slow one does not delay the others."""
         self._keep_fresh(self._reconcile_pass)
+        self._check_offline(health.stored(self.db))  # once per tick: a notification can take seconds
 
     def _reconcile_pass(self, only, start_by):
         """Probe and record the workers (those named in `only`, when given). Returns {name: (seconds the
@@ -863,7 +864,6 @@ class Engine:
             if not probe["failure"]:
                 answered[item[0]["name"]] = (took, probe["checked_at"])
         self._parallel(probe_worker, due, record)
-        self._check_offline(table)
         return answered
 
     def _check_offline(self, table):
@@ -2919,6 +2919,7 @@ class Engine:
             # A plan made before a mode change says nothing about what happens now: report that there is none yet.
             "plan": plan if plan_live == live_now else [],
             "plan_checked_at": planned_at if plan_live == live_now else None,
+            "plan_made": planned_at is not None,  # in either mode: setup stays done across a switch
             "freshness_s": max(30, self.cfg["loop_interval_s"] * 3),
             "placement_enabled": self.placement_budget is not None,
             "placement": None if self.placement_budget is None else dict(zip(
