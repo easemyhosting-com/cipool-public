@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import state from "@/test/fixtures/state.json";
 import { job, machine, owner } from "@/test/factories";
-import { byReason, needsLook, shownWorkers, slotCells, todos, verdict, waitingJobs, workerCondition } from "./briefing";
+import { byReason, needsLook, shownWorkers, slotCells, todos, verdict, takesJobs, waitingJobs, workerCondition } from "./briefing";
 import { FleetStateSchema, type FleetState } from "./types";
 
 const base = FleetStateSchema.parse(state);
@@ -52,6 +52,15 @@ describe("todos", () => {
     const s = fleet({ machines: [machine({ enabled: 0 })] });
     expect(verdict(s).title).toBe("No worker can run jobs.");
     expect(todos(s).map((t) => t.title)).toEqual(["Enable a worker"]);
+  });
+
+  it("does not call a worker unavailable for a stuck runner, since its free slots still take jobs", () => {
+    const m = machine({ slots: 2, runners: [runner("r")], stuck_runners: [{ name: "r", machine: "box", repo: "acme/api", state: "busy", reason: "busy too long", auto_unblock: "off" }] });
+    const s = fleet({ machines: [m] });
+    expect(verdict(s).title).toBe("CIPool is working.");
+    expect(todos(s).map((t) => t.title)).toEqual(["A runner on box is stuck"]);
+    expect(slotCells(m, s).map((c) => c.note)).toEqual(["Running", "Free slot"]);
+    expect(todos({ ...s, alerts: [alert("stuck-runner", "r")] }).map((t) => t.id)).toEqual(["alert-1"]);
   });
 
   it("says so when enabled workers exist but none can take a job, and leaves a draining one alone", () => {
@@ -112,7 +121,7 @@ describe("workers", () => {
     expect(workerCondition(m, s).label).toBe(label);
     expect(needsLook(m, s)).toBe(look);
     // The title sentence and the to-do list agree with the status.
-    expect(verdict(s).title).toBe(look ? "CIPool is working without box." : "CIPool is working.");
+    expect(verdict(s).title).toBe(look && !takesJobs(m, s) ? "CIPool is working without box." : "CIPool is working.");
     expect(todos(s)).toHaveLength(look ? 1 : 0);
   });
 });
