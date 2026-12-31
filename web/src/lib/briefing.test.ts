@@ -54,11 +54,22 @@ describe("todos", () => {
     expect(todos(s).map((t) => t.title)).toEqual(["Enable a worker"]);
   });
 
+  it("says so when enabled workers exist but none can take a job, and leaves a draining one alone", () => {
+    const s = fleet({ machines: [machine({ slots: 0 }), machine({ name: "laptop", online: 0, class: "opportunistic" }), machine({ name: "d", enabled: 0, runners: [runner("r")] })] });
+    expect(verdict(s).title).toBe("No worker is available.");
+    expect(todos(s).map((t) => t.title)).toEqual(["No enabled worker can take a job"]);
+  });
+
   it("lists running jobs whose runner no worker holds", () => {
     const s = fleet({ machines: [machine({ runners: [runner("r1")] })], queue: [
       job({ id: 1, status: "in_progress", runner_name: "r1" }), job({ id: 2, status: "in_progress", runner_name: "lost", job_name: "build" }),
     ] });
     expect(todos(s)).toEqual([expect.objectContaining({ title: "1 job on an untracked runner", detail: "No worker lists the runner of build (acme/api).", link: { href: "/queue/", label: "Open queue" } })]);
+  });
+
+  it("keeps a worker's item when an alert names an account of the same name", () => {
+    const s = fleet({ alerts: [alert("usage-unreadable", "carol")], machines: [machine({ name: "carol", online: 0 })], owners: [owner({ login: "carol", used: null })] });
+    expect(todos(s).map((t) => t.id)).toEqual(["alert-1", "offline-carol"]);
   });
 
   it("does not repeat what an open alert already says", () => {
@@ -81,9 +92,12 @@ describe("workers", () => {
   const stuck = { name: "r", machine: "box", repo: "acme/api", state: "busy", reason: "busy too long", auto_unblock: "off" };
   it.each<[string, boolean, Parameters<typeof machine>[0]]>([
     ["Away", false, { online: 0, class: "opportunistic" }],
-    ["Away", false, { online: 0, kind: "outbound" }],
+    ["Away", false, { online: 0, kind: "outbound", class: "opportunistic" }],
+    ["Not connected", true, { online: 0, kind: "outbound" }],
+    ["Backing off", true, { backoff_until: 2000 }],
+    ["Health not confirmed", true, { probe_checked_at: 1 }],
     ["Away with a runner", true, { online: 0, class: "opportunistic", runners: [runner("r")] }],
-    ["Away with a runner", true, { online: 0, kind: "outbound", runners: [runner("r")] }],
+    ["Away with a runner", true, { online: 0, kind: "outbound", class: "opportunistic", runners: [runner("r")] }],
     ["Runner needs attention", true, { stuck_runners: [stuck] }],
     ["No worker tag", true, { tagged: false }],
     ["Offline", true, { online: 0 }],

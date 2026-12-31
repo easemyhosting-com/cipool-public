@@ -57,7 +57,7 @@ Both layouts start with:
 
 4. Quota gauges, one per GitHub account, with the effective reserve marked. Show the routing decision separately from gauge severity.
 5. Queue in dispatch order, split into jobs that can start and jobs that cannot, each with its reason.
-6. One lane per worker and one box per slot: brand border and tint for a runner, dashed dry-run color for a planned job, dashed gray for free. Workers that need a look come first, with a warn border.
+6. One lane per worker and one box per slot (more than four free slots share one box with a count): brand border and tint for a runner, dashed dry-run color for a planned job, dashed gray for free. Workers that need a look come first, with a warn border.
 
 **Briefing**: "What is waiting, and why?", "Who is working?" and "What am I saving?", as plain rows without cards.
 

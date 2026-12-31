@@ -190,6 +190,18 @@ describe("Choosing a layout", () => {
 });
 
 describe("Refresh inventory", () => {
+  it("keeps the last state after a failed refresh, but not its plan as current", async () => {
+    body = { ...busyFleet(), live: false };
+    render(<OverviewPage />);
+    await screen.findByRole("list", { name: "Would start now" });
+    discover = async () => { status = 500; body = { error: "controller stopped" }; return new Response("{}", { status: 409 }); };
+    await userEvent.click(screen.getByRole("button", { name: "Refresh inventory" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not refresh, showing the last state");
+    expect(screen.queryByRole("list", { name: "Would start now" })).not.toBeInTheDocument();
+    expect(screen.getAllByText("Waiting for a fresh dispatch plan")).toHaveLength(2);
+    expect(screen.getByText(/CIPool starts no runners and writes no GitHub/)).toBeInTheDocument();
+  });
+
   it("shows progress and accepts a discovery that is already running", async () => {
     let release: () => void = () => {};
     const gate = new Promise<void>((resolve) => { release = resolve; });

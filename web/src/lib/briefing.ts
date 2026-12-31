@@ -14,17 +14,17 @@ export interface Todo {
   link: Link;
 }
 
-/** Workers whose owner may switch them off at any time: being away is not a problem unless they hold a runner. */
-const mayBeAway = (m: Machine) => m.kind === "outbound" || m.class === "opportunistic";
-
 const NO_TAG = "No worker tag";
 
 /** A worker's condition on the Overview. The status, the order, the title sentence and the slots all use this one. */
 export function workerCondition(m: Machine, state: FleetState): Label {
   if (m.stuck_runners.length) return { label: "Runner needs attention", tone: "warn" };
   const status = machineState(m, state, state.placement_enabled);
-  if (m.enabled && m.in_inventory && !m.online && mayBeAway(m))
-    return m.runners.length ? { label: "Away with a runner", tone: "warn" } : { label: "Away", tone: "neutral" };
+  if (m.enabled && m.in_inventory && !m.online) {
+    // An opportunistic worker may go away at any time: not a problem unless it holds a runner.
+    if (m.class === "opportunistic") return m.runners.length ? { label: "Away with a runner", tone: "warn" } : { label: "Away", tone: "neutral" };
+    if (m.kind === "outbound") return { label: "Not connected", tone: "warn" };
+  }
   if (m.enabled && !m.tagged) return { label: NO_TAG, tone: "warn" };
   return status;
 }
@@ -68,6 +68,8 @@ export function verdict(state: FleetState): { title: string; detail: string } {
 /** Everything that asks the operator to act: open alerts, then conditions that raise none. */
 export function todos(state: FleetState): Todo[] {
   const alerts = openAlerts(state);
+  // By kind too: an account and a worker can share a name.
+  const raised = (key: string, ...kinds: string[]) => alerts.some((a) => a.key === key && kinds.includes(a.kind));
   const list: Todo[] = alerts.map((alert) => ({
     id: `alert-${alert.id}`, title: ALERT_TITLES[alert.kind] ?? alert.kind, detail: alert.detail,
     age: state.now - alert.ts, link: alertLink(alert, state.machines) ?? { href: "/activity/#alerts", label: "Open in Activity" },
@@ -91,20 +93,27 @@ export function todos(state: FleetState): Todo[] {
   for (const m of state.machines) {
     const link = { href: `/workers/#worker-${encodeURIComponent(m.name)}`, label: `Open ${m.name}` };
     for (const r of m.stuck_runners)
-      if (!alerts.some((a) => a.key === r.name))
+      if (!raised(r.name, "stuck-runner"))
         list.push({ id: `stuck-${r.name}`, title: `A runner on ${m.name} is stuck`, detail: `${r.name}: ${r.reason}`, age: null, link });
     const condition = workerCondition(m, state);
     if (condition.label === NO_TAG)
       list.push({ id: `tag-${m.name}`, title: `${m.name} is enabled without a worker tag`, detail: "No new runners start on it. Tag it in Tailscale or drain it.", age: null, link });
-    else if (condition.tone === "warn" && !m.online && !m.stuck_runners.length && !alerts.some((a) => a.key === m.name))
-      list.push({
-        id: `offline-${m.name}`, title: `${m.name} is offline`,
-        detail: m.runners.length ? `It still holds ${plural(m.runners.length, "runner")}, so the outcome is unknown.` : "It takes no jobs until it is back.",
-        age: m.last_seen === null ? null : state.now - m.last_seen, link,
-      });
+    else if (condition.tone === "warn" && !m.stuck_runners.length && !raised(m.name, "worker-offline", "machine-down", "worker-silent")) {
+      if (!m.online)
+        list.push({
+          id: `offline-${m.name}`, title: `${m.name} is offline`,
+          detail: m.runners.length ? `It still holds ${plural(m.runners.length, "runner")}, so the outcome is unknown.` : "It takes no jobs until it is back.",
+          age: m.last_seen === null ? null : state.now - m.last_seen, link,
+        });
+      else if (m.enabled) // a draining worker needs nothing: it was asked to finish
+        list.push({ id: `check-${m.name}`, title: `${m.name}: ${condition.label.toLowerCase()}`, detail: "It takes no jobs until a check succeeds. CIPool keeps trying.", age: null, link });
+    }
   }
+  const enabled = state.machines.filter((m) => m.enabled);
+  if (enabled.length && enabled.every((m) => workerCondition(m, state).tone === "neutral"))
+    list.push({ id: "no-worker", title: "No enabled worker can take a job", detail: "Each one is away, has no slots or left the inventory.", age: null, link: { href: "/workers/", label: "Open workers" } });
   for (const o of state.owners)
-    if (o.used === null && !alerts.some((a) => a.kind === "usage-unreadable" && a.key === o.login))
+    if (o.used === null && !raised(o.login, "usage-unreadable"))
       list.push({
         id: `usage-${o.login}`, title: `Usage unknown for ${o.login}`, detail: "CIPool cannot tell how many hosted minutes are left.",
         age: null, link: { href: "/accounts/", label: "Open Accounts" },
