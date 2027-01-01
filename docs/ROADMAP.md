@@ -53,6 +53,8 @@ This plan is for one trusted operator running CIPool on their own authorized pri
 
 Start and verify in dry run. Dry mode makes no routing writes or runner launches. Keep workers and repositories explicitly admitted, trusted private workflows only, hosted fallback and drain. Bind the dashboard to loopback and require authentication for remote access. Live use requires explicit owner approval and the verified digest-pinned non-root runner image with JIT on stdin. Keep the self-hosted controller independently operable and distinguish simulated, source-checked and real-service evidence. [Contributor instructions](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b/AGENTS.md)
 
+<a id="current-state-2026-12-28"></a>
+
 ## Current state (2027-01-01)
 
 One operator runs CIPool **live** with four connected accounts, two of which each route one private repository. Three
