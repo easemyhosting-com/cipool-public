@@ -11,6 +11,9 @@ See the [v1.0 release checklist](docs/RELEASING.md) for supported targets and ou
 Trusted private workflows can opt into [dependency and build caches reused for up to 48 hours](docs/guides/job-cache.md)
 across disposable Linux runners. Each repository keeps its own GitHub Actions cache.
 
+Overview shows the queue beside the workers on the default **Slot board**. Choose **Briefing** in
+**Settings → Overview layout** to see what needs attention first. The choice applies to this browser.
+
 The dashboard's Queue page and `cipool queue` show each job's pull request number (or branch) and a direct link to its
 logs. The Queue page also shows why each job is waiting. A live controller that restarts or upgrades with an unchanged approval and passing checks
 returns to live mode by itself and does not treat the restart as a pool outage. A disabled listed worker no longer

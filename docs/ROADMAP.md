@@ -1,6 +1,6 @@
 # CIPool roadmap
 
-Public source baseline `db53501`, checked 2026-12-29. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2026-12-28) and [Next work](#next-work-in-priority-order) first.
+Public source baseline `62f0e65`, checked 2027-01-01. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2027-01-01) and [Next work](#next-work-in-priority-order) first.
 
 **Commit IDs.** On 2026-12-15 `main`'s history was rewritten to remove personal addresses from commit metadata; file contents are unchanged. IDs cited here that were on `main` have been updated to the rewritten commits. IDs from review rounds on feature branches (for example `11e1a59`, `752216c`, `29b4be0`) were never on `main`; they no longer resolve and are kept only as labels for those rounds.
 
@@ -53,7 +53,7 @@ This plan is for one trusted operator running CIPool on their own authorized pri
 
 Start and verify in dry run. Dry mode makes no routing writes or runner launches. Keep workers and repositories explicitly admitted, trusted private workflows only, hosted fallback and drain. Bind the dashboard to loopback and require authentication for remote access. Live use requires explicit owner approval and the verified digest-pinned non-root runner image with JIT on stdin. Keep the self-hosted controller independently operable and distinguish simulated, source-checked and real-service evidence. [Contributor instructions](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b/AGENTS.md)
 
-## Current state (2026-12-28)
+## Current state (2027-01-01)
 
 One operator runs CIPool **live** with four connected accounts, two of which each route one private repository. Three
 workers are enabled with one slot each: one Kubernetes namespace worker (single-node K3s cluster, arm64, 2 vCPU,
@@ -65,9 +65,9 @@ fallback when no worker is online. Merged and deployed by 2026-12-15: #41 (`pool
 package), #44 (Kubernetes readiness profile, several workers), #45 (egress gate), #46 (several repositories, fair slot
 sharing, onboarding skill), #47 (live retry after a restart refused for unknown checks), #48 (`cipool compare`, usage
 ledger fix), #50 (runner 2.339.0). Since then an amd64 rootless Docker worker was added with two slots, now one
-([details](#first-amd64-worker-2026-12-23)). The deployed controller is `db53501`, since 2026-12-29
-([release check](#controller-and-runner-release-check-2026-12-29)), after `a6fcca7`
-([release check](#controller-release-check-2026-12-28)). The release before those, `d5d53bf`, brought #104
+([details](#first-amd64-worker-2026-12-23)). The [current controller](#controller-release-check-2026-12-31) is `62f0e65`.
+It uses the [runner image from 2026-12-29](#controller-and-runner-release-check-2026-12-29).
+An earlier release, `d5d53bf`, brought #104
 (peak memory and CPU per job, repository launch alerts), #105 (queue priority and worker choice) and #106 (the pool stays
 live while a new runner image waits for approval). Outbound workers (HW-08, #107 and #108) are
 deployed but switched off.
@@ -86,6 +86,24 @@ deployed but switched off.
 | Queue priority and worker choice (#105) | Deployed 2026-12-24; simulated only, no real choice checked yet |
 | `cipool compare` savings against GitHub's own billing | Not checked |
 | Docker workers in live mode | **Real**, 2026-12-21. A rootless Docker worker passed strict SSH, pinned image and network isolation checks, completed a CI job and removed its container. Jobs on that worker later exhausted host memory while placement headroom checks were off; it now takes a job only when it has headroom. Broader release drills remain open. |
+
+### Controller release check (2026-12-31)
+
+Controller `62f0e65` replaced `db53501` and returned to live mode automatically in under a minute.
+After the first router cycle, routing and worker settings matched the pre-release backup.
+On 2027-01-01 all three enabled workers were online and eligible for jobs, with no open alerts.
+
+- **Job outcomes.** From 2026-12-31 12:12 through 2027-01-01 00:29 UTC, the controller tracked 158 completed
+  jobs, including jobs without an assigned runner. Of these, 132 succeeded, 18 were cancelled, two were
+  skipped and six failed. Four summary jobs reported earlier failures or cancellations. One job failed two assertions. Another
+  timed out waiting for a button. The logs did not establish a pool fault.
+- **Memory.** Of 138 measured runners, ten reached their memory limit and two used swap. Peak swap on those
+  runners was about 736 MiB and 2.6 GiB. No runner was killed for running out of memory.
+- **Partial re-runs (#130).** Of 52 job groups checked, 16 contained copies from real partial re-runs.
+  Sizing counted each runner once in all 52 groups. Own-label fallback after a partial re-run still has
+  simulated coverage only. Small runners remain off.
+- **Overview (#131).** The live dashboard was checked at widths of 1440 and 390 pixels. The default Slot board
+  and optional Briefing are available under **Settings → Overview layout**.
 
 ### Controller release check (2026-12-28)
 
@@ -123,7 +141,7 @@ controller:
 - **Limit hits on real jobs (read 2026-12-31):** 104 runners had left the new figures. Two reached their memory limit, once
   and twice. Both ran the same browser test job on the Kubernetes worker, waited under 0.5 seconds for memory and
   succeeded. None used swap and none was killed for memory.
-- **Still to verify:** swap use on a real job.
+- The [next release check](#controller-release-check-2026-12-31) recorded swap use on two real runners.
 
 **Scheduled runs on the pool: deployed, simulated only.** The event name, head repository and default branch were confirmed
 on a real scheduled run that used a hosted runner. Still to verify: a scheduled job that completes on a pool runner.
@@ -211,9 +229,9 @@ dashboard path and distinguish stale inventory from connection, login and runtim
 operators select a visible Tailscale peer, verify its identity and retry setup without duplicate
 registration. Keep admission explicit. End-to-end dashboard recovery remains unverified.
 
-An idle worker that went offline in Tailscale raised no alert. In source, an `always_on` worker now raises
-[`worker-offline`](REFERENCE.md#worker-health) after five minutes, and Overview lists it first (simulated tests only).
-Still to verify: a real worker that goes offline and comes back.
+The deployed [`worker-offline` alert](REFERENCE.md#worker-health) covers enabled `always_on` workers
+that lose Tailscale reachability or their outbound connection. The current static SSH and Kubernetes workers
+use `machine-down`. Raising and clearing `worker-offline` still needs a real disconnect and recovery drill.
 
 ## Phase 0 · Prepare a safe dry run and fix confirmed failures
 
@@ -375,7 +393,7 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    hosted runners while minutes remain, so it waits for an owner decision.
    Disk-backed workspaces for Docker workers are deployed but switched off: verify them with a large job on a real
    rootless worker. A macOS worker stays registered with no slots.
-8. **Docker workers in live mode.** A rootless Docker worker ran a real job on 2026-12-21 ([current state](#current-state-2026-12-28)). The full readiness check pulls the exact digest on the verified rootless daemon. Still open for release gate 1: refusal of a replaced or wrong daemon and a context change on a real worker (simulated coverage only), and the [onboarding follow-up](#worker-onboarding-follow-up-2026-12-21).
+8. **Docker workers in live mode.** A rootless Docker worker ran a real job on 2026-12-21 ([current state](#current-state-2027-01-01)). The full readiness check pulls the exact digest on the verified rootless daemon. Still open for release gate 1: refusal of a replaced or wrong daemon and a context change on a real worker (simulated coverage only), and the [onboarding follow-up](#worker-onboarding-follow-up-2026-12-21).
 9. **Per-job resource classes.** Every pool runner gets the same 3 GiB / 1–1.5 CPU, so a repository's heaviest job
    (for example a Next.js build with its TypeScript pass, Postgres and Playwright in one job) can be killed by the pod
    or host memory limit. Let a repository or job label request a larger class, and place it only on workers that
@@ -451,7 +469,7 @@ disk-backed workspace and more CPU would probably help that job more than a high
    qualified for 1 GiB with a 25% margin. Some job records shared a runner measurement. Counting each runner
    once in a separate check changed one qualifying count from 18 to 17. All five still qualified with 14–20
    successful measured runs each, of which only 2–4 per group reported swap. No job was approved or resized.
-   In source, sizing now counts each pool runner once before selecting the latest runs. Simulated tests show
+   Deployed sizing counts each pool runner once before selecting the latest runs. Simulated tests show
    that a copied success cannot supply a missing sample or push an out-of-memory kill out of the window.
 4. **Place (built 2026-12-25, off by default; controller placement simulated only).** A job approved small runs in a small runner
    only under the own-label contract, registered with that one label and checked against GitHub's response
@@ -459,8 +477,8 @@ disk-backed workspace and more CPU would probably help that job more than a high
    on isolated standard-size runners. Investigate the [listener's post-job exit](DOCKER.md#read-only-root-filesystem)
    without weakening the read-only root. The historical label check now recognizes [copies from partial
    re-runs](SIZING.md#github-label-check-2026-12-30) in simulation. Distinct executions, uncertain matches
-   and repeated reusable workflow calls still force standard. Verify both sizing counts and fallback after
-   a real partial re-run on an updated controller. The original plan follows.
+   and repeated reusable workflow calls still force standard. The [live check](#controller-release-check-2026-12-31) confirmed
+   sizing counts. Verify own-label fallback after a real partial re-run. The original plan follows.
    Let a job opt into a class with a label, and check a worker's headroom against that class. Prefer the
    worker with the best measured time among those that fit. A label added to the small runner is not enough: GitHub gives
    a runner [any matching job](REFERENCE.md#known-limitations), and a runner's extra labels exclude nothing, so a small

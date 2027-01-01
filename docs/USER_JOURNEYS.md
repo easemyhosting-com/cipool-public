@@ -328,7 +328,9 @@ Open the dashboard from a phone through Tailscale Serve and the sign-in proxy. D
 From a workstation, follow [workstation setup](REFERENCE.md#workstation-cli-access) to use the controller CLI over SSH
 or Kubernetes exec. Use `--ssh HOST --systemd` with the shipped host unit. For Compose, run the CLI inside
 the controller container. Verify that `status` shows the expected inventory before making changes.
-In the dashboard, open **Recommendations → Hosted versus pool** to see job timings and the
+On **Overview**, use the **Slot board** to see which job occupies each slot. For a summary of actions,
+waiting jobs, workers and savings, choose **Settings → Overview layout → Briefing** in this browser.
+Open **Recommendations → Hosted versus pool** to see job timings and the
 basis for the savings estimate shown on Overview. **Recommendations → Measured use** shows what each job used.
 After a partial re-run, [sizing](SIZING.md#measured-use-per-job) counts a job again only if it ran on another pool runner.
 **Today:** *Partial.* Unauthenticated requests are rejected in a real deployment, but a full sign-in is unverified. Workstation command dispatch has simulated coverage. Native Windows and deployed service access remain unverified.
