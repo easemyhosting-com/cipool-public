@@ -171,7 +171,7 @@ Recommendations rank jobs by p90 minutes and use real worker capability. Waste f
 
 ### J-15 · Did pooling help? (Operator)
 See queue and run time on matched hosted and pool samples, and a monthly savings figure that states its assumptions: power, a possible self-hosted fee, and operator time.
-**Today:** *Partial.* The estimate prices avoided hosted minutes. It excludes power and operator time. The [January API check](ROADMAP.md#deployment-evidence-2027-01-01) matched the CLI calculation. Rendered estimates and monthly billing reconciliation remain open.
+**Today:** *Partial.* The estimate prices avoided hosted minutes. It excludes power and operator time. The [January check](ROADMAP.md#billing-and-dashboard-follow-up-2027-01-02) confirmed the rendered fleet estimate and warning against the CLI calculation. Monthly billing reconciliation remains open.
 **Complete when:** usage totals reconcile on the sample, and every claim states the sample size, rates and uncertainty.
 **Epics:** F15
 
