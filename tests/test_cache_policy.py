@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -18,10 +19,18 @@ class CachePolicy(unittest.TestCase):
             binary = self.root / tool
             binary.write_text('#!/bin/sh\necho "${VERSION:-1}"\n')
             binary.chmod(0o755)
+        # Keep the synthetic toolchain isolated, but use the caller's modern Bash
+        # and GNU coreutils when macOS provides older BSD tools in os.defpath.
+        self.bash = shutil.which("bash") or "bash"
+        for tool in ("date", "sha256sum"):
+            binary = shutil.which("g" + tool) or shutil.which(tool)
+            if not binary:
+                self.fail(f"Install GNU coreutils for the cache policy tests ({tool})")
+            (self.root / ("real-date" if tool == "date" else tool)).symlink_to(binary)
         # Today is DAY; date arithmetic (-d) runs the real GNU date on the given expression.
         clock = self.root / "date"
         clock.write_text(
-            '#!/bin/sh\ncase " $* " in *" -d "*) exec /usr/bin/date "$@" ;; esac\n'
+            '#!/bin/sh\ncase " $* " in *" -d "*) exec real-date "$@" ;; esac\n'
             'echo "${DAY:-2026-12-20}"\n'
         )
         clock.chmod(0o755)
@@ -53,7 +62,7 @@ class CachePolicy(unittest.TestCase):
             GITHUB_TRIGGERING_ACTOR="developer",
         )
         subprocess.run(
-            ["bash", POLICY],
+            [self.bash, POLICY],
             cwd=self.root,
             env={**context, **overrides},
             check=True,

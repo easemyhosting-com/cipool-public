@@ -21,12 +21,12 @@ pip install -e .
 If you use [uv](https://docs.astral.sh/uv/), the checked-in `uv.lock` pins the runtime dependencies used by the tests:
 
 ```sh
-uv sync --frozen --python 3.11
+uv sync --locked --python 3.11
 uv run --frozen python -m unittest discover -s tests
 ```
 
 Use `uv lock --check` to detect a stale lock without modifying it. When changing Python project dependencies or dependency metadata in `pyproject.toml`, refresh the lock with
-`uv lock`, then validate it with `uv sync --frozen --python 3.11` and the Python test command above. Review and include
+`uv lock`, then validate it with `uv sync --locked --python 3.11` and the Python test command above. Review and include
 the resulting `uv.lock` change with the dependency change. `pip install .` remains the supported path for users and
 deployment. The lock covers the controller's runtime dependencies; the dashboard keeps `package-lock.json`.
 
@@ -35,6 +35,14 @@ The dashboard is a separate Node project. Use Node 24.22.1 (the version CI pins)
 ```sh
 cd web && npm ci && npm test
 ```
+
+The Linux cache policy tests need Bash 4 or newer and GNU coreutils. On macOS, install
+`bash` and `coreutils` with Homebrew and put the Homebrew bin directory first on `PATH`.
+The tests pick up `gdate` and `gsha256sum` without changing your system tools.
+
+Run `actionlint -shellcheck= -pyflakes=` from the repository root to match the workflow syntax check
+(actionlint 1.7.12). The dashboard job builds the export before installing the controller and compares
+every exported file with the installed package using Python isolated mode.
 
 Enable the repository hooks in your checkout. Run this once in every clone and worktree:
 
