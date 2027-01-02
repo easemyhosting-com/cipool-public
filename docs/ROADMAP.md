@@ -25,16 +25,42 @@ A completed implementation can still need deployment evidence.
 On the deployed controller, the Overview state and comparison APIs agreed with the CLI comparison
 handler across all four accounts and the fleet for the current month. This used a read-only database
 connection. Of 11 pool runs, two had hosted matches and nine used pool time. The CLI warned that
-pool time can overstate savings. Verify the rendered warning separately. All four accounts completed
+pool time can overstate savings. All four accounts completed
 recent scans with no current unknown minutes. This does not prove recovery of a previously unknown job.
 
 For one account the last December reading was 37 quota minutes below the ledger estimate, with
 10 minutes 38 seconds left in the month. The only later recorded job used the pool and did not
-count toward quota. Reconcile against final billing before accepting the estimate.
+count toward quota. See the [follow-up](#billing-and-dashboard-follow-up-2027-01-02) for the post-month comparison.
 
 Six cross-repository job pairs overlapped on different workers in a three-worker pool. This leaves the
 two-worker fairness drill open. All ten runners that reached their memory limit recorded some waiting,
 so this sample gives no reason to relax the sizing rule.
+
+### Billing and dashboard follow-up (2027-01-02)
+
+**Rendered totals matched.** The live Overview and Recommendations pages showed the same
+month-to-date fleet estimate as the comparison API and CLI handler at desktop and phone widths.
+Two of 16 pool runs had a hosted match. Recommendations displayed both pricing bases and warned
+that using pool time for the other 14 could overstate savings. All four per-account API totals
+also matched the CLI handler. This checks display consistency, not the amount saved on a bill.
+
+**Backfill remains open.** Two new jobs on one account had five minutes of unclassified use.
+GitHub returned the same custom label as the ledger and no pool runner. That evidence cannot
+identify a hosted rate. Keep the affected estimate unavailable until the runner type is known.
+A successful correction must still be observed over two scans.
+
+**December remains unreconciled.** GitHub's post-month usage report for the sampled account
+still differed from the ledger by 37 minutes. Grouping ledger minutes by repository and UTC
+completion date showed one fewer minute than GitHub on each of December 19 and 20 and 39 more
+on December 21. Across December, all 515 Linux ledger entries with positive minutes
+in the sampled scope matched GitHub's job durations, completion times, labels and attempt numbers
+across 177 run attempts. This includes 259 entries on the three dates above. The daily totals
+do not identify which individual jobs GitHub charged. Do not apply a blanket adjustment.
+
+**Worker evidence.** GitHub confirmed a successful build step on the one-slot amd64 worker.
+A browser job and a confirmed Next.js build on that worker remain open. Of 146 measured runners
+since the rollout, 12 reached the memory limit. All 12 recorded some waiting. Three runners
+used swap and none was OOM-killed. Keep small placement off pending the approved canary.
 
 ## Job cache
 
@@ -54,7 +80,7 @@ Recording and worker assignment stay in Demo Lab. This work does not clear any r
 ## v1.0 acceptance
 
 The [release checklist](RELEASING.md) defines five proposed gates for the owner-operated release.
-None has passed. Gate 3 remains open after the [January check](#deployment-evidence-2027-01-01). Collect the billing month while preparing the worker and recovery drills.
+None has passed. Gate 3 remains open after the [January follow-up](#billing-and-dashboard-follow-up-2027-01-02). Investigate the billing difference while preparing the worker and recovery drills.
 The [eight deployment checks](#deployment-verification-checklist) feed gates 1–3.
 Use the [restore drill](RELEASING.md#restore-drill) for gate 4. A local SQLite rehearsal verifies
 that explicitly selecting dry mode on a restored copy clears saved live intent and pending retries.
@@ -399,7 +425,7 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
    **Deployment check, 2026-12-17:** the reachable Docker controller reports dry run, an empty queue and no running jobs. Its deployed image predates `cipool compare`. The available Kubernetes worker credentials cannot list nodes or pods, so this inspection could not verify worker readiness, fairness, or busy-runner restart recovery. No production state was changed; all three real-service checks remain open.
 2. **Savings shown to the operator.** Implemented in the checkout. The Overview uses the same month-to-date estimate
    as `cipool compare`. Recommendations shows timing and estimated savings per job, including when pool time is
-   used because there is no hosted match. The [January check](#deployment-evidence-2027-01-01) found matching API and CLI totals. Check the rendered estimates and warning next.
+   used because there is no hosted match. The [January follow-up](#billing-and-dashboard-follow-up-2027-01-02) confirmed the rendered fleet totals and fallback warning. Monthly reconciliation remains open.
 3. **Ledger estimate fallback.** Legacy completed-attempt markers and cached history could skip jobs with billable `unknown` rows. The collector revisits them and reclassifies only when runner metadata supports it. Jobs whose labels are already stored are reclassified locally instead of fetched again: on a deployed controller on 2026-12-22, repeated fetches of such runs took most of the shared request limit and kept scans from finishing. After rollout two accounts finished their scans and the slow-scan alerts stopped; two others were blocked by a separate fault ([deployed check](#deployed-controller-check-2026-12-22)). A recheck marker applies only to the same month, cache version and frozen windows, so an older collector rebuilding a window cannot suppress another check. Unresolved minutes still block estimates. Simulated coverage added. All four accounts completed scans in January. A specific correction still needs to be followed through two scans.
 4. **Worker sizing guidance.** The [Kubernetes sizing guide](KUBERNETES.md#size-a-worker-from-observed-jobs) covers CPU and memory limits, kubelet reservations and keeping heavy jobs hosted. Pool jobs ran 3.4-10.5x slower on 2 vCPU nodes.
    Docker workers are covered in [size a Docker worker](DOCKER.md#size-a-docker-worker-for-placement). A deployed Docker
@@ -415,7 +441,7 @@ Each item names what done looks like. Keep evidence levels separate (simulated, 
 5. **Runner version upkeep.** The source now pins actions/runner 2.339.1 by its multi-platform index digest. An image built from that source was approved on 2026-12-24 and ran real jobs; the current image, built from `db53501`, was approved on 2026-12-29. For each later release: publish after the pin lands, repin the deployment, rerun readiness and [approve the new image](REFERENCE.md#changing-runner-while-live). The pool keeps running on the approved one until then.
 6. **Phase 1 real-service checks.** The [offline rehearsals](#offline-rehearsals-2026-12-18) cover the local fixture, delayed-write recovery after restart and active drain. Verify the remote fixture and rehearse recovery and Kubernetes drain under owner supervision.
 7. **More Docker workers.** The first amd64 worker joined on 2026-12-23 and ran out of memory with two slots
-   ([evidence](#first-amd64-worker-2026-12-23)). It now runs one. Next: complete a build and a browser job on it.
+   ([evidence](#first-amd64-worker-2026-12-23)). It now runs one. A build passed. Verify a Next.js build and a browser job on it.
    Placement now refuses a runner when all active runners at their full memory limit, plus the memory other services
    use, would not fit. It measures CIPool's own containers from cgroup v2 so their use is not counted twice (simulated
    tests, and one local check of the reading on a Linux Docker engine). Still to verify on a real worker: that the
