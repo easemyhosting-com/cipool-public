@@ -107,6 +107,8 @@ Windows Program Files installations. Use `CIPOOL_TAILSCALE` for a custom CLI pat
 both check `CIPOOL_TAILSCALE_SOCKET` first, then `TS_SOCKET`, then standard daemon socket paths.
 `cipool status` reports Tailscale as not installed, logged out or connected.
 Optional settings: `deploy/config.example.toml` (alerts via ntfy, runner image, reserve and timing options).
+Set `ntfy_url` to the final HTTP or HTTPS topic URL. Use HTTPS for confidentiality.
+If the endpoint redirects, update the configured URL directly. CIPool does not follow redirects.
 
 ## Published controller image
 
@@ -146,6 +148,8 @@ pull requests in the same repository, so fork PRs and branches without a PR show
 
 Everything in the dashboard is also in the CLI:
 `cipool status | queue | machines | repos | decisions | stats | recommend | watch`. Run `cipool COMMAND --help` for every flag.
+`watch` clears the screen on interactive terminals with `TERM` set to a nonempty value other than `dumb`.
+Redirected output keeps each snapshot without screen-clearing codes.
 
 | Command | Purpose |
 |---|---|

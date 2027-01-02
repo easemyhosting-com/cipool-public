@@ -626,6 +626,17 @@ Keep the watchdog, worker-agent rewrite, signer integrations, VM execution, cont
 
 ## Security and reliability findings
 
+**Scanner follow-up (2027-01-02).** The CLI now refreshes `watch` without running a shell.
+The ntfy notifier accepts direct HTTP and HTTPS endpoints only. A loopback test confirmed
+delivery and redirect refusal. Verify real notification delivery before relying on it.
+The reviewed SQLite queries use internal SQL fragments and bound values. Keep binding new inputs.
+
+Kustomize renders the controller security settings that a scan of the sidecar patch alone misses.
+Keep the [sidecar permissions](security/THREAT_MODEL.md#kubernetes-tailscale-sidecar) scoped to
+kernel networking and state storage. Test a read-only sidecar root across login and restart before
+requiring it. Choose CPU limits and namespace quotas against workload measurements. The worker
+template already caps pod count. These checks covered local manifests, not cluster enforcement.
+
 **Job cache policy.** GitHub can expose default-branch caches to fork PRs. Keep sensitive inputs
 out of cached data and use verified dependencies. The action skips pull-request events, and other
 workflows retain their own cache access. Verify access boundaries with disposable repositories.

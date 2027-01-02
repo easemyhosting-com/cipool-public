@@ -350,7 +350,8 @@ def cmd_router(e, a):
 def cmd_watch(e, a):
     try:
         while True:
-            os.system("clear")
+            if sys.stdout.isatty() and os.environ.get("TERM") not in (None, "", "dumb"):
+                print("\033[2J\033[H", end="")
             cmd_status(e, a)
             print()
             cmd_queue(e, a)
