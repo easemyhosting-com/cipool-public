@@ -22,15 +22,15 @@ class CachePolicy(unittest.TestCase):
         # Keep the synthetic toolchain isolated, but use the caller's modern Bash
         # and GNU coreutils when macOS provides older BSD tools in os.defpath.
         self.bash = shutil.which("bash") or "bash"
-        for tool in ("date", "sha256sum"):
-            binary = shutil.which("g" + tool) or shutil.which(tool)
-            if not binary:
-                self.fail(f"Install GNU coreutils for the cache policy tests ({tool})")
-            (self.root / ("real-date" if tool == "date" else tool)).symlink_to(binary)
-        # Today is DAY; date arithmetic (-d) runs the real GNU date on the given expression.
+        if gsha256sum := shutil.which("gsha256sum"):
+            (self.root / "sha256sum").symlink_to(gsha256sum)
+        # Ubuntu's uutils rejects renamed commands. Run date under its original
+        # name for arithmetic, bypassing the fixture clock at the front of PATH.
+        self.real_date = shutil.which("gdate") or shutil.which("date", path=os.defpath)
+        self.assertIsNotNone(self.real_date, "Install coreutils for the cache policy tests")
         clock = self.root / "date"
         clock.write_text(
-            '#!/bin/sh\ncase " $* " in *" -d "*) exec real-date "$@" ;; esac\n'
+            '#!/bin/sh\ncase " $* " in *" -d "*) exec "$REAL_DATE" "$@" ;; esac\n'
             'echo "${DAY:-2026-12-20}"\n'
         )
         clock.chmod(0o755)
@@ -46,6 +46,7 @@ class CachePolicy(unittest.TestCase):
         env.write_text("")
         context = dict(
             PATH=f"{self.root}:{os.defpath}",
+            REAL_DATE=self.real_date,
             PROFILE="auto",
             RUNNER_TEMP=str(self.root),
             GITHUB_ENV=str(env),
