@@ -1,6 +1,6 @@
 # CIPool roadmap
 
-Public source baseline `966f252`, checked 2027-01-02. The deployed controller remains at `62f0e65`. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2027-01-01) and [Next work](#next-work-in-priority-order) first.
+Public source baseline `85d537d`, checked 2027-01-02. The deployed controller is also `85d537d`. Use [FEATURES.md](FEATURES.md) for the 25 outcome IDs and acceptance tasks, and [USER_JOURNEYS.md](USER_JOURNEYS.md) for current state and completion evidence. The [previous roadmap](https://github.com/easemyhosting-com/cipool-public/blob/c427e0b7037856f6502057a4b380d3c526d17107/docs/ROADMAP.md) records earlier design decisions and acceptance evidence. A new contributor or model should read [Current state](#current-state-2027-01-01) and [Next work](#next-work-in-priority-order) first.
 
 **Commit IDs.** On 2026-12-15 `main`'s history was rewritten to remove personal addresses from commit metadata; file contents are unchanged. IDs cited here that were on `main` have been updated to the rewritten commits. IDs from review rounds on feature branches (for example `11e1a59`, `752216c`, `29b4be0`) were never on `main`; they no longer resolve and are kept only as labels for those rounds.
 
@@ -125,7 +125,7 @@ fallback when no worker is online. Merged and deployed by 2026-12-15: #41 (`pool
 package), #44 (Kubernetes readiness profile, several workers), #45 (egress gate), #46 (several repositories, fair slot
 sharing, onboarding skill), #47 (live retry after a restart refused for unknown checks), #48 (`cipool compare`, usage
 ledger fix), #50 (runner 2.339.0). Since then an amd64 rootless Docker worker was added with two slots, now one
-([details](#first-amd64-worker-2026-12-23)). The [current controller](#controller-release-check-2026-12-31) is `62f0e65`.
+([details](#first-amd64-worker-2026-12-23)). The [current controller](#controller-release-check-2027-01-02) is `85d537d`.
 It uses the [runner image from 2026-12-29](#controller-and-runner-release-check-2026-12-29).
 An earlier release, `d5d53bf`, brought #104
 (peak memory and CPU per job, repository launch alerts), #105 (queue priority and worker choice) and #106 (the pool stays
@@ -146,6 +146,19 @@ deployed but switched off.
 | Queue priority and worker choice (#105) | Deployed 2026-12-24; simulated only, no real choice checked yet |
 | `cipool compare` savings against GitHub's own billing | Not checked |
 | Docker workers in live mode | **Real**, 2026-12-21. A rootless Docker worker passed strict SSH, pinned image and network isolation checks, completed a CI job and removed its container. Jobs on that worker later exhausted host memory while placement headroom checks were off; it now takes a job only when it has headroom. Broader release drills remain open. |
+| Controller release `85d537d` | **Real**, 2027-01-02: live mode returned automatically, all three enabled workers online and eligible for jobs, no open alerts, routing and worker settings matched the pre-release backup |
+
+### Controller release check (2027-01-02)
+
+Controller `85d537d` replaced `62f0e65` with the runner image and settings unchanged. Observed on the deployed controller:
+
+- The two Docker workers were drained before the restart and re-enabled afterwards. The Kubernetes worker kept its place.
+- It returned to live mode by itself. The health check returned 503 while the first router cycle was pending, then 200.
+- After the first router cycle, routing, repository limits, worker settings and the live approval matched the backup taken
+  before the release. All three enabled workers were online and eligible for jobs, with no open alerts, and the queue and
+  active runners were empty.
+- No job was dispatched to verify the release. The runner pin stayed at `2.339.1`, the latest published image, with no
+  runner source changes since the previous release.
 
 ### Controller release check (2026-12-31)
 
