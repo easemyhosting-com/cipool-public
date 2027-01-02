@@ -483,15 +483,29 @@ class RouterDiscoverTests(CLITestCase):
 class WatchTests(CLITestCase):
     def test_watch_clears_renders_and_stops_on_interrupt(self):
         self.seed()
-        with mock.patch.object(cli.os, "system") as system, \
+
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        with mock.patch.dict(os.environ, TERM="xterm"), \
+                mock.patch.object(io, "StringIO", Terminal), \
                 mock.patch.object(cli.time, "sleep", side_effect=[None, KeyboardInterrupt]) as sleep:
             code, out, _ = self.run_cli("watch", "--every", "7")
         self.assertEqual(code, 0)
-        system.assert_called_with("clear")
-        self.assertEqual(system.call_count, 2)
+        self.assertEqual(out.count("\033[2J\033[H"), 2)
         self.assertEqual(sleep.call_args_list, [mock.call(7), mock.call(7)])
         self.assertEqual(out.count("queue: 1 queued, 1 running"), 2)
         self.assertEqual(out.count("id   pri"), 2)
+
+    def test_watch_redirected_output_is_plain_text(self):
+        self.seed()
+        with mock.patch.dict(os.environ, TERM="xterm"), \
+                mock.patch.object(cli.time, "sleep", side_effect=KeyboardInterrupt):
+            code, out, _ = self.run_cli("watch")
+        self.assertEqual(code, 0)
+        self.assertIn("queue: 1 queued, 1 running", out)
+        self.assertNotIn("\033", out)
 
 
 class AppAuthTests(CLITestCase):

@@ -9,6 +9,7 @@ free slot. Runners connect outbound to GitHub; there is no webhook and no public
 import contextlib, json, os, queue, re, secrets, sqlite3, sys, threading, time, traceback, urllib.request
 from collections import Counter, deque
 
+from .observations import NoRedirect
 from .github import GH, GHError, RateLimited, WriteRefused, ts
 from .appauth import make_tokens
 from .machines import (Executor, LaunchRefused, MAX_JOB_SECONDS, NAME_RE, StopUnconfirmed, NO_BOUND_MESSAGE, executor_for, launch_pending, pending_launch_names,
@@ -470,7 +471,10 @@ class Engine:
             return
         req = urllib.request.Request(url, data=f"{kind}: {detail}".encode(), method="POST",
                                      headers={"Title": "cipool", "Priority": "high"})
-        urllib.request.urlopen(req, timeout=10).read()
+        if req.type not in ("http", "https") or not req.host:
+            raise ValueError("ntfy_url requires an HTTP or HTTPS destination")
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=10):
+            pass
 
     # --- discovery ----------------------------------------------------------
     def discover(self):

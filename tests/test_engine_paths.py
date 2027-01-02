@@ -2084,15 +2084,27 @@ class Config(unittest.TestCase):
 
     def test_notify_posts_only_when_configured(self):
         e, *_ = make_engine()
-        with mock.patch.object(engine.urllib.request, "urlopen") as urlopen:
+        with mock.patch.object(engine.urllib.request, "build_opener") as build:
             e.notify("k", "key", "nothing")
-            urlopen.assert_not_called()
+            build.assert_not_called()
             e.cfg["ntfy_url"] = "https://ntfy.example/topic"
             e.notify("machine-down", "m1", "probe failed")
-        req = urlopen.call_args[0][0]
+        self.assertIsInstance(build.call_args.args[0], engine.NoRedirect)
+        send = build.return_value.open
+        req = send.call_args.args[0]
+        send.assert_called_once_with(req, timeout=10)
         self.assertEqual(req.full_url, "https://ntfy.example/topic")
         self.assertEqual(req.data, b"machine-down: probe failed")
         self.assertEqual(req.get_method(), "POST")
+
+    def test_notify_rejects_non_http_destinations_before_opening(self):
+        e, *_ = make_engine()
+        with mock.patch.object(engine.urllib.request, "build_opener") as build:
+            for url in ("file:///example", "data:,example", "https:///topic"):
+                with self.subTest(url=url), self.assertRaises(ValueError):
+                    e.cfg["ntfy_url"] = url
+                    e.notify("machine-down", "m1", "probe failed")
+            build.assert_not_called()
 
 
 class Discovery(unittest.TestCase):

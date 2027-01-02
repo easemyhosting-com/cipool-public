@@ -654,7 +654,9 @@ tick → `_sync_inventory`, `collect` (GitHub runs/jobs → `_upsert_job`) → `
 
 #### Known non-findings
 
-*   ntfy notify posts to the configured URL (operator config) with alert text including repo and machine names. No secrets.
+*   ntfy sends alert text that can include repository and machine names to the operator-configured
+    HTTP or HTTPS endpoint. The notifier rejects other schemes and refuses redirects. The operator
+    still controls the destination and must use HTTPS to protect the topic and message in transit.
 
 ### cipool/machines.py — executors, Tailscale discovery
 
